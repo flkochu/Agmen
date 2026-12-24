@@ -18,6 +18,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -519,6 +520,90 @@ class TestNan(Tmp):
         back = msgs.M.decode_payload(m.encode_payload())
         self.assertTrue(math.isnan(back.q.w) and math.isnan(back.t))
         self.assertEqual(back.encode_payload(), m.encode_payload())
+
+
+class TestComentarios(Tmp):
+    """Los comentarios del .agmen pasan al código generado sin romperlo: varias líneas, uno que acaba
+    en '\\' (en C++ se come la línea siguiente) y uno con comillas triples (cierran el docstring).
+    Que el C++ compile lo revisa tests/test_estandar_usuario.cpp con tests/usuario_msgs.agmen."""
+
+    def genera(self, path: Path) -> tuple[str, str]:
+        """(python, c++) de un .agmen. El Python se compila con los avisos como errores ('\\d' avisa)."""
+        f = idl.parse_file(path)
+        py, cpp = gen.python(f), gen.cpp(f)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(py, "t.py", "exec")
+        return py, cpp
+
+    def test_const_con_varias_lineas(self):
+        p = self.write("t.agmen", """
+            package prueba
+
+            # linea 0 del comentario
+            #
+            # linea 2, en C:\\temp\\
+            const u8 PARADO = 0
+            const u8 OTRO = 1
+
+            message Modo {
+                u8 modo
+            }
+            """)
+        py, cpp = self.genera(p)
+        self.assertIn("\n# linea 0 del comentario\n#\n# linea 2, en C:\\temp\\\nPARADO = 0\nOTRO = 1\n", py)
+        self.assertIn("\n/// linea 0 del comentario\n///\n/// linea 2, en C:\\temp\\.\n"
+                      "inline constexpr std::uint8_t PARADO = 0;\ninline constexpr std::uint8_t OTRO = 1;\n", cpp)
+        msgs = agmen.load(p)
+        self.assertEqual((msgs.PARADO, msgs.OTRO), (0, 1))
+
+    def test_const_con_una_linea_queda_al_lado(self):
+        for text in ("# ruedas quietas\nconst u8 PARADO = 0\n", "const u8 PARADO = 0   # ruedas quietas\n"):
+            with self.subTest(text=text):
+                py, cpp = self.genera(self.write("t.agmen", text + "message A { f32 x }\n"))
+                self.assertIn("\nPARADO = 0  # ruedas quietas\n", py)
+                self.assertIn("\ninline constexpr std::uint8_t PARADO = 0;  ///< ruedas quietas\n", cpp)
+
+    # En un docstring rompían \u, \ antes de un espacio y las comillas triples; en C++, \ y ??/ al final.
+    DIFICILES = ("ruta C:\\usuario\\", 'dice """hola""" y ya', "que ??/", '"entre comillas"')
+
+    def test_comentarios_dificiles_en_cada_lugar(self):
+        for k, c in enumerate(self.DIFICILES):
+            with self.subTest(comentario=c):
+                p = self.write(f"t{k}.agmen", f"""
+                    const u8 A = 1    # {c}
+                    const u8 B = 2
+                    # {c}
+                    # segunda
+                    enum E : u8 {{
+                        X = 0         # {c}
+                        Y = 1         # {c}
+                    }}
+                    # {c}
+                    # segunda
+                    struct S {{
+                        f32 a         # {c}
+                        f32 b         # {c}
+                    }}
+                    # {c}
+                    message M {{
+                        S s
+                        E e = Y
+                    }}
+                    """)
+                py, cpp = self.genera(p)
+                for renglon in cpp.splitlines():      # C++ une con la siguiente la línea que acaba así
+                    self.assertFalse(renglon.endswith(("\\", "??/")), renglon)
+                en_cpp = c + "." if c.endswith(("\\", "??/")) else c
+                self.assertEqual(cpp.count(f"  ///< {en_cpp}\n"), 5, cpp)
+                self.assertEqual(cpp.count(f"\n/// {en_cpp}\n"), 3, cpp)
+                self.assertEqual(py.count(f"  # {c}\n"), 5, py)
+                msgs = agmen.load(p)
+                self.assertEqual(msgs.E.__doc__, f"{c} segunda · En los bytes es un u8.")
+                self.assertTrue(msgs.S.__doc__.startswith(f"{c} segunda · 8 bytes · "), msgs.S.__doc__)
+                self.assertTrue(msgs.M.__doc__.startswith(f"{c} · 12 bytes · "), msgs.M.__doc__)
+                self.assertEqual((msgs.A, msgs.B, list(map(int, msgs.E))), (1, 2, [0, 1]))
+                self.assertEqual(msgs.M(s=msgs.S(a=1.0, b=2.0)).encode_payload().hex(), "0000803f0000004001000000")
 
 
 class TestGen(Tmp):

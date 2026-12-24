@@ -13,3 +13,29 @@ message Dron {
     f64        bateria = nan
     u8         id = 3
 }
+
+# Comentarios que rompían el código generado: con varias líneas, con \ o ??/
+# al final (C++ une esa línea con la siguiente) y con """. Lo que va después
+# de cada uno debe seguir ahí.
+
+# Dos líneas arriba de una constante,
+# y la segunda acaba en C:\temp\
+const u8 CON_DOS_LINEAS = 3
+const u8 CON_BARRA = 4            # acaba en C:\usuario\
+const u8 CON_TRIGRAFO = 5         # ¿qué ??/
+const u8 DESPUES = 6
+
+# El modo de """prueba""", en C:\usuario\
+enum ModoRaro : u8 {
+    UNO = 0                       # acaba en \
+    DOS = 1                       # ¿qué ??/
+    TRES = 2                      # y otra vez \
+}
+
+# Un mensaje de """prueba""" ??/
+# en C:\usuario\
+message Comentado {
+    u8       a = 7                # acaba en \
+    u8       b = 8                # ¿qué ??/
+    ModoRaro modo = TRES          # y otra vez \
+}
