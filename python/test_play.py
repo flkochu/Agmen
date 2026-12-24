@@ -27,6 +27,8 @@ from unittest import mock
 import agmen
 from agmen import _mcap, _shm, _tcp, clock, play, wire
 from agmen import hub as hubmod
+from agmen.cli import _profile_line
+from agmen.run import load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 T0 = 1_700_000_000_000_000_000          # la grabación es "de 2023"
@@ -864,6 +866,39 @@ class TestPerfilesEnLaLineaDeComandos(PlayCase):
         self.assertRegex(out, r"agmen\s+│ perfil sim · reloj de simulación \(×1\) · no corren: imu, motor \(perfil real\)")
         self.assertIn("ARRANCO mundo reloj=sim", out, "el reloj de simulación sin escribir [clock]")
         self.assertIn("ARRANCO cerebro reloj=sim", out)
+
+    def test_un_nombre_que_si_corre_no_sale_en_no_corren(self):
+        """Dos nodos (o un nodo y un mux) con el mismo nombre en perfiles distintos: el que corre, corre."""
+        def nodo(name, profile=None):
+            return (f'[[node]]\nname = "{name}"\ncmd = "x"\n' + (f'profile = "{profile}"\n' if profile else "") + "\n")
+
+        mux = ('[[mux]]\nname = "ruedas"\noutput = "127.0.0.1:7500"\nprofile = "sim"\n'
+               '[[mux.input]]\nname = "a"\nlisten = "127.0.0.1:7510"\npriority = 1\n\n')
+        puentes = nodo("puente", "real") + nodo("puente", "sim")
+        sim, real = "perfil sim · reloj de simulación (×1)", "perfil real · reloj real"
+        for texto, perfil, linea in (
+                (puentes, "sim", sim),
+                (puentes, "real", real),
+                (puentes + nodo("motor", "real"), "sim", sim + " · no corren: motor (perfil real)"),
+                (puentes, "replay", "perfil replay · reloj real · no corren: puente (perfil real), puente (perfil sim)"),
+                (nodo("ruedas", "real") + mux, "sim", sim),
+                (nodo("ruedas", "real") + mux, "real", real)):
+            with self.subTest(texto=texto, perfil=perfil):
+                self.write('[robot]\nname = "r"\n\n' + texto)
+                config = load_config(self.toml, perfil)
+                antes = list(config.skipped)
+                self.assertEqual(_profile_line(config, False), linea)
+                self.assertEqual(config.skipped, antes, "config.skipped lo usan otros: no cambia")
+
+    def test_skip_de_un_nombre_que_tambien_es_de_otro_perfil(self):
+        nodo = os.path.join(self.dir, "nodo.py")
+        self.write(self.robot() + "".join(f"\n[[node]]\nname = \"puente\"\nprofile = \"{p}\"\n"
+                                          f"cmd = ['python', '{nodo}', 'puente-{p}']\n" for p in ("real", "sim")))
+        code, out = self.corre("--sim", "--skip", "puente", esperar=("ARRANCO mundo", "ARRANCO cerebro"))
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("ARRANCO puente", out)
+        self.assertNotIn("no hace falta", out, "el puente de sim sí corre: --skip sí hizo falta")
+        self.assertRegex(out, r"no corren: imu, motor \(perfil real\)\n")
 
     def test_profile_sim_es_igual_que_sim(self):
         code, out = self.corre("--profile", "sim", esperar=("ARRANCO mundo",))
