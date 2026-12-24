@@ -158,9 +158,9 @@ sin pasar mensajes por la red. Agmen no compite con eso. Su papel es:
 
 **Lo que ya hay y lo que falta** (detalle en RFC 0011 §4):
 - **Ya hay:** el simulador como nodo, con el robot del tutorial en MuJoCo
-  (`examples/sim/`); perfiles en `robot.toml` y `--sim`, en curso en el
-  nivel 10; el reloj de simulación (nivel 5); grabaciones como datasets (nivel 9).
-- **Falta:** mensajes estándar de articulaciones y odometría; el paso a paso
+  (`examples/sim/`); perfiles en `robot.toml` y `--sim` (salieron en 0.14.0,
+  nivel 10); el reloj de simulación (nivel 5); grabaciones como datasets (nivel 9).
+- **Falta:** mensajes estándar de articulaciones (la odometría ya salió en 0.14.0); el paso a paso
   determinista (*lockstep*) y muchos mundos en paralelo, en `agmen-learn`
   (nivel 13); un puente para Isaac Sim, que trae su propio reloj (`[clock] source`).
 
@@ -309,7 +309,7 @@ iceoryx2).
 | ~~Formato de grabación: MCAP o propio sobre Arrow IPC~~ | ✅ [RFC 0010](rfc/0010-grabar-y-reproducir.md) aceptado el 2026-11-05 (D1–D9 = a): MCAP con los mensajes de Agmen adentro, sin cambiar un byte |
 | ~~Simulación y real; nodos y topics en varias computadoras~~ | ✅ [RFC 0011](rfc/0011-sim-real-y-varias-computadoras.md) aceptado el 2026-11-13 (D1–D10 = a): perfiles en `robot.toml`, un mundo de MuJoCo y `agmen agent` en cada computadora; implementado en 0.14.0 (2026-11-16): perfiles, el mundo de MuJoCo, `[[machine]]`, `agmen agent` con clave, la reconexión, el panel con varias computadoras y el servicio, los topics entre computadoras, la prueba de red, los relojes medidos y avisados, y el banco `bench/dos_computadoras.py` |
 | ~~Mandos del panel de cualquier tipo; quién manda en el mux; `max_gap_ms`~~ | ✅ [RFC 0012](rfc/0012-mandos-del-panel-y-quien-manda.md) aceptado el 2026-11-13 (D1–D6 = a), implementado en 0.13.0 a pedido de Arca9 |
-| ~~Mensajes estándar y marcos de referencia (articulaciones, pose, velocidad, odometría, IMU, láser, nube de puntos, mapa, trayectorias y el equivalente a TF: qué va en `compact` y qué en `arrow`, dónde van los nombres y el orden de las articulaciones, cómo se publican y se consultan los marcos)~~ | ✅ [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) aceptado el 2026-11-14 (D5 = f, D6 = d, D14 = b; las demás, a): mensajes chicos en `compact` sin texto y grandes con los campos de Foxglove, tipos en inglés, los nombres de las articulaciones una vez en `robot.toml` y declarados al hub, y marcos declarados que se consultan en el tiempo; bloque 1 salido en 0.14.0 (mensajes chicos, `nan` por defecto, cuaternión y vectores de prueba); los demás bloques, en curso en 0.15.0; el puente de Foxglove de ese bloque pasa al bloque 3 por decisión del consejo, por delegación de Adán, que puede revertirla |
+| ~~Mensajes estándar y marcos de referencia (articulaciones, pose, velocidad, odometría, IMU, láser, nube de puntos, mapa, trayectorias y el equivalente a TF: qué va en `compact` y qué en `arrow`, dónde van los nombres y el orden de las articulaciones, cómo se publican y se consultan los marcos)~~ | ✅ [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) aceptado el 2026-11-14 (D5 = f, D6 = d, D14 = b; las demás, a): mensajes chicos en `compact` sin texto y grandes con los campos de Foxglove, tipos en inglés, los nombres de las articulaciones una vez en `robot.toml` y declarados al hub, y marcos declarados que se consultan en el tiempo; bloque 1 salido en 0.14.0 (mensajes chicos, `nan` por defecto, cuaternión y vectores de prueba); los demás bloques, en curso en 0.15.0; el puente de Foxglove del bloque 1 pasa al bloque 3 por decisión del consejo, por delegación de Adán, que puede revertirla |
 
 ## Fuentes
 

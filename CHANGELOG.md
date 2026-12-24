@@ -28,12 +28,18 @@ Los objetos de Agmen en Python se pueden usar desde varios hilos a la vez
 
 También salen los primeros mensajes estándar (`Pose`, `Twist`, `Odometry`,
 `Imu` y otros) y `= nan` como valor por defecto: el bloque 1 del
-[RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md). Los marcos de
-referencia y las articulaciones llegan en la 0.15.0.
+[RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md), sin el mapeo de esos
+mensajes a Foxglove, que llega con los marcos en la 0.15.0. Los marcos de
+referencia y las articulaciones también llegan en la 0.15.0.
 
-**Antes de actualizar**, revisa en "Cambiado" si usas `POST /api/teleop` desde un
-script (ahora exige `left` y `right`) o si tu `.agmen` importa
-`agmen/msgs.agmen` y define un tipo llamado como uno de los estándar.
+**Lo que más fácil rompe código** (la lista completa está en "Cambiado"):
+
+- `POST /api/teleop` exige `left` y `right`.
+- `[[mux]]` descarta el mensaje entero si un campo numérico es NaN o infinito, y no reenvía nada hasta conocer el tipo.
+- Después de un `fork()` (o `multiprocessing` con `fork`), el hijo no puede usar los objetos del padre: hay que crearlos de nuevo.
+- `.agmen`: ya no acepta `inf`, `-inf`, `-nan` ni números que no caben en `f32`; y si importa `agmen/msgs.agmen` no puede definir un tipo llamado como uno estándar.
+- Al salir del programa, en *otros* hilos, `receive()` regresa `None`, aunque no le hayas puesto límite.
+- C++: `announced()` devuelve una copia, no una referencia `const&`.
 
 ### Agregado
 - **Perfiles en `robot.toml`** (RFC 0011 §3.2): `profile = "real"`, `"sim"`,
@@ -544,7 +550,7 @@ script (ahora exige `left` y `right`) o si tu `.agmen` importa
   `fork`. Antes, `close()` de un `Subscriber` tardaba 0.75 s y avisaba;
   `close()` de un `Publisher` del núcleo puro y `publish()` se colgaban. Ahora
   `close()` vuelve en menos de 0.1 s, sin aviso.
-- **El lector de `.agmen` falla antes, no después**: los valores de arriba
+- **El lector de `.agmen` falla antes, no después**: los valores que ahora rechaza (ver "Cambiado")
   pasaban el lector y tronaban después, al compilar el C++ o al cargar en Python.
   Ahora el error dice el archivo, la línea, la columna y qué hacer.
 - **El mando de manejo ya no convierte un NaN en velocidad máxima** (el joystick
