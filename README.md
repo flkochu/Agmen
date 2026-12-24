@@ -59,7 +59,7 @@ como paquetes opcionales.
 | Grabar, reproducir y exportar a Parquet | [RFC 0010](docs/rfc/0010-grabar-y-reproducir.md) (aceptado, implementado en 0.12.0) · [el perfil `agmen` de MCAP](docs/PROTOCOLO.md#grabaciones-mcap-desde-agmen-012) |
 | Simulación y real; nodos en varias computadoras (nivel 10) | [RFC 0011](docs/rfc/0011-sim-real-y-varias-computadoras.md) (aceptado el 2026-11-13; implementado en 0.14.0: perfiles, el mundo de MuJoCo, `[[machine]]`, `agmen agent` con clave, la reconexión, el panel con varias computadoras, los topics entre computadoras, la prueba de red, los relojes medidos y el banco `bench/dos_computadoras.py`) |
 | Mandos del panel para cualquier tipo y quién manda en el mux | [RFC 0012](docs/rfc/0012-mandos-del-panel-y-quien-manda.md) (aceptado, implementado en 0.13.0) |
-| Mensajes estándar (pose, velocidad, odometría, IMU) y marcos de referencia | [RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md) (aceptado el 2026-11-14; en curso en 0.15.0: hecho el bloque 1, sin el puente de Foxglove de ese bloque, que pasa al bloque 3 por decisión del consejo, por delegación de Adán, que puede revertirla) |
+| Mensajes estándar (pose, velocidad, odometría, IMU) y marcos de referencia | [RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md) (aceptado el 2026-11-14; el bloque 1 salió en 0.14.0, sin el puente de Foxglove de ese bloque, que pasa al bloque 3 por decisión del consejo, por delegación de Adán, que puede revertirla; los demás, en curso para 0.15.0) |
 | Publicar versiones | [`docs/PUBLICAR.md`](docs/PUBLICAR.md) |
 
 ## Estado
@@ -79,7 +79,7 @@ como paquetes opcionales.
 | 0.11.0 ✅ | 8 | Memoria compartida: en la misma computadora, las imágenes y los tensores no se copian entre procesos (C++ y Python); en computadoras distintas, TCP |
 | 0.12.0 ✅ | 9 | Grabar y reproducir: `agmen record`, `agmen play` con el tiempo de la grabación, el `.mcap` en el panel (barra de tiempo) y en Foxglove, y `agmen export --parquet` / `agmen.Recording` para entrenar |
 | 0.13.0 ✅ | — | El panel manda cualquier tipo: botones con un mensaje fijo y deslizadores, con hombre muerto; el mux dice quién manda (`/mux/<nombre>`) y `max_gap_ms` avisa cuando un topic deja de llegar |
-| **0.14.0 ✅** | **10** | **Simulación y real: el robot del tutorial en MuJoCo o en el mundo real con `--sim` y perfiles en `robot.toml`; nodos y topics en varias computadoras de la misma red (`[[machine]]`, `agmen agent` con clave, reconexión); la diferencia de reloj se mide y se avisa; `bench/dos_computadoras.py` mide la latencia y los MB/s entre dos computadoras** |
+| **0.14.0 ✅** | **10** | **Simulación y real: el robot del tutorial en MuJoCo o en el mundo real con `--sim` y perfiles en `robot.toml`; nodos y topics en varias computadoras de la misma red (`[[machine]]`, `agmen agent` con clave, reconexión); la diferencia de reloj se mide y se avisa; `bench/dos_computadoras.py` mide la latencia y los MB/s entre dos computadoras; también salen los primeros mensajes estándar (RFC 0013, bloque 1)** |
 | … | 10–14 | Ver [`docs/VISION.md`](docs/VISION.md#7-roadmap-por-niveles) |
 
 ## Estructura

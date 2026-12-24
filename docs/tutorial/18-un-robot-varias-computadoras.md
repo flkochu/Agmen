@@ -21,8 +21,11 @@ qué hacer cuando vuelve.
 
 > ⚠ **Lo que probamos.** Las salidas de este capítulo salieron de dos procesos
 > en una sola computadora, con un intermediario que corta la conexión a propósito.
-> **Todavía no lo probamos con una Raspberry Pi y un WiFi de verdad.** Si ves algo
-> distinto, dínoslo con la salida de la terminal.
+> En diciembre de 2026, Agmen 0.14.0 ya corrió en una Raspberry Pi 5 con Ubuntu 24.04
+> (aarch64), compilado ahí mismo, en una sola computadora, con `agmen run --red` y el
+> panel abierto desde otra por WiFi. **Lo que todavía no probamos en equipos reales
+> es justo este capítulo:** `[[machine]]` y `agmen agent` con dos computadoras. Si ves
+> algo distinto, dínoslo con la salida de la terminal.
 
 ## 1. Lo que necesitas
 

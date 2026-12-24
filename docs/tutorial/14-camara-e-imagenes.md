@@ -75,7 +75,7 @@ En Python: `from agmen.msgs import Imagen, ImagenComprimida`. En C++:
 `#include <agmen/msgs.hpp>` y `agmen::msgs::Imagen`. Así tu cámara, tu IA, el
 panel, Foxglove y (en el nivel 9) las grabaciones hablan el mismo tipo.
 
-### Los mensajes chicos (desde 0.15.0, en curso)
+### Los mensajes chicos (desde 0.14.0)
 
 `agmen/msgs.agmen` trae también mensajes chicos para un robot: `Twist` (la
 velocidad que mandas a la base), `Imu` (un sensor inercial), `Pose`,
@@ -267,8 +267,8 @@ contador de C++ sigue viendo las 30 por segundo.
   y TCP solo.
 - `agmen.msgs.Imagen` e `ImagenComprimida` vienen con Agmen; `from_array()` y
   `as_array()` van y vienen de NumPy sin copiar.
-- `agmen.msgs` también trae `Twist`, `Imu` y otros mensajes chicos (desde 0.15.0,
-  en curso); un valor que no se mide va en `NaN`.
+- `agmen.msgs` también trae `Twist`, `Imu` y otros mensajes chicos (desde 0.14.0);
+  un valor que no se mide va en `NaN`.
 - `queue = 1` en la IA y "solo la más nueva" en la cámara: nadie frena a nadie.
 - El panel muestra la cámara y cada navegador pide las imágenes que alcanza.
 
