@@ -438,7 +438,7 @@ def main():
         agente = lanzar("robot", "agent", ["agent", str(toml), "--machine", "robot", "--port", str(puerto)])
         if not wait_for(lambda: agente.dijo("esperando a agmen run") or not agente.vivo(), 40, 0.05) or not agente.vivo():
             check("agmen agent arranca en el robot y espera", False, agente.out)
-            return
+            sys.exit(1)   # no un return: se saltaría el código de salida del final y el CI quedaría en verde
         r = cli("robot", ["agent", "--show-key"])
         clave = r.stdout.strip()
         envs["laptop"]["AGMEN_AGENT_KEY"] = clave
