@@ -557,6 +557,16 @@ class TestComentarios(Tmp):
         msgs = agmen.load(p)
         self.assertEqual((msgs.PARADO, msgs.OTRO), (0, 1))
 
+    def test_diagonal_antes_de_un_corte_de_linea_raro(self):
+        """Agmen parte el comentario en U+2028. Si antes queda '\\' y un espacio, g++ y clang++ también unen la línea."""
+        for cola in ("\\ ", "\\\t", "??/ "):
+            for tipo in ("struct S {\n    f32 a\n}\n", "const u8 A = 1\n"):
+                with self.subTest(cola=cola, tipo=tipo):
+                    texto = f"# en C:{cola}\u2028o en otra\n# segunda\n{tipo}message M {{ f32 x }}\n"
+                    _, cpp = self.genera(self.write("t.agmen", texto))
+                    renglon = next(r for r in cpp.split("\n") if r.startswith("/// en C:"))
+                    self.assertTrue(renglon.endswith("."), repr(renglon))
+
     def test_const_con_una_linea_queda_al_lado(self):
         for text in ("# ruedas quietas\nconst u8 PARADO = 0\n", "const u8 PARADO = 0   # ruedas quietas\n"):
             with self.subTest(text=text):

@@ -87,8 +87,9 @@ def _cpp_literal(prim: str, v) -> str:
 
 def _cpp_doc(line: str) -> str:
     """Una línea de comentario del .agmen, lista para ir detrás de // en C++. Si acaba en
-    '\\' (o en su trígrafo, '??/'), C++ la une con la siguiente y se come ese código: lleva un punto."""
-    return line + "." if line.endswith(("\\", "??/")) else line
+    '\\' (o en su trígrafo, '??/'), C++ la une con la siguiente y se come ese código: lleva un punto.
+    Los espacios del final no cuentan: g++ y clang++ la unen igual."""
+    return line + "." if line.rstrip().endswith(("\\", "??/")) else line
 
 
 class _Cpp:
