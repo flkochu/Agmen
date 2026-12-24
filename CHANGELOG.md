@@ -8,131 +8,12 @@ Todos los cambios importantes de Agmen se anotan aquí. Formato basado en
 ## [Sin publicar]
 
 **En curso: mensajes estándar y marcos de referencia (RFC 0013, para 0.15.0).**
-Hecho: el bloque 1 del plan (mensajes chicos, `nan` por defecto, el cuaternión
-sin adivinar y los vectores de prueba). El mapeo de los mensajes chicos a
-Foxglove pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo
-(2 votos contra 1) la noche del 2026-11-16, por delegación de Adán, que puede
-revertirlo. Faltan los bloques 2 a 7 del plan del RFC.
+El bloque 1 del plan salió en la 0.14.0. Faltan los bloques 2 a 7. El mapeo de
+los mensajes chicos a Foxglove pasa del bloque 1 al bloque 3 (con los marcos):
+lo decidió el consejo (2 votos contra 1) la noche del 2026-11-16, por delegación
+de Adán, que puede revertirlo.
 
-### Agregado
-- **Mensajes estándar chicos** (RFC 0013 §3.2 y §3.3) en `agmen/msgs.agmen`, con
-  su código de C++ (`agmen::msgs`) y de Python (`agmen.msgs`): `Vector2`,
-  `Vector3`, `Quaternion`, `Pose`, `Transform`, `Twist`, `Odometry`, `Vector3f`,
-  `Quaternionf` e `Imu`. Son de tamaño fijo, van en `compact` y no llevan texto
-  ni marca de tiempo: el instante es el `t_data` del sobre. Unidades SI, ángulos
-  en radianes, x al frente, y a la izquierda y z arriba. Miden 16, 24, 32, 56, 56,
-  48, 104, 12, 16 y 40 bytes. `ImuSample` y `MotorCommand` no cambian.
-- **`= nan` como valor por defecto** en los campos `f32` y `f64`, sueltos y en
-  arreglos (`f32 x = nan`, `f64[3] p = nan`). El valor por defecto no viaja ni
-  cambia el `schema_id`. `Quaternionf` y la orientación de `Imu` empiezan así:
-  lo que no se mide no se inventa. Un mensaje que lleva un NaN no se compara con
-  `==`: en C++ nunca es igual a nada, ni a sí mismo; en Python dos mensajes
-  distintos con NaN nunca son iguales (`Imu() == Imu()` da falso). Lo mismo
-  `a == a` (el mismo objeto) y `copy.deepcopy(a) == a`: dependen de la versión
-  de Python (en 3.11 y 3.12 dieron verdadero; en 3.13, el segundo dio falso), así
-  que no cuentes con ello. Para saber si algo no se midió, usa `math.isnan`
-  (Python) o `std::isnan` (C++). Para comparar dos mensajes enteros, compara sus
-  bytes con `encode_payload()` (en C++ escribe en un `agmen::wire::Bytes`).
-- **El cuaternión sin adivinar** (RFC 0013 §3.2): `Quaternion.wxyz()` y
-  `Quaternion.from_wxyz(...)` (también en `Quaternionf`) en Python;
-  `agmen::msgs::wxyz()` y `from_wxyz()` en `<agmen/geometry.hpp>` en C++. Sirven
-  para MuJoCo, que pone `w` primero. Solo cambian el orden: no normalizan.
-- **Grabaciones**: `agmen.Recording` devuelve los tipos estándar como sus clases
-  de `agmen.msgs` (por ejemplo, `/imu` da `agmen.msgs.Imu`).
-- **Vectores de prueba compartidos** (`tests/vectors/estandar.txt`): C++, Python
-  (con el núcleo de C++ y con el de Python puro) y `agmen.js` del panel los
-  prueban con los mismos vectores, NaN incluidos.
-- **`scripts/estandar_smoke.py`**: C++ ↔ Python por el hub, `echo`, grabar,
-  reproducir y exportar, con NaN. Corre en el CI de Linux x86-64, Windows y Linux
-  ARM64.
-- **Tutorial**: la sección de `= nan` en el capítulo 11 y la de los mensajes
-  chicos en el capítulo 14, con un ejemplo que se corrió. El capítulo completo de
-  convenciones y mensajes estándar llega con el bloque 7 del RFC.
-
-### Cambiado
-- **Un `.agmen` no puede definir otro `Pose`, `Transform`, `Twist`, `Odometry`,
-  `Imu`, `Vector2`, `Vector3`, `Vector3f`, `Quaternion` o `Quaternionf`** si
-  importa `agmen/msgs.agmen`: ahora da error con dos salidas. Usa el estándar
-  (y revisa que sus campos te sirvan; si son otros, cambia el `schema_id`) o
-  cambia el nombre de tu tipo. Ojo: cambiar el nombre cambia su `schema_id`, y
-  los nodos y las grabaciones que usaban el nombre de antes ya no lo reconocen.
-- **Valores que el lector de `.agmen` ahora rechaza**: `inf`, `-inf` y `-nan`; un
-  número que no cabe en `f32` (`1e39`); un número que no es 0 y se vuelve 0 en
-  `f32` (`1e-60`); y `nan` fuera de un campo `f32` o `f64` (en un `u8`, por
-  ejemplo). Un `.agmen` que los tenía deja de compilar: usa un número más
-  razonable o `f64`.
-- **`POST /api/teleop` exige `left` y `right`** (los scripts lo notan). Antes,
-  `{}` mandaba el alto y un campo que faltaba valía 0. Ahora responde 400 y no
-  se manda nada al robot. Para frenar, manda `{"left": 0, "right": 0}`.
-- **Los números tienen que ser números**: el mando de manejo, la velocidad y el
-  paso del reloj, y `max_hz` ya no aceptan texto (`"0.5"`, `"10"`) ni `true` o
-  `false`. El panel ya no acepta JSON con `NaN` ni `Infinity`: JSON no los tiene,
-  y un script de Python los manda sin avisar.
-- **Los `POST` tienen tope de 1 MiB**. Un cuerpo más grande responde 413 sin
-  leerse, y no se hace nada. Un cliente que manda de golpe un cuerpo muy grande
-  puede ver un corte de conexión en vez del 413: el panel cierra sin leer lo que
-  sobra, y eso puede borrarle la respuesta.
-- **Los `POST` del panel son más estrictos con el encabezado**:
-  - `Content-Length` solo puede traer dígitos: `+30` y `3_0` (antes pasaban)
-    responden 400.
-  - `Transfer-Encoding` (chunked) o varios `Content-Length` responden 400 y
-    cierran la conexión.
-  - Sin clave, la respuesta es 401; sin el encabezado `X-Agmen: 1` o con un
-    `Origin` de otra página, 403. Las dos salen antes de leer el cuerpo: si lo
-    traía, la conexión se cierra.
-- **Topics, nodos y acciones tienen largo máximo**: un topic, un nombre de nodo o
-  una acción de más de 200 caracteres se rechaza. El op `node` exige `name` y
-  `action` como texto.
-- **Los errores son más cortos y en español**: repiten lo que mandó el cliente,
-  acotado a unos 40 caracteres; los errores de JSON dicen cerca de qué carácter
-  fallaron, y cambió el texto de varios. Si un script busca un texto de error
-  exacto, hay que revisarlo.
-- **Los rechazos de manejo quedan en los logs del panel**: un comando de manejo
-  rechazado (por WebSocket o por `POST /api/teleop`) y un mensaje ilegible o
-  binario se anotan en los logs: el primero, y luego como mucho uno por segundo,
-  con cuántos hubo. Un `POST` solo se anota si quien lo manda pasó la clave y el
-  origen.
-
-### Corregido
-- **El lector de `.agmen` falla antes, no después**: los valores de arriba
-  pasaban el lector y tronaban después, al compilar el C++ o al cargar en Python.
-  Ahora el error dice el archivo, la línea, la columna y qué hacer.
-- **El mando de manejo ya no convierte un NaN en velocidad máxima** (el joystick
-  del panel por WebSocket y `POST /api/teleop`). Antes, un NaN en la velocidad se
-  volvía la velocidad máxima, y además reiniciaba el freno automático ("hombre
-  muerto"). Ahora un comando con cualquier valor que no sea un número finito
-  (NaN, infinito, texto, `null`, un booleano o un campo que falta) se rechaza
-  entero: no se manda nada al robot, quien lo mandó recibe el error y el freno
-  automático sigue contando como antes.
-- **El WebSocket del panel (`agmen.ws.v1`) contesta un error a un mensaje
-  binario**; antes lo ignoraba en silencio. El de Foxglove sigue ignorando los
-  binarios, porque es de solo lectura. Un mensaje roto (JSON inválido, un
-  `Content-Length` absurdo en un `POST`) responde con un error y no tumba la
-  conexión ni el hilo del servidor.
-- **Un entero enorme en un mando (`[[web.command]]`) ya no tumba la conexión**:
-  en un campo `f32` o `f64` da un error que dice que no cabe.
-- **Al cerrar una grabación, el archivo se cierra de verdad.** `Recording.close()`
-  y salir del `with` podían dejar el archivo abierto sin avisar; las grabaciones
-  de `agmen run`, que llevan `robot.toml` adjunto, pasaban siempre. En Windows eso
-  impedía borrar o reemplazar el archivo.
-- **Si algo leído de la grabación sigue en uso al cerrar**, Agmen avisa una vez
-  qué archivo es y qué hacer (si la grabación se cerró por un error, el aviso
-  lo dice, con otro texto). Los mensajes son vistas del archivo, sin copiar: el
-  archivo se suelta solo en cuanto nada lo usa. Leer de una grabación ya cerrada
-  da un error que dice cómo abrirla de nuevo.
-- **Abrir una grabación dañada ya no deja nada abierto**: si la lectura falla
-  (por ejemplo, un archivo que no es MCAP), el archivo se cierra y el error dice
-  qué pasó, sin el aviso de "sigue en uso".
-- **`agmen info --reparar`** ya no deja el archivo a medio escribir si falla a
-  medias: lo borra. Y se niega si la salida es la misma grabación que la entrada
-  (la sobrescribiría mientras la lee): da otra ruta de salida.
-- **En Windows, el núcleo de C++ lee el entorno en UTF-8.** Un nodo con acentos
-  en `AGMEN_NODE` (por ejemplo `brazo_ñ`) llegaba al hub en la página de códigos
-  del sistema y el hub lo rechazaba; ahora llega igual que desde Python. Si una
-  variable no es texto válido, Agmen la toma como vacía y avisa una vez cuál es
-  y qué hacer. Leer una variable que no existe no reserva memoria.
-
-## [0.14.0] — 2026-11-16
+## [0.14.0] — 2026-12-24
 
 **Simulación y real, y nodos en varias computadoras.** Implementa el
 [RFC 0011](docs/rfc/0011-sim-real-y-varias-computadoras.md) con las opciones
@@ -144,6 +25,15 @@ corregidos) y un banco para medir la latencia y los MB/s entre dos computadoras.
 Los objetos de Agmen en Python se pueden usar desde varios hilos a la vez
 (`Publisher`, `Subscriber`, `RawPublisher`, `RawSubscriber`, `Node` y
 `agmen.clock`). Tutorial, capítulo 12, sección 9.
+
+También salen los primeros mensajes estándar (`Pose`, `Twist`, `Odometry`,
+`Imu` y otros) y `= nan` como valor por defecto: el bloque 1 del
+[RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md). Los marcos de
+referencia y las articulaciones llegan en la 0.15.0.
+
+**Antes de actualizar**, revisa en "Cambiado" si usas `POST /api/teleop` desde un
+script (ahora exige `left` y `right`) o si tu `.agmen` importa
+`agmen/msgs.agmen` y define un tipo llamado como uno de los estándar.
 
 ### Agregado
 - **Perfiles en `robot.toml`** (RFC 0011 §3.2): `profile = "real"`, `"sim"`,
@@ -372,6 +262,39 @@ Los objetos de Agmen en Python se pueden usar desde varios hilos a la vez
   termina no toca al padre; la memoria compartida sigue; usar un objeto heredado
   da el error claro; el hijo que crea los suyos habla con el padre. Corre con los
   dos núcleos.
+- **Mensajes estándar chicos** (RFC 0013 §3.2 y §3.3) en `agmen/msgs.agmen`, con
+  su código de C++ (`agmen::msgs`) y de Python (`agmen.msgs`): `Vector2`,
+  `Vector3`, `Quaternion`, `Pose`, `Transform`, `Twist`, `Odometry`, `Vector3f`,
+  `Quaternionf` e `Imu`. Son de tamaño fijo, van en `compact` y no llevan texto
+  ni marca de tiempo: el instante es el `t_data` del sobre. Unidades SI, ángulos
+  en radianes, x al frente, y a la izquierda y z arriba. Miden 16, 24, 32, 56, 56,
+  48, 104, 12, 16 y 40 bytes. `ImuSample` y `MotorCommand` no cambian.
+- **`= nan` como valor por defecto** en los campos `f32` y `f64`, sueltos y en
+  arreglos (`f32 x = nan`, `f64[3] p = nan`). El valor por defecto no viaja ni
+  cambia el `schema_id`. `Quaternionf` y la orientación de `Imu` empiezan así:
+  lo que no se mide no se inventa. Un mensaje que lleva un NaN no se compara con
+  `==`: en C++ nunca es igual a nada, ni a sí mismo; en Python dos mensajes
+  distintos con NaN nunca son iguales (`Imu() == Imu()` da falso). Lo mismo
+  `a == a` (el mismo objeto) y `copy.deepcopy(a) == a`: dependen de la versión
+  de Python (en 3.11 y 3.12 dieron verdadero; en 3.13, el segundo dio falso), así
+  que no cuentes con ello. Para saber si algo no se midió, usa `math.isnan`
+  (Python) o `std::isnan` (C++). Para comparar dos mensajes enteros, compara sus
+  bytes con `encode_payload()` (en C++ escribe en un `agmen::wire::Bytes`).
+- **El cuaternión sin adivinar** (RFC 0013 §3.2): `Quaternion.wxyz()` y
+  `Quaternion.from_wxyz(...)` (también en `Quaternionf`) en Python;
+  `agmen::msgs::wxyz()` y `from_wxyz()` en `<agmen/geometry.hpp>` en C++. Sirven
+  para MuJoCo, que pone `w` primero. Solo cambian el orden: no normalizan.
+- **Grabaciones**: `agmen.Recording` devuelve los tipos estándar como sus clases
+  de `agmen.msgs` (por ejemplo, `/imu` da `agmen.msgs.Imu`).
+- **Vectores de prueba compartidos** (`tests/vectors/estandar.txt`): C++, Python
+  (con el núcleo de C++ y con el de Python puro) y `agmen.js` del panel los
+  prueban con los mismos vectores, NaN incluidos.
+- **`scripts/estandar_smoke.py`**: C++ ↔ Python por el hub, `echo`, grabar,
+  reproducir y exportar, con NaN. Corre en el CI de Linux x86-64, Windows y Linux
+  ARM64.
+- **Tutorial**: la sección de `= nan` en el capítulo 11 y la de los mensajes
+  chicos en el capítulo 14, con un ejemplo que se corrió. El capítulo completo de
+  convenciones y mensajes estándar llega con el bloque 7 del RFC.
 
 ### Cambiado
 - **La terminal de `agmen run` conserva lo más nuevo.** Cuando las líneas llegan más
@@ -476,6 +399,48 @@ Los objetos de Agmen en Python se pueden usar desde varios hilos a la vez
   - El motor del tutorial frena de inmediato ante un valor no finito, no usa ese valor
     y lo dice una vez en stderr.
   - No cambia ningún byte de la red.
+- **Un `.agmen` no puede definir otro `Pose`, `Transform`, `Twist`, `Odometry`,
+  `Imu`, `Vector2`, `Vector3`, `Vector3f`, `Quaternion` o `Quaternionf`** si
+  importa `agmen/msgs.agmen`: ahora da error con dos salidas. Usa el estándar
+  (y revisa que sus campos te sirvan; si son otros, cambia el `schema_id`) o
+  cambia el nombre de tu tipo. Ojo: cambiar el nombre cambia su `schema_id`, y
+  los nodos y las grabaciones que usaban el nombre de antes ya no lo reconocen.
+- **Valores que el lector de `.agmen` ahora rechaza**: `inf`, `-inf` y `-nan`; un
+  número que no cabe en `f32` (`1e39`); un número que no es 0 y se vuelve 0 en
+  `f32` (`1e-60`); y `nan` fuera de un campo `f32` o `f64` (en un `u8`, por
+  ejemplo). Un `.agmen` que los tenía deja de compilar: usa un número más
+  razonable o `f64`.
+- **`POST /api/teleop` exige `left` y `right`** (los scripts lo notan). Antes,
+  `{}` mandaba el alto y un campo que faltaba valía 0. Ahora responde 400 y no
+  se manda nada al robot. Para frenar, manda `{"left": 0, "right": 0}`.
+- **Los números tienen que ser números**: el mando de manejo, la velocidad y el
+  paso del reloj, y `max_hz` ya no aceptan texto (`"0.5"`, `"10"`) ni `true` o
+  `false`. El panel ya no acepta JSON con `NaN` ni `Infinity`: JSON no los tiene,
+  y un script de Python los manda sin avisar.
+- **Los `POST` tienen tope de 1 MiB**. Un cuerpo más grande responde 413 sin
+  leerse, y no se hace nada. Un cliente que manda de golpe un cuerpo muy grande
+  puede ver un corte de conexión en vez del 413: el panel cierra sin leer lo que
+  sobra, y eso puede borrarle la respuesta.
+- **Los `POST` del panel son más estrictos con el encabezado**:
+  - `Content-Length` solo puede traer dígitos: `+30` y `3_0` (antes pasaban)
+    responden 400.
+  - `Transfer-Encoding` (chunked) o varios `Content-Length` responden 400 y
+    cierran la conexión.
+  - Sin clave, la respuesta es 401; sin el encabezado `X-Agmen: 1` o con un
+    `Origin` de otra página, 403. Las dos salen antes de leer el cuerpo: si lo
+    traía, la conexión se cierra.
+- **Topics, nodos y acciones tienen largo máximo**: un topic, un nombre de nodo o
+  una acción de más de 200 caracteres se rechaza. El op `node` exige `name` y
+  `action` como texto.
+- **Los errores son más cortos y en español**: repiten lo que mandó el cliente,
+  acotado a unos 40 caracteres; los errores de JSON dicen cerca de qué carácter
+  fallaron, y cambió el texto de varios. Si un script busca un texto de error
+  exacto, hay que revisarlo.
+- **Los rechazos de manejo quedan en los logs del panel**: un comando de manejo
+  rechazado (por WebSocket o por `POST /api/teleop`) y un mensaje ilegible o
+  binario se anotan en los logs: el primero, y luego como mucho uno por segundo,
+  con cuántos hubo. Un `POST` solo se anota si quien lo manda pasó la clave y el
+  origen.
 
 ### Corregido
 - **Latido del núcleo de Python puro**: un `Publisher` o un `Subscriber` ya no pierde su
@@ -579,6 +544,43 @@ Los objetos de Agmen en Python se pueden usar desde varios hilos a la vez
   `fork`. Antes, `close()` de un `Subscriber` tardaba 0.75 s y avisaba;
   `close()` de un `Publisher` del núcleo puro y `publish()` se colgaban. Ahora
   `close()` vuelve en menos de 0.1 s, sin aviso.
+- **El lector de `.agmen` falla antes, no después**: los valores de arriba
+  pasaban el lector y tronaban después, al compilar el C++ o al cargar en Python.
+  Ahora el error dice el archivo, la línea, la columna y qué hacer.
+- **El mando de manejo ya no convierte un NaN en velocidad máxima** (el joystick
+  del panel por WebSocket y `POST /api/teleop`). Antes, un NaN en la velocidad se
+  volvía la velocidad máxima, y además reiniciaba el freno automático ("hombre
+  muerto"). Ahora un comando con cualquier valor que no sea un número finito
+  (NaN, infinito, texto, `null`, un booleano o un campo que falta) se rechaza
+  entero: no se manda nada al robot, quien lo mandó recibe el error y el freno
+  automático sigue contando como antes.
+- **El WebSocket del panel (`agmen.ws.v1`) contesta un error a un mensaje
+  binario**; antes lo ignoraba en silencio. El de Foxglove sigue ignorando los
+  binarios, porque es de solo lectura. Un mensaje roto (JSON inválido, un
+  `Content-Length` absurdo en un `POST`) responde con un error y no tumba la
+  conexión ni el hilo del servidor.
+- **Un entero enorme en un mando (`[[web.command]]`) ya no tumba la conexión**:
+  en un campo `f32` o `f64` da un error que dice que no cabe.
+- **Al cerrar una grabación, el archivo se cierra de verdad.** `Recording.close()`
+  y salir del `with` podían dejar el archivo abierto sin avisar; las grabaciones
+  de `agmen run`, que llevan `robot.toml` adjunto, pasaban siempre. En Windows eso
+  impedía borrar o reemplazar el archivo.
+- **Si algo leído de la grabación sigue en uso al cerrar**, Agmen avisa una vez
+  qué archivo es y qué hacer (si la grabación se cerró por un error, el aviso
+  lo dice, con otro texto). Los mensajes son vistas del archivo, sin copiar: el
+  archivo se suelta solo en cuanto nada lo usa. Leer de una grabación ya cerrada
+  da un error que dice cómo abrirla de nuevo.
+- **Abrir una grabación dañada ya no deja nada abierto**: si la lectura falla
+  (por ejemplo, un archivo que no es MCAP), el archivo se cierra y el error dice
+  qué pasó, sin el aviso de "sigue en uso".
+- **`agmen info --reparar`** ya no deja el archivo a medio escribir si falla a
+  medias: lo borra. Y se niega si la salida es la misma grabación que la entrada
+  (la sobrescribiría mientras la lee): da otra ruta de salida.
+- **En Windows, el núcleo de C++ lee el entorno en UTF-8.** Un nodo con acentos
+  en `AGMEN_NODE` (por ejemplo `brazo_ñ`) llegaba al hub en la página de códigos
+  del sistema y el hub lo rechazaba; ahora llega igual que desde Python. Si una
+  variable no es texto válido, Agmen la toma como vacía y avisa una vez cuál es
+  y qué hacer. Leer una variable que no existe no reserva memoria.
 
 ## [0.13.0] — 2026-11-06
 
