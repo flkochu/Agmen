@@ -1,6 +1,6 @@
 # Tutorial de Agmen
 
-> **Versión del tutorial: Agmen 0.12.x.** El tutorial crece con cada versión:
+> **Versión del tutorial: Agmen 0.14.0.** El tutorial crece con cada versión:
 > cada nivel del roadmap agrega capítulos. Todo su código se compila y se
 > prueba en el CI (`scripts/tutorial_check.py`), así que lo que lees aquí
 > funciona con la versión indicada.

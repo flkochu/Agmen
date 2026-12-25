@@ -95,8 +95,13 @@ agmen run examples/tutorial/robot.toml
    ```
    Esos 35 `descartados` son los comandos del cerebro que **no** llegaron al
    motor mientras tú manejabas. El mux también descarta los comandos con NaN o
-   infinito (cuentan en `no_finitos=`) y avisa la primera vez por cada entrada:
-   un valor así nunca llega al motor. Y si el mux arranca o se reinicia después
+   infinito (cuentan en `no_finitos=`) y avisa la primera vez por cada entrada y
+   campo (hasta 8 campos por entrada): un valor así no llega al motor. La excepción
+   es el `JointCommand[N]` del [capítulo 19](19-articulaciones.md): ahí `position`,
+   `kp` y `kd` pueden ser `nan` (quieren decir "sin objetivo de posición" y "usa las
+   ganancias del robot"), y el mux los deja pasar. Llegan así al driver, que los
+   llena antes de usarlos. Un `nan` en `velocity` o en `effort`, y cualquier
+   infinito, sí se descartan. Y si el mux arranca o se reinicia después
    que el cerebro, hasta que llega el anuncio del tipo (a lo más ~1 s) no sabe
    qué bytes son números: no reenvía ningún comando, lo avisa una vez y los
    cuenta en `sin_tipo=`. El tipo lo fija el primer anuncio que llega, nunca un

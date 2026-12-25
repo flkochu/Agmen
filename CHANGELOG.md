@@ -9,8 +9,9 @@ Todos los cambios importantes de Agmen se anotan aquí. Formato basado en
 
 **En curso: mensajes estándar y marcos de referencia (RFC 0013, para 0.15.0).**
 El bloque 1 del plan salió en la 0.14.0. Del bloque 2 están hechas las plantillas de
-articulaciones, `[[joints]]` en `robot.toml`, los nombres declarados al hub, la
-herencia de la lista por el `[[mux]]` y el aviso de hub anterior (con el capítulo 19
+articulaciones, `[[joints]]` en `robot.toml`, los nombres declarados al hub, las
+ganancias de `[[joints]]` para el driver, la herencia de la lista por el `[[mux]]` y el
+aviso de hub anterior (con el capítulo 19
 del tutorial). Faltan los bloques 3 a 7. El mapeo de los mensajes chicos a Foxglove
 pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
 1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
@@ -78,6 +79,13 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `[[joints]]` y la exigencia de declararla. Los pasa `agmen run`.
 - **`agmen topic info`** muestra `articulaciones (N): …` cuando el nodo declaró su
   lista (con más de seis nombres, los tres primeros y el último).
+- **Ganancias de `[[joints]]` para el driver** (RFC 0013 §5.1, B2): `agmen.msgs.gains(topic,
+  n, kp=…, kd=…)` en Python y `agmen::joint_gains<N>(topic, kp, kd)` en `<agmen/gains.hpp>`
+  (C++). Dan `kp` y `kd` por articulación y cambian los `nan` de un `JointCommand` con
+  `.fill(cmd)`. `agmen run` y `agmen agent` pasan a cada nodo las ganancias de su
+  `[[joints]]`, con la variable interna `AGMEN_JOINT_GAINS`. Si `robot.toml` no las declara,
+  sirve el respaldo que pasa el driver, con un aviso que dice por qué. Sin ninguna, es un
+  error: nunca se pone cero. Con su sección en el capítulo 19. No cambia ningún byte de la red.
 
 ### Cambiado
 - **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
@@ -91,6 +99,18 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
 - **En C++, `Publisher<M>(to, {})` con llaves vacías ya no compila**: el `{}` es
   ambiguo entre el texto de `topic` y las opciones (`TopicOptions`). Si no pasas
   opciones, omite el argumento.
+- **El mux deja pasar los `nan` de `position`, `kp` y `kd` en `JointCommand[N]`** (RFC 0013
+  §5.1, B1). Antes los descartaba todos. Ese comando cuenta como hablar y sale con los mismos
+  bytes. **El driver ahora los recibe**: debe rellenarlos con `gains(...).fill(cmd)`, o
+  tratar `position` en `nan` como "sin objetivo de posición". Un `nan` en `velocity` o
+  `effort`, y cualquier infinito, siguen descartándose; el aviso dice qué mandar.
+- **El aviso de valor no finito sale una vez por entrada y campo** (antes, una por
+  entrada), con un tope de 8 campos por entrada, y dice qué hacer con `position`, `kp`,
+  `kd`, `velocity` y `effort` de `JointCommand`.
+- **`agmen play` detiene el tiempo de la grabación mientras espera al hub** (RFC 0013 §5.1,
+  B7): al crear cada publicador, los primeros mensajes ya no salen en ráfaga. Pausa,
+  velocidad y paso siguen valiendo. La espera sigue siendo como mucho 1 s en total, no por
+  topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
 - **El mux ya no calla cuando el hub rechaza su salida.** Antes, el rechazo del hub a la
@@ -132,6 +152,15 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   ya no una vez por id de endpoint. Antes, un nodo de otra computadora que se cae y
   vuelve en bucle (con un id nuevo cada vez) llenaba la lista de avisos ya dichos, y
   el puente dejaba de decir cualquier aviso nuevo.
+- **`agmen play` dice cuántos mensajes salieron antes de que el hub contestara** (RFC 0013
+  §5.1, B6). Antes se contaban como reproducidos sin decir nada. Ahora lo dice una vez por
+  topic, con qué hacer.
+- **Un comando de tamaño o `encoding` equivocado ya no se queda con el mando del mux.** Un
+  `JointCommand` de otro tamaño, o que no viene en compact, se descarta como error y no
+  toma ni sostiene el mando. El primero de cada entrada se avisa siempre, con los bytes que
+  llegaron y los que se esperaban.
+- **Un topic o un nombre de computadora con salto de línea al final ya no se acepta en
+  Python**, como ya pasaba en C++. Antes `"/patas/cmd\n"` pasaba la revisión.
 
 ## [0.14.0] — 2026-12-24
 
