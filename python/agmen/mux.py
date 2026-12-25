@@ -32,8 +32,9 @@ Reglas de seguridad:
     mismos bytes: rellenar los NaN es del driver. Un NaN en velocity o effort
     (ahí "nada" es 0), un infinito en cualquier campo o un NaN en otro tipo,
     aunque se llame JointCommand, se descartan.
-  - Un comando que no mide lo que mide su tipo se descarta como un error y
-    tampoco cuenta como hablar: el actuador no lo podría leer.
+  - Un comando que no mide lo que mide su tipo, o que no viene en compact, se
+    descarta como un error y tampoco cuenta como hablar: el actuador no lo
+    podría leer. El primero de cada entrada se avisa siempre.
   - Mientras no llega el anuncio del tipo (el mux arrancó o se reinició
     después que el publicador), no se sabe qué bytes son números: no se
     reenvía ningún comando (tampoco cuenta como hablar). Se avisa una vez y se
@@ -180,6 +181,7 @@ class Mux:
         self.type_id: int | None = None         # schema_id del primer anuncio aceptado (los datos no lo fijan)
         self._type_from: str | None = None      # la entrada que trajo ese primer anuncio
         self._other_type_warned: set[str] = set()
+        self._unreadable_warned: set[tuple[str, str]] = set()   # (entrada, motivo) ya avisados
         self.schema_text: str | None = None
         self._announced_at: float | None = None
         self.out_seq = 0
@@ -332,9 +334,10 @@ class Mux:
             meaning = "sin objetivo de posición" if base == "position" else "se usa la ganancia de [[joints]]"
             what_to_do = (f"En JointCommand, '{base}' no acepta infinito: si no quieres nada ahí, manda NaN "
                           f"({meaning}). Corrige ese nodo.")
-        elif math.isnan(value) and self._type_name == "JointCommand":
-            what_to_do = ("Ese tipo se llama JointCommand, pero su esquema no es el estándar, y por eso no se acepta "
-                          "NaN en ningún campo. Usa JointCommand[N] de agmen.msgs, o manda números finitos.")
+        elif self._type_name == "JointCommand":
+            what_to_do = ("Ese tipo se llama JointCommand, pero su esquema no es el estándar: por eso no se acepta NaN "
+                          "en ningún campo (y un infinito no se acepta en ningún tipo). Usa JointCommand[N] de "
+                          "agmen.msgs (en C++, agmen::msgs::JointCommand<N>), o manda números finitos.")
         if len(warned) == NONFINITE_MAX_WARNINGS:
             what_to_do += (f" (Ya van {NONFINITE_MAX_WARNINGS} campos de '{inp.name}' con este problema: no aviso de "
                            f"más; la cuenta sigue en no_finitos.)")
@@ -360,6 +363,18 @@ class Mux:
               f"{schema_id:#018x}{what}); el mux ya usa {expected}, que anunció primero '{self._type_from}'. "
               f"Descarto lo de '{inp.name}': revisa ese nodo.", file=sys.stderr, flush=True)
         self._last_error_log = time.monotonic()     # el siguiente descarte no repite el aviso enseguida por _error
+
+    def _drop_unreadable(self, inp: MuxInput, problem: str, text: str) -> None:
+        """Un comando del tipo bueno que el receptor no podría leer. `problem`: cuál de los motivos ("tamaño",
+        "encoding"); el primero de cada entrada se dice siempre, aunque otra entrada llene el tope de _error."""
+        if (inp.name, problem) in self._unreadable_warned:
+            self._error(inp, text)
+            return
+        self._unreadable_warned.add((inp.name, problem))
+        self.errors[inp.name] += 1
+        print(f"[agmen] ⚠ mux '{self.output}': la entrada '{inp.name}' {text}. Lo descarto.",
+              file=sys.stderr, flush=True)
+        self._last_error_log = time.monotonic()     # como en _drop_other_type
 
     def _forward(self, data: bytes, seq: int | None) -> None:
         out = bytearray(data)
@@ -416,9 +431,16 @@ class Mux:
         if self.schema_text is None:  # sin el tipo no se ve si trae NaN: no toma ni sostiene el mando, no sale
             self._drop_untyped(inp)
             return False
-        if len(payload) != self._size:   # el receptor no lo podría leer: no toma ni sostiene el mando
-            self._error(inp, f"mandó un comando de {len(payload)} bytes y {self._type_name} mide {self._size}: está "
-                             f"incompleto o mal armado. Revisa ese nodo")
+        # Lo que el receptor no podría leer no toma ni sostiene el mando.
+        if env.encoding != wire.ENC_COMPACT:
+            self._drop_unreadable(inp, "encoding",
+                                  f"mandó un comando con encoding={wire.ENCODINGS[env.encoding]} y {self._type_name} "
+                                  f"va en compact: el receptor lo rechazaría. Revisa ese nodo")
+            return False
+        if len(payload) != self._size:
+            self._drop_unreadable(inp, "tamaño",
+                                  f"mandó un comando de {len(payload)} bytes y {self._type_name} mide {self._size}: "
+                                  f"está incompleto o mal armado. Revisa ese nodo")
             return False
         bad = self._non_finite(payload)
         if bad is not None:          # como si esa entrada no hubiera hablado: no toma ni sostiene el mando
