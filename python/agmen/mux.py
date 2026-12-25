@@ -324,10 +324,11 @@ class Mux:
             return
         warned.add(base)
         what_to_do = "Revisa ese nodo."
-        if self._joint_command and math.isnan(value):       # (aquí solo llega un NaN de velocity o effort)
-            what_to_do = (f"En JointCommand, '{base}' no acepta NaN: si no quieres nada ahí, manda 0 (NaN solo vale "
+        if self._joint_command and base not in JOINT_COMMAND_NAN_OK:      # velocity o effort
+            bad = "NaN" if math.isnan(value) else "infinito"
+            what_to_do = (f"En JointCommand, '{base}' no acepta {bad}: si no quieres nada ahí, manda 0 (NaN solo vale "
                           f"en position, kp y kd). Corrige ese nodo.")
-        elif self._joint_command and base in JOINT_COMMAND_NAN_OK:
+        elif self._joint_command:       # position, kp o kd: aquí solo llega un infinito
             meaning = "sin objetivo de posición" if base == "position" else "se usa la ganancia de [[joints]]"
             what_to_do = (f"En JointCommand, '{base}' no acepta infinito: si no quieres nada ahí, manda NaN "
                           f"({meaning}). Corrige ese nodo.")

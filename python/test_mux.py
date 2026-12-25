@@ -875,7 +875,8 @@ class TestMuxJointCommand(unittest.TestCase):
                      "usa la ganancia de [[joints]]). Corrige ese nodo.",
             inicio + "(kd[1]=inf). En JointCommand, 'kd' no acepta infinito: si no quieres nada ahí, manda NaN (se "
                      "usa la ganancia de [[joints]]). Corrige ese nodo.",
-            inicio + "(effort[1]=inf). Revisa ese nodo."])
+            inicio + "(effort[1]=inf). En JointCommand, 'effort' no acepta infinito: si no quieres nada ahí, manda 0 (NaN "
+            "solo vale en position, kp y kd). Corrige ese nodo."])
 
     def test_un_segundo_problema_en_otro_campo_tambien_se_dice(self):
         """Primero un infinito en position y luego un NaN en velocity: son dos cosas que arreglar, dos avisos. El
