@@ -236,7 +236,8 @@ JointCommand = JointFamily("JointCommand")
 #   valor  = "-"                          ; lo lanzó agmen run y no hay ningún [[joints]] con command
 #          / grupo *( ";" grupo )
 #   grupo  = topic "=" n ":" lista ":" lista     ; el command, cuántas articulaciones, kp y kd
-#   topic  = el topic, escapado como en las líneas del hub (hubproto.quote: "%XX")
+#   topic  = un topic válido (hubproto.check_topic): solo letras, dígitos, "_" y "/", que en las líneas del hub
+#            tampoco llevan "%XX"
 #   n      = de 1 a 3272, en decimal y sin ceros a la izquierda
 #   lista  = ""                           ; robot.toml no declara esa ganancia
 #          / f32                          ; la misma para todas
@@ -256,7 +257,8 @@ _F32_MAX = 3.4028234663852886e38   # el f32 finito más grande
 _GAIN_KEYS = ("kp", "kd")
 _N_RE = re.compile(r"[1-9][0-9]{0,3}")
 _BITS_RE = re.compile(r"[0-9a-f]{8}")
-_GAINS_SAID: dict[tuple[int, str], object] = {}    # (pid, topic) de los que ya se dijo la línea
+_GAINS_SAID: dict[tuple[int, str], object] = {}    # (pid, línea) de lo que ya se dijo
+_GAINS_SAID_MAX = 256                              # al llenarse se olvida: una línea se puede repetir, nunca callar
 
 
 class GainsError(ValueError):
@@ -265,15 +267,13 @@ class GainsError(ValueError):
 
 def format_gains(groups) -> str:
     """El valor de AGMEN_JOINT_GAINS: `groups` son (topic, n, kp, kd), con kp y kd de n números o None."""
-    from . import hubproto as hp
-
     def values(v) -> str:
         if v is None:
             return ""
         bits = [struct.pack(">f", x).hex() for x in v]
         return bits[0] if all(b == bits[0] for b in bits) else ",".join(bits)
 
-    return ";".join(f"{hp.quote(topic)}={n}:{values(kp)}:{values(kd)}" for topic, n, kp, kd in groups) or "-"
+    return ";".join(f"{topic}={n}:{values(kp)}:{values(kd)}" for topic, n, kp, kd in groups) or "-"
 
 
 def parse_gains(text: str) -> dict[str, tuple[int, tuple[float, ...] | None, tuple[float, ...] | None]]:
@@ -289,15 +289,13 @@ def parse_gains(text: str) -> dict[str, tuple[int, tuple[float, ...] | None, tup
         return {}
     out: dict[str, tuple] = {}
     for i, group in enumerate(text.split(";"), start=1):
-        raw, eq, rest = group.partition("=")
+        topic, eq, rest = group.partition("=")
         parts = rest.split(":")
         if not eq or len(parts) != 3:
             raise bad(f"el grupo {i} no es topic=n:kp:kd")
         try:
-            topic = hp.unquote(raw)
-            if not topic.startswith("/") or hp.quote(topic) != raw:
-                raise ValueError
-        except ValueError:                  # también ProtocolError y UnicodeError
+            hp.check_topic(topic)
+        except hp.ProtocolError:
             raise bad(f"el topic del grupo {i} no es válido") from None
         if topic in out:
             raise bad(f"el topic del grupo {i} está repetido")
@@ -323,6 +321,15 @@ def parse_gains(text: str) -> dict[str, tuple[int, tuple[float, ...] | None, tup
     return out
 
 
+def _short(value) -> str:
+    """repr, acotado, para un error."""
+    try:
+        text = repr(value)
+    except ValueError:                      # un entero de más de 4300 dígitos
+        text = "un entero enorme"
+    return text if len(text) <= 40 else text[:39] + "…"
+
+
 def _fallback(key: str, value, n: int, where: str) -> tuple[float, ...] | None:
     """Las ganancias del driver: None, un número ≥ 0 para todas o una lista con uno por articulación."""
     if value is None:
@@ -334,8 +341,7 @@ def _fallback(key: str, value, n: int, where: str) -> tuple[float, ...] | None:
 
     def number(v, label: str) -> float:
         if isinstance(v, bool) or not isinstance(v, numbers.Real):      # int, float y los números de NumPy
-            shown = repr(v)
-            raise bad(f"{label} = {shown if len(shown) <= 40 else shown[:39] + '…'} no es un número")
+            raise bad(f"{label} = {_short(v)} no es un número")
         try:
             x = float(v)
         except OverflowError:
@@ -373,6 +379,14 @@ class JointGains:
         esa articulación. Lo demás queda igual (un NaN en position quiere decir "sin objetivo de posición")."""
         n = len(self.kp)
         cls = type(cmd)
+
+        def number(x, label: str):
+            try:
+                math.isnan(x)                # lo que se puede leer como número (como al publicar): un None o un texto, no
+            except (TypeError, ValueError, OverflowError):
+                raise GainsError(f"fill: {label} = {_short(x)} no es un número válido") from None
+            return x
+
         if getattr(cls, "SCHEMA", None) != schema_body("JointCommand", n):
             raise GainsError(f"fill: se esperaba un JointCommand[{n}] (las ganancias son de {n} articulaciones); llegó "
                              f"{cls.__qualname__}")
@@ -380,15 +394,22 @@ class JointGains:
         fields = {}
         for name, _ in _KINDS["JointCommand"][0]:
             v = getattr(cmd, name)
-            if len(v) != n:              # (los arreglos se pueden cambiar después de crear el mensaje)
-                raise GainsError(f"fill: '{name}' debe tener {n} elementos (uno por articulación), tiene {len(v)}")
             own = getattr(self, name) if name in _GAIN_KEYS else None
-            if np is not None and isinstance(v, np.ndarray):
+            # Se revisa aquí: los campos se pueden cambiar después de crear el mensaje, y crear uno solo mira el largo.
+            array = np is not None and isinstance(v, np.ndarray)
+            if isinstance(v, (str, bytes, bytearray, dict, set, frozenset)) or not hasattr(v, "__len__") \
+                    or (array and (v.ndim != 1 or v.dtype.kind not in "fiubO")):
+                got = f"un arreglo de {v.dtype} de forma {v.shape}" if array else _short(v)
+                raise GainsError(f"fill: '{name}' debe ser una lista o un arreglo de {n} números (uno por "
+                                 f"articulación); llegó {got}")
+            if len(v) != n:
+                raise GainsError(f"fill: '{name}' debe tener {n} elementos (uno por articulación), tiene {len(v)}")
+            if array and v.dtype.kind != "O":     # (uno de objetos, como una lista)
                 fields[name] = v.copy() if own is None else np.where(np.isnan(v), np.asarray(own, dtype=v.dtype), v)
             elif own is None:
-                fields[name] = list(v)
+                fields[name] = [number(x, f"{name}[{i}]") for i, x in enumerate(v)]
             else:
-                fields[name] = [g if math.isnan(x) else x for x, g in zip(v, own, strict=True)]
+                fields[name] = [own[i] if math.isnan(number(x, f"{name}[{i}]")) else x for i, x in enumerate(v)]
         return cls(**fields)
 
 
@@ -401,8 +422,8 @@ def gains(topic: str, n: int, *, kp=None, kd=None) -> JointGains:
         cmd = g.fill(cmd)
 
     Primero, las de [[joints]] (las pasa agmen run); la que [[joints]] no declara sale del respaldo. kp y kd se
-    resuelven por separado. Dice una línea, una vez por topic, con las que aplica y de dónde salen. Sin [[joints]] ni
-    respaldo, GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae)."""
+    resuelven por separado. Dice una línea con las que aplica y de dónde salen; la misma no se repite, pero si otra
+    llamada aplica otras en ese topic, también se dice. Sin [[joints]] ni respaldo, GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae)."""
     from . import hubproto as hp
 
     n = _check_n("JointCommand", n)
@@ -454,8 +475,10 @@ def gains(topic: str, n: int, *, kp=None, kd=None) -> JointGains:
         else:
             what = ", ".join(f"{shown[k]} ({f'del driver: {why}' if k in mine else source})" for k in _GAIN_KEYS)
         line = f"[agmen] ⚠ {where}: {what}. Para que el simulador y el robot usen las mismas, {fix}"
+    if len(_GAINS_SAID) >= _GAINS_SAID_MAX:
+        _GAINS_SAID.clear()
     token = object()                      # setdefault es atómico: dos hilos a la vez no la dicen dos veces
-    if _GAINS_SAID.setdefault((os.getpid(), topic), token) is token:
+    if _GAINS_SAID.setdefault((os.getpid(), line), token) is token:
         print(line, file=sys.stderr, flush=True)
     return JointGains(used["kp"], used["kd"])
 

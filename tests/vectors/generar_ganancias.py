@@ -52,8 +52,6 @@ CASOS = [
        f"[agmen] ganancias de '{T}': kp 0, kd 3.40282e+38 {DECL}"),
     ok("segundo grupo", f"/brazo/cmd=2::;{UNO};/x=3272:{B0}:", 12, "-", "-", B20, B05,
        f"[agmen] ganancias de '{T}': kp 20, kd 0.5 {DECL}"),
-    ok("topic escapado de otro grupo", f"/a%0Ab=1:{B0}:{B0};{UNO}", 12, "-", "-", B20, B05,
-       f"[agmen] ganancias de '{T}': kp 20, kd 0.5 {DECL}"),
     # --- del driver
     ok("sin agmen run", "", 2, "0.1", "0.5,20", B01, f"{B05},{B20}",
        f"[agmen] ⚠ ganancias de '{T}': kp 0.1, kd por articulación (0.5 a 20) (del driver: {SOLO}){MISMAS}{SOLO_FIX}"),
@@ -114,6 +112,8 @@ CASOS = [
     mal("topic vacio", f"=2:{B20}:{B05}", "el topic del grupo 1 no es válido"),
     mal("porcentaje mal escrito", f"/a%2=2:{B20}:{B05}", "el topic del grupo 1 no es válido"),
     mal("porcentaje con signo", f"/a%+1=2:{B20}:{B05}", "el topic del grupo 1 no es válido"),
+    *(mal(f"topic {v!r} de otro grupo", f"{v}=1::;{T}=2:{B20}:{B05}", "el topic del grupo 1 no es válido")
+      for v in ("/a%FF", "/a%C3%B1", "/a%0A", "/a%0Ab", "/%61", "/", "/a/", "//a", "/a b", "/a-b")),
     mal("topic sin escapar", f"/ñ=2:{B20}:{B05}", "el topic del grupo 1 no es válido"),
     mal("topic repetido", f"{UNO};{UNO}", "el topic del grupo 2 está repetido"),
     *(mal(f"n {n!r}", f"{T}={n}:{B20}:{B05}", "la n del grupo 1 no es un entero de 1 a 3272")

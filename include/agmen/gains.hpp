@@ -10,8 +10,8 @@
 //     agmen::msgs::JointCommand<12> cmd = g.fill(recibido);             // sin NaN en kp ni en kd
 //
 // Primero, las de [[joints]]; la que [[joints]] no declara sale del respaldo. kp y kd se resuelven por separado.
-// Dice una línea, una vez por topic, con las que aplica y de dónde salen. Sin [[joints]] ni respaldo lanza
-// GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae). En Python es
+// Dice una línea con las que aplica y de dónde salen; la misma no se repite, pero si otra llamada aplica otras en
+// ese topic, también se dice. Sin [[joints]] ni respaldo lanza GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae). En Python es
 // agmen.msgs.gains(topic, n, kp=…, kd=…), con las mismas reglas y los mismos textos, palabra por palabra.
 //
 // Va aparte de <agmen/joints.hpp> para que quien solo usa los mensajes no arrastre el resto del núcleo.
@@ -24,7 +24,8 @@
 //   valor  = "-"                          ; lo lanzó agmen run y no hay ningún [[joints]] con command
 //          / grupo *( ";" grupo )
 //   grupo  = topic "=" n ":" lista ":" lista     ; el command, cuántas articulaciones, kp y kd
-//   topic  = el topic, escapado como en las líneas del hub (hub::quote: "%XX")
+//   topic  = un topic válido (hub::check_topic): solo letras, dígitos, "_" y "/", que en las líneas del hub
+//            tampoco llevan "%XX"
 //   n      = de 1 a 3272, en decimal y sin ceros a la izquierda
 //   lista  = ""                           ; robot.toml no declara esa ganancia
 //          / f32                          ; la misma para todas
@@ -36,6 +37,11 @@
 //   /patas/cmd=12:41a00000:3f000000
 //
 // Sin la variable (o vacía: en Windows es lo mismo), al nodo no lo lanzó agmen run.
+//
+// Este header se compila con las opciones del driver. Con -ffast-math (o /fp:fast) el compilador supone que no hay
+// NaN ni infinitos: std::isnan y std::isfinite no sirven, y en clang tampoco pasar un NaN por valor a una función.
+// Por eso aquí los números que pueden ser NaN se toman por referencia y se clasifican por sus bits
+// (tests/test_gains_fast.cpp).
 #pragma once
 
 #include <agmen/hubproto.hpp>
@@ -46,7 +52,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -74,9 +79,9 @@ public:
 
 namespace gains_detail {
 
-/// Un número con el que se escribe una ganancia: entero o flotante; un bool o una letra, no.
+/// Un número con el que se escribe una ganancia: float, double o entero; un bool o una letra, no.
 template <class T>
-concept Number = std::floating_point<T> ||
+concept Number = std::same_as<T, float> || std::same_as<T, double> ||
                  (std::integral<T> && !std::same_as<T, bool> && !std::same_as<T, char> &&
                   !std::same_as<T, signed char> && !std::same_as<T, unsigned char> && !std::same_as<T, wchar_t> &&
                   !std::same_as<T, char8_t> && !std::same_as<T, char16_t> && !std::same_as<T, char32_t>);
@@ -88,23 +93,47 @@ concept NumberList = requires(const T& _t) {
     { _t.begin() != _t.end() } -> std::convertible_to<bool>;
 } && Number<typename T::value_type>;
 
+inline constexpr std::uint64_t kSign64 = std::uint64_t{1} << 63U;
+inline constexpr std::uint64_t kInf64 = std::uint64_t{0x7FF} << 52U;   // los bits de +inf; mayor que esto, NaN
+
+/// Los bits del double que vale `_v`, sin operar con él si es NaN o infinito.
+template <Number T>
+[[nodiscard]] constexpr std::uint64_t double_bits(const T& _v) noexcept {
+    if constexpr (std::same_as<T, double>) {
+        return std::bit_cast<std::uint64_t>(_v);
+    } else {
+        if constexpr (std::same_as<T, float>) {
+            const std::uint32_t _bits = std::bit_cast<std::uint32_t>(_v);
+            if ((_bits & 0x7F800000U) == 0x7F800000U) {
+                return (std::uint64_t{_bits & 0x80000000U} << 32U) | kInf64 | (std::uint64_t{_bits & 0x7FFFFFU} << 29U);
+            }
+        }
+        return std::bit_cast<std::uint64_t>(static_cast<double>(_v));
+    }
+}
+
 }  // namespace gains_detail
 
 /// Las ganancias del driver, por si [[joints]] no las declara: nada (`{}`), un número ≥ 0 para todas las
-/// articulaciones, o una lista con uno por articulación (std::array, std::vector o {20.0, 25.0}).
+/// articulaciones, o una lista con uno por articulación (std::array, std::vector, un arreglo de C o {20.0, 25.0}).
 class GainFallback {
 public:
     GainFallback() = default;
 
     template <gains_detail::Number T>
-    GainFallback(T _value) : kind_(Kind::Same), values_{static_cast<double>(_value)} {}
+    GainFallback(const T& _value) : kind_(Kind::Same), bits_{gains_detail::double_bits(_value)} {}
 
     template <gains_detail::NumberList T>
     GainFallback(const T& _list) : kind_(Kind::Each) {
-        for (const auto& _v : _list) values_.push_back(static_cast<double>(_v));
+        add(_list);
     }
 
-    GainFallback(std::initializer_list<double> _list) : kind_(Kind::Each), values_(_list) {}
+    template <gains_detail::Number T, std::size_t M>
+    GainFallback(const T (&_list)[M]) : kind_(Kind::Each) {
+        add(_list);
+    }
+
+    GainFallback(std::initializer_list<double> _list) : kind_(Kind::Each) { add(_list); }
 
     /// Las n ganancias como quedan en el comando (f32), o nada. GainsError si alguna no vale; `_key` es "kp" o
     /// "kd" y `_where`, el principio del error.
@@ -112,9 +141,14 @@ public:
                                                             const std::string& _where) const;
 
 private:
+    template <class List>
+    void add(const List& _list) {
+        for (const auto& _v : _list) bits_.push_back(gains_detail::double_bits(_v));
+    }
+
     enum class Kind { None, Same, Each };
     Kind kind_ = Kind::None;
-    std::vector<double> values_;
+    std::vector<std::uint64_t> bits_;   // los números, como los bits de un double (pueden no ser finitos)
 };
 
 namespace gains_detail {
@@ -122,13 +156,13 @@ namespace gains_detail {
 inline constexpr const char* kEnv = "AGMEN_JOINT_GAINS";
 inline constexpr std::array<std::string_view, 2> kKeys{"kp", "kd"};
 
-/// Un número como lo escribe Python con "{:g}", sin depender del locale del programa.
-inline std::string show(double _v) {
-    if (std::isnan(_v)) return "nan";
-    if (std::isinf(_v)) return _v < 0 ? "-inf" : "inf";
+/// Un número (los bits de un double) como lo escribe Python con "{:g}", sin depender del locale del programa.
+inline std::string show(std::uint64_t _bits) {
+    if ((_bits & ~kSign64) > kInf64) return "nan";
+    if ((_bits & ~kSign64) == kInf64) return (_bits & kSign64) != 0 ? "-inf" : "inf";
     std::ostringstream _s;
     _s.imbue(std::locale::classic());
-    _s << _v;   // el formato por defecto es el de %g, con 6 cifras
+    _s << std::bit_cast<double>(_bits);   // el formato por defecto es el de %g, con 6 cifras
     return _s.str();
 }
 
@@ -198,14 +232,10 @@ inline std::map<std::string, Group, std::less<>> parse(std::string_view _text) {
         const std::vector<std::string_view> _parts =
             split(_eq == std::string_view::npos ? std::string_view() : _raw_group.substr(_eq + 1), ':');
         if (_parts.size() != 3) bad_env("el grupo " + _num + " no es topic=n:kp:kd");
-        const std::string_view _raw = _raw_group.substr(0, _eq);
-        std::string _topic;
+        std::string _topic(_raw_group.substr(0, _eq));
         try {
-            _topic = hub::unquote(_raw);
+            hub::check_topic(_topic);
         } catch (const std::invalid_argument&) {
-            _topic.clear();
-        }
-        if (!hub::is_topic(_topic) || hub::quote(_topic) != _raw) {
             bad_env("el topic del grupo " + _num + " no es válido");
         }
         if (_out.find(_topic) != _out.end()) bad_env("el topic del grupo " + _num + " está repetido");
@@ -243,23 +273,25 @@ inline std::map<std::string, Group, std::less<>> parse(std::string_view _text) {
 inline std::string show_gain(std::string_view _key, const std::vector<float>& _values) {
     const auto [_lo, _hi] = std::minmax_element(_values.begin(), _values.end());
     const std::string _name(_key);
-    if (*_lo == *_hi) return _name + " " + show(static_cast<double>(*_lo));
-    return _name + " por articulación (" + show(static_cast<double>(*_lo)) + " a " +
-           show(static_cast<double>(*_hi)) + ")";
+    if (*_lo == *_hi) return _name + " " + show(double_bits(*_lo));
+    return _name + " por articulación (" + show(double_bits(*_lo)) + " a " + show(double_bits(*_hi)) + ")";
 }
 
-/// ¿Es NaN? Con los bits: std::isnan da siempre false en un programa compilado con -ffast-math, y el NaN llegaría
-/// al motor.
-[[nodiscard]] constexpr bool is_nan(float _v) noexcept {
+/// ¿Es NaN? Por referencia y con los bits (ver arriba, -ffast-math).
+[[nodiscard]] constexpr bool is_nan(const float& _v) noexcept {
     return (std::bit_cast<std::uint32_t>(_v) & 0x7FFFFFFFU) > 0x7F800000U;
 }
 
-/// ¿Es la primera vez que este proceso habla de las ganancias de `_topic`?
-inline bool first_time(const std::string& _topic) {
+/// Líneas que se recuerdan. Al llenarse se olvidan: una se puede repetir, nunca callar.
+inline constexpr std::size_t kSaidMax = 256;
+
+/// ¿Es la primera vez que este proceso dice `_line`?
+inline bool first_time(const std::string& _line) {
     static std::mutex* _mu = new std::mutex();                         // nunca se destruyen: un hilo puede
     static std::set<std::string>* _said = new std::set<std::string>();   // seguir vivo al salir
     const std::lock_guard<std::mutex> _lock(*_mu);
-    return _said->insert(hub::process_id() + " " + _topic).second;
+    if (_said->size() >= kSaidMax) _said->clear();
+    return _said->insert(hub::process_id() + " " + _line).second;
 }
 
 /// "kp ni kd" (o "kp y kd") de las que cumplen `_pick`.
@@ -337,7 +369,7 @@ inline std::array<std::vector<float>, 2> resolve(std::string_view _topic_text, s
     } else {
         _line = "[agmen] " + _line;
     }
-    if (first_time(_topic)) log::write(_line);
+    if (first_time(_line)) log::write(_line);
     return _used;
 }
 
@@ -352,20 +384,25 @@ inline std::optional<std::vector<float>> GainFallback::resolve(std::string_view 
                           ". Es un número ≥ 0 para todas las articulaciones o una lista con uno por articulación (" +
                           std::to_string(_n) + " en total)");
     };
-    if (kind_ == Kind::Each && values_.size() != _n) {
-        throw _bad("la lista tiene " + std::to_string(values_.size()) + " y las articulaciones son " +
+    if (kind_ == Kind::Each && bits_.size() != _n) {
+        throw _bad("la lista tiene " + std::to_string(bits_.size()) + " y las articulaciones son " +
                    std::to_string(_n));
     }
     constexpr double kMax = static_cast<double>(std::numeric_limits<float>::max());
     std::vector<float> _out;
-    for (std::size_t _i = 0; _i < values_.size(); ++_i) {
-        const double _v = values_[_i];
+    for (std::size_t _i = 0; _i < bits_.size(); ++_i) {
+        const std::uint64_t _bits = bits_[_i];
+        const std::uint64_t _size = _bits & ~gains_detail::kSign64;   // sin el signo
         const std::string _label =
-            (kind_ == Kind::Each ? _name + "[" + std::to_string(_i) + "]" : _name) + " = " + gains_detail::show(_v);
-        if (!std::isfinite(_v)) throw _bad(_label + " no es un número finito");
-        if (_v < 0) throw _bad(_label + " es negativo");
-        if (_v > kMax) throw _bad(_label + " no cabe en un f32 (máximo " + gains_detail::show(kMax) + ")");
-        _out.push_back(static_cast<float>(_v) + 0.0f);   // -0.0 es 0.0
+            (kind_ == Kind::Each ? _name + "[" + std::to_string(_i) + "]" : _name) + " = " + gains_detail::show(_bits);
+        if (_size >= gains_detail::kInf64) throw _bad(_label + " no es un número finito");
+        if (_size != _bits && _size != 0) throw _bad(_label + " es negativo");
+        const double _v = std::bit_cast<double>(_size);   // finito y ≥ 0; -0.0 queda en 0.0
+        if (_v > kMax) {
+            throw _bad(_label + " no cabe en un f32 (máximo " + gains_detail::show(gains_detail::double_bits(kMax)) +
+                       ")");
+        }
+        _out.push_back(static_cast<float>(_v));
     }
     if (kind_ == Kind::Same) _out.assign(_n, float{_out.front()});
     return _out;
@@ -393,7 +430,7 @@ struct JointGains {
 
 /// Las ganancias de las N articulaciones que reciben sus comandos en `_topic`: las de [[joints]] (las pasa agmen
 /// run) y, si no las declara, las del driver (`_kp`, `_kd`: nada, un número para todas, o una lista de N). Dice
-/// una línea, una vez por topic, con las que aplica. Lanza GainsError si no hay ni unas ni otras, si N no es el
+/// una línea con las que aplica (la misma no se repite). Lanza GainsError si no hay ni unas ni otras, si N no es el
 /// número de articulaciones del grupo, o si el respaldo o la variable de entorno no valen.
 template <std::size_t N>
 [[nodiscard]] JointGains<N> joint_gains(std::string_view _topic, const GainFallback& _kp = {},

@@ -90,10 +90,12 @@ class TestProtocolo(unittest.TestCase):
     def test_nombres_de_topic(self):
         for ok in ["/imu", "/arca9/articulaciones", "/cmd/teleop", "/A_1"]:
             hp.check_topic(ok)
-        for bad in ["imu", "/", "/imu/", "//imu", "/i mu", "/imu-1", "/ñ", ""]:
+        for bad in ["imu", "/", "/imu/", "//imu", "/i mu", "/imu-1", "/ñ", "", "/imu\n", "\n/imu", "/imu\n/b"]:
             with self.subTest(bad=bad):
                 with self.assertRaises(hp.ProtocolError):
                     hp.check_topic(bad)
+        with self.assertRaises(hp.ProtocolError):
+            hp.check_machine("robot\n")         # el mismo caso en el nombre de una [[machine]]
         hp.check_topic("*", allow_wildcard=True)
 
 

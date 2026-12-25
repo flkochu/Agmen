@@ -81,7 +81,7 @@ BEAT_S = 1.0          # cada cuánto late un endpoint
 EXPIRE_S = 3.0        # sin latir este tiempo = muerto
 
 _SAFE = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:,*-")
-TOPIC_RE = re.compile(r"^(/[A-Za-z0-9_]+)+$")
+TOPIC_RE = re.compile(r"(/[A-Za-z0-9_]+)+")   # con fullmatch: con match y "$", "/imu\n" también valdría
 
 
 class ProtocolError(ValueError):
@@ -203,7 +203,7 @@ def check_topic(topic: str, allow_wildcard: bool = False) -> None:
     """Nombres válidos: /imu, /arca9/articulaciones, /cmd/teleop."""
     if allow_wildcard and topic == "*":
         return
-    if not TOPIC_RE.match(topic):
+    if not TOPIC_RE.fullmatch(topic):
         raise ProtocolError(f"nombre de topic inválido '{topic}': empieza con '/' y usa letras, dígitos y '_' "
                             f"separados por '/', ej. /imu o /arca9/articulaciones")
 
@@ -367,7 +367,7 @@ NET_BEAT_S = 2.0        # quien encendió el modo red lo repite cada tanto
 NET_EXPIRE_S = 6.0      # sin otro `red` este tiempo = vuelta a modo local
 MODOS_RELOJ = ("real", "sim", "replay")   # bloque 5 (§6.1): los valores de `modo` en `red` y en `state`
 NET_LOCAL_WARN_S = 5.0  # un Subscriber local que sigue sin net=1 tras este tiempo: aviso
-MACHINE_RE = re.compile(r"^[A-Za-z0-9_-]+$")   # como [[machine]] name en robot.toml
+MACHINE_RE = re.compile(r"[A-Za-z0-9_-]+")   # como [[machine]] name en robot.toml
 
 
 def split_list(text: str) -> list[str]:
@@ -376,7 +376,7 @@ def split_list(text: str) -> list[str]:
 
 
 def check_machine(name: str) -> None:
-    if not MACHINE_RE.match(name):
+    if not MACHINE_RE.fullmatch(name):
         raise ProtocolError(f"'{name}' no es un nombre de computadora válido: usa letras (sin acentos), dígitos, "
                             f"'_' o '-', como en [[machine]] name de robot.toml")
 

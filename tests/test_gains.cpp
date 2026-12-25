@@ -1,7 +1,7 @@
 // Las ganancias de [[joints]] en C++ (<agmen/gains.hpp>, RFC 0013 §5.1, B2):
 //   - contra los casos compartidos con Python (tests/vectors/ganancias.txt): los mismos bits de f32, la misma línea
 //     y los mismos errores, palabra por palabra;
-//   - la línea sale una vez por topic;
+//   - la misma línea no se repite, y si las ganancias de un topic cambian, se dice;
 //   - fill(): cambia los NaN de kp y kd, por articulación, y nada más;
 //   - las formas de escribir el respaldo, y un programa con otro locale (coma decimal).
 #include <agmen/gains.hpp>
@@ -117,7 +117,7 @@ Result call(const std::string& topic, const std::string& kp, const std::string& 
     }
 }
 
-/// Los casos de tests/vectors/ganancias.txt. La línea sale una vez por topic y casi todos usan /patas/cmd: aquí cada
+/// Los casos de tests/vectors/ganancias.txt. La misma línea no se repite y casi todos usan /patas/cmd: aquí cada
 /// caso cambia ese topic por uno suyo, también en el texto esperado.
 void test_vectors() {
     std::ifstream file(AGMEN_GAINS_FILE, std::ios::binary);
@@ -156,11 +156,11 @@ void test_vectors() {
             CHECK(g_lines.size() == 1);
             check_eq(c[1] + " (línea)", g_lines.empty() ? "" : g_lines.front(), want);
             (void)sizes.at(c[4])();
-            CHECK(g_lines.size() == 1);   // una vez por topic
+            CHECK(g_lines.size() == 1);   // la misma línea no se repite
         } else {
             CHECK(c[0] == "error");
             check_eq(c[1] + " (error)", got.error, want);
-            CHECK(g_lines.empty());       // un error no gasta la línea del topic
+            CHECK(g_lines.empty());       // un error no dice nada más
         }
     }
     CHECK(cases >= 60);
@@ -193,6 +193,20 @@ void test_fallback_forms() {
     CHECK(agmen::joint_gains<2>("/formas/a", {1.5, 2.5}, 3).kp == want);
     CHECK((agmen::joint_gains<2>("/formas/a", 1.5f, 3).kd == std::array{3.0f, 3.0f}));
     CHECK((gains_solo("/formas/b").kd == std::array{0.25f, 0.5f}));
+    static constexpr float kArray[2] = {1.5f, 2.5f};   // un arreglo de C
+    const int ints[2] = {3, 4};
+    CHECK(agmen::joint_gains<2>("/formas/a", kArray, ints).kp == want);
+    CHECK((agmen::joint_gains<2>("/formas/a", kArray, ints).kd == std::array{3.0f, 4.0f}));
+    static constexpr float kThree[3] = {1.0f, 2.0f, 3.0f};
+    std::string error;
+    try {
+        (void)agmen::joint_gains<2>("/formas/a", kThree, 1);
+    } catch (const agmen::GainsError& e) {
+        error = e.what();
+    }
+    check_eq("arreglo de C de otro largo", error,
+             "ganancias de '/formas/a': el kp del driver no vale: la lista tiene 3 y las articulaciones son 2. Es un "
+             "número ≥ 0 para todas las articulaciones o una lista con uno por articulación (2 en total)");
     // `{}` es "no doy esa": si falta, es un error.
     set_env("/formas/c=2:3f800000:");
     CHECK((agmen::joint_gains<2>("/formas/c", {}, 3).kp == std::array{1.0f, 1.0f}));
@@ -203,6 +217,37 @@ void test_fallback_forms() {
         threw = true;
     }
     CHECK(threw);
+}
+
+void test_lines() {
+    set_env("-");
+    g_lines.clear();
+    const auto say = [](const std::string& topic, int kp) { (void)agmen::joint_gains<1>(topic, kp, 1); };
+    say("/lineas/a", 1);
+    say("/lineas/a", 1);
+    CHECK(g_lines.size() == 1);
+    say("/lineas/a", 2);   // otras ganancias en el mismo topic: se dice
+    say("/lineas/b", 1);
+    say("/lineas/a", 1);
+    CHECK(g_lines.size() == 3);
+    CHECK(g_lines.size() == 3 && g_lines[1].find("ganancias de '/lineas/a': kp 2, kd 1 (") != std::string::npos);
+    // Con el tope se olvidan las viejas: una línea se puede repetir, nunca callar.
+    g_lines.clear();
+    const int many = static_cast<int>(agmen::gains_detail::kSaidMax) * 2;
+    for (int i = 0; i < many; ++i) say("/lineas/tope", i);
+    CHECK(g_lines.size() == static_cast<std::size_t>(many));
+    say("/lineas/tope", 0);
+    CHECK(g_lines.size() == static_cast<std::size_t>(many) + 1);
+    say("/lineas/tope", 0);
+    CHECK(g_lines.size() == static_cast<std::size_t>(many) + 1);
+}
+
+/// El topic con un salto de línea al final no es válido (tampoco en Python).
+void test_newline() {
+    set_env("-");
+    check_eq("salto de línea", call<2>("/a\n", "1", "1").error,
+             "nombre de topic inválido '/a\n': empieza con '/' y usa letras, dígitos y '_' separados por '/', ej. /imu "
+             "o /arca9/articulaciones");
 }
 
 /// Una coma decimal y puntos de millares, sin depender de los locales que tenga instalados el sistema.
@@ -246,6 +291,8 @@ int main() {
     test_vectors();
     test_fill();
     test_fallback_forms();
+    test_lines();
+    test_newline();
     test_locale();
     test_threads();
     agmen::log::set_sink({});

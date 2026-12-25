@@ -100,7 +100,7 @@ class TestVectores(Caso):
                     with self.assertRaises(J.GainsError) as ctx:
                         self.pedir(topic, n, **args)
                     self.assertEqual(str(ctx.exception), text)
-                    self.assertEqual(J._GAINS_SAID, {})             # un error no gasta la línea del topic
+                    self.assertEqual(J._GAINS_SAID, {})             # un error no dice nada más
                     continue
                 self.assertEqual(kind, "ok")
                 g, dicho = self.pedir(topic, n, **args)
@@ -109,7 +109,7 @@ class TestVectores(Caso):
                     self.assertEqual(bits(got), want if "," in want else ",".join([want] * n))
                     self.assertEqual(got, struct.unpack(f"{n}f", struct.pack(f"{n}f", *got)))   # ya son f32
                 self.assertEqual(dicho, text + "\n")
-                self.assertEqual(self.pedir(topic, n, **args), (g, ""))   # la línea, una vez por topic
+                self.assertEqual(self.pedir(topic, n, **args), (g, ""))   # la misma línea no se repite
 
     def test_lo_que_escribe_agmen_run_se_lee_igual(self):
         grupos = [("/a", 2, (0.1, 3.4028234663852886e38), None), ("/b/c", 3, (20.0,) * 3, (1e-45, 0.0, 5.0)),
@@ -123,11 +123,26 @@ class TestVectores(Caso):
 
 
 class TestGains(Caso):
-    def test_una_linea_por_topic(self):
-        _, uno = self.pedir("/a", 1, kp=1, kd=1)
-        _, otra = self.pedir("/a", 1, kp=2, kd=2)
-        _, dos = self.pedir("/b", 1, kp=1, kd=1)
-        self.assertEqual((uno.count("\n"), otra, dos.count("\n")), (1, "", 1))
+    def test_la_misma_linea_no_se_repite_y_una_distinta_si_sale(self):
+        def dice(topic, kp):
+            return self.pedir(topic, 1, kp=kp, kd=1)[1]
+
+        self.assertIn("ganancias de '/a': kp 1, kd 1 (", dice("/a", 1))
+        self.assertEqual(dice("/a", 1), "")
+        self.assertIn("ganancias de '/a': kp 2, kd 1 (", dice("/a", 2))    # otras ganancias en el mismo topic
+        self.assertIn("ganancias de '/b': kp 1, kd 1 (", dice("/b", 1))
+        self.assertEqual(dice("/a", 1), "")
+        # Con el tope se olvidan las viejas: una línea se puede repetir, nunca callar.
+        for i in range(2 * J._GAINS_SAID_MAX):
+            self.assertEqual(dice("/tope", i).count("\n"), 1)
+            self.assertLessEqual(len(J._GAINS_SAID), J._GAINS_SAID_MAX)
+        self.assertEqual((dice("/tope", 0).count("\n"), dice("/tope", 0)), (1, ""))
+
+    def test_un_topic_con_salto_de_linea(self):
+        with self.assertRaises(J.GainsError) as ctx:
+            gains("/a\n", 2, kp=1, kd=1)
+        self.assertEqual(str(ctx.exception), "nombre de topic inválido '/a\n': empieza con '/' y usa letras, dígitos y "
+                                             "'_' separados por '/', ej. /imu o /arca9/articulaciones")
 
     def test_una_linea_con_varios_hilos(self):
         err = io.StringIO()
@@ -238,11 +253,39 @@ class TestFill(Caso):
                 self.g.fill(cmd)
             self.assertIn("se esperaba un JointCommand[3] (las ganancias son de 3 articulaciones); " + frag,
                           str(ctx.exception))
+
+    def no_llena(self, campo, valor, texto):
         cmd = JointCommand[3]()
-        cmd.kp.pop()
-        with self.assertRaises(J.GainsError) as ctx:
+        setattr(cmd, campo, valor)               # crear el mensaje ya revisa el largo; cambiar un campo, no
+        with self.subTest(campo=campo, valor=J._short(valor)), self.assertRaises(J.GainsError) as ctx:
             self.g.fill(cmd)
-        self.assertIn("'kp' debe tener 3 elementos", str(ctx.exception))
+        self.assertEqual(str(ctx.exception), "fill: " + texto)
+
+    def test_campos_mal_formados(self):
+        lista = "debe ser una lista o un arreglo de 3 números (uno por articulación); llegó "
+        for campo in ("kp", "kd", "position", "effort"):
+            self.no_llena(campo, [1.0, 2.0], f"'{campo}' debe tener 3 elementos (uno por articulación), tiene 2")
+            self.no_llena(campo, None, f"'{campo}' {lista}None")
+            self.no_llena(campo, 5.0, f"'{campo}' {lista}5.0")
+            self.no_llena(campo, "abc", f"'{campo}' {lista}'abc'")
+            self.no_llena(campo, b"abc", f"'{campo}' {lista}b'abc'")
+            self.no_llena(campo, [None, 1, 2], f"{campo}[0] = None no es un número válido")
+            self.no_llena(campo, [1, "2", 3], f"{campo}[1] = '2' no es un número válido")
+            self.no_llena(campo, [1, 2, [3]], f"{campo}[2] = [3] no es un número válido")
+            self.no_llena(campo, [1, 2, 10 ** 5000], f"{campo}[2] = un entero enorme no es un número válido")
+
+    @unittest.skipIf(np is None, "NumPy no está instalado: los arreglos mal formados no se revisaron")
+    def test_arreglos_mal_formados(self):
+        for campo in ("kp", "position"):
+            for forma in ((3, 1), (1, 3), (3, 3), ()):
+                self.no_llena(campo, np.zeros(forma), f"'{campo}' debe ser una lista o un arreglo de 3 números (uno por "
+                                                      f"articulación); llegó un arreglo de float64 de forma {forma}")
+            self.no_llena(campo, np.zeros(4), f"'{campo}' debe tener 3 elementos (uno por articulación), tiene 4")
+            self.no_llena(campo, np.array([None, 1, 2]), f"{campo}[0] = None no es un número válido")
+            self.no_llena(campo, np.array([1j, 1, 2]), f"'{campo}' debe ser una lista o un arreglo de 3 números (uno "
+                                                      f"por articulación); llegó un arreglo de complex128 de forma (3,)")
+        cmd = JointCommand[3](kp=np.array([1, 2, 3]))                      # enteros: no hay NaN que cambiar
+        self.assertEqual(list(self.g.fill(cmd).kp), [1, 2, 3])
 
 
 # --- lo que agmen run le pone a cada nodo --------------------------------------------------------------------------

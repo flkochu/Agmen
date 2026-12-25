@@ -369,6 +369,19 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_gains)
     add_test(NAME gains COMMAND test_gains)
 
+    # <agmen/gains.hpp> compilado como lo haría un driver con -ffast-math: un NaN no debe llegar al motor.
+    add_executable(test_gains_fast tests/test_gains_fast.cpp)
+    target_link_libraries(test_gains_fast PRIVATE agmen::core)
+    agmen_set_warnings(test_gains_fast)
+    if(MSVC)
+        target_compile_options(test_gains_fast PRIVATE /fp:fast)
+    else()
+        # -O2 también en Debug: sin optimizar, el compilador no aprovecha lo que supone -ffast-math.
+        target_compile_options(test_gains_fast PRIVATE -O2 -ffast-math)
+        target_link_options(test_gains_fast PRIVATE -ffast-math)
+    endif()
+    add_test(NAME gains_fast COMMAND test_gains_fast)
+
     # Los nombres de las articulaciones declarados al hub desde C++ (RFC 0013 §3.4, D6 = d).
     add_executable(test_nombres tests/test_nombres.cpp)
     target_link_libraries(test_nombres PRIVATE agmen::core)
