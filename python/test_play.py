@@ -1463,6 +1463,237 @@ class TestPlaySinRespuestaDelHub(unittest.TestCase):
                 self.assertEqual(len(got), 40, out.getvalue())
                 self.assertEqual([x.message.position[0] for x in got], [float(i) for i in range(40)])
 
+    # --- mientras se espera al hub, el tiempo de la grabación se detiene (RFC 0013 §5.1, B7) ---
+
+    def _patas(self, n: int) -> str:
+        path = os.path.join(self.dir, f"patas{n}.mcap")
+        grabacion_de_patas(path, n=n)
+        return path
+
+    def _presupuesto(self, total: float, final: float) -> None:
+        for nombre, valor in (("_ESPERA_HUB", total), ("_ESPERA_FINAL", final)):
+            parche = mock.patch.object(play, nombre, valor)
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def _esperando(self, n: int = 20, **kw):
+        """Un reproductor que está esperando la primera respuesta del hub: (reproductor, contesta, out). El hub no
+        contesta hasta `contesta()`, que regresa cuando la espera ya terminó. Con un plazo de 15 s en vez de 0.8 s,
+        para que una máquina lenta no cambie el caso."""
+        self._presupuesto(15.2, 0.2)
+        senal = threading.Event()
+        self._hub_tarde(senal=senal, joints=False)
+        out = io.StringIO()
+        p = play.Player(self._patas(n), out=out, quiet=True, **kw)
+        p.start()
+        self.addCleanup(p.stop)
+        self.assertTrue(until_true(lambda: p._pubs and p.clock._held, 10), "nunca esperó al hub")
+
+        def contesta():
+            senal.set()
+            self.assertTrue(until_true(lambda: not p.clock._held, 10), "la espera no terminó")
+
+        return p, contesta, out
+
+    def test_hub_que_contesta_tarde_no_hay_rafaga(self):
+        """El hub contesta a los ~0.6 s: llegan todos, y los primeros con los intervalos de la grabación."""
+        from agmen.msgs import JointCommand
+
+        self._presupuesto(5.2, 0.2)       # (que una máquina lenta no lo saque del plazo)
+        path = self._patas(20)
+        self._hub_tarde(0.6, joints=False)
+        sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")
+        self.addCleanup(sub.close)
+        out = io.StringIO()
+        p = play.Player(path, out=out)
+        self.addCleanup(p.stop)
+        p.start()
+        got = []
+        until = time.monotonic() + 20
+        while time.monotonic() < until and len(got) < 20:
+            s = sub.receive(0.05)
+            if s is not None:
+                got.append((time.monotonic(), s.message.position[0]))
+        self.assertEqual([x for _, x in got], [float(i) for i in range(20)], out.getvalue())
+        # Grabados: 9 intervalos de 50 ms = 0.45 s. Con el tiempo corriendo durante la espera, los primeros 10 u 11
+        # salían juntos (~0 s).
+        self.assertGreater(got[9][0] - got[0][0], 0.25, [round(t - got[0][0], 3) for t, _ in got])
+        self.assertTrue(p.wait(20))
+        self.assertEqual(p.stats.unanswered, {}, out.getvalue())     # contestó a tiempo: sin aviso
+        self.assertNotIn("⚠", out.getvalue())
+
+    def test_el_reloj_se_detiene_en_la_espera_y_nunca_regresa(self):
+        """/clock y la posición no avanzan durante la espera (y /clock lo dice, para que los nodos no sigan solos);
+        después siguen donde quedaron, y /clock nunca va hacia atrás."""
+        relojes = []
+        original = clock.update
+
+        def anota(m):
+            relojes.append((m.t, m.paused))
+            original(m)
+
+        with mock.patch.object(clock, "update", anota):
+            p, contesta, out = self._esperando()
+            antes, desde = p.info(), len(relojes)
+            time.sleep(0.4)
+            despues, hasta = p.info(), len(relojes)
+            self.assertEqual(despues["position"], antes["position"])
+            # (los 0.1 s que espera el publicador de /clock al arrancar tampoco cuentan)
+            self.assertLess(despues["position"], 0.09, "tampoco corrió antes de la espera")
+            self.assertFalse(despues["paused"], "el panel enseña la pausa del usuario, y no la pidió")
+            self.assertGreater(hasta, desde, "/clock sigue saliendo durante la espera")
+            self.assertEqual(set(relojes[desde:hasta]), {(relojes[desde][0], True)})
+            contesta()
+            self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+        self.assertGreaterEqual(p.info()["position"], 19 * 0.05)
+        ts = [t for t, _ in relojes]
+        self.assertEqual(ts, sorted(ts))
+
+    def test_pausa_pedida_en_la_espera(self):
+        p, contesta, out = self._esperando()
+        p.pause()
+        contesta()
+        a = p.info()
+        time.sleep(0.4)
+        b = p.info()
+        self.assertTrue(b["paused"])
+        self.assertEqual(a["position"], b["position"])
+        self.assertFalse(p.wait(0))
+        p.resume()
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+
+    def test_en_pausa_desde_antes_no_arranca_sola(self):
+        p, contesta, out = self._esperando(paused=True)   # como agmen run --play: el primer mensaje sale en pausa
+        contesta()
+        time.sleep(0.4)
+        self.assertTrue(p.info()["paused"])
+        self.assertEqual(p.info()["position"], 0.0)
+        self.assertFalse(p.wait(0))
+
+    def test_reanudar_pedido_en_la_espera(self):
+        p, contesta, out = self._esperando(paused=True)
+        p.resume()
+        time.sleep(0.2)
+        self.assertEqual(p.info()["position"], 0.0, "reanudar no adelanta el tiempo: sigue esperando al hub")
+        contesta()
+        self.assertFalse(p.info()["paused"])
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+
+    def test_velocidad_y_paso_pedidos_en_la_espera(self):
+        p, contesta, out = self._esperando()
+        antes = p.info()["position"]
+        p.set_speed(4.0)
+        p.step(0.2)                       # un paso: avanza 0.2 s y se queda en pausa, como siempre
+        contesta()
+        time.sleep(0.2)
+        info = p.info()
+        self.assertTrue(info["paused"])
+        self.assertEqual(info["speed"], 4.0)
+        self.assertAlmostEqual(info["position"], antes + 0.2, places=6)
+        p.resume()
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+
+    def test_stop_en_la_espera_sale_enseguida(self):
+        p, _, out = self._esperando()
+        t = time.monotonic()
+        s = p.stop()
+        self.assertLess(time.monotonic() - t, 5.0, "el plazo de esta prueba es de 15 s")
+        self.assertEqual((s.messages, s.unanswered), (0, {}))
+        self.assertEqual(out.getvalue(), "")
+
+    # --- lo que salió antes de que el hub contestara, se dice (RFC 0013 §5.1, B6) ---
+
+    AVISO = ("[agmen] ⚠ '{}': {} no haber llegado a nadie. Revisa que el hub (agmen run o agmen hub) esté corriendo "
+             "y no esté saturado, y reproduce otra vez")
+
+    def _avisos(self, out) -> list[str]:
+        return [x for x in out.getvalue().splitlines() if "⚠" in x]
+
+    def test_hub_que_contesta_despues_del_plazo_lo_dice(self):
+        """El aviso lleva los que de verdad no llegaron: los que el suscriptor no recibió."""
+        from agmen.msgs import JointCommand
+
+        self._presupuesto(0.4, 0.2)
+        path = self._patas(40)
+        self._hub_tarde(senal=self._senal_al_mandar(5), joints=False)
+        sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")
+        self.addCleanup(sub.close)
+        out = io.StringIO()
+        p = play.Player(path, out=out, quiet=True)
+        self.addCleanup(p.stop)
+        p.start()
+        got = []
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            s = sub.receive(0.05)
+            if s is not None:
+                got.append(s.message.position[0])
+            elif p.wait(0):
+                until = min(until, time.monotonic() + 0.5)
+        self.assertTrue(p.wait(0), out.getvalue())
+        n = 40 - len(got)
+        self.assertGreaterEqual(n, 5)
+        self.assertLess(n, 40, "el hub sí contestó a media reproducción")
+        self.assertEqual(got, [float(i) for i in range(n, 40)])
+        self.assertEqual(p.stats.messages, 40)      # se siguen contando como reproducidos
+        self.assertEqual(p.stats.unanswered, {"/patas/cmd": n})
+        self.assertEqual(self._avisos(out), [self.AVISO.format(
+            "/patas/cmd", f"{n} mensajes salieron antes de que el hub contestara y pueden")])
+
+    def test_sin_hub_lo_dice_una_vez_por_topic_con_la_suma(self):
+        path = os.path.join(self.dir, "fuentes.mcap")
+        w = _mcap.Writer(path, profile="agmen")
+        sc = w.add_schema("ImuSample", "agmen", wire.ImuSample.SCHEMA_TEXT.encode())
+        chs = {t: w.add_channel(t, "agmen", sc) for t in ("/a", "/b")}
+        # /a con dos fuentes (3 + 2 mensajes) y /b con un solo mensaje.
+        for i, (topic, src) in enumerate((("/a", 1), ("/a", 1), ("/b", 3), ("/a", 1), ("/a", 2), ("/a", 2))):
+            t = T0 + i * STEP
+            w.add_message(chs[topic], t, t, i, wire.encode(imu(i), i, t, t, topic=topic, source_id=src,
+                                                           clock=wire.CLOCK_REAL))
+        w.close()
+        self._env(puerto_sin_hub())
+        out = io.StringIO()
+        with contextlib.redirect_stderr(io.StringIO()):
+            p = play.Player(path, out=out, quiet=True)
+            p.start()
+            self.assertTrue(p.wait(20), out.getvalue())
+            s = p.stop()
+        self.assertEqual(s.topics, {"/a": 5, "/b": 1})
+        self.assertEqual(s.unanswered, {"/a": 5, "/b": 1})
+        self.assertEqual(self._avisos(out), [
+            self.AVISO.format("/a", "5 mensajes salieron antes de que el hub contestara y pueden"),
+            self.AVISO.format("/b", "1 mensaje salió antes de que el hub contestara y puede")])
+
+    def test_en_bucle_lo_dice_sin_esperar_a_que_lo_detengan(self):
+        self._presupuesto(0.4, 0.2)
+        path = self._patas(6)
+        self._hub_tarde(senal=self._senal_al_mandar(3), joints=False)
+        out = io.StringIO()
+        p = play.Player(path, out=out, quiet=True, loop=True)
+        self.addCleanup(p.stop)
+        p.start()
+        self.assertTrue(until_true(lambda: self._avisos(out), 20), "no lo dijo mientras corría")
+        vueltas = p.stats.passes
+        self.assertTrue(until_true(lambda: p.stats.passes >= vueltas + 2, 20))
+        s = p.stop()
+        self.assertEqual(len(self._avisos(out)), 1, out.getvalue())
+        self.assertIn(f"'/patas/cmd': {s.unanswered['/patas/cmd']} mensajes salieron", out.getvalue())
+
+    def test_hub_normal_no_avisa(self):
+        self._hub_tarde(0.0, joints=False)
+        time.sleep(0.2)                   # el hub ya contesta
+        out = io.StringIO()
+        p = play.Player(self._patas(5), out=out)
+        self.addCleanup(p.stop)
+        p.start()
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual((p.stats.messages, p.stats.unanswered), (5, {}))
+        self.assertEqual(self._avisos(out), [])
+
 
 class TestPlayRechazoPorTipo(unittest.TestCase):
     """El hub rechaza por el tipo (otro nodo ya usa el topic con otro tipo): el qué hacer de agmen play no afirma que

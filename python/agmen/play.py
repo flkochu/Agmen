@@ -16,6 +16,9 @@
   suma a `t_data` y `t_pub` lo que dura la grabación.
 - El `/clock` grabado no se reproduce: el tiempo lo manda el reproductor. Al
   terminar (sin `--loop`), el tiempo se queda en pausa donde acabó la grabación.
+- Mientras se espera la primera respuesta del hub (hasta ~1 s en total), el tiempo de la grabación
+  se detiene, para que los mensajes no salgan en ráfaga (RFC 0013 §5.1, B7). Lo que salió sin que el
+  hub hubiera contestado pudo no llegar a nadie: se dice una vez por topic, con cuántos fueron (B6).
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ _OFF_T = 40              # t_data (i64) y luego t_pub (i64)
 # hub, cada publicador sumaría su espera). Al principio, cada publicador nuevo espera la respuesta hasta un plazo
 # común (_ESPERA_HUB - _ESPERA_FINAL después de crear el primero); lo que quede del presupuesto (al menos
 # _ESPERA_FINAL) es para la espera del final (Player._settle). Sin hub, en total: _ESPERA_HUB, además de los 0.1 s de
-# siempre de cada publicador.
+# siempre de cada publicador. Durante la espera del principio, el tiempo de la grabación está detenido (ver _publisher).
 _ESPERA_HUB = 1.0
 _ESPERA_FINAL = 0.2
 
@@ -110,6 +113,9 @@ class PlayStats:
     topics: dict[str, int] = field(default_factory=dict)
     seconds: float = 0.0
     rejected: dict[str, int] = field(default_factory=dict)   # topic → mensajes que el hub no dejó publicar
+    # topic → mensajes que salieron antes de que el hub contestara (o sin que contestara): cuentan como reproducidos,
+    # pero pueden no haber llegado a nadie
+    unanswered: dict[str, int] = field(default_factory=dict)
 
     def rejected_text(self) -> str:
         """' (N rechazados por el hub en /a, /b)', o '' si el hub no rechazó nada."""
@@ -190,6 +196,7 @@ class Player:
         self.error: BaseException | None = None
         self._last_status = 0.0
         self._rejected_told: set[str] = set()   # topics cuyo rechazo del hub ya se dijo (una vez por topic)
+        self._unanswered_told: set[str] = set()  # lo mismo, de los que salieron antes de que el hub contestara
         self._pending: list[_ReplayPublisher] = []   # publicadores con mensajes mandados antes de que el hub conteste
         self._hub_deadline: float | None = None      # plazo común de la espera del principio (ver _ESPERA_HUB)
         self._waited = 0.0                           # lo que ya se gastó del presupuesto al principio
@@ -226,7 +233,8 @@ class Player:
                       f"no se revisa que coincida con la de cuando se grabó", file=self.out, flush=True)
         self.clock = clock.ClockServer(speed=self.rate, paused=self._paused0, mode=clock.REPLAY,
                                        t=self.t_start, publish=self.publish_clock)
-        self.clock.start()
+        with self.clock.held():   # el publicador de /clock también espera al hub (hasta 0.1 s)
+            self.clock.start()
         self._thread = threading.Thread(target=self._run, name="agmen-play", daemon=True)
         self._thread.start()
         return self
@@ -261,8 +269,11 @@ class Player:
             names = declared_names(self.names, channel.topic, rtype.SCHEMA_TEXT)
             if self._hub_deadline is None:   # el plazo común empieza con el primer publicador
                 self._hub_deadline = time.monotonic() + (_ESPERA_HUB - _ESPERA_FINAL)
-            pub = self._pubs[key] = _ReplayPublisher(rtype, channel.topic, source_id, names)
-            self._await_hub(pub)
+            # El tiempo de la grabación se detiene mientras se crea el publicador y se espera al hub, y sigue donde
+            # quedó: si corriera, lo atrasado saldría en ráfaga (RFC 0013 §5.1, B7).
+            with self.clock.held():
+                pub = self._pubs[key] = _ReplayPublisher(rtype, channel.topic, source_id, names)
+                self._await_hub(pub)
         return pub
 
     def _await_hub(self, pub: _ReplayPublisher) -> None:
@@ -306,6 +317,8 @@ class Player:
                         t_data, t_pub = struct.unpack_from("<qq", data, _OFF_T)
                         struct.pack_into("<qq", data, _OFF_T, t_data + shift, t_pub + shift)
                     pub = self._publisher(m.channel, data)
+                    if self._stop.is_set():     # stop() durante la espera al hub: este mensaje ya no sale
+                        break
                     before = pub.pending
                     try:
                         pub.send_packet(data)
@@ -325,6 +338,7 @@ class Player:
                     if not self._stop.is_set():
                         self.clock.pause()          # terminó: el tiempo se queda donde acabó la grabación
                     break
+                self._tell_unanswered()   # en bucle no hay final: se dice al acabar la vuelta
                 shift += span + gap
                 self.clock.seek(self.t_start + shift)
         except BaseException as e:   # noqa: BLE001 — se relanza en stop()
@@ -334,11 +348,12 @@ class Player:
             self.error = e
         finally:
             m = None                 # la vista del último mensaje: que no la conserve este marco
-            if self.error is None:
-                try:
+            try:
+                if self.error is None:
                     self._settle()
-                except BaseException as e:   # noqa: BLE001 — se relanza en stop(), como un error de arriba
-                    self.error = e
+                self._tell_unanswered()
+            except BaseException as e:   # noqa: BLE001 — se relanza en stop(), como un error de arriba
+                self.error = self.error or e
             self.stats.seconds = time.monotonic() - t0
             if not self._stop.is_set() and self.error is None and not self.quiet:
                 print(f"[agmen] ⏹ terminó {os.path.basename(self.path)}: {self.stats.messages} mensajes"
@@ -368,6 +383,22 @@ class Player:
                 self._hub_rejected(pub, pub.rejected_error(), n)
             else:
                 self._count(pub.topic, n)
+                self.stats.unanswered[pub.topic] = self.stats.unanswered.get(pub.topic, 0) + n
+
+    def _tell_unanswered(self) -> None:
+        """Dice, una vez por topic (también con quiet: nunca fallar en silencio), cuántos mensajes salieron antes de
+        que el hub contestara (RFC 0013 §5.1, B6). Se llama al acabar una vuelta o la reproducción, no antes: solo
+        entonces ya salieron todas las fuentes de cada topic, y el aviso lleva la suma. Un topic con mensajes
+        todavía pendientes se deja para la siguiente."""
+        waiting = {p.topic for p in self._pending}
+        for topic, n in sorted(self.stats.unanswered.items()):
+            if topic in waiting or topic in self._unanswered_told:
+                continue
+            self._unanswered_told.add(topic)
+            what = ("1 mensaje salió antes de que el hub contestara y puede" if n == 1 else
+                    f"{n} mensajes salieron antes de que el hub contestara y pueden")
+            print(f"[agmen] ⚠ '{topic}': {what} no haber llegado a nadie. Revisa que el hub (agmen run o agmen hub) "
+                  f"esté corriendo y no esté saturado, y reproduce otra vez", file=self.out, flush=True)
 
     def _settle(self) -> None:
         """Al final: si quedan mensajes pendientes, se espera una sola vez a que el hub conteste, con lo que quede del

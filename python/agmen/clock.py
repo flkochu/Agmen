@@ -24,6 +24,7 @@ El reloj nunca va hacia atrás.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import threading
@@ -309,7 +310,8 @@ class ClockServer:
         self._send_lock = threading.Lock()
         self.t = int(t)                  # ns simulados (o de la grabación)
         self.speed = float(speed)
-        self.paused = bool(paused)
+        self.paused = bool(paused)       # la pausa del usuario (el panel); ver también held()
+        self._held = False
         self._at = time.monotonic_ns()
         self._stop = threading.Event()
         self._pub = None
@@ -321,12 +323,13 @@ class ClockServer:
     # --- el tiempo ---
     def _advance_locked(self) -> None:
         now = time.monotonic_ns()
-        if not self.paused:
+        if not self.paused and not self._held:
             self.t += int((now - self._at) * self.speed)
         self._at = now
 
     def _msg_locked(self) -> Clock:
-        return Clock(t=self.t, speed=self.speed, paused=self.paused)
+        # Detenido (held), el /clock dice "en pausa": si no, los nodos seguirían avanzando solos entre mensajes.
+        return Clock(t=self.t, speed=self.speed, paused=self.paused or self._held)
 
     def _feed(self) -> Clock:
         with self._send_lock:
@@ -388,6 +391,24 @@ class ClockServer:
         with self._lock:
             self._advance_locked()
             self.t += int(seconds * 1e9)
+        self._send()
+
+    @contextlib.contextmanager
+    def held(self):
+        """Detiene el tiempo mientras dura el `with`, aparte de la pausa del usuario (agmen play lo usa mientras
+        espera al hub; RFC 0013 §5.1, B7). El tiempo sigue donde quedó, y lo que el usuario pida mientras tanto
+        (pause, resume, set_speed, step) vale: al salir, el reloj corre solo si él no lo tiene en pausa. Un paso
+        (step) sí avanza el tiempo aquí. info()["paused"] sigue diciendo la pausa del usuario. No se anida."""
+        self._hold(True)
+        try:
+            yield
+        finally:
+            self._hold(False)
+
+    def _hold(self, on: bool) -> None:
+        with self._lock:
+            self._advance_locked()
+            self._held = on
         self._send()
 
     def seek(self, t: int) -> None:
