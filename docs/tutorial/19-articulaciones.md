@@ -82,7 +82,7 @@ Los valores por defecto no son los mismos en todos los campos, y tienen un motiv
 - `position = nan` quiere decir **"no tengo objetivo de posición"**. Si mandas solo
   velocidad o par, déjalo en `nan`.
 - `velocity = 0` y `effort = 0` son **objetivos de verdad**: "quieto" y "sin par extra".
-- `kp = nan` y `kd = nan` quieren decir **"usa las ganancias de `[[joints]]`"** (sección 4).
+- `kp = nan` y `kd = nan` quieren decir **"usa las ganancias de `[[joints]]`"** (sección 5).
 
 ⚠ **Los ceros no son un valor por defecto de `kp` y `kd`.** `kp = kd = 0` significa
 "par puro": el motor no sostiene nada, y un robot de patas se cae.
@@ -235,9 +235,171 @@ cambian en cada corrida, y las líneas de `estado` salen después de unos segund
 - Que el `state` y el `command` sean topics distintos, y que no choquen con otro grupo.
 
 Lo que **solo se sabe al correr**, como el número de articulaciones que publica un
-nodo, lo revisa el hub (sección 6).
+nodo, lo revisa el hub (sección 7).
 
-## 5. La lista de nombres en tu código: `names=`
+## 5. Las ganancias de `[[joints]]` en tu driver
+
+Un comando con `kp` o `kd` en `nan` quiere decir "usa las ganancias del robot".
+Pero el motor no entiende `nan`: quien aplica el comando (el driver del motor o
+el simulador) tiene que cambiarlo por un número antes de usarlo. Para eso Agmen
+te da una función: `gains`.
+
+Agrega este nodo a `robot.toml`:
+
+```toml
+[[node]]
+name = "driver"
+cmd = "python driver.py"
+```
+
+Y crea `driver.py` en la carpeta `patas/`:
+
+```python
+from agmen import Node
+from agmen.msgs import JointCommand, gains
+
+NOMBRES = ["FR_hip", "FR_thigh", "FR_calf", "FL_hip"]   # el mismo orden que robot.toml
+Cmd = JointCommand[4]
+
+# Las ganancias de [[joints]] de robot.toml (kp = 20.0, kd = 0.5). Se piden una vez, al arrancar.
+g = gains("/patas/cmd", 4)
+nodo = Node("driver")
+vistos = 0
+
+
+def llega(muestra):
+    global vistos
+    cmd = g.fill(muestra.message)   # ya no quedan NaN en kp ni kd
+    vistos += 1
+    if vistos == 100:
+        print(f"driver: kp = {cmd.kp[0]}, kd = {cmd.kd[0]}", flush=True)
+
+
+nodo.on(Cmd, "/patas/cmd", llega, names=NOMBRES)
+nodo.spin()
+```
+
+Corre el robot con `agmen run robot.toml`. Estas son las líneas del driver y la
+línea de `patas`. Salida real, recortada:
+
+```
+agmen     │ articulaciones 'patas': 4 (FR_hip, FR_thigh, FR_calf, FL_hip) · estado /patas/estado · comando /patas/cmd · kp 20, kd 0.5
+driver    │ [agmen] ganancias de '/patas/cmd': kp 20, kd 0.5 (de [[joints]] en robot.toml)
+driver    │ driver: kp = 20.0, kd = 0.5
+```
+
+Qué hace cada parte:
+
+- `gains("/patas/cmd", 4)` busca el `[[joints]]` cuyo `command` es `/patas/cmd`.
+  El `4` son las articulaciones. Tiene que ser el mismo número que el del
+  `[[joints]]`; si no, da error.
+- Al arrancar cada nodo, `agmen run` le pasa sus ganancias. Lo hace con una
+  variable de entorno interna, `AGMEN_JOINT_GAINS`. No la pongas tú: `agmen run`
+  la reemplaza.
+- La línea **sin** `⚠` dice que las ganancias vienen de `robot.toml`.
+- `g.kp` y `g.kd` son tuplas, con una ganancia por articulación.
+- `g.fill(cmd)` devuelve una copia del comando con `kp` y `kd` sin `nan`. Lo demás
+  queda igual. Un `nan` en `position` se queda: quiere decir "sin objetivo de
+  posición", y el driver lo trata así (control de velocidad o de par).
+- Pide las ganancias con el topic del `command` (`/patas/cmd`), no con la entrada
+  de un `[[mux]]` (sección 11). Las ganancias son del robot, y la salida del mux
+  es el `command`.
+
+**Por qué nunca ceros.** Si no hay ganancias, `gains` falla en vez de poner `0`.
+`kp = kd = 0` es par puro: el motor no sostiene nada, y un robot de patas se cae.
+
+### Si `robot.toml` no declara `kp` ni `kd`
+
+Puedes dar un respaldo, las ganancias del driver. Quita `kp` y `kd` de
+`[[joints]]` y cambia la línea de `gains`:
+
+```python
+g = gains("/patas/cmd", 4, kp=20.0, kd=0.5)
+```
+
+Salida real, recortada:
+
+```
+agmen     │ articulaciones 'patas': 4 (FR_hip, FR_thigh, FR_calf, FL_hip) · estado /patas/estado · comando /patas/cmd · sin kp ni kd (se usan las del driver)
+driver    │ [agmen] ⚠ ganancias de '/patas/cmd': kp 20, kd 0.5 (del driver: el [[joints]] de ese topic no declara kp ni kd). Para que el simulador y el robot usen las mismas, declara kp y kd en ese [[joints]]
+```
+
+La línea con `⚠` dice que las ganancias vienen del driver, y por qué. Declara
+`kp` y `kd` en el `[[joints]]` para que el simulador y el robot usen las mismas.
+
+Si no hay ganancias en ningún lado (ni en `[[joints]]` ni en el driver), el
+nodo no arranca:
+
+```
+driver    │ …
+driver    │ agmen.joints.GainsError: ganancias de '/patas/cmd': no hay kp ni kd: el [[joints]] de ese topic no declara kp ni kd, y el driver no dio respaldo para kp ni kd. Arreglo: declara kp y kd en ese [[joints]], o pasa a esta función lo que usa el driver (kp y kd). Agmen no pone ceros: kp = kd = 0 es par puro, y un robot de patas se cae
+driver    │ ✖ falló (código 1)
+```
+
+⚠ **Límite.** Cada computadora pone las ganancias de su propio `robot.toml`. Si la
+laptop y el robot tienen `kp` o `kd` distintos, cada nodo dice las suyas al
+arrancar, pero nadie avisa de que no coinciden. Compara la línea
+`[agmen] ganancias de '/patas/cmd': …` en las dos computadoras.
+
+### En C++
+
+En C++ es la misma función, de `<agmen/gains.hpp>`. Este es el driver completo,
+con las ganancias de respaldo `20.0` y `0.5`:
+
+```cpp
+#include <agmen/agmen.hpp>
+#include <agmen/gains.hpp>
+#include <agmen/joints.hpp>
+
+#include <cstdio>
+#include <exception>
+#include <string>
+#include <vector>
+
+int main() {
+    namespace m = agmen::msgs;
+    const std::vector<std::string> nombres = {"FR_hip", "FR_thigh", "FR_calf", "FL_hip"};  // el orden de robot.toml
+    try {
+        // Las ganancias de [[joints]] de robot.toml. Si el robot.toml no las declara, sirven estas (20.0 y 0.5).
+        const auto g = agmen::joint_gains<4>("/patas/cmd", 20.0, 0.5);
+        agmen::Node nodo("driver");
+        int vistos = 0;
+        nodo.subscribe<m::JointCommand<4>>(
+            "/patas/cmd",
+            [&](const m::JointCommand<4>& recibido) {
+                const m::JointCommand<4> cmd = g.fill(recibido);   // sin NaN en kp ni en kd
+                if (++vistos == 100) {
+                    std::printf("driver: kp = %.1f, kd = %.1f\n", static_cast<double>(cmd.kp[0]),
+                                static_cast<double>(cmd.kd[0]));
+                    std::fflush(stdout);
+                }
+            },
+            {.names = nombres});
+        nodo.spin();                              // hasta Ctrl+C
+    } catch (const std::exception& e) {
+        std::printf("error: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
+```
+
+Compílalo con el mismo `CMakeLists.txt` del capítulo 2 y agrega:
+
+```cmake
+add_executable(driver driver.cpp)
+target_link_libraries(driver PRIVATE agmen::core)
+```
+
+En `robot.toml`, pon el binario en el `[[node]]` del driver: `cmd = "./build/driver"`.
+Con las ganancias en `[[joints]]`, la salida es la misma que la de Python:
+
+```
+driver    │ [agmen] ganancias de '/patas/cmd': kp 20, kd 0.5 (de [[joints]] en robot.toml)
+driver    │ driver: kp = 20.0, kd = 0.5
+```
+
+## 6. La lista de nombres en tu código: `names=`
 
 En Python, `names=` va al crear el `Publisher` o el `Subscriber`:
 
@@ -372,7 +534,7 @@ politica  │ agmen.wire.HubRejected: el hub rechazó publicar en '/patas/cmd': 
 Los que solo escuchan (como `agmen topic echo` o la grabadora) no necesitan lista.
 Entran como siempre.
 
-## 6. Quién revisa qué: el número de articulaciones
+## 7. Quién revisa qué: el número de articulaciones
 
 El número de articulaciones del tipo tiene que coincidir con la cantidad de nombres.
 Si tu simulador publica dos articulaciones y `robot.toml` nombra cuatro, el hub te lo
@@ -391,7 +553,7 @@ otro      │ agmen.wire.HubRejected: el hub rechazó publicar en '/patas/estado
 
 Así se ve la diferencia de un vistazo: `f32[4]` contra `f32[2]`.
 
-## 7. Mira los topics con `agmen topic info`
+## 8. Mira los topics con `agmen topic info`
 
 Con el robot corriendo, abre **otra** terminal y pregunta por el topic. Salida real:
 
@@ -426,7 +588,7 @@ topic          tipo          emisores  receptores
 /patas/estado  JointState    1         2
 ```
 
-## 8. Los números que no puedes pasar
+## 9. Los números que no puedes pasar
 
 Estos límites vienen de que cada mensaje debe caber en un datagrama UDP (65 507 bytes):
 
@@ -493,7 +655,7 @@ por ejemplo:
 ValueError: Publisher en '/y': el registro en el hub mide 65649 bytes y en un datagrama caben 65507 (lo que más ocupa, escrito como va en la línea: el nombre del nodo, 65450 bytes; el esquema de JointState, 93 bytes). Lo más largo es el nombre del nodo: usa un nombre de nodo más corto (AGMEN_NODE, o el name de su [[node]] en robot.toml)
 ```
 
-## 9. Si ya hay un robot corriendo
+## 10. Si ya hay un robot corriendo
 
 `agmen run` usa un solo hub por computadora. Si ya hay otro `agmen run` corriendo,
 este robot usa el hub que ya está y **no le pasa las listas de su `robot.toml`**. Lo
@@ -524,7 +686,7 @@ Si el hub corre en esta misma computadora, el aviso no nombra otra máquina: dic
 Hoy el proyecto es 0.14.0, así que el aviso todavía no sale. Empieza a salir con la
 versión 0.15.0.
 
-## 10. Con un `[[mux]]`: quién manda sobre las articulaciones
+## 11. Con un `[[mux]]`: quién manda sobre las articulaciones
 
 Muchas veces el comando no sale de una sola fuente. Puede venir de una política, de un
 control con el teclado o de una pantalla. El `[[mux]]` del capítulo 6 elige cuál manda.
@@ -598,8 +760,9 @@ nodo.every(0.02, paso)   # 50 Hz
 nodo.spin()
 ```
 
-Fíjate en `kp=[20.0] * 4` y `kd=[0.5] * 4`. Aquí la política manda números, no `nan`.
-La razón está en "Lo que todavía no está", más abajo.
+Fíjate en `kp=[20.0] * 4` y `kd=[0.5] * 4`: aquí la política manda números. Podría
+dejarlos en `nan`: el mux los deja pasar, y el driver los llena con `g.fill(cmd)`
+(sección 5). Lo que el mux descarta es un `nan` en `velocity` o en `effort`.
 
 Corre el robot igual que antes:
 
@@ -649,13 +812,17 @@ Un mux puede escribir en la entrada de otro mux. La lista sigue igual en toda la
 ### ¿Qué pasa si…?
 
 Estos textos salieron de correr el robot de arriba, o una variante suya, cambiando una
-cosa a la vez. Las líneas largas están cortadas con `…`.
+cosa a la vez. Las líneas largas están cortadas con `…`. Excepción: el aviso de tamaño
+(la fila de "60 bytes") lo sacamos del propio `mux` con un comando de 60 bytes, porque
+con `JointCommand[4]` de Python no se puede mandar ese tamaño.
 
 | Qué pasa | Qué se ve | Qué hacer |
 |---|---|---|
 | La política declara el orden cambiado (`FL_hip` primero) | `politica │ agmen.wire.HubRejected: el hub rechazó publicar en '/cmd/politica': … 'politica' declara FL_hip, FR_hip… y robot.toml dice FR_hip, FR_thigh…`. La política se detiene con `✖ falló` | Pon `names=` en el orden de `[[joints]]` |
 | La política no pone `names=` | `hub │ [hub] ⚠ 'politica' publica en '/cmd/politica', un topic de [[joints]], sin declarar su lista de nombres…` | Pasa `names=NOMBRES` |
-| La política manda `kp` en `nan` | `mando │ [agmen] ⚠ mux '/patas/cmd': descarté un comando de 'politica' con un valor no finito (kp[0]=nan). Revisa ese nodo.`. El resumen cuenta `no_finitos` | Manda `kp` y `kd` con números |
+| La política manda `velocity` con `nan` | `mando │ [agmen] ⚠ mux '/patas/cmd': descarté un comando de 'politica' con un valor no finito (velocity[0]=nan). En JointCommand, 'velocity' no acepta NaN: si no quieres nada ahí, manda 0 (NaN solo vale en position, kp y kd). Corrige ese nodo.` El resumen cuenta `no_finitos` | Manda `0` en `velocity` (o la velocidad que quieras) |
+| La política manda `position`, `kp` o `kd` con `nan` | Nada: el mux lo deja pasar y cuenta el comando como hablar | Si el driver no llama a `g.fill(cmd)`, el motor recibe `nan`. Llena los `nan` (sección 5) |
+| Un nodo manda un `JointCommand` de 60 bytes, en vez de 80 | `mando │ [agmen] ⚠ mux '/patas/cmd': la entrada 'politica' mandó un comando de 60 bytes y JointCommand mide 80: está incompleto o mal armado. Revisa ese nodo. Lo descarto.` Solo sale la primera vez por entrada | Revisa ese nodo. Con `JointCommand[4]` de `agmen.msgs`, el tamaño siempre es 80 |
 | Un `agmen mux` a mano no declara la lista (sin `--names`) y el hub la exige, o la declara en otro orden | `[mux] ⚠ 'ia': el hub rechazó publicar en '/patas/cmd': '/patas/cmd': 'agmen mux' publica sin declarar su lista de nombres y robot.toml la exige (require_names = true en [[joints]]). Pasa names=[...] al crear el Publisher, en el orden de [[joints]]: FR_hip, FR_thigh… (4 nombres). Mientras el hub rechace la salida, nada llega a '/patas/cmd'. Si corres agmen mux a mano, pasa --names con la lista de [[joints]] de robot.toml, en ese orden. Si lo lanzó agmen run: si el hub ya corría, puede ser de otro robot.toml (reinicia el robot); si otro nodo del topic declara otra lista o usa otro tipo, corrige ese nodo (descartado; 1 en total)`. Sale como máximo una vez por segundo, con el total de descartados | Pasa `--names` con la lista de `[[joints]]`, en ese orden |
 | Un `[[mux]]` de otro `robot.toml` escribe en el topic de este robot, y el hub que ya corre es de ese robot (sin su lista) | El mismo texto, con `'mando' publica sin declarar…` en lugar de `'agmen mux'`. Y la última parte dice `Si lo lanzó agmen run: si el hub ya corría, puede ser de otro robot.toml (reinicia el robot); si otro nodo del topic declara otra lista o usa otro tipo, corrige ese nodo` | Si el hub que corre es de otro robot.toml, detén el robot que corre (Ctrl+C) y arranca de nuevo el que quieras; si otro nodo declara otra lista, corrige ese nodo |
 | `[[web.command]]` manda `JointCommand[3]` a `/patas/cmd`, y `[[joints]]` nombra 4 articulaciones | Si `[[joints]]` no pone `require_names`: un aviso al cargar `[[web.command]] 'Mando' manda JointCommand de 3 articulaciones a '/patas/cmd', y [[joints]] 'patas' nombra FR_hip, FR_thigh… (4 nombres): el panel publica ese mando sin la lista…`. Con `require_names = true` en `[[joints]]`, un error al cargar: `… el panel no puede declarar esa lista y '/patas/cmd' la exige (require_names = true), así que el hub rechazaría siempre ese mando…` | Usa un tipo de 4 articulaciones (`JointCommand[4]`), o corrige `names` |
@@ -712,19 +879,27 @@ la lista la pone quien reproduce. Hay dos maneras:
   lista por ti. Esto vale para cualquier rechazo del hub, no solo para `[[joints]]`: por
   ejemplo, un choque de tipo en un topic.
 
+**La espera del hub.** Al crear cada publicador, `agmen play` espera la primera respuesta
+del hub. Mientras espera, el tiempo de la grabación **se detiene**, para que los primeros
+mensajes no salgan todos de golpe. La espera es como mucho 1 s en total, no por cada topic.
+Si el hub no contesta a tiempo, lo que salió antes de su respuesta puede no haber llegado
+a nadie. `agmen play` lo dice una vez por topic, con cuántos fueron (aquí, 5):
+
+```
+[agmen] ⚠ '/patas/cmd': 5 mensajes salieron antes de que el hub contestara y pueden no haber llegado a nadie. Revisa que el hub (agmen run o agmen hub) esté corriendo y no esté saturado, y reproduce otra vez
+```
+
+Con un solo mensaje, dice `1 mensaje salió … y puede`. Esos mensajes se siguen contando
+como reproducidos, pero ahora se sabe que pudieron perderse.
+
 ## Lo que todavía no está
 
 Este capítulo muestra lo que ya funciona. Estas cosas **todavía no**:
 
-- **`kp` y `kd` no llegan a los nodos.** `agmen run` los revisa y los muestra en la línea
-  de arranque, pero hoy no se los pasa a ningún nodo. Un `nan` en `kp` o `kd` llega tal
-  cual a quien recibe el comando, y ese nodo tiene que tener sus propias ganancias.
-- **El mux descarta cualquier comando con un `nan`, también en `kp`, `kd` o `position`.**
-  Eso choca con la regla de `nan` de este capítulo ("no lo medí" o "no lo mando"). Por el
-  mux, una política que deja `kp` en `nan` no manda nada, y el mux avisa. Por ahora, manda
-  números en los campos que pasan por el mux (sección 10).
+- **Las ganancias entre computadoras no se comparan.** Cada una pone las de su
+  `robot.toml`, y nadie avisa si no coinciden (sección 5, límite).
 - **El aviso de un hub anterior** ya está escrito, pero solo sale desde la versión 0.15.0
-  (sección 9).
+  (sección 10).
 
 ## Lo que aprendiste
 
@@ -739,6 +914,9 @@ Este capítulo muestra lo que ya funciona. Estas cosas **todavía no**:
 - `agmen topic info` te muestra la lista que declaró cada nodo.
 - Con un `[[mux]]`, la lista se escribe una vez en `[[joints]]`. El mux la hereda, y
   quien publica en sus entradas la declara con `names=`.
+- `gains(...)` te da `kp` y `kd` de `[[joints]]`, y `g.fill(cmd)` cambia los `nan` por
+  ellas. Nunca pone ceros. Por un mux, `position`, `kp` y `kd` pueden llegar en `nan`:
+  el driver los llena.
 
 **Siguiente:** los marcos de referencia (el bloque 3 del plan del RFC 0013). Todavía no
 están en Agmen.
