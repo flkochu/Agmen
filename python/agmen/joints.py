@@ -423,7 +423,8 @@ def gains(topic: str, n: int, *, kp=None, kd=None) -> JointGains:
 
     Primero, las de [[joints]] (las pasa agmen run); la que [[joints]] no declara sale del respaldo. kp y kd se
     resuelven por separado. Dice una línea con las que aplica y de dónde salen; la misma no se repite, pero si otra
-    llamada aplica otras en ese topic, también se dice. Sin [[joints]] ni respaldo, GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae)."""
+    llamada aplica otras en ese topic, también se dice. Sin [[joints]] ni respaldo, GainsError: nunca ceros
+    (kp = kd = 0 es par puro, y un robot de patas se cae)."""
     from . import hubproto as hp
 
     n = _check_n("JointCommand", n)

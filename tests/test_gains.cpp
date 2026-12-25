@@ -183,6 +183,11 @@ void test_fill() {
     CHECK(std::isnan(cmd.kp[0]));           // el que llegó no cambia
 }
 
+/// Las constantes de un driver escritas dentro de su clase: sin constexpr, por referencia no enlazarían.
+struct DriverConstants {
+    static const int kKp = 20;
+};
+
 void test_fallback_forms() {
     set_env("-");
     const std::array<float, 2> array{1.5f, 2.5f};
@@ -193,6 +198,7 @@ void test_fallback_forms() {
     CHECK(agmen::joint_gains<2>("/formas/a", {1.5, 2.5}, 3).kp == want);
     CHECK((agmen::joint_gains<2>("/formas/a", 1.5f, 3).kd == std::array{3.0f, 3.0f}));
     CHECK((gains_solo("/formas/b").kd == std::array{0.25f, 0.5f}));
+    CHECK((agmen::joint_gains<2>("/formas/a", DriverConstants::kKp, 3).kp == std::array{20.0f, 20.0f}));
     static constexpr float kArray[2] = {1.5f, 2.5f};   // un arreglo de C
     const int ints[2] = {3, 4};
     CHECK(agmen::joint_gains<2>("/formas/a", kArray, ints).kp == want);

@@ -11,8 +11,9 @@
 //
 // Primero, las de [[joints]]; la que [[joints]] no declara sale del respaldo. kp y kd se resuelven por separado.
 // Dice una línea con las que aplica y de dónde salen; la misma no se repite, pero si otra llamada aplica otras en
-// ese topic, también se dice. Sin [[joints]] ni respaldo lanza GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae). En Python es
-// agmen.msgs.gains(topic, n, kp=…, kd=…), con las mismas reglas y los mismos textos, palabra por palabra.
+// ese topic, también se dice. Sin [[joints]] ni respaldo lanza GainsError: nunca ceros (kp = kd = 0 es par puro, y
+// un robot de patas se cae). En Python es agmen.msgs.gains(topic, n, kp=…, kd=…), con las mismas reglas y los
+// mismos textos, palabra por palabra.
 //
 // Va aparte de <agmen/joints.hpp> para que quien solo usa los mensajes no arrastre el resto del núcleo.
 //
@@ -120,7 +121,14 @@ class GainFallback {
 public:
     GainFallback() = default;
 
+    /// Un entero va por valor: así sirve un `static const int` de una clase, que por referencia no enlaza.
     template <gains_detail::Number T>
+        requires std::integral<T>
+    GainFallback(T _value) : kind_(Kind::Same), bits_{gains_detail::double_bits(_value)} {}
+
+    /// float y double, por referencia: con -ffast-math el compilador puede suponer que por valor no llega un NaN.
+    template <gains_detail::Number T>
+        requires std::floating_point<T>
     GainFallback(const T& _value) : kind_(Kind::Same), bits_{gains_detail::double_bits(_value)} {}
 
     template <gains_detail::NumberList T>
