@@ -23,6 +23,14 @@ de C++, y no viajan.
 Con NumPy: `agmen.msgs.types(numpy=True).JointState[12]` recibe los arreglos
 como numpy.ndarray de solo lectura, sin copiar (como agmen.load(..., numpy=True)).
 
+Quien aplica el comando (el driver o el puente del simulador) cambia los NaN de
+kp y kd por las ganancias de [[joints]] con gains() (RFC 0013 §5.1, B2):
+
+    from agmen.msgs import JointCommand, gains
+
+    g = gains("/patas/cmd", 12)                  # las de robot.toml, que pasa agmen run
+    cmd = g.fill(cmd)                            # sin NaN en kp ni en kd
+
 Unidades (RFC 0013 §3.2): giratorias en rad, rad/s y N·m; lineales en m, m/s y
 N. Lo que no se mide o no se manda va en NaN: nunca se inventa un valor.
 """
@@ -30,9 +38,14 @@ N. Lo que no se mide o no se manda va en NaN: nunca se inventa un valor.
 from __future__ import annotations
 
 import math
+import numbers
 import operator
+import os
+import re
+import struct
+import sys
 import threading
-from dataclasses import field, make_dataclass
+from dataclasses import dataclass, field, make_dataclass
 
 from . import schema, wire
 
@@ -212,4 +225,239 @@ class JointFamily:
 JointState = JointFamily("JointState")
 JointCommand = JointFamily("JointCommand")
 
-__all__ = ["JointCommand", "JointFamily", "JointState", "MAX_PAYLOAD", "joint_type", "max_joints", "schema_body"]
+
+# --- Las ganancias de [[joints]] (RFC 0013 §5.1, B2) -------------------------------------------------
+#
+# agmen run (y agmen agent) pone en cada nodo que lanza la variable de entorno AGMEN_JOINT_GAINS, con los
+# [[joints]] con `command` del perfil activo. Es interna, entre agmen run y la biblioteca: no es un formato
+# de la red. La misma gramática está en include/agmen/gains.hpp, y las dos se prueban con los mismos textos
+# (tests/vectors/ganancias.txt):
+#
+#   valor  = "-"                          ; lo lanzó agmen run y no hay ningún [[joints]] con command
+#          / grupo *( ";" grupo )
+#   grupo  = topic "=" n ":" lista ":" lista     ; el command, cuántas articulaciones, kp y kd
+#   topic  = el topic, escapado como en las líneas del hub (hubproto.quote: "%XX")
+#   n      = de 1 a 3272, en decimal y sin ceros a la izquierda
+#   lista  = ""                           ; robot.toml no declara esa ganancia
+#          / f32                          ; la misma para todas
+#          / f32 *( "," f32 )             ; una por articulación (n números)
+#   f32    = 8 dígitos hexadecimales en minúsculas: los bits del f32 (finito y ≥ 0)
+#
+# Los bits y no "0.5": los dos lenguajes leen el mismo f32, sin redondeos ni locale. Ejemplo, 20 y 0.5 para 12:
+#
+#   /patas/cmd=12:41a00000:3f000000
+#
+# Sin la variable (o vacía: en Windows es lo mismo), al nodo no lo lanzó agmen run.
+
+GAINS_ENV = "AGMEN_JOINT_GAINS"
+# En Windows una variable no pasa de 32 767 caracteres, contando `NOMBRE=` y el nulo del final.
+GAINS_MAX = 32767 - len(GAINS_ENV) - 2
+_F32_MAX = 3.4028234663852886e38   # el f32 finito más grande
+_GAIN_KEYS = ("kp", "kd")
+_N_RE = re.compile(r"[1-9][0-9]{0,3}")
+_BITS_RE = re.compile(r"[0-9a-f]{8}")
+_GAINS_SAID: dict[tuple[int, str], object] = {}    # (pid, topic) de los que ya se dijo la línea
+
+
+class GainsError(ValueError):
+    """No se pueden dar las ganancias de un topic: el texto dice por qué y qué hacer."""
+
+
+def format_gains(groups) -> str:
+    """El valor de AGMEN_JOINT_GAINS: `groups` son (topic, n, kp, kd), con kp y kd de n números o None."""
+    from . import hubproto as hp
+
+    def values(v) -> str:
+        if v is None:
+            return ""
+        bits = [struct.pack(">f", x).hex() for x in v]
+        return bits[0] if all(b == bits[0] for b in bits) else ",".join(bits)
+
+    return ";".join(f"{hp.quote(topic)}={n}:{values(kp)}:{values(kd)}" for topic, n, kp, kd in groups) or "-"
+
+
+def parse_gains(text: str) -> dict[str, tuple[int, tuple[float, ...] | None, tuple[float, ...] | None]]:
+    """El valor de AGMEN_JOINT_GAINS → {topic: (n, kp, kd)}. GainsError si está mal escrito (se revisa entero)."""
+    from . import hubproto as hp
+
+    def bad(problem: str) -> GainsError:
+        return GainsError(f"la variable de entorno {GAINS_ENV} está mal escrita: {problem}. La pone agmen run en cada "
+                          f"nodo que lanza: no la escribas a mano. Arreglo: quítala de tu entorno, o lanza el nodo con "
+                          f"agmen run (con la misma versión de Agmen que usa el nodo)")
+
+    if text == "-":
+        return {}
+    out: dict[str, tuple] = {}
+    for i, group in enumerate(text.split(";"), start=1):
+        raw, eq, rest = group.partition("=")
+        parts = rest.split(":")
+        if not eq or len(parts) != 3:
+            raise bad(f"el grupo {i} no es topic=n:kp:kd")
+        try:
+            topic = hp.unquote(raw)
+            if not topic.startswith("/") or hp.quote(topic) != raw:
+                raise ValueError
+        except ValueError:                  # también ProtocolError y UnicodeError
+            raise bad(f"el topic del grupo {i} no es válido") from None
+        if topic in out:
+            raise bad(f"el topic del grupo {i} está repetido")
+        if not _N_RE.fullmatch(parts[0]) or int(parts[0]) > max_joints("JointCommand"):
+            raise bad(f"la n del grupo {i} no es un entero de 1 a {max_joints('JointCommand')}")
+        n = int(parts[0])
+        lists = []
+        for key, field_text in zip(_GAIN_KEYS, parts[1:], strict=True):
+            if not field_text:
+                lists.append(None)
+                continue
+            values = []
+            for bits in field_text.split(","):
+                x = struct.unpack(">f", bytes.fromhex(bits))[0] if _BITS_RE.fullmatch(bits) else math.nan
+                if not math.isfinite(x) or math.copysign(1.0, x) < 0:
+                    raise bad(f"el {key} del grupo {i} no es válido (cada número son los 8 dígitos hexadecimales de un "
+                              f"f32 finito y ≥ 0)")
+                values.append(x)
+            if len(values) not in (1, n):
+                raise bad(f"el {key} del grupo {i} trae {len(values)} números y su n es {n}")
+            lists.append(tuple(values * n if len(values) == 1 else values))
+        out[topic] = (n, *lists)
+    return out
+
+
+def _fallback(key: str, value, n: int, where: str) -> tuple[float, ...] | None:
+    """Las ganancias del driver: None, un número ≥ 0 para todas o una lista con uno por articulación."""
+    if value is None:
+        return None
+
+    def bad(problem: str) -> GainsError:
+        return GainsError(f"{where}: el {key} del driver no vale: {problem}. Es un número ≥ 0 para todas las "
+                          f"articulaciones o una lista con uno por articulación ({n} en total)")
+
+    def number(v, label: str) -> float:
+        if isinstance(v, bool) or not isinstance(v, numbers.Real):      # int, float y los números de NumPy
+            shown = repr(v)
+            raise bad(f"{label} = {shown if len(shown) <= 40 else shown[:39] + '…'} no es un número")
+        try:
+            x = float(v)
+        except OverflowError:
+            raise bad(f"{label} es un entero que no cabe en un f32 (máximo {_F32_MAX:g})") from None
+        if not math.isfinite(x):
+            raise bad(f"{label} = {x:g} no es un número finito")
+        if x < 0:
+            raise bad(f"{label} = {x:g} es negativo")
+        if x > _F32_MAX:
+            raise bad(f"{label} = {x:g} no cabe en un f32 (máximo {_F32_MAX:g})")
+        return struct.unpack("<f", struct.pack("<f", x))[0] + 0.0       # como queda en el comando; -0.0 es 0.0
+
+    if isinstance(value, (str, bytes, bytearray, dict, set, frozenset)) or not hasattr(value, "__len__") \
+            or getattr(value, "shape", None) == ():
+        return (number(value, key),) * n
+    if len(value) != n:
+        raise bad(f"la lista tiene {len(value)} y las articulaciones son {n}")
+    return tuple(number(v, f"{key}[{i}]") for i, v in enumerate(value))
+
+
+def _show_gain(key: str, values: tuple[float, ...]) -> str:
+    if all(v == values[0] for v in values):
+        return f"{key} {values[0]:g}"
+    return f"{key} por articulación ({min(values):g} a {max(values):g})"
+
+
+@dataclass(frozen=True, slots=True)
+class JointGains:
+    """Las ganancias de un grupo, una por articulación (ver gains). Los números son los del f32 del comando."""
+    kp: tuple[float, ...]        # N·m/rad (o N/m)
+    kd: tuple[float, ...]        # N·m·s/rad (o N·s/m)
+
+    def fill(self, cmd):
+        """Un JointCommand nuevo, de la misma clase que `cmd`, con cada NaN de kp y kd cambiado por la ganancia de
+        esa articulación. Lo demás queda igual (un NaN en position quiere decir "sin objetivo de posición")."""
+        n = len(self.kp)
+        cls = type(cmd)
+        if getattr(cls, "SCHEMA", None) != schema_body("JointCommand", n):
+            raise GainsError(f"fill: se esperaba un JointCommand[{n}] (las ganancias son de {n} articulaciones); llegó "
+                             f"{cls.__qualname__}")
+        np = sys.modules.get("numpy")
+        fields = {}
+        for name, _ in _KINDS["JointCommand"][0]:
+            v = getattr(cmd, name)
+            if len(v) != n:              # (los arreglos se pueden cambiar después de crear el mensaje)
+                raise GainsError(f"fill: '{name}' debe tener {n} elementos (uno por articulación), tiene {len(v)}")
+            own = getattr(self, name) if name in _GAIN_KEYS else None
+            if np is not None and isinstance(v, np.ndarray):
+                fields[name] = v.copy() if own is None else np.where(np.isnan(v), np.asarray(own, dtype=v.dtype), v)
+            elif own is None:
+                fields[name] = list(v)
+            else:
+                fields[name] = [g if math.isnan(x) else x for x, g in zip(v, own, strict=True)]
+        return cls(**fields)
+
+
+def gains(topic: str, n: int, *, kp=None, kd=None) -> JointGains:
+    """Las ganancias de las `n` articulaciones que reciben sus comandos en `topic` (RFC 0013 §5.1, B2), para el
+    driver o el puente del simulador: con ellas se cambian los NaN de kp y kd de cada comando.
+
+        g = gains("/patas/cmd", 12)                    # las de [[joints]] en robot.toml
+        g = gains("/patas/cmd", 12, kp=20, kd=0.5)     # con las del driver de respaldo (número o lista)
+        cmd = g.fill(cmd)
+
+    Primero, las de [[joints]] (las pasa agmen run); la que [[joints]] no declara sale del respaldo. kp y kd se
+    resuelven por separado. Dice una línea, una vez por topic, con las que aplica y de dónde salen. Sin [[joints]] ni
+    respaldo, GainsError: nunca ceros (kp = kd = 0 es par puro, y un robot de patas se cae)."""
+    from . import hubproto as hp
+
+    n = _check_n("JointCommand", n)
+    if not isinstance(topic, str):
+        raise GainsError(f"gains(topic, n): topic es un texto, ej. \"/patas/cmd\"; llegó {topic!r}")
+    try:
+        hp.check_topic(topic)
+    except hp.ProtocolError as e:
+        raise GainsError(str(e)) from None
+    where = f"ganancias de '{topic}'"
+    backup = {"kp": _fallback("kp", kp, n, where), "kd": _fallback("kd", kd, n, where)}   # se revisa aunque no se use
+
+    text = os.environ.get(GAINS_ENV, "")
+    declared: dict[str, tuple[float, ...] | None] = {"kp": None, "kd": None}
+    # Por qué no hay ganancias de [[joints]], y qué hacer para que las haya.
+    if not text:
+        why = "a este nodo no lo lanzó agmen run, que es quien le pasa las de [[joints]]"
+        fix = "lánzalo con agmen run y declara kp y kd en el [[joints]] de ese topic"
+    else:
+        group = parse_gains(text).get(topic)
+        if group is None:
+            why = f"ningún [[joints]] de este perfil de robot.toml tiene command = \"{topic}\""
+            fix = "declara kp y kd en un [[joints]] con ese command"
+        else:
+            if group[0] != n:
+                raise GainsError(f"{where}: el número de articulaciones no coincide: este nodo usa {n} y el [[joints]] "
+                                 f"de ese topic en robot.toml nombra {group[0]}. Corrige el número en el nodo, o names "
+                                 f"en robot.toml")
+            declared["kp"], declared["kd"] = group[1:]
+            absent = [k for k in _GAIN_KEYS if declared[k] is None]
+            why = f"el [[joints]] de ese topic no declara {' ni '.join(absent)}"
+            fix = f"declara {' y '.join(absent)} en ese [[joints]]"
+
+    missing = [k for k in _GAIN_KEYS if declared[k] is None and backup[k] is None]
+    if missing:
+        raise GainsError(f"{where}: no hay {' ni '.join(missing)}: {why}, y el driver no dio respaldo para "
+                         f"{' ni '.join(missing)}. Arreglo: {fix}, o pasa a esta función lo que usa el driver "
+                         f"({' y '.join(missing)}). Agmen no pone ceros: kp = kd = 0 es par puro, y un robot de patas "
+                         f"se cae")
+    used = {k: declared[k] if declared[k] is not None else backup[k] for k in _GAIN_KEYS}
+    mine = [k for k in _GAIN_KEYS if declared[k] is None]             # las que salen del driver
+    shown = {k: _show_gain(k, used[k]) for k in _GAIN_KEYS}
+    source = "de [[joints]] en robot.toml"
+    if not mine:
+        line = f"[agmen] {where}: {shown['kp']}, {shown['kd']} ({source})"
+    else:
+        if len(mine) == 2:
+            what = f"{shown['kp']}, {shown['kd']} (del driver: {why})"
+        else:
+            what = ", ".join(f"{shown[k]} ({f'del driver: {why}' if k in mine else source})" for k in _GAIN_KEYS)
+        line = f"[agmen] ⚠ {where}: {what}. Para que el simulador y el robot usen las mismas, {fix}"
+    token = object()                      # setdefault es atómico: dos hilos a la vez no la dicen dos veces
+    if _GAINS_SAID.setdefault((os.getpid(), topic), token) is token:
+        print(line, file=sys.stderr, flush=True)
+    return JointGains(used["kp"], used["kd"])
+
+__all__ = ["GainsError", "JointCommand", "JointFamily", "JointGains", "JointState", "MAX_PAYLOAD", "gains",
+           "joint_type", "max_joints", "schema_body"]

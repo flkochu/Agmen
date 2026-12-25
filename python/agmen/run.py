@@ -67,6 +67,7 @@ class NodeConfig:
     profiles: tuple[str, ...] = ()   # en qué perfiles corre (RFC 0011); vacía = en todos
     machine: str = ""                # en qué [[machine]] corre (RFC 0011 §3.4); vacío = donde corre agmen run
     raw: dict = field(default_factory=dict)   # la tabla tal como se escribió en robot.toml (para comparar dos copias)
+    joint_gains: str = ""            # AGMEN_JOINT_GAINS para este nodo (RFC 0013 §5.1, B2); vacío = no se le pone
 
 
 @dataclass
@@ -430,6 +431,7 @@ def _parse_machine(raw: dict, where: str, machines: list[MachineConfig]) -> str:
 JOINTS_KEYS = {"name", "state", "command", "kp", "kd", "names", "require_names", "profile"}
 _JOINT_KIND = {"state": "JointState", "command": "JointCommand"}
 _F32_MAX = 3.4028234663852886e38   # el f32 finito más grande
+GAINS_ENV = "AGMEN_JOINT_GAINS"   # la misma que agmen.joints.GAINS_ENV (que aquí se importa solo si hace falta)
 _GAIN_HELP = {"kp": "de posición (N·m/rad)", "kd": "de velocidad (N·m·s/rad)"}
 
 
@@ -682,6 +684,31 @@ def _short_names(names: tuple[str, ...]) -> str:
     from .hub import _names_hint
 
     return _names_hint(names)
+
+
+def _is_gains_env(key: str) -> bool:
+    """¿Es AGMEN_JOINT_GAINS? En Windows los nombres de las variables no distinguen mayúsculas."""
+    return (key.upper() if os.name == "nt" else key) == GAINS_ENV
+
+
+def joint_gains_text(joints: list[JointsConfig], note: str = "") -> str:
+    """El valor de AGMEN_JOINT_GAINS (la gramática, en agmen/joints.py): kp y kd de los [[joints]] con command, para
+    que cada nodo cambie los NaN del comando (RFC 0013 §5.1, B2). ConfigError si no cabe en una variable de Windows;
+    en todos los sistemas, para que un robot.toml que carga en Linux cargue también allá."""
+    groups = [j for j in joints if j.command]
+    if not groups:
+        return "-"          # lo lanzó agmen run, y no hay ganancias que pasarle
+    from .joints import GAINS_MAX, format_gains
+
+    text = format_gains([(j.command, len(j.names), j.kp, j.kd) for j in groups])
+    if len(text) > GAINS_MAX:
+        size, worst = max((len(format_gains([(j.command, len(j.names), j.kp, j.kd)])), j.name) for j in groups)
+        raise ConfigError(f"las ganancias (kp y kd) de los [[joints]] no caben en la variable de entorno {GAINS_ENV}, con "
+                          f"la que agmen run se las pasa a cada nodo{note}: ocupan {len(text)} caracteres y caben "
+                          f"{GAINS_MAX} (el tope de Windows). El grupo que más ocupa es '{worst}' ({size}). Usa un solo "
+                          f"número (ej. kp = 20.0) donde todas las articulaciones de un grupo lleven la misma ganancia, o "
+                          f"quita kp y kd de un grupo y dale esas ganancias a su driver")
+    return text
 
 
 def inherit_joint_names(muxes: list[MuxConfig],
@@ -1074,6 +1101,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                                           else top_web)
         note = "" if x == profile else f" (en el perfil '{x}', que se revisa aunque ahora uses '{profile}')"
         joints_x = [j for j in joints_all if _runs_in(j.profiles, x)]
+        gains_x = joint_gains_text(joints_x, note)
         if x == profile:
             carries_x = carries
         else:
@@ -1084,6 +1112,8 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         joints_web_x = _check_joints_web(joints_x, web_x, f"profile.{x}.web" if own else "web", note, carries_x)
         if x == profile:   # los avisos, del perfil que corre (los errores, de todos)
             joints_web_warnings = joints_web_x
+            for n in nodes:
+                n.joint_gains = gains_x
 
     top_clock = data.get("clock", {})
     if "clock" in active:
@@ -1096,6 +1126,10 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         clock = _parse_clock(top_clock, nodes, "[clock]", skipped_nodes, profile)
     for n in nodes:
         n.env.update(clock.env())   # todos con el mismo reloj: nadie lo olvida
+
+    gains_warnings = [f"[[node]] '{n.name}': env trae {GAINS_ENV}, y no se usa: esa variable es interna, la pone agmen "
+                      f"run con las ganancias de [[joints]]. Quítala de env y declara kp y kd en [[joints]]"
+                      for n in nodes if any(_is_gains_env(k) for k in n.env)]
 
     before = [_parse_cmd(c, "[robot] before") for c in robot.get("before", [])]
     if "record" in active:
@@ -1111,7 +1145,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                        skipped=[(n.name, n.profiles) for n in skipped_nodes],
                        local=bool(active.get("local", False)), machines=machines,
                        warnings=_typo_warnings(mentions, raw_tables, bool(joints_all)) + mux_warnings
-                       + joints_web_warnings, joints=joints,
+                       + joints_web_warnings + gains_warnings, joints=joints,
                        inherited=inherited)
 
 
@@ -1463,6 +1497,11 @@ class Node:
         cwd = self.cfg.cwd or self.base_dir
         env = {**os.environ, **self.cfg.env,
                "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "AGMEN_NODE": self.cfg.name}
+        # Las ganancias de [[joints]] (RFC 0013 §5.1, B2): siempre las de este robot.toml, o ninguna. Nunca las de un
+        # agmen run de afuera (os.environ) ni las de `env` del nodo.
+        env = {k: v for k, v in env.items() if not _is_gains_env(k)}
+        if self.cfg.joint_gains:
+            env[GAINS_ENV] = self.cfg.joint_gains
         kwargs: dict = {}
         if os.name == "nt":
             # Grupo propio: el Ctrl+C de la terminal no le llega directo; lo

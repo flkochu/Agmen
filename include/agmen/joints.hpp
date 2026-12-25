@@ -29,7 +29,8 @@
 // los bytes (encode_payload) o revisa cada número con std::isnan.
 //
 // El nombre y el orden de las articulaciones no viajan en el mensaje: van una
-// vez, en robot.toml ([[joints]] names, RFC 0013 D6).
+// vez, en robot.toml ([[joints]] names, RFC 0013 D6). Las ganancias que reemplazan
+// los NaN de kp y kd las da <agmen/gains.hpp> (agmen::joint_gains).
 #pragma once
 
 #include <agmen/wire.hpp>

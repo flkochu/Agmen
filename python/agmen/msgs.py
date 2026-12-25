@@ -161,6 +161,7 @@ Quaternionf = _mod.Quaternionf
 Imu = _mod.Imu
 JointState = joints.JointState          # JointState[12]: la clase para 12 articulaciones
 JointCommand = joints.JointCommand
+gains = joints.gains                    # gains("/patas/cmd", 12): kp y kd de [[joints]] (RFC 0013 §5.1, B2)
 # Que se llamen agmen.msgs.Imagen (en repr y en pickle) y no agmen_msgs.msgs.Imagen:
 # así otro proceso los encuentra con solo importar agmen.
 for _cls in (Imagen, ImagenComprimida, MuxEstado, Vector2, Vector3, Quaternion, Pose, Transform, Twist, Odometry,
@@ -168,4 +169,5 @@ for _cls in (Imagen, ImagenComprimida, MuxEstado, Vector2, Vector3, Quaternion, 
     _cls.__module__ = __name__
 
 __all__ = ["ENCODINGS", "Imagen", "ImagenComprimida", "Imu", "JointCommand", "JointState", "MuxEstado", "Odometry",
-           "PATH", "Pose", "Quaternion", "Quaternionf", "Transform", "Twist", "Vector2", "Vector3", "Vector3f", "types"]
+           "PATH", "Pose", "Quaternion", "Quaternionf", "Transform", "Twist", "Vector2", "Vector3", "Vector3f", "gains",
+           "types"]

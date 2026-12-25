@@ -360,6 +360,15 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_joints)
     add_test(NAME joints COMMAND test_joints)
 
+    # Las ganancias de [[joints]] para quien aplica el comando (RFC 0013 §5.1, B2): contra los mismos casos que
+    # Python (python/test_ganancias.py), con <agmen/gains.hpp> en dos unidades de traducción.
+    add_executable(test_gains tests/test_gains.cpp tests/test_gains_solo.cpp)
+    target_link_libraries(test_gains PRIVATE agmen::core)
+    target_compile_definitions(test_gains PRIVATE
+        AGMEN_GAINS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/ganancias.txt")
+    agmen_set_warnings(test_gains)
+    add_test(NAME gains COMMAND test_gains)
+
     # Los nombres de las articulaciones declarados al hub desde C++ (RFC 0013 §3.4, D6 = d).
     add_executable(test_nombres tests/test_nombres.cpp)
     target_link_libraries(test_nombres PRIVATE agmen::core)
