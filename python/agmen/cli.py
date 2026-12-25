@@ -850,10 +850,12 @@ def _profile_line(config, playing: bool) -> str:
     else:
         clock = "reloj real"
     parts = [f"perfil {config.profile}", clock]
-    if config.skipped:
-        groups: dict[tuple[str, ...], list[str]] = {}
-        for name, profiles in config.skipped:
+    running = {n.name for n in config.nodes}   # los mux también están aquí, como nodos
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for name, profiles in config.skipped:
+        if name not in running:   # dos pueden llamarse igual en perfiles distintos: el de este perfil sí corre
             groups.setdefault(profiles, []).append(name)
+    if groups:
         parts.append("no corren: " + ", ".join(f"{', '.join(names)} ({_of_profiles(profiles)})"
                                                for profiles, names in groups.items()))
     return " · ".join(parts)

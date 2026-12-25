@@ -59,7 +59,7 @@ message Articulaciones {
 | `message` | Un tipo que se puede **publicar** |
 | `f32[12] q` | Un campo: tipo y nombre, uno por línea (los tipos de siempre: `f32`, `u8`, `bool`, `time`...) |
 | `= 1.0` | Valor por defecto: con lo que empieza el campo en tu código. Tampoco viaja |
-| `= nan` | Solo en `f32` y `f64`: "no se mide". Tampoco viaja (desde 0.15.0, [sección 7](#7-un-valor-que-no-se-mide-nan)) |
+| `= nan` | Solo en `f32` y `f64`: "no se mide". Tampoco viaja (desde 0.14.0, [sección 7](#7-un-valor-que-no-se-mide-nan)) |
 | `# ...` | Comentario. Si va al final de un campo, aparece en el código generado como su documentación |
 
 💡 Para usar un tipo de otro archivo: `import "comunes.agmen"` al principio.
@@ -189,7 +189,7 @@ cambiar nada más.
 
 ## 7. Un valor que no se mide: `nan`
 
-Desde 0.15.0, un campo `f32` o `f64` puede empezar en `nan` (*not a number*).
+Desde 0.14.0, un campo `f32` o `f64` puede empezar en `nan` (*not a number*).
 Sirve para lo que todavía no existe: un sensor que no midió, o un dato que
 nadie mandó.
 

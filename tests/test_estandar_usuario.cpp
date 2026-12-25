@@ -30,6 +30,11 @@ int main() {
     if (std::bit_cast<std::uint32_t>(v.calib[1]) != 0x7FC00000U) ++bad;
     if (std::bit_cast<std::uint64_t>(v.bateria) != 0x7FF8000000000000ULL) ++bad;
     if (v.giro.w != 1.0 || v.pose.orientation.w != 1.0) ++bad;
+    // Los comentarios del .agmen (varias líneas, '\' al final) no se comen el código que sigue.
+    static_assert(CON_DOS_LINEAS == 3 && CON_BARRA == 4 && CON_TRIGRAFO == 5 && DESPUES == 6);
+    static_assert(static_cast<int>(ModoRaro::DOS) == 1 && static_cast<int>(ModoRaro::TRES) == 2);
+    const Comentado c{};
+    if (c.a != 7 || c.b != 8 || c.modo != ModoRaro::TRES) ++bad;
     agmen::wire::Bytes empty;
     v.encode_payload(empty);
 

@@ -239,27 +239,29 @@ agmen run examples/tutorial/perfiles.toml
 ```
 
 ```
-agmen │ perfil real · reloj real · no corren: imu (perfil sim)
+agmen │ perfil real · reloj real
 hub   │ ▶ iniciado (pid 14045)
 imu   │ ▶ iniciado (pid 14047)
 ...
 ```
 
-El perfil `real` no muestra letrero especial, pero la terminal dice qué
-nodos no corren. Ahora en simulación:
+El perfil `real` no muestra letrero especial. El `imu` que ves es el del
+perfil `real`. Ahora en simulación:
 
 ```bash
 agmen run examples/tutorial/perfiles.toml --sim
 ```
 
 ```
-agmen │ perfil sim · reloj de simulación (×1) · no corren: imu, motor (perfil real)
+agmen │ perfil sim · reloj de simulación (×1) · no corren: motor (perfil real)
 agmen │ reloj: simulación ×1, lo manda agmen run en /clock (pausa, paso y velocidad en el panel)
 hub   │ ▶ iniciado (pid 14073)
 ...
 ```
 
 - `--sim` es lo mismo que `--profile sim`.
+- `no corren` dice qué nodos se quedan fuera en este perfil: aquí, el `motor`.
+  `imu` no sale en la lista porque sí corre, con su versión de `sim`.
 - No hace falta escribir `[clock]`: el perfil `sim` ya usa el reloj de
   simulación. En el panel puedes pausarlo, dar un paso o acelerarlo.
 - El motor no corre en simulación. Eso es lo que queremos.
