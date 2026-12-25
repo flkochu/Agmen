@@ -24,13 +24,16 @@ Reglas de seguridad:
     mux reenvía uno por segundo para que el receptor siga sabiendo el tipo.
   - Un comando con un número no finito (NaN, +inf, −inf) se descarta y no
     cuenta como hablar: si era del que manda, el freno por silencio del
-    receptor actúa como siempre. Se avisa una vez por entrada y se cuenta.
+    receptor actúa como siempre. Se cuenta en no_finitos y se avisa una vez
+    por entrada y campo (sin el índice), con un tope de 8 campos por entrada.
   - La excepción (RFC 0013 §5.1, B1): en el JointCommand<N> estándar, NaN pasa
     en position, kp y kd, donde quiere decir "sin objetivo de posición" y "las
     ganancias de [[joints]]". Ese comando cuenta como hablar y sale con los
     mismos bytes: rellenar los NaN es del driver. Un NaN en velocity o effort
     (ahí "nada" es 0), un infinito en cualquier campo o un NaN en otro tipo,
     aunque se llame JointCommand, se descartan.
+  - Un comando que no mide lo que mide su tipo se descarta como un error y
+    tampoco cuenta como hablar: el actuador no lo podría leer.
   - Mientras no llega el anuncio del tipo (el mux arrancó o se reinició
     después que el publicador), no se sabe qué bytes son números: no se
     reenvía ningún comando (tampoco cuenta como hablar). Se avisa una vez y se
@@ -58,6 +61,7 @@ from __future__ import annotations
 import collections.abc
 import math
 import os
+import re
 import selectors
 import struct
 import sys
@@ -109,6 +113,8 @@ def is_joint_command(root: schema.Struct) -> bool:
     first = root.fields[0].type if root.fields else None
     return isinstance(first, schema.Array) and root.canonical() == joints.schema_body("JointCommand", first.n)
 
+
+NONFINITE_MAX_WARNINGS = 8     # avisos de valor no finito por entrada, uno por campo (un tipo puede tener cientos)
 
 STATE_EVERY_S = 1.0      # el estado se repite cada segundo: quien llega tarde lo sabe en ~1 s
 
@@ -182,12 +188,14 @@ class Mux:
         self.dropped = {i.name: 0 for i in self.inputs}
         self.errors = {i.name: 0 for i in self.inputs}
         self.nonfinite = {i.name: 0 for i in self.inputs}   # comandos con NaN o infinito, descartados
-        self._nonfinite_warned: set[str] = set()
+        self._nonfinite_warned: dict[str, set[str]] = {i.name: set() for i in self.inputs}   # campos ya avisados
         self.untyped = {i.name: 0 for i in self.inputs}     # comandos antes del anuncio del tipo, descartados
         self._untyped_warned = False
         # (formato, los [(índice, campo)] que deben ser finitos, y los que aceptan NaN pero no infinito)
         self._floats: tuple[struct.Struct, list[tuple[int, str]], list[tuple[int, str]]] | None = None
         self._joint_command = False             # el tipo es el JointCommand<N> estándar
+        self._type_name = ""
+        self._size = 0                          # bytes del payload del tipo (lo fija _set_type)
         self._last_error_log = 0.0
         # Quién manda (RFC 0012): agmen.msgs.MuxEstado en `state` (ej. /mux/ruedas).
         self.name = name or "mux"
@@ -264,11 +272,13 @@ class Mux:
             self.log(f"⚠ '{inp.name}': {text} (descartado; {self.errors[inp.name]} en total)")
             self._last_error_log = now
 
-    def _set_floats(self, text: str) -> None:
-        """Con el esquema ya conocido: dónde están sus números de punto flotante (los únicos que pueden ser NaN o
-        infinito), en el orden en que los da el struct.Struct del tipo, y en cuáles vale NaN (solo en position, kp
-        y kd del JointCommand<N> estándar)."""
+    def _set_type(self, text: str) -> None:
+        """Con el esquema ya conocido: su nombre, cuánto mide y dónde están sus números de punto flotante (los únicos
+        que pueden ser NaN o infinito), en el orden en que los da el struct.Struct del tipo, y en cuáles vale NaN
+        (solo en position, kp y kd del JointCommand<N> estándar)."""
         layout = schema.Layout(text)
+        self._type_name = layout.name
+        self._size = layout.size
         paths: list[str | None] = []
 
         def walk(t, where: str) -> None:
@@ -291,14 +301,11 @@ class Mux:
 
     def _non_finite(self, payload) -> tuple[str, float] | None:
         """Un campo del comando con un valor no finito que ahí no vale (campo, valor), o None. Primero los que deben
-        ser finitos y luego los que aceptan NaN. Sin esquema conocido no se puede ver."""
+        ser finitos y luego los que aceptan NaN. `payload` ya mide lo que mide el tipo."""
         if self._floats is None:
             return None
         fmt, strict, lax = self._floats
-        try:
-            vals = fmt.unpack_from(payload)
-        except struct.error:
-            return None        # (tamaño equivocado: lo dice quien lo decodifique)
+        vals = fmt.unpack(payload)
         for k, name in strict:
             if not math.isfinite(vals[k]):
                 return name, vals[k]
@@ -309,14 +316,29 @@ class Mux:
 
     def _drop_non_finite(self, inp: MuxInput, field: str, value: float) -> None:
         self.nonfinite[inp.name] += 1
-        if inp.name not in self._nonfinite_warned:
-            self._nonfinite_warned.add(inp.name)
-            what_to_do = "Revisa ese nodo."
-            if self._joint_command and math.isnan(value):       # (aquí solo llega un NaN de velocity o effort)
-                what_to_do = (f"En JointCommand, '{field.split('[', 1)[0]}' no acepta NaN: si no quieres nada ahí, "
-                              f"manda 0 (NaN solo vale en position, kp y kd). Corrige ese nodo.")
-            print(f"[agmen] ⚠ mux '{self.output}': descarté un comando de '{inp.name}' con un valor no finito "
-                  f"({field}={value}). {what_to_do}", file=sys.stderr, flush=True)
+        warned = self._nonfinite_warned[inp.name]
+        if len(warned) >= NONFINITE_MAX_WARNINGS:
+            return
+        base = re.sub(r"\[\d+\]", "", field)        # una vez por campo, no por articulación
+        if base in warned:
+            return
+        warned.add(base)
+        what_to_do = "Revisa ese nodo."
+        if self._joint_command and math.isnan(value):       # (aquí solo llega un NaN de velocity o effort)
+            what_to_do = (f"En JointCommand, '{base}' no acepta NaN: si no quieres nada ahí, manda 0 (NaN solo vale "
+                          f"en position, kp y kd). Corrige ese nodo.")
+        elif self._joint_command and base in JOINT_COMMAND_NAN_OK:
+            meaning = "sin objetivo de posición" if base == "position" else "se usa la ganancia de [[joints]]"
+            what_to_do = (f"En JointCommand, '{base}' no acepta infinito: si no quieres nada ahí, manda NaN "
+                          f"({meaning}). Corrige ese nodo.")
+        elif math.isnan(value) and self._type_name == "JointCommand":
+            what_to_do = ("Ese tipo se llama JointCommand, pero su esquema no es el estándar, y por eso no se acepta "
+                          "NaN en ningún campo. Usa JointCommand[N] de agmen.msgs, o manda números finitos.")
+        if len(warned) == NONFINITE_MAX_WARNINGS:
+            what_to_do += (f" (Ya van {NONFINITE_MAX_WARNINGS} campos de '{inp.name}' con este problema: no aviso de "
+                           f"más; la cuenta sigue en no_finitos.)")
+        print(f"[agmen] ⚠ mux '{self.output}': descarté un comando de '{inp.name}' con un valor no finito "
+              f"({field}={value}). {what_to_do}", file=sys.stderr, flush=True)
 
     def _drop_untyped(self, inp: MuxInput) -> None:
         self.untyped[inp.name] += 1
@@ -381,7 +403,7 @@ class Mux:
                 self.type_id = env.schema_id
                 self._type_from = inp.name
             if self.schema_text != text:
-                self._set_floats(text)
+                self._set_type(text)
             self.schema_text = text
             if self.pub is not None:      # con topic, el RawPublisher anuncia por su cuenta
                 self.pub.set_schema(text, schema.parse(text).name, env.schema_id)
@@ -392,6 +414,10 @@ class Mux:
 
         if self.schema_text is None:  # sin el tipo no se ve si trae NaN: no toma ni sostiene el mando, no sale
             self._drop_untyped(inp)
+            return False
+        if len(payload) != self._size:   # el receptor no lo podría leer: no toma ni sostiene el mando
+            self._error(inp, f"mandó un comando de {len(payload)} bytes y {self._type_name} mide {self._size}: está "
+                             f"incompleto o mal armado. Revisa ese nodo")
             return False
         bad = self._non_finite(payload)
         if bad is not None:          # como si esa entrada no hubiera hablado: no toma ni sostiene el mando

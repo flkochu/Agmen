@@ -1440,7 +1440,7 @@ end = time.monotonic() + 40
 while time.monotonic() < end:
     m = T()
     m.position = [valor] * n
-    if len(sys.argv) > 3:   # hacia un [[mux]]: kp y kd finitos (el mux no deja pasar NaN)
+    if len(sys.argv) > 3:   # hacia un [[mux]]: con ganancias propias, no las de [[joints]]
         m.kp, m.kd = [1.0] * n, [0.1] * n
     try:
         pub.publish(m)
@@ -2649,8 +2649,8 @@ class TestHubRejectedDelNucleo(_HubPlano):
 # --- RawPublisher / RawSubscriber con names= (los del [[mux]]): los casos feos -------------------------------------
 
 def _cmd12_finito():
-    """Un JointCommand[12] sin NaN (el mux descarta lo no finito, y un JointCommand() nuevo trae position, kp y kd en
-    NaN)."""
+    """Un JointCommand[12] con todos sus campos en números finitos (uno nuevo trae position, kp y kd en NaN, que el
+    mux también deja pasar)."""
     m = CMD12()
     m.position, m.kp, m.kd = [1.0] * 12, [1.0] * 12, [0.1] * 12
     return m

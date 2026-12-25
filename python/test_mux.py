@@ -261,7 +261,7 @@ class TestMux(unittest.TestCase):
         env, _ = wire.parse(self.rx.recv(65536))                 # el mux reenvía el anuncio a la salida
         self.assertEqual(env.encoding, wire.ENC_SCHEMA)
 
-    def test_no_finito_se_descarta_avisa_una_vez_y_el_freno_actua(self):
+    def test_no_finito_se_descarta_avisa_una_vez_por_campo_y_el_freno_actua(self):
         import contextlib
         import io
 
@@ -278,6 +278,8 @@ class TestMux(unittest.TestCase):
         self.assertEqual(avisos, [
             f"[agmen] ⚠ mux '{self.mux.output}': descarté un comando de 'teleop' con un valor no finito "
             "(left=nan). Revisa ese nodo.",
+            f"[agmen] ⚠ mux '{self.mux.output}': descarté un comando de 'teleop' con un valor no finito "
+            "(right=inf). Revisa ese nodo.",            # otro campo: otro aviso (el segundo de left, ya no)
             f"[agmen] ⚠ mux '{self.mux.output}': descarté un comando de 'cerebro' con un valor no finito "
             "(right=nan). Revisa ese nodo."])
         # Los descartados no sostienen el mando: a los 300 ms del último bueno, nadie manda y el receptor frena.
@@ -346,7 +348,8 @@ class TestMux(unittest.TestCase):
         self.assertEqual((ok, nan_p, inf_q), (True, False, False))
         self.assertEqual(self.mux.nonfinite["cerebro"], 2)
         self.assertIn("(p[1]=nan)", err.getvalue())
-        self.assertEqual(err.getvalue().count("\n"), 1)        # una vez por entrada
+        self.assertIn("(q.w=-inf)", err.getvalue())
+        self.assertEqual(err.getvalue().count("\n"), 2)        # una vez por entrada y campo
 
     def test_prioridades_repetidas(self):
         with self.assertRaises(ValueError):
@@ -856,8 +859,91 @@ class TestMuxJointCommand(unittest.TestCase):
             self.assertFalse(mux.handle(ia, wire.encode(m, 99, 1), 0.02))
             self.assertNotIn("ia", mux.last_rx)
             self.nada_mas(rx)
-        self.assertEqual(self.err.getvalue().count("(position[0]=inf). Revisa ese nodo."), 2)    # una vez por mux
-        self.assertEqual(self.err.getvalue().count("\n"), 2)
+        self.assertEqual(self.err.getvalue().count("\n"), 10)       # una vez por campo en cada uno de los dos mux
+
+    def test_el_aviso_de_un_infinito_dice_que_mandar(self):
+        from agmen.msgs import JointCommand
+
+        mux, ia, _, _ = self.arma(JointCommand[3].SCHEMA_TEXT)
+        for campo, valor in (("position", self.INF), ("kp", -self.INF), ("kd", self.INF), ("effort", self.INF)):
+            self.assertFalse(mux.handle(ia, wire.encode(self.con(3, campo, 1, valor), 1, 1), 0.0))
+        inicio = f"[agmen] ⚠ mux '{mux.output}': descarté un comando de 'ia' con un valor no finito "
+        self.assertEqual(self.err.getvalue().splitlines(), [
+            inicio + "(position[1]=inf). En JointCommand, 'position' no acepta infinito: si no quieres nada ahí, manda "
+                     "NaN (sin objetivo de posición). Corrige ese nodo.",
+            inicio + "(kp[1]=-inf). En JointCommand, 'kp' no acepta infinito: si no quieres nada ahí, manda NaN (se "
+                     "usa la ganancia de [[joints]]). Corrige ese nodo.",
+            inicio + "(kd[1]=inf). En JointCommand, 'kd' no acepta infinito: si no quieres nada ahí, manda NaN (se "
+                     "usa la ganancia de [[joints]]). Corrige ese nodo.",
+            inicio + "(effort[1]=inf). Revisa ese nodo."])
+
+    def test_un_segundo_problema_en_otro_campo_tambien_se_dice(self):
+        """Primero un infinito en position y luego un NaN en velocity: son dos cosas que arreglar, dos avisos. El
+        mismo campo en otra articulación no repite el aviso, y otra entrada tiene los suyos."""
+        from agmen.msgs import JointCommand
+
+        mux, ia, teleop, _ = self.arma(JointCommand[12].SCHEMA_TEXT)
+        for inp in (ia, teleop):
+            for campo, k, valor in (("position", 0, self.INF), ("velocity", 0, self.NAN), ("velocity", 7, self.NAN),
+                                    ("position", 3, -self.INF)):
+                self.assertFalse(mux.handle(inp, wire.encode(self.con(12, campo, k, valor), 1, 1), 0.0))
+        avisos = self.err.getvalue().splitlines()
+        self.assertEqual(len(avisos), 4, avisos)
+        for quien, dos in (("ia", avisos[:2]), ("teleop", avisos[2:])):
+            self.assertIn(f"de '{quien}' con un valor no finito (position[0]=inf)", dos[0])
+            self.assertIn(f"de '{quien}' con un valor no finito (velocity[0]=nan)", dos[1])
+            self.assertIn("manda 0", dos[1])
+        self.assertEqual(mux.nonfinite, {"ia": 4, "teleop": 4})              # la cuenta, de todos
+
+    def test_un_tipo_con_muchos_campos_no_llena_la_pantalla(self):
+        class Muchos(wire.Message):
+            SCHEMA = "Muchos{" + ";".join(f"f32 c{k}" for k in range(20)) + "}"
+
+        mux, ia, _, _ = self.arma(Muchos.SCHEMA_TEXT)
+        for k in range(20):
+            v = [0.0] * 20
+            v[k] = self.NAN
+            self.assertFalse(mux.handle(ia, self.paquete(Muchos, struct.pack("<20f", *v)), 0.0))
+        avisos = self.err.getvalue().splitlines()
+        self.assertEqual(len(avisos), 8, avisos)
+        self.assertNotIn("no aviso de más", avisos[6])
+        self.assertTrue(avisos[7].endswith("(c7=nan). Revisa ese nodo. (Ya van 8 campos de 'ia' con este problema: no "
+                                           "aviso de más; la cuenta sigue en no_finitos.)"), avisos[7])
+        self.assertEqual(mux.nonfinite["ia"], 20)
+
+    @staticmethod
+    def paquete(tipo, payload, seq=1):
+        """Un comando de `tipo` con esos bytes, midan lo que midan."""
+        return wire.Envelope(wire.ENC_COMPACT, 0, tipo.SCHEMA_ID, wire.topic_id("/cmd"), 1, seq, 1, 1, len(payload),
+                             0).pack() + payload
+
+    def test_un_payload_de_otro_tamano_no_toma_ni_sostiene_el_mando(self):
+        from agmen.msgs import JointCommand
+
+        class Enteros(wire.Message):                                      # sin números de punto flotante
+            SCHEMA = "Enteros{i32[10] pasos}"
+
+        for T in (JointCommand[2], Enteros):                              # los dos miden 40 bytes
+            for largo in (0, 36, 39, 41, 80):
+                with self.subTest(tipo=T.NAME, largo=largo):
+                    mux, ia, teleop, rx = self.arma(T.SCHEMA_TEXT)
+                    logs = []
+                    mux.log = logs.append
+                    bueno, malo = self.paquete(T, bytes(40)), self.paquete(T, bytes(largo))
+                    self.assertFalse(mux.handle(teleop, malo, 0.0))
+                    self.assertIsNone(mux.active)                                   # no lo toma sin nadie
+                    self.assertNotIn("teleop", mux.last_rx)
+                    self.assertEqual(logs, [f"⚠ 'teleop': mandó un comando de {largo} bytes y {T.NAME} mide 40: está "
+                                            f"incompleto o mal armado. Revisa ese nodo (descartado; 1 en total)"])
+                    self.assertTrue(mux.handle(ia, bueno, 0.1))
+                    self.assertFalse(mux.handle(teleop, malo, 0.15))                # ni se lo quita a otra
+                    self.assertEqual(mux.active, "ia")
+                    self.assertTrue(mux.handle(teleop, bueno, 0.2))
+                    self.assertFalse(mux.handle(teleop, malo, 0.45))                # ni lo sostiene
+                    self.assertTrue(mux.handle(ia, bueno, 0.6))
+                    self.assertEqual((mux.errors["teleop"], mux.nonfinite["teleop"]), (3, 0))
+                    self.assertEqual([len(wire.parse(rx.recv(65536))[1]) for _ in range(3)], [40, 40, 40])
+                    self.nada_mas(rx)
 
     def test_otro_tipo_con_nan_se_descarta_aunque_se_llame_joint_command(self):
         cinco = "f32[{n}] position;f32[{n}] velocity;f32[{n}] effort;f32[{n}] kp;f32[{n}] kd"
@@ -886,10 +972,7 @@ class TestMuxJointCommand(unittest.TestCase):
                     cuantos = fmt.size // struct.calcsize(fmt.format[-1])
 
                     def paquete(valores, seq):
-                        payload = fmt.pack(*valores)
-                        env = wire.Envelope(wire.ENC_COMPACT, 0, Tipo.SCHEMA_ID, wire.topic_id("/cmd"), 1, seq, 1, 1,
-                                            len(payload), 0)
-                        return env.pack() + payload
+                        return self.paquete(Tipo, fmt.pack(*valores), seq)
 
                     self.assertTrue(mux.handle(ia, paquete([1.0] * cuantos, 0), 0.0))     # finito: pasa
                     rx.recv(65536)
@@ -898,7 +981,15 @@ class TestMuxJointCommand(unittest.TestCase):
                     self.assertEqual(mux.nonfinite["ia"], 2)
                     self.assertEqual(mux.last_rx["ia"], 0.0)
                     self.nada_mas(rx)
-                    self.assertIn("=nan). Revisa ese nodo.", self.err.getvalue())
+                    if esquema.startswith("JointCommand{"):
+                        que_hacer = ("Ese tipo se llama JointCommand, pero su esquema no es el estándar, y por eso no "
+                                     "se acepta NaN en ningún campo. Usa JointCommand[N] de agmen.msgs, o manda "
+                                     "números finitos.")
+                    else:
+                        que_hacer = "Revisa ese nodo."
+                    for aviso in self.err.getvalue().splitlines():
+                        self.assertTrue(aviso.endswith("=nan). " + que_hacer), aviso)
+                    self.assertEqual(self.err.getvalue().count("\n"), 2)     # el primer campo y el último
                     self.assertNotIn("NaN solo vale", self.err.getvalue())
 
     def test_el_mismo_esquema_escrito_en_un_agmen_es_el_estandar(self):
