@@ -3313,24 +3313,30 @@ class TestAgmenRunMuxExtremo(unittest.TestCase):
                 mux_lineas = [ln for ln in out.splitlines() if ln.startswith("ruedas")]
                 self.assertFalse([ln for ln in mux_lineas if "rechaz" in ln], mux_lineas)   # el mux no es rechazado
 
-    def test_OBSERVACION_el_mux_descarta_position_kp_o_kd_en_nan(self):
-        """OBSERVACIÓN (decisión pendiente): hoy el mux descarta cualquier comando con un valor no finito, también
-        position, kp y kd, y dice una vez por entrada cuál campo. La entrada buena (de menor prioridad) manda."""
+    def test_el_mux_deja_pasar_nan_en_position_kp_y_kd_y_descarta_velocity_y_effort(self):
+        """RFC 0013 §5.1, B1: las entradas con NaN en position, kp o kd toman el mando por su prioridad, y el NaN le
+        llega al actuador sin rellenar. Las de más prioridad con NaN en velocity o effort nunca lo toman: el mux dice
+        una vez por entrada cuál campo y qué mandar ahí."""
         robot = self.JOINTS + "require_names = true\n"
-        robot += self.mux(("bueno", "/cmd/ok", 1), ("nanpos", "/cmd/np", 2), ("nankp", "/cmd/nkp", 3),
-                          ("nankd", "/cmd/nkd", 4))
+        robot += self.mux(("bueno", "/cmd/ok", 1), ("nankd", "/cmd/nkd", 2), ("nankp", "/cmd/nkp", 3),
+                          ("nanpos", "/cmd/np", 4), ("nanvel", "/cmd/nv", 5), ("naneff", "/cmd/ne", 6))
         robot += self.nodo("lector", ["python", "-c", LECTOR_TICK])
         robot += self.nodo("bueno", ["python", "politica.py", "cadera,rodilla,tobillo", "1.0", "/cmd/ok"])
-        for nodo, campo, topic in (("np", "position", "/cmd/np"), ("nkp", "kp", "/cmd/nkp"), ("nkd", "kd", "/cmd/nkd")):
+        for nodo, campo, topic in (("np", "position", "/cmd/np"), ("nkp", "kp", "/cmd/nkp"), ("nkd", "kd", "/cmd/nkd"),
+                                   ("nv", "velocity", "/cmd/nv"), ("ne", "effort", "/cmd/ne")):
             robot += self.nodo(nodo, ["python", "-c", POLITICA_NAN, campo, topic])
-        frags = ["descarté un comando de 'nanpos' con un valor no finito (position[0]=nan)",
-                 "descarté un comando de 'nankp' con un valor no finito (kp[0]=nan)",
-                 "descarté un comando de 'nankd' con un valor no finito (kd[0]=nan)"]
-        ok, out = self.correr(robot, lambda t: t.count("TICK 1.0") >= 4 and all(f in t for f in frags))
+        frags = [f"descarté un comando de '{entrada}' con un valor no finito ({campo}[0]=nan). En JointCommand, "
+                 f"'{campo}' no acepta NaN: si no quieres nada ahí, manda 0"
+                 for entrada, campo in (("nanvel", "velocity"), ("naneff", "effort"))]
+        # "TICK nan": manda 'nanpos' (la de más prioridad de las que valen) y su position llegó en NaN.
+        ok, out = self.correr(robot, lambda t: t.count("TICK nan") >= 4 and all(f in t for f in frags))
         self.assertTrue(ok, out)
-        self.assertEqual(set(self.ticks(out)), {1.0}, out)                   # nunca llegó un comando con NaN
         for f in frags:
             self.assertEqual(out.count(f), 1, out)                           # una vez por entrada
+        self.assertEqual(out.count("descarté un comando de"), 2, out)        # de nanpos, nankp y nankd, ninguno
+        self.assertIn("manda 'nanpos' (prioridad 4)", out)
+        self.assertNotIn("manda 'nanvel'", out)
+        self.assertNotIn("manda 'naneff'", out)
 
 
 class TestAgmenRunMuxEnOtroPerfil(unittest.TestCase):
