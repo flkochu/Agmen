@@ -910,6 +910,13 @@ Adán puede revertir cualquiera. Ninguna cambia los bytes de la red.
 | **B6** | `agmen play` cuenta como reproducidos mensajes que salieron antes de que el hub contestara | **Lo dice, una vez por topic**, con cuántos fueron | Nunca fallar en silencio |
 | **B7** | El tiempo de la grabación corre mientras `agmen play` espera al hub, y los primeros mensajes salen en ráfaga | **El tiempo de la grabación se detiene** durante esa espera | Cada mensaje sale a su tiempo (RFC 0010 D6). A cambio, sin respuesta del hub, la reproducción dura hasta ~1 s más |
 
+**Pendiente de decidir (Adán):** cada computadora toma `kp` y `kd` de su propio
+`robot.toml`. Si no son iguales en la laptop y en el robot, cada nodo dice las
+que aplica, pero nadie avisa que no coinciden. Detectarlo pide un campo nuevo en
+la sesión del agente (`agmen-agent/1`). Opciones: rechazar la sesión y decir qué
+ganancia difiere, como ya se hace con `cmd` y `env` de un nodo (recomendada), o
+solo avisar.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |
