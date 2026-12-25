@@ -326,6 +326,9 @@ class Player:
                         self._hub_rejected(pub, e)
                         self._resolve()
                         continue
+                    except BaseException:           # este no salió: no cuenta entre los pendientes
+                        pub.pending = before
+                        raise
                     if pub.pending > before:        # el hub no ha contestado: ni reproducido ni rechazado, aún
                         if pub not in self._pending:
                             self._pending.append(pub)
@@ -338,7 +341,8 @@ class Player:
                     if not self._stop.is_set():
                         self.clock.pause()          # terminó: el tiempo se queda donde acabó la grabación
                     break
-                self._tell_unanswered()   # en bucle no hay final: se dice al acabar la vuelta
+                self._resolve(drain=True)
+                self._tell_unanswered()   # en bucle no hay final: se dice al acabar la vuelta, conteste o no el hub
                 shift += span + gap
                 self.clock.seek(self.t_start + shift)
         except BaseException as e:   # noqa: BLE001 — se relanza en stop()
@@ -351,6 +355,8 @@ class Player:
             try:
                 if self.error is None:
                     self._settle()
+                else:                    # falló: lo pendiente se cuenta ya, sin esperar al hub
+                    self._resolve(drain=True, final=True)
                 self._tell_unanswered()
             except BaseException as e:   # noqa: BLE001 — se relanza en stop(), como un error de arriba
                 self.error = self.error or e
@@ -388,15 +394,17 @@ class Player:
     def _tell_unanswered(self) -> None:
         """Dice, una vez por topic (también con quiet: nunca fallar en silencio), cuántos mensajes salieron antes de
         que el hub contestara (RFC 0013 §5.1, B6). Se llama al acabar una vuelta o la reproducción, no antes: solo
-        entonces ya salieron todas las fuentes de cada topic, y el aviso lleva la suma. Un topic con mensajes
-        todavía pendientes se deja para la siguiente."""
-        waiting = {p.topic for p in self._pending}
-        for topic, n in sorted(self.stats.unanswered.items()):
-            if topic in waiting or topic in self._unanswered_told:
-                continue
+        entonces ya salieron todas las fuentes de cada topic, y el aviso lleva la suma. Con --loop, si al acabar la
+        vuelta el hub sigue sin contestar (el plazo ya venció: antes de eso nada queda pendiente), la suma puede
+        crecer: se dice "hasta ahora"."""
+        waiting: dict[str, int] = {}
+        for p in self._pending:
+            waiting[p.topic] = waiting.get(p.topic, 0) + p.pending
+        for topic in sorted((self.stats.unanswered.keys() | waiting.keys()) - self._unanswered_told):
             self._unanswered_told.add(topic)
-            what = ("1 mensaje salió antes de que el hub contestara y puede" if n == 1 else
-                    f"{n} mensajes salieron antes de que el hub contestara y pueden")
+            n = self.stats.unanswered.get(topic, 0) + waiting.get(topic, 0)
+            when = "hasta ahora sin que el hub conteste" if topic in waiting else "antes de que el hub contestara"
+            what = f"1 mensaje salió {when} y puede" if n == 1 else f"{n} mensajes salieron {when} y pueden"
             print(f"[agmen] ⚠ '{topic}': {what} no haber llegado a nadie. Revisa que el hub (agmen run o agmen hub) "
                   f"esté corriendo y no esté saturado, y reproduce otra vez", file=self.out, flush=True)
 

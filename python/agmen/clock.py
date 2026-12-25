@@ -342,7 +342,9 @@ class ClockServer:
         update(m)
         return m
 
-    def _send(self) -> None:
+    def _send(self, must_publish: bool = True) -> None:
+        """Aplica el tiempo de ahora aquí y publica /clock. Sin `must_publish`, no poder publicarlo (ej. el hub
+        rechazó /clock) no es un error de quien llama: el hilo de 50 Hz publica lo mismo enseguida, y lo dice."""
         with self._send_lock:
             m = self._feed_ordered()
             if self._pub is not None:
@@ -351,7 +353,10 @@ class ClockServer:
                 except RuntimeError as e:   # "ya se cerró": el reloj se está apagando; no se mandó
                     from .pubsub import is_closed_error  # aquí: pubsub importa wire, que importa este módulo
 
-                    if not is_closed_error(e):
+                    if must_publish and not is_closed_error(e):
+                        raise
+                except (wire.WireError, OSError):   # (HubRejected es una WireError)
+                    if must_publish:
                         raise
 
     # --- controles (panel) ---
@@ -398,18 +403,22 @@ class ClockServer:
         """Detiene el tiempo mientras dura el `with`, aparte de la pausa del usuario (agmen play lo usa mientras
         espera al hub; RFC 0013 §5.1, B7). El tiempo sigue donde quedó, y lo que el usuario pida mientras tanto
         (pause, resume, set_speed, step) vale: al salir, el reloj corre solo si él no lo tiene en pausa. Un paso
-        (step) sí avanza el tiempo aquí. info()["paused"] sigue diciendo la pausa del usuario. No se anida."""
-        self._hold(True)
+        (step) sí avanza el tiempo aquí. info()["paused"] sigue diciendo la pausa del usuario. No se anida.
+        No poder publicar /clock no es un error aquí (ver _send): el tiempo se detiene y sigue igual."""
         try:
+            self._hold(True)
             yield
-        finally:
-            self._hold(False)
+        except BaseException:
+            with contextlib.suppress(Exception):   # el error que importa es el que ya venía; `_held` ya quedó en False
+                self._hold(False)
+            raise
+        self._hold(False)
 
     def _hold(self, on: bool) -> None:
         with self._lock:
             self._advance_locked()
             self._held = on
-        self._send()
+        self._send(must_publish=False)
 
     def seek(self, t: int) -> None:
         """Salta a `t` (solo hacia adelante: el reloj de los nodos nunca regresa)."""
