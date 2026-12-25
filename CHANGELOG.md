@@ -587,6 +587,12 @@ referencia y las articulaciones también llegan en la 0.15.0.
   del sistema y el hub lo rechazaba; ahora llega igual que desde Python. Si una
   variable no es texto válido, Agmen la toma como vacía y avisa una vez cuál es
   y qué hacer. Leer una variable que no existe no reserva memoria.
+- **Un comentario de varias líneas arriba de un `const` ya no rompe el código que
+  genera un `.agmen`** (`agmen gen` y `agmen.load`): solo la primera línea salía
+  como comentario. Ahora salen todas, arriba de la constante. Tampoco lo rompen un
+  comentario que acaba en `\` (C++ se comía la línea siguiente; ahora esa línea sale
+  con un punto al final) ni uno con `\` o `"""` arriba de un enum, un struct o un
+  mensaje (en Python daba `SyntaxError`).
 
 ## [0.13.0] — 2026-11-06
 

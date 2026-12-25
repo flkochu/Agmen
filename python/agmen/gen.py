@@ -85,6 +85,13 @@ def _cpp_literal(prim: str, v) -> str:
     return str(v)
 
 
+def _cpp_doc(line: str) -> str:
+    """Una línea de comentario del .agmen, lista para ir detrás de // en C++. Si acaba en
+    '\\' (o en su trígrafo, '??/'), C++ la une con la siguiente y se come ese código: lleva un punto.
+    Los espacios del final no cuentan: g++ y clang++ la unen igual."""
+    return line + "." if line.rstrip().endswith(("\\", "??/")) else line
+
+
 class _Cpp:
     def __init__(self, f: AgmenFile) -> None:
         self.f = f
@@ -319,12 +326,12 @@ class _Cpp:
         members = ", ".join(f"{n} = {_cpp_literal(e.base, v)}" for n, v in e.members)
         if any(e.member_docs.values()):
             members = "\n" + "\n".join(f"    {n} = {_cpp_literal(e.base, v)},"
-                                       + (f"  ///< {e.member_docs[n]}" if e.member_docs.get(n) else "")
+                                       + (f"  ///< {_cpp_doc(e.member_docs[n])}" if e.member_docs.get(n) else "")
                                        for n, v in e.members) + "\n"
         names = ", ".join(n for n, _ in e.members)
         cases = " ".join(f"case {e.name}::{n}: return \"{n}\";" for n, _ in e.members)
         valid = " ".join(f"case {_cpp_literal(e.base, v)}:" for _, v in e.members)
-        return [*[f"/// {line}" for line in e.doc.splitlines()],
+        return [*[f"/// {_cpp_doc(line)}" for line in e.doc.splitlines()],
             f"enum class {e.name} : {base} {{{members if members.startswith(chr(10)) else ' ' + members + ' '}}};",
             "",
             f"/// El nombre de cada valor de {e.name} (para logs). \"\" si no es ninguno.",
@@ -351,7 +358,7 @@ class _Cpp:
     def struct(self, s: StructDef) -> list[str]:
         doc = "Un mensaje: se puede publicar." if s.kind == "message" else "Tipo auxiliar: va dentro de otros."
         size = "tamaño variable (arrow, por TCP)" if s.arrow else f"{s.size} bytes"
-        out = [f"/// {line}" for line in s.doc.splitlines()]
+        out = [f"/// {_cpp_doc(line)}" for line in s.doc.splitlines()]
         out += [f"/// {s.name} · {size} · {doc}",
                f"/// {s.text}",
                f"struct {s.name} {{",
@@ -360,7 +367,8 @@ class _Cpp:
                f"    static constexpr std::size_t kPayloadLen = {s.size};" + ("  // arrow: no es fijo" if s.arrow else ""),
                ""]
         for fd in s.fields:
-            out.append(f"    {self.field_type(fd)} {fd.name}{self.default(fd)};" + (f"  ///< {fd.doc}" if fd.doc else ""))
+            out.append(f"    {self.field_type(fd)} {fd.name}{self.default(fd)};"
+                       + (f"  ///< {_cpp_doc(fd.doc)}" if fd.doc else ""))
         if not s.arrow:
             out += ["", "    /// Escribe los bytes (layout compact: alineación y relleno en 0) al final de `_out`.",
                     "    void encode_into(agmen::wire::Bytes& _out) const {"]
@@ -422,8 +430,11 @@ class _Cpp:
         if f.package:
             lines += [f"namespace {_ns(f)} {{", ""]
         for c in f.consts:
-            lines.append(f"inline constexpr {_CPP_PRIM[c.type]} {c.name} = {_cpp_literal(c.type, c.value)};"
-                         + (f"  ///< {c.doc}" if c.doc else ""))
+            decl = f"inline constexpr {_CPP_PRIM[c.type]} {c.name} = {_cpp_literal(c.type, c.value)};"
+            if "\n" in c.doc:         # varias líneas: arriba, una por renglón (al lado, solo la primera sería comentario)
+                lines += [*[f"/// {_cpp_doc(line)}".rstrip() for line in c.doc.splitlines()], decl]
+            else:
+                lines.append(decl + (f"  ///< {_cpp_doc(c.doc)}" if c.doc else ""))
         if f.consts:
             lines.append("")
         for e in f.enums:
@@ -455,6 +466,12 @@ def cpp(f: AgmenFile) -> str:
 # ---------------------------------------------------------------------------
 # Python
 # ---------------------------------------------------------------------------
+
+def _py_doc(text: str) -> str:
+    """Un comentario del .agmen (de una o más líneas), listo para ir dentro de un docstring: en un
+    renglón, sin que '\\' empiece un escape ni \"\"\" cierre el docstring antes de tiempo."""
+    return text.replace("\\", "\\\\").replace('"""', '\\"\\"\\"').replace("\n", " ")
+
 
 class _Py:
     def __init__(self, f: AgmenFile, numpy: bool = False) -> None:
@@ -567,11 +584,14 @@ class _Py:
                   "                             f\"({', '.join(cls.__members__)})\")",
                   "    return member", ""]
         for c in f.consts:
-            lines.append(f"{c.name} = {self.const(c)}" + (f"  # {c.doc}" if c.doc else ""))
+            if "\n" in c.doc:         # varias líneas: arriba, una por renglón (como en C++)
+                lines += [*[f"# {line}".rstrip() for line in c.doc.splitlines()], f"{c.name} = {self.const(c)}"]
+            else:
+                lines.append(f"{c.name} = {self.const(c)}" + (f"  # {c.doc}" if c.doc else ""))
         if f.consts:
             lines.append("")
         for e in f.enums:
-            edoc = (e.doc.replace(chr(10), " ") + " · ") if e.doc else ""
+            edoc = (_py_doc(e.doc) + " · ") if e.doc else ""
             lines += ["", f"class {e.name}(enum.IntEnum):", f'    """{edoc}En los bytes es un {e.base}."""', ""]
             lines += [f"    {n} = {v}" + (f"  # {e.member_docs[n]}" if e.member_docs.get(n) else "") for n, v in e.members]
             lines += ["",
@@ -583,7 +603,7 @@ class _Py:
             lines.append("")
         for s in f.structs:
             base = "(wire.Message)" if s.kind == "message" else ""
-            sdoc = (s.doc.replace(chr(10), " ") + " · ") if s.doc else ""
+            sdoc = (_py_doc(s.doc) + " · ") if s.doc else ""
             size = "tamaño variable (arrow, por TCP)" if s.arrow else f"{s.size} bytes"
             lines += ["", "@dataclass", f"class {s.name}{base}:",
                       f'    """{sdoc}{size} · {s.text}"""', ""]
