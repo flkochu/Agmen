@@ -31,6 +31,7 @@ import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -42,7 +43,7 @@ from typing import Callable
 
 from . import relojes
 from ._version import __version__
-from .run import Node
+from .run import Node, joint_gains_text
 
 try:
     import tomllib  # Python 3.11+
@@ -95,6 +96,7 @@ AVISO_ESPERA_S = 60.0
 
 WRITTEN_KEYS = ("cmd", "env", "cwd", "restart", "autostart", "profile")   # lo escrito que se compara (D7)
 CLOCKS = ("real", "sim", "replay")
+GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -717,6 +719,88 @@ _ABSENT = object()
 
 
 # ---------------------------------------------------------------------------
+# Las ganancias de [[joints]] (RFC 0013 §5.1)
+# ---------------------------------------------------------------------------
+
+def gains_text(config) -> str:
+    """Las `ganancias` de la sesión: el mismo texto que agmen run les pasa a los nodos (AGMEN_JOINT_GAINS), con los
+    [[joints]] del perfil activo; "-" si ninguno tiene command."""
+    return joint_gains_text(getattr(config, "joints", None) or [])
+
+
+def _any_gain(gains: dict) -> bool:
+    """¿Algún [[joints]] declara kp o kd? (`gains`, de joints.parse_gains.)"""
+    return any(kp is not None or kd is not None for _, kp, kd in gains.values())
+
+
+def _says_gains(msg: dict | None) -> bool:
+    """¿El agente dijo que comparó las ganancias y son iguales ("ganancias": 1 en sesion_ok)?"""
+    value = (msg or {}).get("ganancias")
+    return type(value) is int and value == 1
+
+
+def _gain_number(x: float) -> str:
+    """El número más corto que da ese mismo f32: 20, 0.1. Así dos ganancias distintas nunca se escriben igual."""
+    for digits in range(6, 9):
+        text = f"{x:.{digits}g}"
+        if struct.pack("<f", float(text)) == struct.pack("<f", x):
+            return text
+    return f"{x:.9g}"
+
+
+def _gain_values(values: tuple[float, ...]) -> str:
+    if all(v == values[0] for v in values):
+        return _gain_number(values[0])
+    return f"una por articulación, de {_gain_number(min(values))} a {_gain_number(max(values))}"
+
+
+def diff_gains(profile: str, theirs: dict, mine: dict) -> list[str]:
+    """Qué difiere entre las ganancias de la laptop (`theirs`) y las de esta computadora (`mine`), en frases como las
+    de diff_nodes. Las dos vienen de joints.parse_gains: {topic: (n, kp, kd)}. Vacía si son iguales; el orden de los
+    grupos no importa. Un topic donde ninguna de las dos declara kp ni kd no tiene ganancias que comparar."""
+    out = []
+
+    for topic in dict.fromkeys([*theirs, *mine]):
+        t, m = theirs.get(topic), mine.get(topic)
+        if not _any_gain({side: g for side, g in enumerate((t, m)) if g is not None}):
+            continue
+        shown = _clean(topic)
+        if t is None or m is None:
+            what = ", ".join(f"{key} {_gain_values(v)}" for key, v in zip(("kp", "kd"), (t or m)[1:], strict=True)
+                             if v is not None)
+            group = f"el [[joints]] con command = \"{shown}\" ({what})"
+            out.append(f"{group} no está en su robot.toml (en el perfil '{profile}')" if m is None else
+                       f"{group} está en su robot.toml (en el perfil '{profile}') y no en el tuyo")
+            continue
+        if t[0] != m[0]:
+            out.append(f"el [[joints]] de '{shown}' tiene {m[0]} articulaci{'ón' if m[0] == 1 else 'ones'} en su "
+                       f"robot.toml y {t[0]} en el tuyo")
+        for key, a, b in (("kp", t[1], m[1]), ("kd", t[2], m[2])):
+            if a is None and b is None:
+                continue
+            name = f"la ganancia {key} de '{shown}'"
+            if a is None:
+                out.append(f"{name} está en su robot.toml ({_gain_values(b)}) y no en el tuyo")
+            elif b is None:
+                out.append(f"{name} no está en su robot.toml y en el tuyo sí ({_gain_values(a)})")
+            elif len(set(a)) == 1 and len(set(b)) == 1:   # la misma para todas, en los dos lados
+                if a[0] != b[0]:
+                    out.append(f"{name} es distinta ({_gain_number(b[0])} en su robot.toml, {_gain_number(a[0])} en "
+                               f"el tuyo)")
+            elif t[0] == m[0]:   # (con otro número de articulaciones no se sabe cuál va con cuál: eso ya se dijo)
+                where = [i for i, (x, y) in enumerate(zip(a, b, strict=True)) if x != y]
+                if where:
+                    i, more = where[0], len(where) - 1
+                    rest = f", y {more} más de esa lista" if more else ""
+                    out.append(f"la ganancia {key}[{i}] de '{shown}' es distinta ({_gain_number(b[i])} en su "
+                               f"robot.toml, {_gain_number(a[i])} en el tuyo){rest}")
+    if len(out) > GAIN_DIFFS_MAX:
+        more = len(out) - GAIN_DIFFS_MAX
+        out[GAIN_DIFFS_MAX:] = [f"y {more} diferencia{'' if more == 1 else 's'} más en las ganancias de [[joints]]"]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Qué [[machine]] es esta computadora
 # ---------------------------------------------------------------------------
 
@@ -767,6 +851,8 @@ class _Plan:
     profile: str
     held: tuple[str, ...] = ()   # no_arrancar: los que la laptop arranca después (o nunca: --skip)
     hub_warnings: tuple[str, ...] = ()   # los avisos de prepare_hub (un hub anterior que no compara los nombres)
+    gains_equal: bool = False    # la laptop mandó sus ganancias de [[joints]] y son las de aquí (RFC 0013 §5.1)
+    gains_warning: str = ""      # la laptop es anterior y no las mandó, y aquí hay alguna
 
 
 class _Refused(Exception):
@@ -1290,6 +1376,7 @@ class AgentServer:
         """Revisa la sesión que pide la laptop y arma la configuración de esta
         computadora. Nada de lo que manda la laptop llega a un comando: solo se
         compara con lo que dice el robot.toml de aquí. _Refused si no se puede."""
+        from .joints import GAINS_MAX, GainsError, parse_gains
         from .machines import Place
         from .pubsub import hub_address
         from .run import ConfigError, load_config, prepare_hub_apart
@@ -1302,6 +1389,18 @@ class AgentServer:
                 or not all(isinstance(v, dict) for v in theirs.values()):
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
         machine, profile, version = _clean(machine, 64), _clean(profile, 64), _clean(version, 40)
+        their_gains = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
+        if "ganancias" in msg:
+            text = msg["ganancias"]
+            try:
+                if not isinstance(text, str) or len(text) > GAINS_MAX:
+                    raise GainsError
+                their_gains = parse_gains(text)
+            except GainsError:   # (su texto habla de la variable de entorno de un nodo: aquí no viene al caso)
+                got = f"'{_clean(text)}'" if isinstance(text, str) else "algo que no es un texto"
+                raise _Refused("protocolo", f"{m}: la sesión no trae bien las ganancias de [[joints]]: llegó {got}, y "
+                                            f"se esperaba topic=n:kp:kd (o -). ¿Las dos computadoras tienen la misma "
+                                            f"versión de Agmen?") from None
         if machine != m:
             raise _Refused("maquina", f"esta computadora es '{m}' en su robot.toml, no '{machine}'. Revisa host de "
                                       f"[[machine]] '{machine}' en tu robot.toml (¿es la IP de otra computadora?), "
@@ -1330,6 +1429,13 @@ class AgentServer:
         diffs = diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
         if clock != "replay" and clock != cfg.clock.mode:
             diffs.append(f"el reloj es distinto ({cfg.clock.mode} en su robot.toml, {clock} en el tuyo)")
+        gains, gains_warning = parse_gains(gains_text(cfg)), ""
+        if their_gains is not None:
+            diffs += diff_gains(profile, their_gains, gains)
+        elif _any_gain(gains):
+            gains_warning = (f"no comparé kp y kd de [[joints]] con los de la laptop: su Agmen ({version}) es anterior y "
+                             f"no los manda. Si no son los mismos en los dos robot.toml, cada computadora usa los suyos. "
+                             f"Actualiza Agmen en la laptop (pip install -U agmen) y vuelve a correr agmen run")
         if diffs:
             raise _Refused("distinto", f"{m}: {'; '.join(diffs)}. Haz git pull en {m} (o en tu laptop): los dos "
                                        f"robot.toml deben decir lo mismo")
@@ -1355,7 +1461,8 @@ class AgentServer:
         hub_warnings = tuple(hub_warnings)
         if version != __version__:
             self.say(f"⚠ la laptop usa Agmen {version} y esta computadora Agmen {__version__}")
-        return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings)
+        return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings,
+                     gains_equal=their_gains is not None, gains_warning=gains_warning)
 
 
 class _Outbox:
@@ -1927,8 +2034,8 @@ class _Session:
         self.say(f"laptop {self.ip} conectada · Agmen {_clean(first.get('agmen'), 40)} · perfil {plan.profile} · "
                  f"nodos de aquí: {shown}", "out")
         launcher.say(f"sesión de {self.ip}: {plan.hub_note}")
-        for w in plan.hub_warnings:   # (una vez por sesión: llega a la laptop como las demás líneas de agmen)
-            launcher.say(f"⚠ {w}")
+        for w in (*plan.hub_warnings, *filter(None, [plan.gains_warning])):
+            launcher.say(f"⚠ {w}")   # (una vez por sesión: llega a la laptop como las demás líneas de agmen)
         if "hub" not in launcher.nodes and plan.config.hub:
             launcher.say(f"⚠ en {self.server.machine} ya corría un agmen hub sin nodos: lo reuso (sus [[topic]] no "
                          f"se revisan). Si no es tuyo, detenlo y vuelve a correr agmen run")
@@ -2058,6 +2165,8 @@ class _Session:
                 ok["sin_tablas"] = self._no_tables   # §8.6: la laptop pidió puente y aquí no se hace: por qué
             if _says_clocks(self._first):   # bloque 5 (8.5): solo si la laptop lo dijo (a una anterior, lo de antes)
                 ok["relojes"] = 1
+            if plan.gains_equal:   # RFC 0013 §5.1: solo si la laptop mandó las suyas (y son las de aquí)
+                ok["ganancias"] = 1
             self.send(ok)
             self.ready.set()
             with self.server.lock:   # la IP de la última sesión ACEPTADA conserva su lugar aunque otros fallen
@@ -2632,6 +2741,7 @@ def session_message(config, machine: str, clock: str, desde: str | None = None, 
         msg["desde"] = desde
         if sonda:
             msg["sonda"] = 1
+    msg["ganancias"] = gains_text(config)   # RFC 0013 §5.1: el agente las compara con las suyas
     msg["relojes"] = 1   # bloque 5 (8.5): mide la diferencia de relojes en ping/pong (con o sin puente)
     return msg
 
@@ -2785,6 +2895,7 @@ class AgentLink:
         self._tables = False
         self._no_tables = ""                # por qué el agente no hace puente, si lo dijo ("sin_tablas", §8.6)
         self._told_tables = False
+        self._told_gains = False            # ¿ya se dijo que ese agente no comparó las ganancias? (RFC 0013 §5.1)
         self._stopping = False              # finish()/close(): ya no sale ninguna tabla (§8.7)
         # La prueba de red (4c): si el agente dijo "sonda" en su último sesion_ok/reanudar_ok; la que espera ahora sus
         # sonda_ok/sonda_fin (una _Prueba, con su conexión; None: ninguna); cómo salió la última (None: no se sabe) y
@@ -2876,10 +2987,29 @@ class AgentLink:
         self._clock_cap(channel, ok)
         self._set_tables(ok, probe_ok=waited)
         self.version = _clean(channel.peer_version, 40)
+        self._check_gains(ok)
         self.state_since = time.monotonic()
         self._reader = threading.Thread(target=self._read_loop, args=(channel, self._gen), daemon=True,
                                         name=f"agmen-agent-{self.name}")
         self._reader.start()
+
+    def _check_gains(self, ok: dict) -> None:
+        """RFC 0013 §5.1: si el agente no dijo que comparó las ganancias de [[joints]] (es anterior) y aquí hay
+        alguna, se avisa, una vez."""
+        from .joints import GainsError, parse_gains
+
+        if self._told_gains or _says_gains(ok):
+            return
+        try:
+            declared = _any_gain(parse_gains((self._session or {}).get("ganancias", "-")))
+        except GainsError:   # (una sesión armada a mano: el agente dice qué tiene)
+            return
+        if declared:
+            self._told_gains = True
+            self._notice(f"⚠ {self.name} ({self.shown}): no comparó kp y kd de [[joints]] con los de aquí: su Agmen "
+                         f"({self.version}) es anterior. Si no son los mismos en los dos robot.toml, cada computadora "
+                         f"usa los suyos. Actualiza Agmen en {self.name} (pip install -U agmen), arranca otra vez ahí "
+                         f"agmen agent y vuelve a correr agmen run")
 
     @property
     def waiting(self) -> bool:
@@ -3026,6 +3156,8 @@ class AgentLink:
                 except ChannelError as e:   # se cayó (o se reinició) justo tras el saludo: no es un bug
                     raise LinkError("perdida", f"{where} cerró la conexión antes de que le mandara la sesión ({e}): "
                                                f"mira la terminal de agmen agent en {self.name}") from None
+                except MessageTooLarge:
+                    raise LinkError("grande", f"{where}: {self._too_large(session)}") from None
             silent_until = time.monotonic() + SILENCE_TIMEOUT
             while True:
                 if stop is not None and stop.is_set():
@@ -3064,6 +3196,16 @@ class AgentLink:
         except BaseException:
             _bye(channel)   # Ctrl+C, stop o un error mientras se preparaba: que el agente lo sepa (y cierra)
             raise
+
+    def _too_large(self, session: dict) -> str:
+        """La sesión no cabe en una línea: qué la llena y qué hacer."""
+        def size(key: str) -> int:
+            return len(json.dumps(session.get(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+        return (f"lo que hay que mandarle para abrir la sesión no cabe en un mensaje de {MAX_LINE} bytes: lo escrito de "
+                f"sus nodos en robot.toml ocupa {size('nodos')} y las ganancias de [[joints]] {size('ganancias')}. "
+                f"Acorta cmd y env de los nodos con machine = \"{self.name}\" (ej. pásales un archivo), o usa un solo "
+                f"número en kp y kd (ej. kp = 20.0) donde todas las articulaciones lleven la misma ganancia")
 
     @staticmethod
     def _confirmed(msg: dict, since: float) -> float:
@@ -3995,6 +4137,7 @@ class AgentLink:
             else:
                 self._took(ok or {}, contact if contact is not None else now)
                 self._clock_cap(channel, ok)
+                self._check_gains(ok or {})
                 for node in self.nodes.values():
                     node.remote_state("detenido", None, None)
                 self._notice(f"{where}: reconectado tras {away} s sin conexión, pero ya había detenido sus nodos. "
