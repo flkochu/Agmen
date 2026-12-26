@@ -802,6 +802,14 @@ JSON sea un objeto con `"op"`. Si algo falla, cierra la conexión.
     el bloque 5, la laptop siempre lo dice; ver
     [La diferencia de relojes](#la-diferencia-de-relojes-relojes-desde-0140)). No es lo
     mismo que `reloj` (arriba): ese es el modo del reloj (`real`, `sim` o `replay`).
+  - `ganancias` (texto, opcional, desde 0.15.0): `kp` y `kd` de los `[[joints]]` del
+    perfil activo, para que el agente las compare con las de su robot.toml. Es el mismo
+    texto que `agmen run` les pasa a sus nodos: `topic=n:kp:kd`, un grupo por cada
+    `[[joints]]` con `command`, separados por `;`, o `-` si no hay ninguno. `n` es cuántas
+    articulaciones; `kp` y `kd` van vacíos si no se declaran, o son un número (el mismo
+    para todas) o `n` separados por comas. Cada número son los 8 dígitos hexadecimales, en
+    minúsculas, de los bits de un `f32` finito y ≥ 0. Mide como mucho 32 748 caracteres.
+    Ver [Las ganancias de `[[joints]]`](#las-ganancias-de-joints-ganancias-desde-0150).
   - `nodos`: objeto de nombre → lo escrito de ese nodo, con las claves `cmd`,
     `env`, `cwd`, `restart`, `autostart` y `profile`. Una clave que no está
     escrita no aparece.
@@ -838,6 +846,12 @@ Ejemplo de un `sesion` (la firma va al final de la línea, aquí se omite):
 1 {"op":"sesion","perfil":"real","reloj":"real","agmen":"0.14.0","maquina":"robot","nodos":{"motor":{"cmd":"python latido.py motor","restart":"on-failure"}},"no_arrancar":["motor"]} <firma>
 ```
 
+Desde 0.15.0 lleva además, por ejemplo con `kp = 20` y `kd = 0.5` para 12 articulaciones:
+
+```
+"ganancias":"/patas/cmd=12:41a00000:3f000000"
+```
+
 ### Mensajes del agente a la laptop
 
 - `sesion_ok`: `maquina`, `agmen` (la versión del agente), `nodos` (la lista de
@@ -856,6 +870,9 @@ Ejemplo de un `sesion` (la firma va al final de la línea, aquí se omite):
     relojes. Solo lo dice si la laptop lo dijo en `sesion`. Si no lo dice, es un
     agente anterior: sus `ping` y `pong` son los de antes, y la laptop dice «sin
     medir» (ver [La diferencia de relojes](#la-diferencia-de-relojes-relojes-desde-0140)).
+  - Desde 0.15.0, además: `ganancias: 1` si la laptop mandó sus `ganancias`, el agente las
+    comparó y son iguales. Si la laptop no las mandó, el campo no va. Si no lo dice, es un
+    agente anterior y nadie las comparó.
 - `sesion_error`: `codigo` y `texto`. El agente cierra después de mandarlo.
   - `ocupado`: ya hay otra laptop conectada (el texto dice desde qué IP). Si esa
     laptop se cortó y el agente la tiene en gracia, el texto dice cuántos segundos
@@ -864,8 +881,11 @@ Ejemplo de un `sesion` (la firma va al final de la línea, aquí se omite):
     sesión en gracia. El texto dice que la sesión ya terminó y que sus nodos están
     detenidos: la laptop abre una sesión nueva.
   - `maquina`: el nombre de `maquina` no es el de este agente.
-  - `distinto`: un nodo o el reloj no coinciden con el robot.toml del agente. El
-    texto trae **todas** las diferencias.
+  - `distinto`: un nodo, el reloj o (desde 0.15.0) las ganancias de `[[joints]]` no
+    coinciden con el robot.toml del agente. El texto trae juntas las diferencias: primero
+    las ganancias (hasta 6 y cuántas más), luego el reloj y luego los nodos. Si no caben
+    en el tope del texto (ver [Límites](#límites)), trae las que quepan y `y N diferencias
+    más`. El nombre de la computadora y qué hacer van siempre.
   - `perfil`: el agente no tiene ese perfil, o el perfil dice `local = true`.
   - `nodos_ajenos`: ya corren nodos en esta computadora que el agente no lanzó
     (por ejemplo, un hub con nodos de otra sesión).
@@ -873,8 +893,8 @@ Ejemplo de un `sesion` (la firma va al final de la línea, aquí se omite):
   - `config`: el robot.toml del agente tiene un error.
   - `sonda`: la laptop dejó de contestar mientras el agente esperaba su `sigue` (la
     prueba de red). No se preparó nada, y el agente queda libre. Desde la 4c.
-  - `protocolo`: campos inválidos, lo primero no fue `sesion`, o `no_arrancar`
-    nombra nodos que no son del agente.
+  - `protocolo`: campos inválidos (también `ganancias` mal escrito), lo primero no fue
+    `sesion`, o `no_arrancar` nombra nodos que no son del agente.
   - `interno`: falló algo inesperado en el agente.
 - `estado`: `nodo`, `estado` (`corriendo`, `detenido`, `falló`, `reiniciando` o
   `terminó`), `pid` y `codigo`. Solo llega después de `sesion_ok`, en cada cambio.
@@ -1310,6 +1330,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 | Órdenes pendientes por sesión | 64 |
 | Línea firmada | 64 KiB |
 | Línea de log | 8 KiB |
+| Texto de un `sesion_error` | 8 000 bytes (`ERROR_TEXT_MAX`). El de `distinto`, a una laptop que no manda `ganancias` (anterior a 0.15.0): 2 000, porque esa laptop corta ahí |
 | Cola de salida del agente, para los `log` | 5 000 mensajes o 4 MiB. Lo que no cabe se descarta y su `n` sigue subiendo |
 | Respuestas (`pong`, `error`) sin leer por la laptop | 1 000. Si pasan 6 s sin que las lea, el agente cierra la sesión |
 | Avisos en la terminal del agente por conexiones sin clave | Uno por IP y tipo, por minuto; 20 por minuto en total |
@@ -1329,6 +1350,44 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 - Los mensajes nuevos (`reanudar`, `reanudar_ok`, `adios`) van firmados igual que los
   de antes, con el mismo `n` y la misma forma de la línea. El formato de la red no
   cambió.
+
+### Las ganancias de `[[joints]]` (`ganancias`, desde 0.15.0)
+
+> [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §5.1. Cada computadora les pasa a sus
+> nodos `kp` y `kd` de su propio robot.toml. Si no son iguales, `agmen run` no arranca.
+
+- El agente compara al abrir la sesión, antes de preparar nada (`before`, hub, nodos), con
+  los `[[joints]]` de su robot.toml en el mismo perfil. Compara **por topic** (el
+  `command`): el número de articulaciones, `kp` y `kd`. El orden de los grupos no importa,
+  y un número para todas es igual que una lista con ese número repetido.
+- Una ganancia declarada en un solo lado es una diferencia, y un topic que está en un solo
+  lado también. Un topic donde ninguno de los dos declara `kp` ni `kd` no se compara: no
+  hay ganancias.
+- Si algo difiere, `sesion_error` `distinto`: `agmen run` no arranca ningún nodo, en ninguna
+  computadora.
+- `reanudar` no lleva `ganancias`: la sesión es la misma. Si al volver la laptop tiene que
+  abrir una sesión nueva, sí se comparan otra vez.
+
+**Límites.**
+
+- `ganancias` puede medir casi 32 KB, y toda la línea de `sesion` no pasa de 64 KiB. Si
+  las ganancias están al tope y lo escrito de los nodos (`nodos`) pasa de unos 32 KB, la
+  sesión no cabe. Entonces no se manda: `agmen run` no arranca, dice cuánto ocupa cada
+  parte y cómo acortarla (`lo que hay que mandarle para abrir la sesión no cabe en un
+  mensaje de 65536 bytes…`).
+- `ganancias` **no lleva los `names`** de `[[joints]]`, solo cuántas articulaciones son.
+  Si las dos computadoras tienen los mismos nombres en otro orden, esta comparación no lo
+  detecta.
+
+**Compatibilidad.** El campo es opcional en los dos sentidos: con una versión anterior la
+sesión abre como antes, y el lado nuevo avisa una vez, si su robot.toml declara alguna
+ganancia, que no se compararon y en qué computadora hay que actualizar Agmen.
+
+| Laptop | Agente | Qué pasa |
+|---|---|---|
+| Manda `ganancias` | Desde 0.15.0 | Se comparan: `ganancias: 1` en `sesion_ok`, o `distinto` |
+| Manda `ganancias` | Anterior | El agente ignora el campo. Avisa la laptop |
+| Anterior | Desde 0.15.0 | Avisa el agente, en su terminal y en la de la laptop (un `log`) |
 
 ### La diferencia de relojes (`relojes`, desde 0.14.0)
 
