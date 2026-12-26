@@ -811,8 +811,8 @@ class TestMuxInundado(unittest.TestCase):
         self.mux.rx[nombre] = c = self.Cola(**kw)
         return c
 
-    def corre_hasta(self, cond, tope=10.0):
-        stop = threading.Event()
+    def corre_hasta(self, cond, tope=10.0, stop=None):
+        stop = stop or threading.Event()
         th = threading.Thread(target=self.mux.run, args=(stop,), daemon=True)
         th.start()
         fin = time.monotonic() + tope
@@ -860,6 +860,67 @@ class TestMuxInundado(unittest.TestCase):
         self.assertEqual(self.esperas[1:6], [(0, DRAIN_MAX * k) for k in range(1, 6)])
         self.assertEqual({t for t, _ in [self.esperas[0], *self.esperas[6:]]}, {WAIT_S})
 
+    def test_la_pendiente_no_se_olvida_aunque_otra_entrada_este_lista(self):
+        """Lo que falta de la ia ya no está en el socket, y en cada vuelta hay algo de teleop."""
+        from agmen.mux import DRAIN_MAX
+
+        n = DRAIN_MAX * 5
+        ia, teleop = self.pon("ia", listo_solo_al_principio=True), self.pon("teleop")
+        ia.al_leer = lambda: teleop.pon([0]) if ia.msgs and not teleop.msgs else None
+        ia.pon(range(n))
+        self.corre_hasta(lambda: sum(quien == "ia" for quien, _ in self.orden) == n)
+        self.assertEqual([k for quien, k in self.orden if quien == "ia"], list(range(n)))
+        self.assertGreaterEqual(sum(quien == "teleop" for quien, _ in self.orden), 4)
+
+    def test_en_el_respaldo_una_por_una_las_pendientes_no_se_olvidan_ni_se_hace_la_pausa(self):
+        import select
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from agmen.mux import DRAIN_MAX, RETRY_S
+
+        def de_una_en_una(r, w, x, t):
+            if len(r) > 1:
+                raise ValueError("too many file descriptors in select()")
+            return select.select(r, w, x, t)
+
+        orden = self.orden
+        pausas = []
+
+        class Parar(threading.Event):
+            def wait(self, timeout=None):
+                pausas.append((timeout, len(orden)))
+                return super().wait(timeout)
+
+        n = DRAIN_MAX * 5
+        self.pon("teleop")
+        self.pon("ia", listo_solo_al_principio=True).pon(range(n))
+        with mock.patch("agmen.mux.select", SimpleNamespace(select=de_una_en_una)):
+            self.corre_hasta(lambda: len(orden) == n and len(pausas) >= 4, stop=Parar())
+        self.assertEqual([k for _, k in orden], list(range(n)))
+        self.assertEqual({t for t, _ in pausas}, {RETRY_S})
+        self.assertEqual({k for _, k in pausas}, {0, n}, "hizo la pausa con mensajes pendientes")
+
+    def test_el_estado_se_publica_durante_la_inundacion(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        ia = self.pon("ia")
+        self.pon("teleop")
+        ia.pon([0])
+        seguir = [True]
+        ia.al_leer = lambda: ia.msgs.append(0) if seguir[0] else None       # nunca se vacía
+        self.addCleanup(lambda: seguir.__setitem__(0, False))
+        estados = []
+        self.mux._state_cls = dict
+        self.mux.state_pub = SimpleNamespace(topic="/mux/x", publish=lambda m: estados.append(len(self.orden)),
+                                             close=lambda: None)
+        with mock.patch("agmen.mux.STATE_EVERY_S", 0.01):
+            self.corre_hasta(lambda: len(estados) >= 5)
+        self.assertEqual({t for t, _ in self.esperas[1:]}, {0}, "la entrada se vació: no era una inundación")
+        self.assertEqual(estados[0], 0)                     # el de arrancar
+        self.assertGreater(estados[2], 0)
+
     def test_se_detiene_aunque_una_entrada_no_se_vacie_nunca(self):
         ia = self.pon("ia")
         self.pon("teleop")
@@ -872,6 +933,101 @@ class TestMuxInundado(unittest.TestCase):
         ia.al_leer = al_leer
         self.addCleanup(lambda: parar.__setitem__(0, True))   # (si falla, que el hilo no siga para siempre)
         self.corre_hasta(lambda: len(self.orden) > 500)
+
+
+class TestMuxErroresPorTcp(unittest.TestCase):
+    """Por el puerto TCP de una entrada llegan juntos comandos buenos y basura. La entrada es una dirección: no hay
+    hub cuyas respuestas despierten al mux, así que lo que se quede leído y sin atender no saldría nunca."""
+
+    def setUp(self):
+        import select
+        from types import SimpleNamespace
+        from unittest import mock
+
+        self.vueltas = 0
+
+        def cuenta(*a):
+            self.vueltas += 1
+            return select.select(*a)
+        p = mock.patch("agmen.mux.select", SimpleNamespace(select=cuenta))
+        p.start()
+        self.addCleanup(p.stop)
+        self.mux = Mux([MuxInput("ia", "127.0.0.1:0", 1)], "127.0.0.1:9", log=lambda t: None)
+        self.addCleanup(self.mux.close)
+        self.stop = threading.Event()
+        th = threading.Thread(target=self.mux.run, args=(self.stop,), daemon=True)
+        th.start()
+        self.addCleanup(lambda: (self.stop.set(), th.join(5)))
+
+    def manda(self, data):
+        c = socket.create_connection(("127.0.0.1", self.mux.rx["ia"].tcp_port), 5)
+        self.addCleanup(c.close)
+        c.sendall(data)
+
+    def sin_girar(self):
+        antes = self.vueltas
+        time.sleep(0.5)
+        self.assertLessEqual(self.vueltas - antes, 15)      # 10 en medio segundo (WAIT_S)
+
+    def test_los_comandos_buenos_que_llegaron_con_la_basura_salen_ya(self):
+        from test_red import until
+
+        buenos = b"".join(bytes(wire.encode(Cmd(k, 1), k, 1)) for k in range(21))
+        self.manda(bytes(wire.encode_announcement(Cmd.SCHEMA_TEXT, "/cmd")) + buenos + b"\xff" * 200)
+        self.assertTrue(until(lambda: self.mux.forwarded["ia"] == 21 and self.mux.errors["ia"] == 1, tope=5),
+                        self.mux.summary())
+        self.sin_girar()
+
+    def test_con_errores_seguidos_no_gira(self):
+        from test_red import until
+
+        for _ in range(30):
+            self.manda(b"\xff" * 200)
+        self.assertTrue(until(lambda: self.mux.errors["ia"] == 30, tope=5), self.mux.summary())
+        self.sin_girar()
+        self.assertEqual(self.mux.errors["ia"], 30)
+
+
+class TestMuxAvisoNoPuedoLeer(unittest.TestCase):
+    """El aviso de las entradas que select() no acepta ni solas (Linux y macOS: descriptor de 1024 o más)."""
+
+    def avisos(self, total, malas):
+        import select
+        from types import SimpleNamespace
+        from unittest import mock
+
+        logs = []
+        mux = Mux([MuxInput(f"e{i}", "127.0.0.1:0", i) for i in range(total)], "127.0.0.1:9", log=logs.append)
+        self.addCleanup(mux.close)
+        fuera = {s for i in range(malas) for s in mux.rx[f"e{i}"].filenos()}
+
+        def falla(r, w, x, t):
+            if fuera & set(r):
+                raise ValueError("filedescriptor out of range in select()")
+            return select.select(r, w, x, t)
+        with mock.patch("agmen.mux.select", SimpleNamespace(select=falla)):
+            for _ in range(3):
+                mux._ready(threading.Event(), [])
+        return logs
+
+    def test_unas_cuantas_se_nombran_en_la_misma_linea(self):
+        logs = self.avisos(5, 2)
+        self.assertEqual(len(logs), 1, logs)
+        self.assertIn("no puedo leer 'e1', 'e0':", logs[0])
+        self.assertIn("Las demás entradas siguen", logs[0])
+
+    def test_si_no_queda_ninguna_no_dice_que_las_demas_siguen(self):
+        logs = self.avisos(3, 3)
+        self.assertEqual(len(logs), 1, logs)
+        self.assertNotIn("Las demás", logs[0])
+        self.assertIn("No queda ninguna entrada que pueda leer: este mux no reenvía nada", logs[0])
+
+    def test_si_son_muchas_se_nombran_todas(self):
+        logs = self.avisos(25, 20)
+        self.assertEqual(len(logs), 1 + 3, logs)            # el aviso y los nombres, de 8 en 8; una sola vez
+        self.assertIn("no puedo leer 20 entradas (abajo, cuáles)", logs[0])
+        nombradas = [n.strip(" '") for linea in logs[1:] for n in linea.split(":", 1)[1].split(",")]
+        self.assertEqual(sorted(nombradas), sorted(f"e{i}" for i in range(20)))
 
 
 class TestMuxConfig(unittest.TestCase):

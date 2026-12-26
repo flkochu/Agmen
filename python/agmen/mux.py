@@ -473,7 +473,7 @@ class Mux:
 
     def _ready(self, stop: threading.Event, pending: list[MuxInput]) -> list[MuxInput]:
         """Espera hasta WAIT_S y devuelve las entradas que tienen algo que leer, la más importante primero. Con
-        `pending` (las que se quedaron a medias por DRAIN_MAX) no espera, y las incluye.
+        `pending` (las que se quedaron a medias) no espera, y las incluye.
 
         Los sockets se piden en cada vuelta y nunca se guardan: cambian mientras el mux corre (cuando el hub pasa a
         modo red, cada entrada abre otros y cierra los de antes; RFC 0011 §2), y las conexiones TCP van y vienen."""
@@ -509,11 +509,17 @@ class Mux:
         new = [(name, e) for name, e in unreadable if name not in self._unreadable_inputs]
         if new:
             self._unreadable_inputs.update(name for name, _ in new)
-            shown = ", ".join(f"'{name}'" for name, _ in new[:4]) + (f" y {len(new) - 4} más" if len(new) > 4 else "")
+            names = [f"'{name}'" for name, _ in new]
+            shown = ", ".join(names) if len(names) <= 4 else f"{len(names)} entradas (abajo, cuáles)"
+            rest = ("Las demás entradas siguen" if len(unreadable) < len(self.inputs)
+                    else "No queda ninguna entrada que pueda leer: este mux no reenvía nada")
             self.log(f"⚠ no puedo leer {shown}: lo que manden NO llega a '{self.output}' ({new[0][1]}). Este mux "
-                     f"tiene demasiadas conexiones abiertas para este sistema ({n} sockets en "
-                     f"{len(self.inputs)} entradas; en Linux y macOS no se puede leer un descriptor de 1024 o más). Las demás "
-                     f"entradas siguen. Reparte las entradas en varios [[mux]] y reinicia el robot")
+                     f"tiene demasiadas conexiones abiertas para este sistema ({n} sockets en {len(self.inputs)} "
+                     f"entradas; en Linux y macOS no se puede leer un descriptor de 1024 o más). {rest}. Reparte las "
+                     f"entradas en varios [[mux]] y reinicia el robot")
+            if len(names) > 4:                      # todas, con su nombre, de 8 en 8
+                for k in range(0, len(names), 8):
+                    self.log(f"⚠ no puedo leer: {', '.join(names[k:k + 8])}")
         elif not unreadable and not self._wait_warned:
             self._wait_warned = True
             self.log(f"⚠ no pude esperar a las {len(self.inputs)} entradas a la vez ({n} sockets: {why}): las reviso "
@@ -522,15 +528,17 @@ class Mux:
         return found
 
     def _drain(self, inp: MuxInput) -> bool:
-        """Lee lo que ya llegó a `inp`, hasta DRAIN_MAX mensajes. True si llegó al tope: puede quedar más (sigue en el
-        socket, en orden, y se lee en la vuelta siguiente)."""
+        """Lee lo que ya llegó a `inp`, hasta DRAIN_MAX mensajes. True si puede quedar más, que se lee en la vuelta
+        siguiente, en orden: llegó al tope, o hubo un error (pudo llegar por TCP junto con comandos buenos, que ya
+        no están en el socket: select() no avisaría de ellos). Cada error gasta lo que lo causó (el datagrama, o la
+        conexión, que se cierra): no se repite solo."""
         rx = self.rx[inp.name]
         for _ in range(DRAIN_MAX):
             try:
                 got = rx.receive_raw(0)     # (el control del hub lo procesa rx)
             except wire.WireError as e:
                 self._error(inp, str(e))
-                return False
+                return True
             if got is None:
                 return False
             self.handle(inp, got[0], time.monotonic())
@@ -547,7 +555,7 @@ class Mux:
         if self.state_pub is not None:
             self.log(f"quién manda: en {self.state_pub.topic} (agmen.msgs.MuxEstado)")
             self.publish_state(time.monotonic())
-        pending: list[MuxInput] = []          # las que llegaron a DRAIN_MAX: se sigue sin esperar
+        pending: list[MuxInput] = []          # las que se quedaron a medias: se sigue sin esperar
         while not stop.is_set():
             pending = [inp for inp in self._ready(stop, pending) if self._drain(inp)]
             if self.pub is not None:
