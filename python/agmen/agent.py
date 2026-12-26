@@ -2663,6 +2663,8 @@ OFFLINE = "sin conexión"        # estado de un RemoteNode mientras agmen run re
 RETRY_EVERY = 1.0               # reconectar (3c): un intento cada tanto…
 RETRY_CONNECT_TIMEOUT = 2.0     # … con este tope para abrir la conexión TCP
 RETRY_REFUSED = 5.0             # tras un rechazo (clave, distinto, ocupado…), se reintenta con esta pausa
+_BOTH_TOMLS = ("distinto", "maquina", "perfil")   # rechazos que se arreglan en el robot.toml de allá o en el de aquí
+_FROM_TOML = (*_BOTH_TOMLS, "config")   # su texto sale de un robot.toml: si cambia un número, es otro problema
 # La cuenta segura (§13.2, §14): lo que el agente puede tardar en detener un nodo tras vencer la gracia. Es lo que
 # hace run.Node.stop: hasta 3 s (su timeout por defecto) tras la señal amable y 2 s más tras terminate().
 STOP_BUDGET = 5.0
@@ -3877,7 +3879,7 @@ class AgentLink:
         except Exception as e:
             self._give_up(f"no pude arrancar el hilo de los avisos ({_clean(repr(e), 200)})")
             return
-        said: set[str] = set()   # los rechazos ya dichos (uno por código), y "inesperado"
+        said: dict[str, str] = {}   # código de rechazo → lo último que se dijo de él; y "inesperado"
         self._pace = RETRY_EVERY
         try:
             while not stop.wait(self._pace):
@@ -3888,7 +3890,7 @@ class AgentLink:
                     self._pace = got
                 except Exception as e:
                     if "inesperado" not in said:
-                        said.add("inesperado")
+                        said["inesperado"] = ""
                         self._notice(f"✖ {self.name}: error inesperado al reconectar ({_clean(repr(e), 200)}). Sigo "
                                      f"intentando cada {RETRY_EVERY:g} s (Ctrl+C para salir)", "error")
                     self._pace = RETRY_EVERY
@@ -3922,7 +3924,7 @@ class AgentLink:
             self._notice(f"⚠ {self.name}: error inesperado en los avisos de reconexión ({_clean(repr(e), 200)}): "
                          f"sigo intentando, pero ya no aviso del tiempo", "error")
 
-    def _attempt(self, said: set[str]) -> float | None:
+    def _attempt(self, said: dict[str, str]) -> float | None:
         """Un intento de reconectar. None: listo (reconectó, o se dejó de intentar); si no, la pausa
         hasta el siguiente. Cualquier error de conexión o de envío, en cualquier punto, es un
         intento fallido: se cierra lo abierto y la pausa normal."""
@@ -4108,12 +4110,18 @@ class AgentLink:
         self._notice(f"{self.name} ({self.shown}): cerraron agmen agent allá ({motive}): sus nodos están detenidos. "
                      f"Reintento por si vuelve a arrancar (Ctrl+C para salir)", "error")
 
-    def _refused(self, e: LinkError, said: set[str]) -> float:
-        """Un rechazo al reconectar: se dice una vez por código, con su "qué hacer", y se sigue intentando."""
-        if e.code not in said:
-            said.add(e.code)
+    def _refused(self, e: LinkError, said: dict[str, str]) -> float:
+        """Un rechazo al reconectar: se dice con su "qué hacer", y otra vez solo si cambia; se sigue intentando."""
+        text = str(e)
+        if e.code not in _FROM_TOML:   # números que cambian solos ("le quedan 8 s"): no es otra cosa (una IP, sí)
+            text = re.sub(r"(\d+(?:\.\d+){3})|0x[0-9a-f]+|\d+", lambda m: m[1] or "#", text)
+        if said.get(e.code) != text:
+            said[e.code] = text
             extra = self._hint(e.code) if self._hint is not None else ""
-            self._notice(f"✖ {e}{extra}. Sigo intentando cada {RETRY_REFUSED:g} s (Ctrl+C para salir)", "error")
+            # agmen run no vuelve a leer su robot.toml: corregirlo aquí no basta.
+            again = (". Si cambias el robot.toml de esta computadora, vuelve a correr agmen run: este solo lo lee al "
+                     "arrancar") if e.code in _BOTH_TOMLS else ""
+            self._notice(f"✖ {e}{extra}. Sigo intentando cada {RETRY_REFUSED:g} s (Ctrl+C para salir){again}", "error")
         return RETRY_REFUSED
 
     def _install(self, channel: Channel, done: threading.Event, ok: dict | None = None,

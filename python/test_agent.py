@@ -41,6 +41,7 @@ import unittest
 import urllib.request
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from agmen import agent, machines
@@ -4398,11 +4399,68 @@ class TestGananciasConHubDePuntaAPunta(E2EBase):
         laptop = self.dir / "laptop.toml"
         laptop.write_text(base + grupo_joints(kp=20), encoding="utf-8")
         pr, lr = self.correr(clave=clave, toml=laptop)
-        self.assertEqual(self.fin(pr, 60), 2, self.texto(lr))
+        self.espera(lambda: pr.poll() is not None, 60)
+        self.assertEqual(self.detener(pr), 2, self.texto(lr))   # (si no salió solo: Ctrl+C, y no queda su hub vivo)
         self.assertIn("error: robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo). "
                       "Haz git pull en robot", self.texto(lr))
+        self.assertNotIn("vuelve a correr agmen run", self.texto(lr), "ya terminó: no viene al caso")
         self.assertFalse(list(self.marks.iterdir()), "no debe arrancar nada, ni lo local")
         self.assertNotIn("prueba de red", self.texto(la), "se rechaza antes de la prueba de red")
+
+
+class TestRechazosQueCambianAlReconectar(E2EBase):
+    """agmen run sigue intentando mientras alguien arregla el robot.toml del robot: lo que se ve es lo de ahora."""
+
+    def test_otra_diferencia_se_dice_y_la_misma_no_se_repite(self):
+        base = self.toml.read_text(encoding="utf-8")
+        laptop = self.dir / "laptop.toml"
+        laptop.write_text(base + grupo_joints(kp=20, kd=1), encoding="utf-8")
+        self.toml.write_text(base + grupo_joints(kp=20, kd=1), encoding="utf-8")
+        pa, la, clave = self.agente()
+        pr, lr = self.correr(clave=clave, toml=laptop)
+        self.assertTrue(self.espera(lambda: self.vivo("motor") and self.vivo("ia"), 60), self.texto(lr))
+        self.assertEqual(self.detener(pa), 0, self.texto(la))
+        fin = (". Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo. Sigo intentando cada "
+               "5 s (Ctrl+C para salir). Si cambias el robot.toml de esta computadora, vuelve a correr agmen run: este "
+               "solo lo lee al arrancar\n")
+        kp = "✖ robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo)" + fin
+        kd = "✖ robot: la ganancia kd de '/patas/cmd' es distinta ({} en su robot.toml, 1 en el tuyo)" + fin
+        self.toml.write_text(base + grupo_joints(kp=25, kd=1), encoding="utf-8")
+        self.agente()
+        self.assertTrue(self.espera(lambda: kp in self.texto(lr), 60), self.texto(lr))
+        for valor in (9, 8):       # otra ganancia, y luego la misma con otro número
+            self.toml.write_text(base + grupo_joints(kp=20, kd=valor), encoding="utf-8")
+            self.assertTrue(self.espera(lambda v=valor: kd.format(v) in self.texto(lr), 30), self.texto(lr))
+        time.sleep(7)   # otro intento, con el mismo rechazo
+        self.assertEqual(self.texto(lr).count("✖ robot: "), 3, self.texto(lr))
+        self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
+
+class TestOcupadoAlReconectar(LinkCase):
+    def test_los_segundos_que_quedan_no_hacen_que_se_repita(self):
+        """Otra laptop tiene al robot en gracia ("le quedan 9 s", "8 s"…): agmen run lo dice una vez."""
+        self.start_server()
+        cfg, link, launcher = self.montar()
+        link.open(KEY, agent.session_message(cfg, "robot", "real"))
+        self.assertTrue(link.keep_trying())
+        primero = self.server
+        self.addCleanup(primero.close)
+        self.sin_hub = True                  # (el hub vacío de start_server ya corre)
+        self.start_server(write=False)       # el agente "reiniciado", en otro puerto, para que la otra laptop llegue antes
+        otra, ok = self.sesion(arrancar=False)
+        self.assertEqual(ok["op"], "sesion_ok", ok)
+        otra.close()                         # se le cae la red: el agente la espera su gracia
+        self.assertTrue(self.espera(lambda: self.server.session.lost_at is not None))
+        link.machine = SimpleNamespace(name="robot", host="127.0.0.1", port=self.port)
+        with mock.patch.object(agent, "RETRY_REFUSED", 0.5):
+            primero.close()
+            self.assertTrue(self.espera(lambda: "reconectado tras" in self.stream.getvalue(), 40), self.stream.getvalue())
+        rechazos = {t for t, _ in self.said if "esperando a que reconecte (le quedan" in t}
+        self.assertGreaterEqual(len(rechazos), 3, f"la prueba necesita que cambien los segundos: {self.said}")
+        dichos = [l for l in self.stream.getvalue().splitlines() if "✖ robot" in l]
+        self.assertEqual(len(dichos), 1, dichos)
+        self.assertRegex(dichos[0], r"tiene una sesión de la laptop 127\.0\.0\.1 esperando a que reconecte \(le quedan \d+ s\)")
+        self.assertNotIn("vuelve a correr agmen run", dichos[0])
 
 
 class TestCtrlCAlArrancar(E2EBase):
