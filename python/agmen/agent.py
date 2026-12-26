@@ -2664,7 +2664,8 @@ RETRY_EVERY = 1.0               # reconectar (3c): un intento cada tanto…
 RETRY_CONNECT_TIMEOUT = 2.0     # … con este tope para abrir la conexión TCP
 RETRY_REFUSED = 5.0             # tras un rechazo (clave, distinto, ocupado…), se reintenta con esta pausa
 _BOTH_TOMLS = ("distinto", "maquina", "perfil")   # rechazos que se arreglan en el robot.toml de allá o en el de aquí
-_FROM_TOML = (*_BOTH_TOMLS, "config")   # su texto sale de un robot.toml: si cambia un número, es otro problema
+# Los números del texto de un rechazo que cambian solos en cada intento (los demás, si cambian, son otro motivo):
+_CHANGES_ALONE = {"ocupado": r"\d+(?= s\b)", "espera": r"\d+(?= s\b)", "nodos_ajenos": r"\d+ de \d+(?= partes)"}
 # La cuenta segura (§13.2, §14): lo que el agente puede tardar en detener un nodo tras vencer la gracia. Es lo que
 # hace run.Node.stop: hasta 3 s (su timeout por defecto) tras la señal amable y 2 s más tras terminate().
 STOP_BUDGET = 5.0
@@ -2916,6 +2917,7 @@ class AgentLink:
         # espera; _resume_bye dice si al terminar se despidió por esa conexión (Ctrl+C: finish() no dice "no se enteró")
         self._resuming: threading.Event | None = None
         self._resume_bye = False
+        self._refusal: tuple[str, str] | None = None   # el último rechazo que se dijo al reconectar (código y texto)
         self._pace: float = RETRY_EVERY     # el ritmo de los reintentos de ahora (1 s, o 5 s tras un rechazo)
         # El puente (RFC 0011 parte 4b): el Peer de esta conexión en el puente de agmen run (None: sin puente) y si el
         # agente dijo "tablas" en su último sesion_ok/reanudar_ok.
@@ -3879,18 +3881,18 @@ class AgentLink:
         except Exception as e:
             self._give_up(f"no pude arrancar el hilo de los avisos ({_clean(repr(e), 200)})")
             return
-        said: dict[str, str] = {}   # código de rechazo → lo último que se dijo de él; y "inesperado"
+        self._refusal = None
         self._pace = RETRY_EVERY
         try:
             while not stop.wait(self._pace):
                 try:
-                    got = self._attempt(said)
+                    got = self._attempt()
                     if got is None:
                         return
                     self._pace = got
                 except Exception as e:
-                    if "inesperado" not in said:
-                        said["inesperado"] = ""
+                    if self._refusal != ("inesperado", ""):
+                        self._refusal = ("inesperado", "")
                         self._notice(f"✖ {self.name}: error inesperado al reconectar ({_clean(repr(e), 200)}). Sigo "
                                      f"intentando cada {RETRY_EVERY:g} s (Ctrl+C para salir)", "error")
                     self._pace = RETRY_EVERY
@@ -3924,7 +3926,7 @@ class AgentLink:
             self._notice(f"⚠ {self.name}: error inesperado en los avisos de reconexión ({_clean(repr(e), 200)}): "
                          f"sigo intentando, pero ya no aviso del tiempo", "error")
 
-    def _attempt(self, said: dict[str, str]) -> float | None:
+    def _attempt(self) -> float | None:
         """Un intento de reconectar. None: listo (reconectó, o se dejó de intentar); si no, la pausa
         hasta el siguiente. Cualquier error de conexión o de envío, en cualquier punto, es un
         intento fallido: se cierra lo abierto y la pausa normal."""
@@ -3964,10 +3966,10 @@ class AgentLink:
                 if msg["op"] != "sesion_error":
                     return self._refused(LinkError("protocolo", f"{self.name} ({self.shown}) contestó '"
                                                                 f"{_clean(msg['op'], 40)}' a reanudar: ¿otra versión "
-                                                                f"de Agmen allá?"), said)
+                                                                f"de Agmen allá?"))
                 e = self._session_error(msg)
                 if e.code != "sesion":
-                    return self._refused(e, said)
+                    return self._refused(e)
                 self.session_id = ""   # el agente ya la terminó (o se reinició): una sesión nueva
                 channel = None
                 channel = self._dial(self._key, RETRY_CONNECT_TIMEOUT)
@@ -3996,7 +3998,7 @@ class AgentLink:
                 channel.close()
             if e.code == "detenido":
                 return None
-            return RETRY_EVERY if e.code in _UNREACHABLE else self._refused(e, said)
+            return RETRY_EVERY if e.code in _UNREACHABLE else self._refused(e)
         except (AgentError, OSError):   # se cayó a medias (al mandar, al leer): un intento más
             if channel is not None:
                 channel.close()
@@ -4110,13 +4112,11 @@ class AgentLink:
         self._notice(f"{self.name} ({self.shown}): cerraron agmen agent allá ({motive}): sus nodos están detenidos. "
                      f"Reintento por si vuelve a arrancar (Ctrl+C para salir)", "error")
 
-    def _refused(self, e: LinkError, said: dict[str, str]) -> float:
-        """Un rechazo al reconectar: se dice con su "qué hacer", y otra vez solo si cambia; se sigue intentando."""
-        text = str(e)
-        if e.code not in _FROM_TOML:   # números que cambian solos ("le quedan 8 s"): no es otra cosa (una IP, sí)
-            text = re.sub(r"(\d+(?:\.\d+){3})|0x[0-9a-f]+|\d+", lambda m: m[1] or "#", text)
-        if said.get(e.code) != text:
-            said[e.code] = text
+    def _refused(self, e: LinkError) -> float:
+        """Un rechazo al reconectar: se dice, con su "qué hacer", si no es lo último que se dijo; sigue intentando."""
+        what = (e.code, re.sub(_CHANGES_ALONE.get(e.code, r"(?!)"), "#", str(e)))   # ((?!): nada)
+        if self._refusal != what:
+            self._refusal = what
             extra = self._hint(e.code) if self._hint is not None else ""
             # agmen run no vuelve a leer su robot.toml: corregirlo aquí no basta.
             again = (". Si cambias el robot.toml de esta computadora, vuelve a correr agmen run: este solo lo lee al "

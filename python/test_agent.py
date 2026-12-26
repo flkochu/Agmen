@@ -4433,7 +4433,115 @@ class TestRechazosQueCambianAlReconectar(E2EBase):
             self.assertTrue(self.espera(lambda v=valor: kd.format(v) in self.texto(lr), 30), self.texto(lr))
         time.sleep(7)   # otro intento, con el mismo rechazo
         self.assertEqual(self.texto(lr).count("✖ robot: "), 3, self.texto(lr))
+        # Un error de TOML allá, y corregirlo: vuelve la diferencia de antes, y se dice (si no, queda en pantalla el
+        # error de TOML, que ya no es verdad).
+        self.toml.write_text(base + grupo_joints(kp=20, kd=8) + "\nesto no es toml\n", encoding="utf-8")
+        self.assertTrue(self.espera(lambda: self.texto(lr).count("✖ robot: ") == 4, 30), self.texto(lr))
+        self.assertEqual(self.texto(lr).count(kd.format(8)), 1, self.texto(lr))
+        self.toml.write_text(base + grupo_joints(kp=20, kd=8), encoding="utf-8")
+        self.assertTrue(self.espera(lambda: self.texto(lr).count(kd.format(8)) == 2, 30), self.texto(lr))
+        self.assertEqual(self.texto(lr).count("✖ robot: "), 5, self.texto(lr))
         self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
+
+class TestQueRechazoSeDiceAlReconectar(LinkCase):
+    """Al reconectar se dice un rechazo si no es lo último que se dijo (código y texto). Solo no cuentan los números
+    que cambian solos en cada intento: los segundos de `ocupado` y `espera`, y las partes que llegaron de la lista de
+    nodos. El agente de verdad acepta la sesión; luego contesta uno de mentira, con el rechazo que toca."""
+
+    CONSEJO = "vuelve a correr agmen run: este solo lo lee al arrancar"
+
+    def setUp(self):
+        super().setUp()
+        self.intentos = 0
+        self.rechazo = ("clave", lambda n: "")
+        self.start_server()
+        cfg, link, _ = self.montar()
+        link.open(KEY, agent.session_message(cfg, "robot", "real"))
+        self.assertTrue(link.keep_trying())
+        falso = FakeAgent(self.atender)
+        self.addCleanup(falso.close)
+        link.machine = SimpleNamespace(name="robot", host="127.0.0.1", port=falso.port)
+        parche = mock.patch.object(agent, "RETRY_REFUSED", 0.1)
+        parche.start()
+        self.addCleanup(parche.stop)
+        self.addCleanup(link.close)      # (antes de quitar el parche)
+
+    def atender(self, c):
+        self.intentos += 1
+        codigo, texto = self.rechazo[0], self.rechazo[1](self.intentos)
+        if codigo == "espera":           # este rechazo va en el saludo
+            agent_handshake(c, K(), refuse=lambda: texto)
+            return
+        ch = agent_handshake(c, K())
+        ch.recv(5)
+        ch.send({"op": "sesion_error", "codigo": codigo, "texto": texto})
+        c.recv(1)                        # (hasta que la laptop cierre)
+
+    def dichos(self, codigo, *textos):
+        """Tres intentos o más con cada texto (uno que recibe el número de intento cambia solo): lo que se dijo."""
+        antes = len(self.lineas())
+        for texto in textos:
+            self.rechazo = (codigo, texto if callable(texto) else lambda n, t=texto: t)
+            if self.server is not None and not self.server.stopping:
+                self.server.close()      # la primera vez: se pierde la conexión y empieza a reintentar
+            base = self.intentos
+            self.assertTrue(self.espera(lambda b=base: self.intentos >= b + 4, 20), self.stream.getvalue())
+        return self.lineas()[antes:]
+
+    def lineas(self):
+        return [l for l in self.stream.getvalue().splitlines() if "✖ robot" in l]
+
+    def assertDichos(self, dichos, *trozos):
+        self.assertEqual(len(dichos), len(trozos), dichos)
+        for linea, trozo in zip(dichos, trozos):
+            self.assertIn(trozo, linea)
+
+    def test_el_de_antes_se_vuelve_a_decir_si_entre_medio_hubo_otro(self):
+        kp = "robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo)"
+        toml = "robot: error de TOML en robot.toml"
+        self.assertDichos(self.dichos("distinto", kp), kp)
+        self.assertDichos(self.dichos("config", toml), toml)
+        self.assertDichos(self.dichos("distinto", kp), kp)
+
+    def test_antes_dice_cada_comando_que_falla(self):
+        texto = "robot: falló [robot] before: 'python paso{}.py' terminó con código {}"
+        textos = [texto.format(1, 1), texto.format(2, 1), texto.format(2, 3)]
+        self.assertDichos(self.dichos("antes", *textos), *textos)
+
+    def test_nodos_ajenos_dice_cada_nodo(self):
+        textos = [f"robot: ya corren nodos que este agente no lanzó (camara_{i}), con su agmen hub" for i in (1, 2)]
+        self.assertDichos(self.dichos("nodos_ajenos", *textos), *textos)
+
+    def test_nodos_ajenos_no_repite_por_las_partes_que_llegaron(self):
+        texto = "robot: la lista de nodos del agmen hub de 127.0.0.1:{} no llegó completa ({} de 9 partes, dos veces)"
+        self.assertDichos(self.dichos("nodos_ajenos", lambda n: texto.format(7390, n % 8 + 1)), "no llegó completa")
+        self.assertDichos(self.dichos("nodos_ajenos", lambda n: texto.format(7400, n % 8 + 1)), "127.0.0.1:7400")
+
+    def test_config_dice_otro_numero(self):
+        textos = [f"robot: robot.toml: línea {n}: falta el '='" for n in (12, 40)]
+        self.assertDichos(self.dichos("config", *textos), *textos)
+
+    def test_ocupado_dice_otra_ip_y_no_repite_por_los_segundos(self):
+        def texto(ip):
+            return lambda n: (f"robot tiene una sesión de la laptop {ip} esperando a que reconecte (le quedan "
+                              f"{99 - n} s): una laptop a la vez. Si no regresa, intenta de nuevo en {99 - n} s")
+        self.assertDichos(self.dichos("ocupado", texto("192.168.1.20"), texto("192.168.1.21")),
+                          "laptop 192.168.1.20 esperando", "laptop 192.168.1.21 esperando")
+
+    def test_espera_no_repite_por_los_segundos(self):
+        dichos = self.dichos("espera", lambda n: f"demasiados intentos desde tu IP: espera {99 - n} s y vuelve a "
+                                                 f"intentar")
+        self.assertDichos(dichos, "no acepta intentos por ahora: demasiados intentos desde tu IP: espera ")
+        self.assertNotIn(self.CONSEJO, dichos[0])
+
+    def test_maquina_y_perfil_dicen_que_hay_que_volver_a_correr_agmen_run(self):
+        for codigo, texto in (("maquina", "esta computadora es 'brazo' en su robot.toml, no 'robot'"),
+                              ("perfil", "robot: su robot.toml no tiene el perfil 'sim' (tiene: real)")):
+            with self.subTest(codigo):
+                dichos = self.dichos(codigo, texto)
+                self.assertDichos(dichos, texto)
+                self.assertTrue(dichos[0].endswith(self.CONSEJO), dichos[0])
 
 
 class TestOcupadoAlReconectar(LinkCase):
