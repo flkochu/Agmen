@@ -480,6 +480,184 @@ class TestQuienMandaPorTopic(unittest.TestCase):
             h.close()
 
 
+class TestMuxPasaALaRed(unittest.TestCase):
+    """El hub pasa a modo red (robot de dos computadoras) con el mux ya corriendo: cada entrada cambia sus sockets
+    por otros (RFC 0011 §2). Antes el mux se quedaba esperando en los viejos: "nadie manda" para siempre."""
+
+    def setUp(self):
+        import os
+        from unittest import mock
+
+        from test_red import Hub
+
+        self.h = Hub()
+        self.addCleanup(self.h.close)
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": self.h.addr})
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("AGMEN_NET_IP", None)
+        self.logs = []
+
+    def corre(self, inputs, output="/motor"):
+        """Un mux de verdad con run() en su hilo; se detiene y se cierra al terminar la prueba."""
+        mux = Mux([parse_input(t) for t in inputs], output, hold_ms=300, log=self.logs.append)
+        self.addCleanup(mux.close)
+        stop = threading.Event()
+        th = threading.Thread(target=mux.run, args=(stop,), daemon=True)
+        th.start()
+
+        def parar():
+            stop.set()
+            th.join(5)
+            self.assertFalse(th.is_alive(), "run() no terminó")
+        self.addCleanup(parar)
+        return mux
+
+    def abre(self, cls, *args):
+        x = cls(*args)
+        self.addCleanup(x.close)
+        return x
+
+    def en_la_red(self, mux):
+        """¿Todas las entradas por topic ya escuchan en la red, y el hub ya manda a sus sockets nuevos?"""
+        por_topic = [rx for rx in mux.rx.values() if rx.topic]
+        return all(rx._net and (self.h.ep(rx._link.id) or (0, 0, False))[2] for rx in por_topic)
+
+    def test_las_entradas_siguen_llegando_antes_y_despues_del_cambio(self):
+        from test_red import until
+
+        mux = self.corre(["ia=/cmd/ia@1", "teleop=/cmd/teleop@10"])
+        motor = self.abre(agmen.Subscriber, Cmd, "/motor")
+        ia = self.abre(agmen.Publisher, Cmd, "/cmd/ia")
+        teleop = self.abre(agmen.Publisher, Cmd, "/cmd/teleop")
+        k = 0                       # cada comando de la ia lleva su número: se sabe cuándo se mandó
+        got: list[tuple[float, float]] = []
+
+        def paso(con_teleop=False):
+            nonlocal k
+            k += 1
+            ia.publish(Cmd(k, 1))
+            if con_teleop:
+                teleop.publish(Cmd(k, 2))
+            r = motor.receive(0.02)
+            while r is not None:
+                got.append((r.message.left, r.message.right))
+                r = motor.receive(0)
+
+        self.assertTrue(until(lambda: len(got) >= 5, every=paso), f"antes del cambio no llega: {mux.summary()}")
+        self.h.red("otra@192.0.2.10")
+        self.assertTrue(until(lambda: self.en_la_red(mux), every=paso), "las entradas no pasaron a la red")
+        # La ia, publicada DESPUÉS del cambio (aquí se quedaba sordo).
+        desde = k + 10
+        self.assertTrue(until(lambda: sum(n > desde for n, _ in got) >= 20, every=paso),
+                        f"tras pasar a la red el mux ya no recibe: {mux.summary()} {self.logs}")
+        # La de mayor prioridad, que no había hablado nunca, toma el mando; y al callarse regresa a la ia.
+        self.assertTrue(until(lambda: got[-1][1] == 2, every=lambda: paso(True)),
+                        f"teleop no toma el mando tras el cambio: {mux.summary()} {self.logs}")
+        self.assertEqual(mux.active, "teleop")
+        self.assertTrue(until(lambda: got[-1][1] == 1, every=paso), "el mando no regresó a la ia")
+        # Los sockets de antes se cierran (~1 s después) y todo sigue igual.
+        self.assertTrue(until(lambda: all(rx._old_udp is None for rx in mux.rx.values()), every=paso),
+                        "los sockets de antes no se cerraron")
+        desde = k + 10
+        self.assertTrue(until(lambda: sum(n > desde for n, _ in got) >= 20, every=paso), mux.summary())
+        self.assertEqual(mux.errors, {"ia": 0, "teleop": 0})
+
+    def test_una_entrada_por_listen_convive_con_una_que_pasa_a_la_red(self):
+        from test_red import until
+
+        mux = self.corre(["ia=/cmd/ia@1", "panel=127.0.0.1:0@10"])
+        motor = self.abre(agmen.Subscriber, Cmd, "/motor")
+        ia = self.abre(agmen.Publisher, Cmd, "/cmd/ia")
+        panel = self.abre(agmen.Publisher, Cmd, f"127.0.0.1:{mux.rx['panel'].port}")
+        ultimo = [0.0]
+
+        def paso(pub, valor):
+            pub.publish(Cmd(0, valor))
+            r = motor.receive(0.02)
+            while r is not None:
+                ultimo[0] = r.message.right
+                r = motor.receive(0)
+
+        for momento in ("antes", "después"):
+            with self.subTest(momento):
+                self.assertTrue(until(lambda: ultimo[0] == 1, every=lambda: paso(ia, 1)), mux.summary())
+                self.assertTrue(until(lambda: ultimo[0] == 2, every=lambda: paso(panel, 2)), mux.summary())
+            if momento == "antes":
+                self.h.red("otra@192.0.2.10")
+                self.assertTrue(until(lambda: self.en_la_red(mux) and mux.rx["ia"]._old_udp is None),
+                                "la entrada por topic no terminó de pasar a la red: nadie la lee")
+
+    def test_sin_mensajes_no_da_vueltas_de_mas(self):
+        """En vacío, run() espera WAIT_S en cada vuelta, también tras pasar a la red (ningún socket que quede
+        siempre listo): unas 20 vueltas por segundo."""
+        import select
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from test_red import until
+
+        vueltas = [0]
+
+        def contado(*a):
+            vueltas[0] += 1
+            return select.select(*a)
+
+        with mock.patch("agmen.mux.select", SimpleNamespace(select=contado)):
+            mux = self.corre(["ia=/cmd/ia@1", "teleop=/cmd/teleop@10"])
+            for red in (False, True):
+                with self.subTest(red=red):
+                    if red:
+                        self.h.red("otra@192.0.2.10")
+                        self.assertTrue(until(lambda: self.en_la_red(mux) and
+                                              all(rx._old_udp is None for rx in mux.rx.values())))
+                    antes = vueltas[0]
+                    time.sleep(1.0)
+                    # 20, más las respuestas del hub (una por entrada y por segundo); con un núcleo ocupado, menos.
+                    self.assertLessEqual(vueltas[0] - antes, 40)
+                    self.assertGreater(vueltas[0] - antes, 0)
+
+    def test_si_select_no_puede_con_todas_las_revisa_una_por_una(self):
+        """En Windows select() no acepta más de 512 sockets: el mux lo dice una vez y sigue arbitrando."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from test_red import until
+
+        def lleno(*a):
+            raise ValueError("too many file descriptors in select()")
+
+        with mock.patch("agmen.mux.select", SimpleNamespace(select=lleno)):
+            mux = self.corre(["ia=/cmd/ia@1", "teleop=/cmd/teleop@10"])
+            motor = self.abre(agmen.Subscriber, Cmd, "/motor")
+            teleop = self.abre(agmen.Publisher, Cmd, "/cmd/teleop")
+            got = []
+
+            def paso():
+                teleop.publish(Cmd(1, 2))
+                if motor.receive(0.02) is not None:
+                    got.append(1)
+            self.assertTrue(until(lambda: len(got) >= 10, every=paso), mux.summary())
+        avisos = [t for t in self.logs if "no pude esperar" in t]
+        self.assertEqual(len(avisos), 1, self.logs)
+        self.assertIn("too many file descriptors", avisos[0])
+        self.assertIn("[[mux]]", avisos[0])
+
+    def test_muchas_entradas_a_la_vez(self):
+        from test_red import until
+
+        n = 60
+        mux = self.corre([f"e{i}=/cmd/e{i}@{i}" for i in range(n)])
+        pubs = [self.abre(agmen.Publisher, Cmd, f"/cmd/e{i}") for i in (0, n // 2, n - 1)]
+        self.h.red("otra@192.0.2.10")
+        self.assertTrue(until(lambda: self.en_la_red(mux), tope=20))
+        for pub, i in zip(pubs, (0, n // 2, n - 1)):          # cada una le gana a la anterior
+            self.assertTrue(until(lambda: mux.active == f"e{i}",
+                                  every=lambda: (pub.publish(Cmd(i, 1)), time.sleep(0.01))),
+                            f"no manda e{i}, sino {mux.active}; reenviados: {mux.forwarded}")
+        self.assertFalse(any("no pude esperar" in t for t in self.logs), self.logs)
+
+
 class TestMuxConfig(unittest.TestCase):
     def load(self, text):
         with tempfile.TemporaryDirectory() as d:

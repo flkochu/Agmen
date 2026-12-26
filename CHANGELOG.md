@@ -113,6 +113,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **El `[[mux]]` ya no se queda sordo en un robot de dos computadoras.** Antes, 1 o 2 s
+  después de conectarse las dos, el mux decía "nadie manda" y no volvía a recibir nada, ni
+  siquiera de un nodo de su misma computadora; reiniciarlo no ayudaba. Ya pasaba en la 0.14.0.
 - **El mux ya no calla cuando el hub rechaza su salida.** Antes, el rechazo del hub a la
   salida (por ejemplo, con una lista distinta a la de `robot.toml`) no pasaba por el aviso
   del mux: no decía qué hacer y no se contaba como descartado. Ahora el mux avisa una vez

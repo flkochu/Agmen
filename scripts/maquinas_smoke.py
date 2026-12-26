@@ -314,14 +314,70 @@ with open(os.path.join(sys.argv[1], "before_%d.json" % os.getpid()), "w") as f:
 """
 
 
+# Los tres nodos del caso con [[mux]]: `politica` y `teleop` (en la laptop) mandan a las entradas del mux, y `driver`
+# (en el robot) escucha la salida. Cada comando lleva quién lo mandó y los segundos desde que ese nodo arrancó: así se
+# sabe si el mux sigue recibiendo mucho después de que el hub pasó a modo red. `teleop` solo manda mientras exista el
+# archivo `toma_el_mando`. `driver` deja en driver.json el último de cada uno y los últimos 25 que llegaron.
+MUX_PY = """\
+import json, os, signal, sys, time
+from dataclasses import dataclass
+signal.signal(signal.SIGINT, signal.default_int_handler)
+if hasattr(signal, "SIGBREAK"):
+    signal.signal(signal.SIGBREAK, signal.default_int_handler)
+import agmen
+from agmen import wire
+
+@dataclass
+class Cmd(wire.Message):
+    SCHEMA = "MaquinasCmd{u32 quien;f32 s}"
+    quien: int
+    s: float
+
+modo, marcas = sys.argv[1], sys.argv[2]
+t0 = time.monotonic()
+try:
+    if modo == "driver":
+        sub = agmen.Subscriber(Cmd, "/motor")
+        d = {"pid": os.getpid(), "ultimo": {}, "ultimos": [], "de": ""}
+        escrito = 0.0
+        while time.monotonic() - t0 < 300:
+            r = sub.receive(0.1)
+            if r is not None:
+                d["ultimo"][str(r.message.quien)] = r.message.s
+                d["ultimos"] = (d["ultimos"] + [r.message.quien])[-25:]
+                d["de"] = r.sender
+            if time.monotonic() - escrito > 0.1:
+                escrito = time.monotonic()
+                ruta = os.path.join(marcas, "driver.json")
+                with open(ruta + ".tmp", "w") as f:
+                    f.write(json.dumps(d))
+                try:
+                    os.replace(ruta + ".tmp", ruta)
+                except PermissionError:      # Windows: el smoke lo está leyendo; la siguiente vuelta lo pone al día
+                    pass
+    else:
+        quien = {"politica": 1, "teleop": 2}[modo]
+        pub = agmen.Publisher(Cmd, "/cmd/" + modo)
+        while time.monotonic() - t0 < 300:
+            if quien == 1 or os.path.exists(os.path.join(marcas, "toma_el_mando")):
+                pub.publish(Cmd(quien, time.monotonic() - t0))
+            time.sleep(0.02)
+except KeyboardInterrupt:
+    pass
+"""
+
+
 def toml_del_robot(dest: Path, ip: str, puerto: int) -> Path:
-    """El robot de dos computadoras del tutorial, con la IP de esta corrida y dos nodos de apoyo.
+    """El robot de dos computadoras del tutorial, con la IP de esta corrida y los nodos de apoyo: los dos de
+    maquinas_nodo.py y los tres del [[mux]] (que corre en la laptop; el driver, en el robot).
     Las rutas son absolutas (el archivo vive en otra carpeta). Con un [robot] before que deja una marca
     (`before_<pid>.json`, con su red y su AGMEN_NET_IP: se sabe en qué computadora corrió; 4c §5.6)."""
     texto = (ROOT / "examples" / "tutorial" / "robot_dos.toml").read_text(encoding="utf-8")
     base = ROOT.as_posix()
     antes = dest.parent / "antes.py"
     antes.write_text(ANTES_PY, encoding="utf-8")
+    nodo_mux = json.dumps((dest.parent / "nodo_mux.py").as_posix())
+    (dest.parent / "nodo_mux.py").write_text(MUX_PY, encoding="utf-8")
     # 4c §6.2: como lista de argumentos (una ruta con espacios no lo rompe)
     before = json.dumps(["python", antes.as_posix(), (dest.parent / "marcas").as_posix()])
     titulo = 'name = "robot del tutorial, en dos computadoras"\n'
@@ -338,6 +394,12 @@ def toml_del_robot(dest: Path, ip: str, puerto: int) -> Path:
               f'cmd = ["python", {nodo}, "robot", {marcas}]\nmachine = "robot"\n'
               f'\n[[node]]\nname = "ojo"             # de apoyo, en la laptop: recibe /grande y manda /ping\n'
               f'cmd = ["python", {nodo}, "laptop", {marcas}]\n\n[web]\nenabled = false\n')
+    texto += ('\n[[mux]]\nname = "mando"           # en la laptop; su salida la escucha el driver, en el robot\n'
+              'output = "/motor"\nhold_ms = 300\n'
+              '\n[[mux.input]]\nname = "teleop"\ntopic = "/cmd/teleop"\npriority = 10\n'
+              '\n[[mux.input]]\nname = "politica"\ntopic = "/cmd/politica"\npriority = 1\n')
+    for nombre, donde in (("politica", ""), ("teleop", ""), ("driver", 'machine = "robot"\n')):
+        texto += f'\n[[node]]\nname = "{nombre}"\ncmd = ["python", {nodo_mux}, "{nombre}", {marcas}]\n{donde}'
     dest.write_text(texto, encoding="utf-8")
     return dest
 
@@ -535,6 +597,28 @@ def main():
                   f"laptop {seg(lp)} robot {seg(rp)}")
         else:
             check("sin memoria compartida (AGMEN_SHM=0): el mensaje grande llegó por la red", ok_grande)
+
+        # --- 5b. el [[mux]] en la laptop y el driver en el robot. Al conectarse las dos computadoras el hub pasa a modo
+        # red y cada entrada del mux cambia de sockets: tiene que seguir recibiendo (también de la laptop misma).
+        def driver():
+            return json.loads((mar / "driver.json").read_text(encoding="utf-8"))
+
+        def ultimos(quien):
+            """¿Los últimos 25 comandos que recibió el driver son todos de `quien`?"""
+            return driver()["ultimos"] == [quien] * 25
+
+        def lo_del_driver():
+            return (f"driver.json: {(mar / 'driver.json').read_text() if (mar / 'driver.json').exists() else '(no hay)'}"
+                    "\n" + "".join(ln for ln in list(run.lines) if ln.lstrip().startswith("mando")))
+
+        tarde = wait_for(lambda: driver()["ultimo"]["1"] >= 8.0, 30)   # mandado 8 s después de que arrancó la política
+        check("la política (laptop) pasa por el [[mux]] (laptop) y el driver del robot la sigue recibiendo mucho después "
+              "del paso a modo red", tarde and driver()["de"].split(":")[0] == ip_laptop, lo_del_driver())
+        (mar / "toma_el_mando").touch()
+        check("una entrada de mayor prioridad que habla por primera vez tras el paso a modo red toma el mando (el driver "
+              "solo recibe la suya)", wait_for(lambda: ultimos(2), 15), lo_del_driver())
+        (mar / "toma_el_mando").unlink()
+        check("cuando se calla, el mando regresa a la política", wait_for(lambda: ultimos(1), 15), lo_del_driver())
 
         # --- 7. Ctrl+C
         antes = {n: (mar / f"{n}.latido").stat().st_mtime for n in ("robot", "laptop")}
