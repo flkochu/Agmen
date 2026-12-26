@@ -96,6 +96,8 @@ AVISO_ESPERA_S = 60.0
 
 WRITTEN_KEYS = ("cmd", "env", "cwd", "restart", "autostart", "profile")   # lo escrito que se compara (D7)
 CLOCKS = ("real", "sim", "replay")
+ERROR_TEXT_MAX = 8000           # bytes del texto de un sesion_error
+ERROR_TEXT_OLD = 2000           # … a una laptop anterior a 0.15.0, que corta ahí lo que recibe
 GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -716,6 +718,29 @@ def diff_nodes(machine: str, profile: str, theirs: dict, mine: dict) -> list[str
 
 
 _ABSENT = object()
+
+
+def join_diffs(machine: str, diffs: list[str], limit: int) -> str:
+    """El texto del sesion_error "distinto": en `limit` bytes, las diferencias que quepan, en orden, y cuántas quedan
+    fuera. El nombre de la computadora y qué hacer van siempre."""
+    head, tail = f"{machine}: ", f". Haz git pull en {machine} (o en tu laptop): los dos robot.toml deben decir lo mismo"
+
+    def rest(shown: int) -> str:
+        left = len(diffs) - shown
+        if not left:
+            return ""
+        what = f"{left} diferencia{'' if left == 1 else 's'}"
+        return f"; y {what} más" if shown else what
+
+    def size(text: str) -> int:
+        return len(text.encode("utf-8"))
+
+    shown = len(diffs)
+    used = size(head + "; ".join(diffs) + tail)
+    while shown and used + size(rest(shown)) > limit:
+        shown -= 1
+        used -= size(diffs[shown]) + (2 if shown else 0)   # (2: su "; ")
+    return head + "; ".join(diffs[:shown]) + rest(shown) + tail
 
 
 # ---------------------------------------------------------------------------
@@ -1426,19 +1451,20 @@ class AgentServer:
                                      f"la laptop): no hace falta el agente. Haz git pull en {m} o en tu laptop")
         mine_nodes = [n for n in cfg.nodes if n.machine == m]
         theirs = {_clean(k, 64): v for k, v in theirs.items()}
-        diffs = diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
-        if clock != "replay" and clock != cfg.clock.mode:
-            diffs.append(f"el reloj es distinto ({cfg.clock.mode} en su robot.toml, {clock} en el tuyo)")
-        gains, gains_warning = parse_gains(gains_text(cfg)), ""
+        # Primero lo que son pocas frases (las ganancias, el reloj): si no cabe todo, lo que se queda fuera son nodos.
+        diffs, gains_warning = [], ""
+        gains = parse_gains(gains_text(cfg))
         if their_gains is not None:
             diffs += diff_gains(profile, their_gains, gains)
         elif _any_gain(gains):
             gains_warning = (f"no comparé kp y kd de [[joints]] con los de la laptop: su Agmen ({version}) es anterior y "
                              f"no los manda. Si no son los mismos en los dos robot.toml, cada computadora usa los suyos. "
                              f"Actualiza Agmen en la laptop (pip install -U agmen) y vuelve a correr agmen run")
-        if diffs:
-            raise _Refused("distinto", f"{m}: {'; '.join(diffs)}. Haz git pull en {m} (o en tu laptop): los dos "
-                                       f"robot.toml deben decir lo mismo")
+        if clock != "replay" and clock != cfg.clock.mode:
+            diffs.append(f"el reloj es distinto ({cfg.clock.mode} en su robot.toml, {clock} en el tuyo)")
+        diffs += diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
+        if diffs:   # (una laptop que no manda sus ganancias es anterior: corta el texto antes)
+            raise _Refused("distinto", join_diffs(m, diffs, ERROR_TEXT_OLD if their_gains is None else ERROR_TEXT_MAX))
         if clock == "replay":   # agmen run --play: todos con el tiempo de la grabación (RFC 0010)
             for n in mine_nodes:
                 n.env.update({"AGMEN_CLOCK": "replay", "AGMEN_CLOCK_SOURCE": "agmen"})
@@ -1774,7 +1800,7 @@ class _Session:
 
     def _refused(self, code: str, text: str) -> None:
         self.say(f"rechacé la sesión de {self.ip}: {text}", "error")
-        self.send({"op": "sesion_error", "codigo": code, "texto": _cut(text, 8000)})
+        self.send({"op": "sesion_error", "codigo": code, "texto": _cut(text, ERROR_TEXT_MAX)})
         self.end("", quiet=True)
 
     # --- órdenes: un solo hilo, con tope ---
@@ -3221,7 +3247,8 @@ class AgentLink:
         return _clean(motive, 80) if isinstance(motive, str) and motive.strip() else "sin motivo"
 
     def _session_error(self, msg: dict) -> LinkError:
-        code, text = _clean(msg.get("codigo", "?"), 40), _clean(msg.get("texto", ""), 2000)
+        code = _clean(msg.get("codigo", "?"), 40)
+        text = _clean(msg.get("texto", ""), ERROR_TEXT_MAX + 40)   # (+ 40: el "… (línea cortada)" que le pone _cut allá)
         if not text.startswith(self.name):
             text = f"{self.name}: {text}"
         return LinkError(code, text)

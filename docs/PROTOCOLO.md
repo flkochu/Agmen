@@ -882,8 +882,10 @@ Desde 0.15.0 lleva además, por ejemplo con `kp = 20` y `kd = 0.5` para 12 artic
     detenidos: la laptop abre una sesión nueva.
   - `maquina`: el nombre de `maquina` no es el de este agente.
   - `distinto`: un nodo, el reloj o (desde 0.15.0) las ganancias de `[[joints]]` no
-    coinciden con el robot.toml del agente. El texto trae **todas** las diferencias, en
-    el mismo mensaje. De las ganancias se escriben hasta 6, y de las demás, cuántas son.
+    coinciden con el robot.toml del agente. El texto trae juntas las diferencias: primero
+    las ganancias (hasta 6 y cuántas más), luego el reloj y luego los nodos. Si no caben
+    en el tope del texto (ver [Límites](#límites)), trae las que quepan y `y N diferencias
+    más`. El nombre de la computadora y qué hacer van siempre.
   - `perfil`: el agente no tiene ese perfil, o el perfil dice `local = true`.
   - `nodos_ajenos`: ya corren nodos en esta computadora que el agente no lanzó
     (por ejemplo, un hub con nodos de otra sesión).
@@ -1328,6 +1330,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 | Órdenes pendientes por sesión | 64 |
 | Línea firmada | 64 KiB |
 | Línea de log | 8 KiB |
+| Texto de un `sesion_error` | 8 000 bytes (`ERROR_TEXT_MAX`). El de `distinto`, a una laptop que no manda `ganancias` (anterior a 0.15.0): 2 000, porque esa laptop corta ahí |
 | Cola de salida del agente, para los `log` | 5 000 mensajes o 4 MiB. Lo que no cabe se descarta y su `n` sigue subiendo |
 | Respuestas (`pong`, `error`) sin leer por la laptop | 1 000. Si pasan 6 s sin que las lea, el agente cierra la sesión |
 | Avisos en la terminal del agente por conexiones sin clave | Uno por IP y tipo, por minuto; 20 por minuto en total |
@@ -1364,6 +1367,17 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
   computadora.
 - `reanudar` no lleva `ganancias`: la sesión es la misma. Si al volver la laptop tiene que
   abrir una sesión nueva, sí se comparan otra vez.
+
+**Límites.**
+
+- `ganancias` puede medir casi 32 KB, y toda la línea de `sesion` no pasa de 64 KiB. Si
+  las ganancias están al tope y lo escrito de los nodos (`nodos`) pasa de unos 32 KB, la
+  sesión no cabe. Entonces no se manda: `agmen run` no arranca, dice cuánto ocupa cada
+  parte y cómo acortarla (`lo que hay que mandarle para abrir la sesión no cabe en un
+  mensaje de 65536 bytes…`).
+- `ganancias` **no lleva los `names`** de `[[joints]]`, solo cuántas articulaciones son.
+  Si las dos computadoras tienen los mismos nombres en otro orden, esta comparación no lo
+  detecta.
 
 **Compatibilidad.** El campo es opcional en los dos sentidos: con una versión anterior la
 sesión abre como antes, y el lado nuevo avisa una vez, si su robot.toml declara alguna

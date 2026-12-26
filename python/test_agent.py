@@ -1446,6 +1446,16 @@ class TestDiffGanancias(unittest.TestCase):
         for x in (3.4028234663852886e38, 1.401298464324817e-45, 16777215.0, 0.0):   # los bordes del f32
             self.assertEqual(float(np_f32(agent._gain_number(x))), x)
 
+    def test_dos_f32_vecinos_y_chicos_son_distintos(self):
+        """Se comparan los f32 tal cual, sin tolerancia: 0.001 y el siguiente f32 no son la misma ganancia."""
+        a = np_f32("0.001")
+        b = struct.unpack("<f", struct.pack("<I", struct.unpack("<I", struct.pack("<f", a))[0] + 1))[0]
+        self.assertEqual(self.diff(grupo_joints(kp=repr(a)), grupo_joints(kp=repr(b))),
+                         ["la ganancia kp de '/patas/cmd' es distinta (0.0010000002 en su robot.toml, 0.001 en el tuyo)"])
+        self.assertEqual(self.diff(grupo_joints(kd=[1, 2, a]), grupo_joints(kd=[1, 2, b])),
+                         ["la ganancia kd[2] de '/patas/cmd' es distinta (0.0010000002 en su robot.toml, 0.001 en el "
+                          "tuyo)"])
+
     def test_muchos_grupos_se_acotan(self):
         largo = "/" + "x" * 300
         muchos = lambda kp: "".join(grupo_joints(f"{largo}/{i}", f"g{i}", kp=kp) for i in range(20))  # noqa: E731
@@ -3716,6 +3726,69 @@ class TestEnlace(LinkCase):
 # 7. De punta a punta: `agmen agent` y `agmen run` como subprocesos reales
 # ===========================================================================
 
+class TestMuchasDiferencias(LinkCase):
+    """El texto de "distinto" cuando no cabe todo: las ganancias primero, cuántas quedan fuera, y siempre qué hacer."""
+
+    AYUDA = ". Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo"
+
+    def rechazo(self, nodos: int, viejo: bool = False) -> tuple[str, str]:
+        """(lo que mandó el agente, lo que dice agmen run) con `nodos` nodos que el robot no tiene y kp distinto."""
+        self.start_server()
+        self.write_toml(grupo_joints(kp=20) + "".join(
+            f'\n[[node]]\nname = "camara_{i:03}"\ncmd = "x"\nmachine = "robot"\n' for i in range(nodos)))
+        cfg, link, _ = self.montar()
+        msg = agent.session_message(cfg, "robot", "real")
+        if viejo:
+            del msg["ganancias"]
+        self.write_toml(grupo_joints(kp=25))
+        mandado = []
+        real = agent.AgentLink._session_error
+        with mock.patch.object(agent.AgentLink, "_session_error",
+                               lambda self_, m: (mandado.append(m["texto"]), real(self_, m))[1]):
+            with self.assertRaises(agent.LinkError) as ctx:
+                link.open(KEY, msg)
+        self.assertEqual(ctx.exception.code, "distinto")
+        self.sin_arrancar_nada()
+        return mandado[0], str(ctx.exception)
+
+    def test_25_nodos_y_kp_salen_enteros(self):
+        mandado, dicho = self.rechazo(25)
+        self.assertGreater(len(mandado), 2000)      # (lo que cortaba la laptop antes)
+        self.assertEqual(dicho, mandado, "la laptop acepta todo lo que manda el agente")
+        self.assertTrue(dicho.startswith("robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en "
+                                         "el tuyo); el nodo camara_000 no está"), dicho)
+        self.assertEqual(dicho.count("el nodo camara_"), 25)
+        self.assertNotIn("diferencias más", dicho)
+        self.assertTrue(dicho.endswith(self.AYUDA), dicho[-200:])
+
+    def test_si_no_caben_dice_cuantas_mas_y_que_hacer(self):
+        mandado, dicho = self.rechazo(200)
+        self.assertEqual(dicho, mandado)
+        self.assertLessEqual(len(mandado.encode("utf-8")), agent.ERROR_TEXT_MAX)
+        self.assertGreater(len(mandado.encode("utf-8")), agent.ERROR_TEXT_MAX - 150, "caben más de las que escribió")
+        self.assertIn("la ganancia kp de '/patas/cmd' es distinta", dicho)
+        dichos = dicho.count("el nodo camara_")
+        self.assertTrue(dicho.endswith(f"; y {200 - dichos} diferencias más{self.AYUDA}"), dicho[-250:])
+
+    def test_a_una_laptop_anterior_le_cabe_en_sus_2000(self):
+        mandado, _ = self.rechazo(25, viejo=True)
+        self.assertLessEqual(len(mandado), 2000)
+        dichos = mandado.count("el nodo camara_")
+        self.assertGreater(dichos, 15)
+        self.assertTrue(mandado.startswith("robot: el nodo camara_000"), mandado[:80])
+        self.assertTrue(mandado.endswith(f"; y {25 - dichos} diferencias más{self.AYUDA}"), mandado[-250:])
+
+    def test_join_diffs_en_los_bordes(self):
+        entero = agent.join_diffs("robot", ["ñ" * 50, "b", "c"], 10**6)
+        n = len(entero.encode("utf-8"))
+        self.assertEqual(entero, "robot: " + "ñ" * 50 + "; b; c" + self.AYUDA)
+        self.assertEqual(agent.join_diffs("robot", ["ñ" * 50, "b", "c"], n), entero, "justo cabe")
+        self.assertNotEqual(agent.join_diffs("robot", ["ñ" * 50, "b", "c"], n - 1), entero)
+        self.assertEqual(agent.join_diffs("robot", ["a" * 50, "x" * 500], 200),
+                         "robot: " + "a" * 50 + "; y 1 diferencia más" + self.AYUDA)
+        self.assertEqual(agent.join_diffs("robot", ["x" * 500, "b"], 200), "robot: 2 diferencias" + self.AYUDA)
+
+
 class TestGananciasEnElEnlace(LinkCase):
     """RFC 0013 §5.1, del lado de agmen run: un agente anterior (no dice "ganancias": 1) y una sesión que no cabe."""
 
@@ -3725,14 +3798,18 @@ class TestGananciasEnElEnlace(LinkCase):
         self.write_toml(joints)
 
         def script(ch, ses):
-            ch.send({"op": "sesion_ok", "maquina": "robot", "agmen": "0.14.0", "nodos": list(ses["nodos"]), **extra})
+            ch.send({"op": "sesion_ok", "maquina": "robot", "agmen": "0.13.7", "nodos": list(ses["nodos"]), **extra})
             try:
                 while ch.recv(10)["op"] != "adios":
                     pass
             except ChannelError:
                 pass
 
-        falso = FakeAgent(agente_que_saluda_bien(script))
+        def anterior(c):
+            ch = agent_handshake(c, K(), version="0.13.7")
+            script(ch, ch.recv(5))
+
+        falso = FakeAgent(anterior)
         self.addCleanup(falso.close)
         cfg, m = self.machine(port=falso.port)
         link = agent.AgentLink(m)
@@ -3746,9 +3823,10 @@ class TestGananciasEnElEnlace(LinkCase):
     def test_agente_anterior_se_avisa_una_vez_si_hay_ganancias(self):
         avisos = self.abrir_con_ok(grupo_joints(kp=20), {})
         self.assertEqual(len(avisos), 1, avisos)
-        self.assertRegex(avisos[0], r"^⚠ robot \(127\.0\.0\.1:\d+\): no comparó kp y kd de \[\[joints\]\] con los de aquí: "
-                                    r"su Agmen \(.+\) es anterior\. ")
-        self.assertIn("Actualiza Agmen en robot (pip install -U agmen), arranca otra vez ahí agmen agent", avisos[0])
+        self.assertEqual(re.sub(r"127\.0\.0\.1:\d+", "IP", avisos[0]),
+                         "⚠ robot (IP): no comparó kp y kd de [[joints]] con los de aquí: su Agmen (0.13.7) es anterior. Si "
+                         "no son los mismos en los dos robot.toml, cada computadora usa los suyos. Actualiza Agmen en "
+                         "robot (pip install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr agmen run")
         self.assertEqual(len(self.abrir_con_ok(grupo_joints(kp=20), {"ganancias": True})), 1, "solo vale el número 1")
 
     def test_sin_ganancias_no_se_avisa(self):
@@ -3770,6 +3848,92 @@ class TestGananciasEnElEnlace(LinkCase):
                             r"mensaje de 65536 bytes: lo escrito de sus nodos en robot\.toml ocupa 40\d{3} y las ganancias "
                             r"de \[\[joints\]\] 32750\. Acorta cmd y env")
         self.assertIn("usa un solo número en kp y kd", t)
+
+
+class TestGananciasAlReconectar(LinkCase):
+    """El agente se reinicia y agmen run abre una sesión nueva: el aviso de "no comparó" también sale por ahí, y una
+    sola vez. Con keep_trying, como en agmen run."""
+
+    def reconectar(self, primero: dict, despues: dict) -> list[str]:
+        """Los avisos de "no comparó" antes y después de reconectar; `primero` y `despues`: lo que añade sesion_ok."""
+        self.start_server()
+        self.write_toml(grupo_joints(kp=20))
+        abiertas: list[Channel] = []
+
+        def script(ch, ses):
+            if ses["op"] == "reanudar":   # se reinició: ya no tiene esa sesión
+                ch.send({"op": "sesion_error", "codigo": "sesion", "texto": "robot: esa sesión ya terminó"})
+                return
+            self.assertEqual(ses["ganancias"], "/patas/cmd=3:41a00000:")
+            abiertas.append(ch)
+            ch.send({"op": "sesion_ok", "maquina": "robot", "agmen": __version__, "nodos": list(ses["nodos"]),
+                     "sesion": "ab" * 16, "gracia": 10, **(primero if len(abiertas) == 1 else despues)})
+            try:
+                while True:
+                    m = ch.recv(20)
+                    if m["op"] == "ping":
+                        ch.send({"op": "pong", "t": m.get("t")})
+            except ChannelError:
+                pass
+
+        falso = FakeAgent(agente_que_saluda_bien(script))
+        self.addCleanup(falso.close)
+        cfg, m = self.machine(port=falso.port)
+        link = agent.AgentLink(m)
+        dicho: list[str] = []
+        link.attach(None, lambda who, text, kind, droppable=False: dicho.append(text))
+        self.addCleanup(link.close)
+        link.open(KEY, agent.session_message(cfg, "robot", "real"))
+        self.assertTrue(link.keep_trying())
+        self.antes = [t for t in dicho if "no comparó kp y kd" in t]
+        abiertas[0].close()
+        self.assertTrue(self.espera(lambda: any("ya había detenido sus nodos" in t for t in dicho), 30), dicho)
+        self.assertEqual(len(abiertas), 2)
+        return [t for t in dicho if "no comparó kp y kd" in t]
+
+    def test_uno_nuevo_que_vuelve_como_anterior_avisa_una_vez(self):
+        avisos = self.reconectar({"ganancias": 1}, {})
+        self.assertEqual((len(self.antes), len(avisos)), (0, 1), avisos)
+
+    def test_uno_anterior_que_vuelve_como_anterior_no_repite(self):
+        avisos = self.reconectar({}, {})
+        self.assertEqual((len(self.antes), len(avisos)), (1, 1), avisos)
+
+    def test_uno_nuevo_que_vuelve_igual_no_avisa(self):
+        self.assertEqual(self.reconectar({"ganancias": 1}, {"ganancias": 1}), [])
+
+
+class TestGananciasConPuente(LinkCase):
+    """Las ganancias viajan también con el puente de topics (`desde`) y la prueba de red (`sonda`)."""
+
+    def abrir(self, laptop: float, robot: float, **kw) -> tuple[Cli, dict]:
+        self.start_server(write=False)
+        con_hub = {"[hub]\nenabled = false": "[hub]\nenabled = true"}
+        self.write_toml(grupo_joints(kp=laptop), **con_hub)
+        msg = agent.session_message(load_config(self.toml), "robot", "real", "laptop", **kw)
+        self.write_toml(grupo_joints(kp=robot), **con_hub)
+        cli = self.conectar()
+        cli.send(msg)
+        self.assertTrue(cli.wait(lambda ms: any(m["op"] in ("sesion_ok", "sesion_error", "sonda_espera") for m in ms)))
+        return cli, next(m for m in cli.msgs if m["op"] in ("sesion_ok", "sesion_error", "sonda_espera"))
+
+    def test_iguales_con_sonda(self):
+        cli, fin = self.abrir(20, 20, sonda=True)
+        self.assertEqual(fin["op"], "sonda_espera")
+        cli.send({"op": "sigue"})
+        self.assertTrue(cli.wait(cli.hay("sesion_ok")), cli.msgs)
+        ok = cli.first("sesion_ok")
+        self.assertEqual((ok.get("tablas"), ok.get("sonda"), ok.get("ganancias")), (1, 1, 1), ok)
+
+    def test_distintas_con_sonda_se_rechaza_antes_de_la_prueba_de_red(self):
+        cli, fin = self.abrir(20, 25, sonda=True)
+        self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "distinto"), fin)
+        self.assertIn("la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo)", fin["texto"])
+        self.sin_arrancar_nada()
+
+    def test_con_desde_y_sin_sonda(self):
+        _, ok = self.abrir(20, 20)
+        self.assertEqual((ok["op"], ok.get("tablas"), ok.get("ganancias")), ("sesion_ok", 1, 1), ok)
 
 
 class E2EBase(unittest.TestCase):
@@ -4154,6 +4318,25 @@ class E2E(E2EBase):
         self.assertEqual(self.detener(pr), 0, self.texto(lr))
 
 
+class TestGananciasConHubDePuntaAPunta(E2EBase):
+    """agmen run y agmen agent de verdad, cada uno con su agmen hub (con puente): también se comparan las ganancias."""
+
+    hub_real = True
+
+    def test_distintas_no_arranca_nada(self):
+        base = self.write_toml(hub=True).read_text(encoding="utf-8")
+        self.toml.write_text(base + grupo_joints(kp=25), encoding="utf-8")
+        _, la, clave = self.agente()
+        laptop = self.dir / "laptop.toml"
+        laptop.write_text(base + grupo_joints(kp=20), encoding="utf-8")
+        pr, lr = self.correr(clave=clave, toml=laptop)
+        self.assertEqual(self.fin(pr, 60), 2, self.texto(lr))
+        self.assertIn("error: robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo). "
+                      "Haz git pull en robot", self.texto(lr))
+        self.assertFalse(list(self.marks.iterdir()), "no debe arrancar nada, ni lo local")
+        self.assertNotIn("prueba de red", self.texto(la), "se rechaza antes de la prueba de red")
+
+
 class TestCtrlCAlArrancar(E2EBase):
     """Ctrl+C mientras agmen run arranca (RFC 0011, parte 3b; regla 1): sale con 130, sin traceback, dice en qué
     fase se canceló y no deja vivo nada de lo que ya arrancó."""
@@ -4417,7 +4600,7 @@ class TestTextoQueLlegaDelAgente(LinkCase):
             for c in t:
                 self.assertTrue(c.isprintable(), repr(c))
         self.assertLessEqual(len(e.code), 41)
-        self.assertLessEqual(len(str(e)), 2100)
+        self.assertLessEqual(len(str(e)), agent.ERROR_TEXT_MAX + 100)
         self.assertTrue(str(e).startswith("robot: "))
 
     def test_la_version_del_agente_se_limpia(self):
