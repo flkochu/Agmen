@@ -22,6 +22,7 @@ topic, de registrarse con el hub y latir cada segundo.
 
 from __future__ import annotations
 
+import collections.abc
 import inspect
 import os
 import select
@@ -108,6 +109,132 @@ def node_name() -> str:
     base = os.path.basename(sys.argv[0] or "") if sys.argv else ""
     base = os.path.splitext(base)[0]
     return base if base and base not in ("-", "-c", "-m", "__main__") else f"python-{os.getpid()}"
+
+
+def joint_names_for(msg_type, where: str, names, who: str, what: str = "names") -> tuple[str, ...] | None:
+    """names= de un Publisher o Subscriber (RFC 0013 §3.4, D6 = d), revisada al crear: una lista de nombres válidos,
+    sin repetir, dentro de los topes (hp.check_joint_names) y, si el esquema dice cuántas articulaciones son
+    (`f32[N] position`, como JointState[N] y JointCommand[N]), con N nombres. None si no se pasó. `msg_type` None:
+    sin tipo conocido (RawPublisher, RawSubscriber, Mux), el número no se revisa aquí (lo avisa el hub). `what`: cómo
+    se llama la lista en los errores ("--names" en el mux)."""
+    if names is None:
+        return None
+    if not hp.is_topic(where):
+        raise ValueError(f"{who}: names= va con un topic (la lista se le declara al hub, que la compara), y "
+                         f"'{where}' no es un topic. Usa un topic, ej. '/patas/cmd', o no pases names=")
+    if isinstance(names, (collections.abc.Set, collections.abc.Mapping)):
+        kind = type(names).__name__
+        raise TypeError(f"{who} en '{where}': {what} debe ser una lista o una tupla, en el orden de los arreglos: "
+                        f"un {kind} no tiene orden fijo y el orden es justo lo que el hub compara. Pasa, por "
+                        f"ejemplo, names=['cadera', 'rodilla']")
+    try:
+        out = hp.check_joint_names(names, what)
+    except hp.ProtocolError as e:
+        bad_kind = isinstance(names, (str, bytes, bytearray)) or not hasattr(names, "__iter__")
+        raise (TypeError if bad_kind else ValueError)(f"{who} en '{where}': {e}") from None
+    n = hp.schema_joint_count(msg_type.SCHEMA_TEXT) if msg_type is not None else None
+    if n is not None and len(out) != n:
+        raise ValueError(f"{who} en '{where}': names tiene {len(out)} nombre{'' if len(out) == 1 else 's'} y "
+                         f"{msg_type.NAME} es de {n} articulaciones (f32[{n}] position): pasa un nombre por "
+                         f"articulación, en el orden de los arreglos")
+    return out
+
+
+def declared_names(table, topic: str, schema_text: str) -> tuple[str, ...] | None:
+    """La lista que declara al hub quien publica en `topic` por agmen run (el panel, --play): la de `table` ({topic:
+    lista de [[joints]]}, ver run.joint_names_table), o None si el topic no lleva lista. También None si el tipo dice
+    otro número de articulaciones (`f32[N] position`) que la lista: entonces se publica sin lista, como antes, y el
+    hub avisa que el número no coincide (declararla haría fallar al Publisher al crearse)."""
+    names = (table or {}).get(topic)
+    if names is None:
+        return None
+    n = hp.schema_joint_count(schema_text)
+    return None if n is not None and n != len(names) else tuple(names)
+
+
+# El puerto más largo que puede tener un Subscriber en su registro: el tamaño se mide antes de abrir nada, con el
+# peor caso: `port` de 5 dígitos, `tcp` como lo manda cada núcleo (ver sub_tcp_field; si va, también de 5 dígitos) y
+# net=1, que se añade si el hub pasa a modo red. Igual en C++ (src/pubsub.cpp).
+_WORST_PORT = 65535
+
+# El campo tcp del registro de un Subscriber, como lo manda de verdad cada núcleo (sub_tcp de
+# check_registration_fits): con un tipo arrow, un puerto (el peor caso, 5 dígitos); sin arrow, Python puro manda
+# `tcp=` vacío y C++ no manda el campo.
+TCP_SIN_CAMPO = None
+
+
+def sub_tcp_field(arrow: bool, native: bool) -> str | None:
+    """Lo que va en `tcp=` en el registro más largo que puede mandar un Subscriber (ver check_registration_fits)."""
+    if arrow:
+        return str(_WORST_PORT)
+    return TCP_SIN_CAMPO if native else ""
+
+
+_SIN_DAR = object()
+
+
+def _utf8(text: str) -> bool:
+    """¿Se puede escribir en UTF-8? Con el núcleo de C++, un AGMEN_NODE con bytes que no son UTF-8 lo manda C++ tal
+    cual (como %XX) y el hub contesta que el campo 'node' no es texto UTF-8: ese camino no se toca, así que la
+    revisión de Python del tamaño del registro se salta (la de C++ la hace con los mismos bytes)."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def check_registration_fits(kind: str, who: str, where: str, node: str, type_name: str, schema_text: str,
+                            names: tuple[str, ...] | None, sub_tcp=_SIN_DAR, *, schema: str = "0" * 16) -> None:
+    """La línea de registro de un Publisher (`kind` "pub") o un Subscriber ("sub") de topic debe caber en un
+    datagrama (wire.MAX_DATAGRAM): si no, el registro nunca sale y el usuario solo vería "no hay un agmen hub". Se
+    revisa al crear, antes de abrir nada, con o sin names; ValueError que dice cuánto mide, cuánto ocupa cada parte
+    grande (ya escrita como va en la línea) y qué hacer según cuál es la mayor. El mismo texto que
+    registration_fits_or_throw de src/pubsub.cpp. Un nombre de nodo con bytes que no son UTF-8: el error de
+    hp.quote (dice qué hacer), con quién y dónde delante.
+
+    Se mide la línea más larga que ese endpoint puede llegar a mandar de verdad: la de su núcleo, con puertos de 5
+    dígitos y, en un Subscriber, net=1. `sub_tcp` (obligatorio con "sub", ver sub_tcp_field): el valor de `tcp=`
+    como lo manda ese núcleo, o TCP_SIN_CAMPO si no lo manda. `schema`: el valor de `schema=` como va en la línea
+    (16 dígitos hex, o "*" en RawSubscriber y la grabadora)."""
+    if kind != "pub" and sub_tcp is _SIN_DAR:
+        raise TypeError("check_registration_fits('sub', ...): falta sub_tcp (usa sub_tcp_field)")
+    try:
+        _check_registration_fits(kind, who, where, node, type_name, schema_text, names, sub_tcp, schema)
+    except hp.ProtocolError as e:   # un nombre de nodo que no es UTF-8: el texto de hp.quote, con quién y dónde
+        raise hp.ProtocolError(f"{who} en '{where}': {e}") from None
+
+
+def _check_registration_fits(kind, who, where, node, type_name, schema_text, names, sub_tcp, schema) -> None:
+    names_field = hp.format_joint_names(names) if names is not None else None
+    if kind == "pub":
+        fields = dict(id="0" * 16, node=node, pid=os.getpid(), topic=where, schema=schema, type=type_name,
+                      text=schema_text)
+    else:
+        fields = dict(id="0" * 16, node=node, pid=os.getpid(), topic=where, schema=schema, type=type_name,
+                      port=_WORST_PORT)
+        if sub_tcp is not TCP_SIN_CAMPO:
+            fields["tcp"] = sub_tcp
+    if names_field is not None:
+        fields["names"] = names_field
+    if kind != "pub":
+        fields["net"] = 1
+    size = len(hp.encode(kind, **fields))
+    if size <= wire.MAX_DATAGRAM:
+        return
+    # (nombre de la parte, bytes, qué hacer); en este orden gana la primera si dos miden lo mismo.
+    parts = [("el nombre del nodo", len(hp.quote(node, "node")),
+              "usa un nombre de nodo más corto (AGMEN_NODE, o el name de su [[node]] en robot.toml)")]
+    if kind == "pub":
+        parts.append((f"el esquema de {type_name}", len(hp.quote(schema_text, "text")),
+                      f"usa un tipo más chico que {type_name}"))
+    if names_field is not None:
+        parts.append(("names", len(hp.quote(names_field, "names")), "usa nombres de articulaciones más cortos"))
+    big = max(parts, key=lambda x: x[1])
+    shown = "; ".join(f"{name}, {n} bytes" for name, n, _ in parts)
+    raise ValueError(f"{who} en '{where}': el registro en el hub mide {size} bytes y en un datagrama caben "
+                     f"{wire.MAX_DATAGRAM} (lo que más ocupa, escrito como va en la línea: {shown}). Lo más largo es "
+                     f"{big[0]}: {big[2]}")
 
 
 def _preload_numpy(msg_type) -> None:
@@ -330,12 +457,21 @@ class _PurePublisher(_NetSend):
     _NOMBRE = "Publisher"   # el nombre en el error de un heredado (heredado_text)
 
     def __init__(self, msg_type, to: str, topic: str | None = None, *, source_id: int | None = None,
-                 node: str | None = None) -> None:
+                 node: str | None = None, names=None) -> None:
         """`to` = topic ("/cmd") o dirección ("127.0.0.1:7500"). Con dirección,
         `topic` es solo una etiqueta (default "/" + nombre del tipo). `source_id`:
         el de una grabación (agmen play); si no, uno al azar. `node`: su nombre en
-        el hub (si no, el del proceso)."""
+        el hub (si no, el del proceso). `names`: los nombres de las articulaciones en
+        el orden de los arreglos (RFC 0013 §3.4): el hub la compara con robot.toml."""
         _backend.notice_pure_once()
+        # Antes de abrir nada: una lista que no sirve, o un registro que no cabe en un datagrama, no deja sockets
+        # abiertos (RFC 0013 D6).
+        if hp.is_topic(to):
+            hp.check_topic(to)
+        self.names = joint_names_for(msg_type, to, names, "Publisher") if names is not None else None
+        if hp.is_topic(to):
+            check_registration_fits("pub", "Publisher", to, node or node_name(), msg_type.NAME, msg_type.SCHEMA_TEXT,
+                                    self.names)
         self.type = msg_type
         self.to = to
         # Antes de cualquier hilo: el hub, la conexión TCP y los bloques de memoria
@@ -367,10 +503,11 @@ class _PurePublisher(_NetSend):
             self._sock.setblocking(False)
             self._lock = threading.Lock()
             self._link = None
-            self._link = _HubLink(self._sock, dict(
-                op="pub", id=f"{self.source_id:016x}", node=node or node_name(), pid=os.getpid(), topic=to,
-                schema=f"{msg_type.SCHEMA_ID:016x}", type=msg_type.NAME, text=msg_type.SCHEMA_TEXT),
-                on_tick=self._drain_locked)
+            beat = dict(op="pub", id=f"{self.source_id:016x}", node=node or node_name(), pid=os.getpid(), topic=to,
+                        schema=f"{msg_type.SCHEMA_ID:016x}", type=msg_type.NAME, text=msg_type.SCHEMA_TEXT)
+            if self.names is not None:   # al final; sin lista, la línea de siempre (RFC 0013 D6)
+                beat["names"] = hp.format_joint_names(self.names)
+            self._link = _HubLink(self._sock, beat, on_tick=self._drain_locked)
             # Espera breve a la primera respuesta del hub: si ya hay receptores,
             # el primer mensaje no se pierde por no saber a quién mandarlo.
             end = time.monotonic() + 0.1
@@ -596,7 +733,7 @@ class _Receiver:
     _NOMBRE = "Subscriber"
 
     def __init__(self, where: str, schema: str, type_name: str = "", tcp: bool = True, shm: bool = False,
-                 node: str | None = None) -> None:
+                 node: str | None = None, names: tuple[str, ...] | None = None) -> None:
         # El turno de recibir (como el del nativo): los receive() de varios hilos sobre el mismo objeto
         # se turnan y nunca leen a la vez los sockets ni lo que va llegando de cada conexión; close()
         # también lo espera. No es reentrante: un close() desde el mismo hilo que está recibiendo (un
@@ -607,6 +744,10 @@ class _Receiver:
         self._sockets_closed = False
         self._close_warned = False
         by_topic = hp.is_topic(where) or where == "*"
+        if by_topic:   # antes de abrir nada: un registro que no cabe en un datagrama no sale nunca
+            hp.check_topic(where, allow_wildcard=True)
+            check_registration_fits("sub", self._NOMBRE, where, node or node_name(), type_name, "", names,
+                                    sub_tcp_field(tcp, native=False), schema=schema)
         # Modo red (RFC 0011 §2): solo por topic, y solo cuando el hub lo dice (un `ok` con peers).
         self._net_ip = _net_ip() if by_topic else None   # antes de abrir nada: si no sirve, error claro
         self._net = False                       # ya escucha en la red
@@ -635,10 +776,12 @@ class _Receiver:
             if tcp:
                 self._tcp = _tcp.Listener(("127.0.0.1", 0), shm=shm)
                 self._tcp.net_ip = self._net_ip
-            self._link = _HubLink(self._sock, dict(
-                op="sub", id=f"{wire.new_source_id():016x}", node=node or node_name(), pid=os.getpid(),
-                topic=where, schema=schema, type=type_name, port=port,
-                tcp=self._tcp.port if self._tcp is not None else ""))
+            beat = dict(op="sub", id=f"{wire.new_source_id():016x}", node=node or node_name(), pid=os.getpid(),
+                        topic=where, schema=schema, type=type_name, port=port,
+                        tcp=self._tcp.port if self._tcp is not None else "")
+            if names is not None:   # al final; sin lista, la línea de siempre (RFC 0013 D6)
+                beat["names"] = hp.format_joint_names(names)
+            self._link = _HubLink(self._sock, beat)
         else:
             self.topic = ""
             self.listen = where
@@ -1003,14 +1146,18 @@ class _Receiver:
 
 
 class _PureSubscriber(_Receiver):
-    def __init__(self, msg_type, where: str) -> None:
-        """`where` = topic ("/cmd") o dirección donde escuchar ("127.0.0.1:7500")."""
+    def __init__(self, msg_type, where: str, *, names=None) -> None:
+        """`where` = topic ("/cmd") o dirección donde escuchar ("127.0.0.1:7500"). `names`: los nombres
+        de las articulaciones en el orden de los arreglos (RFC 0013 §3.4): el hub la compara con robot.toml."""
         _backend.notice_pure_once()
         self.type = msg_type
         self._clock_warned = False
         arrow = msg_type.LAYOUT.encoding == wire.ENC_ARROW
+        if hp.is_topic(where):
+            hp.check_topic(where)
+        self.names = joint_names_for(msg_type, where, names, "Subscriber")
         super().__init__(where, f"{msg_type.SCHEMA_ID:016x}", msg_type.NAME, tcp=arrow,
-                         shm=arrow and _shm.enabled())
+                         shm=arrow and _shm.enabled(), names=self.names)
         _preload_numpy(msg_type)   # tras validar el tipo y el topic: los errores de siempre, en su orden
         self._shm = _shm.Receiver(where) if arrow else None
 
@@ -1138,13 +1285,17 @@ class RawSubscriber(_Receiver):
     """Recibe paquetes de CUALQUIER tipo (para herramientas: echo, hz, panel, mux).
 
     `where` = un topic, "*" (todos los topics) o una dirección. `node`: su
-    nombre en el hub (si no, el del proceso)."""
+    nombre en el hub (si no, el del proceso). `names`: los nombres de las
+    articulaciones en orden (RFC 0013 D6 = d; el mux, en una entrada que hereda
+    la lista de [[joints]]): va al hub en el registro, como en un Subscriber.
+    Solo con un topic. Sin `names`, la línea de registro de siempre."""
 
     _CERRADO = "el RawSubscriber ya se cerró"
     _NOMBRE = "RawSubscriber"
 
-    def __init__(self, where: str, node: str | None = None) -> None:
-        super().__init__(where, "*", node=node)
+    def __init__(self, where: str, node: str | None = None, *, names=None) -> None:
+        self.names = joint_names_for(None, where, names, "RawSubscriber") if names is not None else None
+        super().__init__(where, "*", node=node, names=self.names)
 
     def receive_raw(self, timeout: float | None = None):
         """(bytes, "ip:puerto") del siguiente paquete Agmen, o None. Las
@@ -1158,12 +1309,21 @@ class RawSubscriber(_Receiver):
 class RawPublisher(_NetSend):
     """Reenvía paquetes ya armados a un topic (para el mux). Se registra con el
     hub cuando conoce el esquema (por el primer anuncio que reenvía). En modo red
-    manda a otra computadora como un Publisher (RFC 0011 §10.1)."""
+    manda a otra computadora como un Publisher (RFC 0011 §10.1).
+
+    `names`: los nombres de las articulaciones en orden (RFC 0013 D6 = d; el mux
+    cuya salida es un topic de [[joints]]): van en su línea `pub`, después de
+    `text`, como en un Publisher. Sin `names`, la línea de siempre."""
 
     _NOMBRE = "RawPublisher"
 
-    def __init__(self, topic: str) -> None:
+    def __init__(self, topic: str, *, names=None) -> None:
         hp.check_topic(topic)
+        # Antes de abrir nada: una lista que no sirve no deja sockets abiertos.
+        self.names = joint_names_for(None, topic, names, "RawPublisher") if names is not None else None
+        self._fit_warned = False    # ¿ya se dijo que el registro no cabe en un datagrama? (una vez)
+        self._fit_key: tuple | None = None          # lo último que se midió (esquema, tipo, nodo)…
+        self._fit_error: ValueError | None = None   # …y si no cabía, por qué
         self.topic = topic
         self.topic_id = wire.topic_id(topic)
         self._init_net(_net_ip())   # antes de abrir nada: si AGMEN_NET_IP no sirve, error claro
@@ -1204,9 +1364,31 @@ class RawPublisher(_NetSend):
                 raise RuntimeError(_RAWPUB_CERRADO)
             if self._link is not None:
                 return
-        link = _HubLink(self._sock, dict(
-            op="pub", id=f"{self.source_id:016x}", node=node_name(), pid=os.getpid(), topic=self.topic,
-            schema=f"{schema_id:016x}", type=name, text=text), on_tick=self._drain_locked)
+        node = node_name()
+        # El registro debe caber en un datagrama: si no, el hub nunca lo vería (y el envío fallaría callado). Se
+        # dice una vez, claro, y el RawPublisher sigue vivo sin registrarse (el mux sigue arbitrando).
+        # Se mide una vez por lo que entra en la línea (esquema, tipo, nodo): el mux llama aquí con cada anuncio que
+        # reenvía, y mientras no cabe no hace falta volver a medir lo mismo.
+        key = (text, name, node)
+        if key != self._fit_key:
+            try:
+                check_registration_fits("pub", "RawPublisher", self.topic, node, name, text, self.names)
+                self._fit_error = None
+            except ValueError as e:   # (hp.ProtocolError también es un ValueError)
+                self._fit_error = e
+            self._fit_key = key
+        if self._fit_error is not None:
+            e = self._fit_error
+            if not self._fit_warned:
+                self._fit_warned = True
+                print(f"[agmen] ⚠ {e}. Mientras tanto no me registro en el hub: lo que reenvío a '{self.topic}' "
+                      f"no le llega a nadie", file=sys.stderr, flush=True)
+            return
+        beat = dict(op="pub", id=f"{self.source_id:016x}", node=node, pid=os.getpid(), topic=self.topic,
+                    schema=f"{schema_id:016x}", type=name, text=text)
+        if self.names is not None:   # al final; sin lista, la línea de siempre (RFC 0013 D6)
+            beat["names"] = hp.format_joint_names(self.names)
+        link = _HubLink(self._sock, beat, on_tick=self._drain_locked)
         with self._lock:
             closed = self._closed
             installed = not closed and self._link is None
@@ -1247,8 +1429,9 @@ class RawPublisher(_NetSend):
                                 if d not in self.dests and self.schema_text:
                                     self._send_any(self._announcement(), d)   # por el mismo camino que sus datos
                             self.dests = new
-                        elif op == "error":
-                            self._link.error = f.get("msg")
+                            self._link.error = None
+                        elif op == "error":   # como en un Publisher: send() lo levanta como HubRejected
+                            self._link.error = f.get("msg", "error del hub")
             except hp.ProtocolError:
                 pass
 
@@ -1257,7 +1440,9 @@ class RawPublisher(_NetSend):
 
     def send(self, packet: bytes | bytearray) -> bool:
         """Manda un paquete de datos ya armado (topic_id y source_id se reescriben aquí). Devuelve False
-        si no se pudo entregar a nadie (lo que no salió hacia otra computadora se cuenta en unreachable)."""
+        si no se pudo entregar a nadie (lo que no salió hacia otra computadora se cuenta en unreachable).
+        Si el hub rechazó el registro (otra lista de nombres, require_names…), wire.HubRejected con su texto,
+        como publish() de un Publisher: no se manda nada."""
         # Todo el envío va con el candado: close() cierra los sockets con él, así que nunca los cierra
         # debajo de un sendto() en curso (lo vio ThreadSanitizer: close() contra sendto()). Un envío UDP
         # tarda microsegundos; quien llega con el RawPublisher ya cerrado recibe "ya se cerró".
@@ -1268,6 +1453,9 @@ class RawPublisher(_NetSend):
             if self._closed:
                 raise RuntimeError(_RAWPUB_CERRADO)
             self._drain()
+            error = self._link.error if self._link is not None else None
+            if error:
+                raise wire.HubRejected(f"el hub rechazó publicar en '{self.topic}': {error}")
             dests = list(self.dests)
             remote = self._remote
             now = time.monotonic()
@@ -1381,18 +1569,26 @@ _beats = _Beats()
 class _NativePublisher:
     _NOMBRE = "Publisher"
 
-    def __init__(self, msg_type, to: str, topic: str | None = None) -> None:
+    def __init__(self, msg_type, to: str, topic: str | None = None, *, names=None) -> None:
         """`to` = topic ("/cmd") o dirección ("127.0.0.1:7500"). Con dirección,
-        `topic` es solo una etiqueta (default "/" + nombre del tipo)."""
+        `topic` es solo una etiqueta (default "/" + nombre del tipo). `names`: ver
+        _PurePublisher; el núcleo de C++ la lleva al hub en el registro, igual."""
         self.type = msg_type
         self.to = to
         if hp.is_topic(to):
             hp.check_topic(to)
+        # Revisada aquí igual que en Python puro (los mismos TypeError/ValueError), antes de abrir nada; C++ la
+        # vuelve a revisar con los mismos textos.
+        self.names = joint_names_for(msg_type, to, names, "Publisher")
+        if hp.is_topic(to) and _utf8(node_name()):   # (C++ lo vuelve a revisar con el mismo texto; ver _utf8)
+            check_registration_fits("pub", "Publisher", to, node_name(), msg_type.NAME, msg_type.SCHEMA_TEXT,
+                                    self.names)
         label = "" if hp.is_topic(to) else (topic if topic is not None else "/" + msg_type.NAME)
         layout = msg_type.LAYOUT
         self.arrow = layout.encoding == wire.ENC_ARROW
         self._core = _backend.core.Publisher(to, msg_type.NAME, msg_type.SCHEMA_TEXT, msg_type.SCHEMA_ID,
-                                             layout.size or 0, self.arrow, label)
+                                             layout.size or 0, self.arrow, label,
+                                             None if self.names is None else list(self.names))
         _preload_numpy(msg_type)   # tras validar el tipo y el topic: los errores de siempre, en su orden
         self.topic = self._core.topic
         self.source_id = self._core.source_id
@@ -1473,20 +1669,27 @@ class _NativePublisher:
 class _NativeSubscriber:
     _NOMBRE = "Subscriber"
 
-    def __new__(cls, msg_type, where: str):
+    def __new__(cls, msg_type, where: str, *, names=None):
         if where == "*":   # todos los topics con un tipo: solo en Python puro (lo usan pocas herramientas)
-            return _PureSubscriber(msg_type, where)
+            return _PureSubscriber(msg_type, where, names=names)
         return super().__new__(cls)
 
-    def __init__(self, msg_type, where: str) -> None:
-        """`where` = topic ("/cmd") o dirección donde escuchar ("127.0.0.1:7500")."""
+    def __init__(self, msg_type, where: str, *, names=None) -> None:
+        """`where` = topic ("/cmd") o dirección donde escuchar ("127.0.0.1:7500"). `names`: ver
+        _PureSubscriber; el núcleo de C++ la lleva al hub en el registro, igual."""
         self.type = msg_type
         if hp.is_topic(where):
             hp.check_topic(where)
+        # Revisada aquí igual que en Python puro (los mismos TypeError/ValueError), antes de abrir nada.
+        self.names = joint_names_for(msg_type, where, names, "Subscriber")
+        if hp.is_topic(where) and _utf8(node_name()):   # (C++ lo vuelve a revisar con el mismo texto; ver _utf8)
+            check_registration_fits("sub", "Subscriber", where, node_name(), msg_type.NAME, "", self.names,
+                                    sub_tcp_field(msg_type.LAYOUT.encoding == wire.ENC_ARROW, native=True))
         self.topic = where if hp.is_topic(where) else ""
         layout = msg_type.LAYOUT
         self._core = _backend.core.Subscriber(where, msg_type.NAME, msg_type.SCHEMA_TEXT, msg_type.SCHEMA_ID,
-                                              layout.size or 0, layout.encoding == wire.ENC_ARROW)
+                                              layout.size or 0, layout.encoding == wire.ENC_ARROW,
+                                              None if self.names is None else list(self.names))
         _preload_numpy(msg_type)   # tras validar el tipo y el topic: los errores de siempre, en su orden
         self._listen = f"127.0.0.1:{self._core.port}" if self.topic else where
         self._lock = threading.Lock()

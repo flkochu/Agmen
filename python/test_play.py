@@ -12,6 +12,7 @@ import contextlib
 import io
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -43,6 +44,15 @@ class Img(wire.Message):
     w: int
     h: int
     data: bytes
+
+
+@dataclass
+class OtroClock(wire.Message):
+    """Un /clock de otro tipo (con el mismo nombre), como el de otro simulador."""
+
+    SCHEMA = "Clock{time t;f64 factor}"
+    t: int = 0
+    factor: float = 1.0
 
 
 def imu(i: int) -> wire.ImuSample:
@@ -108,6 +118,9 @@ class PlayCase(unittest.TestCase):
         self.stop_hub = threading.Event()
         threading.Thread(target=self.hub.serve, args=(self.stop_hub,), daemon=True).start()
         self.dir = tempfile.mkdtemp()
+        # addCleanup corre después de tearDown: los suscriptores y reproductores ya cerraron sus archivos (en
+        # Windows no se puede borrar un archivo abierto). ignore_errors: lo que quede no tumba la prueba.
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.path = os.path.join(self.dir, "vuelta.mcap")
         self.packets = make_recording(self.path)
         self.closers = []
@@ -1050,6 +1063,843 @@ class TestRelojReplay(unittest.TestCase):
             self.assertEqual(srv.info()["mode"], "replay")
         finally:
             srv.close()
+
+
+class TestRelojDetenido(unittest.TestCase):
+    """ClockServer.held(): no poder publicar /clock no es un error suyo, y nunca se queda detenido."""
+
+    def setUp(self):
+        self.addCleanup(clock.configure, clock.REAL)
+        self.srv = clock.ClockServer(mode=clock.REPLAY, t=T0, publish=False)
+        self.addCleanup(self.srv.close)
+
+    def test_no_poder_publicar_no_lanza(self):
+        for error in (wire.HubRejected("el hub rechazó publicar en '/clock'"), OSError("sin red")):
+            with self.subTest(error=error):
+                self.srv._pub = mock.Mock(**{"publish.side_effect": error})
+                with self.srv.held():
+                    self.assertTrue(self.srv._held)
+                self.assertFalse(self.srv._held)
+                self.assertEqual(self.srv._pub.publish.call_count, 2)
+                with self.assertRaises(type(error)):      # lo que pide el usuario sí lo sigue diciendo
+                    self.srv.pause()
+                self.srv._pub = None
+
+    def test_un_error_que_no_es_de_publicar_si_sale_y_no_queda_detenido(self):
+        with mock.patch.object(clock, "update", side_effect=ValueError("otra cosa")):
+            with self.assertRaisesRegex(ValueError, "otra cosa"):
+                with self.srv.held():
+                    self.fail("no debió entrar")
+        self.assertFalse(self.srv._held)
+
+    def test_un_fallo_al_soltar_no_tapa_el_error_del_with(self):
+        with self.assertRaisesRegex(KeyError, "el de adentro"):
+            with self.srv.held():
+                parche = mock.patch.object(clock, "update", side_effect=ValueError("al soltar"))
+                parche.start()
+                self.addCleanup(parche.stop)
+                raise KeyError("el de adentro")
+        self.assertFalse(self.srv._held)
+
+
+# --- --play sobre un topic de [[joints]] (RFC 0013 D6 = d): la reproducción declara la lista -------------------------
+
+NOMBRES3 = ("cadera", "rodilla", "tobillo")
+
+
+def grabacion_de_patas(path: str, n: int = 40, topic: str = "/patas/cmd") -> None:
+    """Una grabación con JointCommand[3] en `topic`, uno cada 50 ms (como la de una política)."""
+    from agmen.msgs import JointCommand
+
+    T = JointCommand[3]
+    w = _mcap.Writer(path, profile="agmen")
+    ch = w.add_channel(topic, "agmen", w.add_schema("JointCommand", "agmen", T.SCHEMA_TEXT.encode()))
+    for i in range(n):
+        t = T0 + i * STEP
+        m = T()
+        m.position, m.kp, m.kd = [float(i)] * 3, [1.0] * 3, [0.1] * 3
+        w.add_message(ch, t, t, i, wire.encode(m, i, t, t, topic=topic, source_id=0x3333, clock=wire.CLOCK_REAL))
+    w.close()
+
+
+class TestPlayConNombres(unittest.TestCase):
+    """Player(names=...) con un hub que exige la lista (require_names): llega y el hub no se queja."""
+
+    def setUp(self):
+        from agmen.msgs import JointCommand
+
+        self.T = JointCommand[3]
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.path = os.path.join(self.dir, "patas.mcap")
+        grabacion_de_patas(self.path)
+        self.log: list[str] = []
+        self.hub = hubmod.Hub("127.0.0.1:0", log=self.log.append,
+                              joints=[hubmod.JointNames("/patas/cmd", NOMBRES3, True)])
+        parar = threading.Event()
+        threading.Thread(target=self.hub.serve, args=(parar,), daemon=True).start()
+        self.addCleanup(parar.set)
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{self.hub.sock.getsockname()[1]}"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(clock.configure, clock.REAL)
+
+    def reproducir(self, names) -> int:
+        sub = agmen.Subscriber(self.T, "/patas/cmd")
+        self.addCleanup(sub.close)
+        p = play.Player(self.path, quiet=True, names=names)
+        p.start()
+        got = []
+        until = time.monotonic() + 4
+        while time.monotonic() < until and not p.wait(0):
+            s = sub.receive(0.05)
+            if s is not None:
+                got.append(s)
+        p.stop()
+        return len(got)
+
+    def test_con_la_lista_llega_y_el_hub_no_rechaza_ni_avisa(self):
+        self.assertGreater(self.reproducir({"/patas/cmd": NOMBRES3}), 10, self.log)
+        texto = "\n".join(self.log)
+        self.assertNotIn("rechaz", texto)
+        self.assertNotIn("sin declarar su lista de nombres", texto)
+
+    def test_sin_la_lista_el_hub_la_exige_y_no_llega(self):
+        """(El contraste: sin names, como antes, require_names deja fuera a la reproducción.)"""
+        self.assertEqual(self.reproducir(None), 0, self.log)
+
+    def test_dice_una_vez_que_declara_la_lista_de_hoy(self):
+        """La grabación no guarda la lista con que se grabó: al empezar, se dice una vez por topic con lista que se
+        declara la de robot.toml y que no se revisa contra la de cuando se grabó. Sin lista (o con otro número de
+        articulaciones), no se dice nada."""
+        aviso = ("[agmen] declaro en '/patas/cmd' la lista de robot.toml; la grabación no guarda la suya, así que no "
+                 "se revisa que coincida con la de cuando se grabó")
+        for names, veces in (({"/patas/cmd": NOMBRES3}, 1), (None, 0), ({"/patas/cmd": ("a", "b")}, 0)):
+            with self.subTest(names=names):
+                out = io.StringIO()
+                p = play.Player(self.path, quiet=True, names=names, out=out)
+                p.start()
+                self.assertTrue(p.wait(10))
+                p.stop()
+                self.assertEqual(out.getvalue().count(aviso), veces, out.getvalue())
+
+    def test_otro_numero_de_articulaciones_va_sin_lista(self):
+        p = play.Player(self.path, quiet=True, names={"/patas/cmd": ("a", "b")})
+        self.addCleanup(p.stop)
+        p.start()
+        self.assertTrue(until_true(lambda: p._pubs, 3))
+        self.assertIsNone(next(iter(p._pubs.values())).names)
+
+
+def until_true(cond, seg):
+    end = time.monotonic() + seg
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return bool(cond())
+
+
+LECTOR_PATAS = """
+import time, agmen
+from agmen.msgs import JointCommand
+sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")
+end = time.monotonic() + 60
+try:
+    while time.monotonic() < end:
+        if sub.receive(0.2) is not None:
+            print("VISTO", flush=True)
+            time.sleep(0.5)
+except KeyboardInterrupt:
+    pass
+"""
+
+
+class TestAgmenRunPlayConNombres(unittest.TestCase):
+    """agmen run --play sobre el command de un [[joints]] con require_names: agmen run le pasa la lista al
+    reproductor, la reproducción llega al nodo y el hub no rechaza ni avisa."""
+
+    def test_llega_y_sin_aviso(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        grabacion_de_patas(os.path.join(d, "patas.mcap"), n=200)
+        with open(os.path.join(d, "lector.py"), "w", encoding="utf-8") as f:
+            f.write(LECTOR_PATAS)
+        toml = os.path.join(d, "robot.toml")
+        with open(toml, "w", encoding="utf-8") as f:
+            f.write('[robot]\nname = "r"\n\n[[node]]\nname = "lector"\ncmd = ["python", "lector.py"]\n\n'
+                    '[[joints]]\nname = "patas"\ncommand = "/patas/cmd"\nnames = ["cadera", "rodilla", "tobillo"]\n'
+                    'require_names = true\n\n[web]\nenabled = false\n')
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        hub = f"127.0.0.1:{s.getsockname()[1]}"
+        s.close()
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+               "AGMEN_HUB": hub}
+        kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+        p = subprocess.Popen([sys.executable, "-m", "agmen", "run", toml, "--no-browser", "--play",
+                              os.path.join(d, "patas.mcap")], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", cwd=d, **kw)
+        lines: list[str] = []
+        reader = threading.Thread(target=lambda: lines.extend(iter(p.stdout.readline, "")), daemon=True)
+        reader.start()
+        end = time.monotonic() + 40
+        while time.monotonic() < end and p.poll() is None and "VISTO" not in "".join(lines):
+            time.sleep(0.1)
+        time.sleep(0.5)
+        if p.poll() is None:
+            p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        try:
+            p.wait(30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        reader.join(5)
+        p.stdout.close()
+        out = "".join(lines)
+        self.assertIn("VISTO", out)
+        self.assertEqual(out.count("declaro en '/patas/cmd' la lista de robot.toml; la grabación no guarda la suya"),
+                         1, out)
+        self.assertNotIn("rechaz", out)
+        self.assertNotIn("sin declarar su lista de nombres", out)
+        self.assertNotIn("Traceback", out)
+
+
+class TestPlaySueltoContraRequireNames(unittest.TestCase):
+    """`agmen play` suelto (sin agmen run, sin lista) contra un hub con require_names: nunca fallar en silencio."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.path = os.path.join(self.dir, "patas.mcap")
+        grabacion_de_patas(self.path)
+        self.log: list[str] = []
+        self.hub = hubmod.Hub("127.0.0.1:0", log=self.log.append,
+                              joints=[hubmod.JointNames("/patas/cmd", NOMBRES3, True)])
+        parar = threading.Event()
+        threading.Thread(target=self.hub.serve, args=(parar,), daemon=True).start()
+        self.addCleanup(parar.set)
+        self.addr = f"127.0.0.1:{self.hub.sock.getsockname()[1]}"
+
+    def test_play_suelto_dice_el_rechazo_del_hub(self):
+        """`agmen play` suelto contra un hub con require_names: dice (una vez, sin traceback) que el hub rechazó
+        publicar en el topic y qué hacer (agmen run --play), no cuenta como reproducido lo rechazado y sale con 1."""
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+               "AGMEN_HUB": self.addr}
+        p = subprocess.run([sys.executable, "-m", "agmen", "play", self.path], env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60, cwd=self.dir)
+        salida = (p.stdout + p.stderr)
+        # (que el hub rechaza lo prueba TestPlayConNombres.test_sin_la_lista_el_hub_la_exige_y_no_llega)
+        dijo = ("rechaz" in salida.lower()) or ("require" in salida.lower())
+        self.assertTrue(dijo, f"agmen play calló el rechazo del hub (rc={p.returncode}):\n{salida}")
+        self.assertEqual(p.returncode, 1, salida)
+        self.assertEqual(salida.count("el hub rechazó publicar en '/patas/cmd'"), 1, salida)
+        self.assertIn("reproduce con agmen run robot.toml --play patas.mcap", salida)
+        self.assertIn("⏹ 0 mensajes en", salida)
+        self.assertIn("(40 rechazados por el hub en /patas/cmd)", salida)
+        self.assertIn("no se reprodujo nada de /patas/cmd", salida)
+        self.assertNotIn("Traceback", salida)
+
+    def test_sin_names_la_linea_pub_es_la_de_siempre_byte_a_byte(self):
+        """Sin [[joints]] (names=None o {}): el registro del reproductor no lleva `names`, ni con una tabla que no
+        nombra ese topic, ni con otro número de articulaciones."""
+        os.environ["AGMEN_HUB"] = self.addr
+        self.addCleanup(os.environ.pop, "AGMEN_HUB", None)
+        self.addCleanup(clock.configure, clock.REAL)
+        for names in (None, {}, {"/otro/topic": NOMBRES3}, {"/patas/cmd": ("a", "b")}):
+            with self.subTest(names=names):
+                p = play.Player(self.path, quiet=True, names=names)
+                p.start()
+                self.assertTrue(until_true(lambda: any(x._link is not None for x in list(p._pubs.values())), 5))
+                pub = next(x for x in list(p._pubs.values()) if x.topic == "/patas/cmd")
+                self.assertIsNone(pub.names)
+                self.assertNotIn(b"names", pub._link.beat_msg)
+                p.stop()
+
+    def test_player_suelto_tampoco_calla(self):
+        """El Player desde Python (sin lista) contra require_names: dice el rechazo del hub una vez, sin error en
+        stop(), y el resumen final no cuenta lo rechazado como reproducido."""
+        os.environ["AGMEN_HUB"] = self.addr
+        self.addCleanup(os.environ.pop, "AGMEN_HUB", None)
+        self.addCleanup(clock.configure, clock.REAL)
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            p = play.Player(self.path, quiet=False)
+            p.start()
+            p.wait(10)
+            try:
+                p.stop()
+            except Exception as e:  # noqa: BLE001
+                err.write(f"{type(e).__name__}: {e}")
+        texto = out.getvalue() + err.getvalue()
+        self.assertIsNone(p.error, texto)
+        self.assertTrue("rechaz" in texto.lower() or "require" in texto.lower(),
+                        f"Player calló el rechazo del hub:\n{texto}")
+        self.assertEqual(texto.count("el hub rechazó publicar en '/patas/cmd'"), 1, texto)
+        self.assertEqual(p.stats.messages, 0, texto)
+        self.assertEqual(p.stats.rejected, {"/patas/cmd": 40}, texto)
+        self.assertIn("⏹ terminó patas.mcap: 0 mensajes (40 rechazados por el hub en /patas/cmd)", texto)
+        self.assertNotIn("Traceback", texto)
+
+
+def grabacion_de_tres(path: str, n: int = 5) -> None:
+    """Tres topics de ImuSample (/a, /b, /c), cada uno con su source_id: tres publicadores al reproducir."""
+    w = _mcap.Writer(path, profile="agmen")
+    sc = w.add_schema("ImuSample", "agmen", wire.ImuSample.SCHEMA_TEXT.encode())
+    chs = [(w.add_channel(t, "agmen", sc), t, 0x4400 + k) for k, t in enumerate(("/a", "/b", "/c"))]
+    for i in range(n):
+        for k, (ch, topic, src) in enumerate(chs):
+            t = T0 + i * STEP + k
+            w.add_message(ch, t, t, i, wire.encode(imu(i), i, t, t, topic=topic, source_id=src, clock=wire.CLOCK_REAL))
+    w.close()
+
+
+def puerto_sin_hub() -> str:
+    """Un puerto UDP de 127.0.0.1 donde no escucha nadie (para correr sin hub)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    addr = f"127.0.0.1:{s.getsockname()[1]}"
+    s.close()
+    return addr
+
+
+class TestPlaySinRespuestaDelHub(unittest.TestCase):
+    """La espera a la primera respuesta del hub es un solo presupuesto (~1 s) para toda la reproducción: sin hub no
+    se espera por cada publicador, y lo mandado sin respuesta cuenta como reproducido; con un hub que acepta tarde,
+    llega todo; con uno que rechaza tarde, lo mandado antes de su respuesta cuenta como rechazado."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+        self.addCleanup(clock.configure, clock.REAL)
+
+    def _env(self, addr):
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": addr})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_sin_hub_tres_publicadores_no_suman_la_espera(self):
+        path = os.path.join(self.dir, "tres.mcap")
+        grabacion_de_tres(path)
+        self._env(puerto_sin_hub())
+        out = io.StringIO()
+        with contextlib.redirect_stderr(io.StringIO()):     # (el aviso de "no hay un agmen hub", si alcanza a salir)
+            t0 = time.monotonic()
+            p = play.Player(path, out=out)
+            p.start()
+            self.assertTrue(p.wait(20), out.getvalue())
+            publicadores = len(p._pubs)
+            s = p.stop()
+            dura = time.monotonic() - t0
+        self.assertEqual(publicadores, 3)
+        # Antes: 1 s más por cada publicador nuevo (3 × 1.1 s). Ahora: 0.1 s por publicador y un solo presupuesto de
+        # ~1 s entre la espera del principio y la del final.
+        self.assertLess(dura, 2.5, out.getvalue())
+        self.assertEqual(s.messages, 15, out.getvalue())   # sin hub, cuentan como reproducidos (como siempre)
+        self.assertEqual(s.topics, {"/a": 5, "/b": 5, "/c": 5})
+        self.assertEqual(s.rejected, {})
+        self.assertIn("⏹ terminó tres.mcap: 15 mensajes; el tiempo quedó en pausa al final de la grabación",
+                      out.getvalue())
+        self.assertNotIn("rechaz", out.getvalue())
+
+    def _hub_tarde(self, espera: float | None = None, senal: threading.Event | None = None, joints=True):
+        """Un hub (con require_names en /patas/cmd si `joints`) que empieza a contestar `espera` s después, o cuando
+        se ponga `senal` (los registros esperan en su socket). Al terminar la prueba se cancela y se cierra."""
+        req = [hubmod.JointNames("/patas/cmd", NOMBRES3, True)] if joints else None
+        hub = hubmod.Hub("127.0.0.1:0", log=lambda t: None, joints=req)
+        parar = threading.Event()
+
+        def servir():
+            if senal is not None and not senal.wait(20):
+                return
+            threading.Thread(target=hub.serve, args=(parar,), daemon=True).start()
+
+        if senal is not None:
+            arranque = threading.Thread(target=servir, daemon=True)
+            self.addCleanup(senal.set)           # (que el hilo que espera la señal no se quede colgado)
+        else:
+            arranque = threading.Timer(espera, servir)
+            self.addCleanup(arranque.cancel)
+        # addCleanup corre al revés: primero se cancela el arranque, luego se para y se cierra el hub (su socket).
+        self.addCleanup(hub.close)
+        self.addCleanup(parar.set)
+        arranque.start()
+        self._env(f"127.0.0.1:{hub.sock.getsockname()[1]}")
+        return hub
+
+    def _senal_al_mandar(self, n: int) -> threading.Event:
+        """Un Event que se pone cuando el reproductor ya mandó (send_packet) `n` paquetes."""
+        senal = threading.Event()
+        original = play._ReplayPublisher.send_packet
+        mandados = [0]
+
+        def contar(pub, data):
+            try:
+                return original(pub, data)
+            finally:
+                mandados[0] += 1
+                if mandados[0] >= n:
+                    senal.set()
+
+        parche = mock.patch.object(play._ReplayPublisher, "send_packet", contar)
+        parche.start()
+        self.addCleanup(parche.stop)
+        return senal
+
+    def test_hub_que_rechaza_tarde_los_conteos_no_cambian(self):
+        """El hub contesta (rechaza) pronto (dentro de la espera común del principio), a media reproducción (vencida
+        esa espera), o cuando la reproducción ya mandó todo (en la espera del final): lo mandado antes de su
+        respuesta cuenta como rechazado, no como reproducido."""
+        for n, espera in ((40, 0.5), (40, 1.2), (4, None)):
+            with self.subTest(n=n, espera=espera):
+                path = os.path.join(self.dir, f"patas{n}.mcap")
+                grabacion_de_patas(path, n=n)
+                senal = self._senal_al_mandar(n) if espera is None else None
+                if senal is not None:
+                    # El hub arranca cuando ya se mandó todo y contesta en la espera del final: se le da más
+                    # margen que los 0.2-0.3 s de verdad (la del principio queda igual, 0.7 s), para que una
+                    # máquina lenta no cambie el caso. La espera del final termina en cuanto el hub contesta.
+                    for nombre, valor in (("_ESPERA_HUB", 3.7), ("_ESPERA_FINAL", 3.0)):
+                        parche = mock.patch.object(play, nombre, valor)
+                        parche.start()
+                        self.addCleanup(parche.stop)
+                self._hub_tarde(espera, senal)
+                out = io.StringIO()
+                p = play.Player(path, out=out)
+                p.start()
+                self.assertTrue(p.wait(20), out.getvalue())
+                s = p.stop()
+                if senal is not None:
+                    self.assertTrue(senal.is_set(), out.getvalue())   # sí se mandó todo antes de que contestara
+                self.assertEqual(s.messages, 0, out.getvalue())
+                self.assertEqual(s.rejected, {"/patas/cmd": n}, out.getvalue())
+                self.assertEqual(out.getvalue().count("el hub rechazó publicar en '/patas/cmd'"), 1, out.getvalue())
+                self.assertIn(f"⏹ terminó patas{n}.mcap: 0 mensajes ({n} rechazados por el hub en /patas/cmd)",
+                              out.getvalue())
+
+    def test_hub_que_acepta_tarde_llega_todo(self):
+        """El hub empieza a contestar (y acepta) a los 0.3–0.6 s, con un suscriptor: lo que se mandó llega, y lo
+        reproducido es lo que llegó (antes, lo mandado antes de la respuesta del hub salía sin destino)."""
+        from agmen.msgs import JointCommand
+
+        for espera in (0.3, 0.6):
+            with self.subTest(espera=espera):
+                path = os.path.join(self.dir, f"acepta{espera}.mcap")
+                grabacion_de_patas(path, n=40)
+                self._hub_tarde(espera, joints=False)
+                sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")   # antes que el reproductor
+                self.addCleanup(sub.close)
+                out = io.StringIO()
+                p = play.Player(path, out=out)
+                p.start()
+                got = []
+                until = time.monotonic() + 20
+                while time.monotonic() < until and len(got) < 40:
+                    s = sub.receive(0.05)
+                    if s is not None:
+                        got.append(s)
+                    elif p.wait(0):      # terminó: un segundo más para lo que venga en camino, y ya
+                        until = min(until, time.monotonic() + 1.0)
+                self.assertTrue(p.wait(20), out.getvalue())
+                s = p.stop()
+                self.assertEqual(s.rejected, {}, out.getvalue())
+                self.assertEqual(s.messages, 40, out.getvalue())
+                self.assertEqual(len(got), 40, out.getvalue())
+                self.assertEqual([x.message.position[0] for x in got], [float(i) for i in range(40)])
+
+    # --- mientras se espera al hub, el tiempo de la grabación se detiene (RFC 0013 §5.1, B7) ---
+
+    def _patas(self, n: int) -> str:
+        path = os.path.join(self.dir, f"patas{n}.mcap")
+        grabacion_de_patas(path, n=n)
+        return path
+
+    def _presupuesto(self, total: float, final: float) -> None:
+        for nombre, valor in (("_ESPERA_HUB", total), ("_ESPERA_FINAL", final)):
+            parche = mock.patch.object(play, nombre, valor)
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def _esperando(self, n: int = 20, **kw):
+        """Un reproductor que está esperando la primera respuesta del hub: (reproductor, contesta, out). El hub no
+        contesta hasta `contesta()`, que regresa cuando la espera ya terminó. Con un plazo de 15 s en vez de 0.8 s,
+        para que una máquina lenta no cambie el caso."""
+        self._presupuesto(15.2, 0.2)
+        senal = threading.Event()
+        self._hub_tarde(senal=senal, joints=False)
+        out = io.StringIO()
+        p = play.Player(self._patas(n), out=out, quiet=True, **kw)
+        p.start()
+        self.addCleanup(p.stop)
+        self.assertTrue(until_true(lambda: p._pubs and p.clock._held, 10), "nunca esperó al hub")
+
+        def contesta():
+            senal.set()
+            self.assertTrue(until_true(lambda: not p.clock._held, 10), "la espera no terminó")
+
+        return p, contesta, out
+
+    def test_hub_que_contesta_tarde_no_hay_rafaga(self):
+        """El hub contesta a los ~0.6 s: llegan todos, y los primeros con los intervalos de la grabación."""
+        from agmen.msgs import JointCommand
+
+        self._presupuesto(5.2, 0.2)       # (que una máquina lenta no lo saque del plazo)
+        path = self._patas(20)
+        self._hub_tarde(0.6, joints=False)
+        sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")
+        self.addCleanup(sub.close)
+        out = io.StringIO()
+        p = play.Player(path, out=out)
+        self.addCleanup(p.stop)
+        p.start()
+        got = []
+        until = time.monotonic() + 20
+        while time.monotonic() < until and len(got) < 20:
+            s = sub.receive(0.05)
+            if s is not None:
+                got.append((time.monotonic(), s.message.position[0]))
+        self.assertEqual([x for _, x in got], [float(i) for i in range(20)], out.getvalue())
+        # Grabados: 9 intervalos de 50 ms = 0.45 s. Con el tiempo corriendo durante la espera, los primeros 10 u 11
+        # salían juntos (~0 s).
+        self.assertGreater(got[9][0] - got[0][0], 0.25, [round(t - got[0][0], 3) for t, _ in got])
+        self.assertTrue(p.wait(20))
+        self.assertEqual(p.stats.unanswered, {}, out.getvalue())     # contestó a tiempo: sin aviso
+        self.assertNotIn("⚠", out.getvalue())
+
+    def test_el_reloj_se_detiene_en_la_espera_y_nunca_regresa(self):
+        """/clock y la posición no avanzan durante la espera (y /clock lo dice, para que los nodos no sigan solos);
+        después siguen donde quedaron, y /clock nunca va hacia atrás."""
+        relojes = []
+        original = clock.update
+
+        def anota(m):
+            relojes.append((m.t, m.paused))
+            original(m)
+
+        with mock.patch.object(clock, "update", anota):
+            p, contesta, out = self._esperando()
+            antes, desde = p.info(), len(relojes)
+            time.sleep(0.4)
+            despues, hasta = p.info(), len(relojes)
+            self.assertEqual(despues["position"], antes["position"])
+            # (los 0.1 s que espera el publicador de /clock al arrancar tampoco cuentan)
+            self.assertLess(despues["position"], 0.09, "tampoco corrió antes de la espera")
+            self.assertFalse(despues["paused"], "el panel enseña la pausa del usuario, y no la pidió")
+            self.assertGreater(hasta, desde, "/clock sigue saliendo durante la espera")
+            self.assertEqual(set(relojes[desde:hasta]), {(relojes[desde][0], True)})
+            contesta()
+            self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+        self.assertGreaterEqual(p.info()["position"], 19 * 0.05)
+        ts = [t for t, _ in relojes]
+        self.assertEqual(ts, sorted(ts))
+
+    def test_pausa_pedida_en_la_espera(self):
+        p, contesta, out = self._esperando()
+        p.pause()
+        contesta()
+        a = p.info()
+        time.sleep(0.4)
+        b = p.info()
+        self.assertTrue(b["paused"])
+        self.assertEqual(a["position"], b["position"])
+        self.assertFalse(p.wait(0))
+        p.resume()
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+
+    def test_en_pausa_desde_antes_no_arranca_sola(self):
+        p, contesta, out = self._esperando(paused=True)   # como agmen run --play: el primer mensaje sale en pausa
+        contesta()
+        time.sleep(0.4)
+        self.assertTrue(p.info()["paused"])
+        self.assertEqual(p.info()["position"], 0.0)
+        self.assertFalse(p.wait(0))
+
+    def test_reanudar_pedido_en_la_espera(self):
+        p, contesta, out = self._esperando(paused=True)
+        p.resume()
+        time.sleep(0.2)
+        self.assertEqual(p.info()["position"], 0.0, "reanudar no adelanta el tiempo: sigue esperando al hub")
+        contesta()
+        self.assertFalse(p.info()["paused"])
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+
+    def test_velocidad_y_paso_pedidos_en_la_espera(self):
+        p, contesta, out = self._esperando()
+        antes = p.info()["position"]
+        p.set_speed(4.0)
+        p.step(0.2)                       # un paso: avanza 0.2 s y se queda en pausa, como siempre
+        contesta()
+        time.sleep(0.2)
+        info = p.info()
+        self.assertTrue(info["paused"])
+        self.assertEqual(info["speed"], 4.0)
+        self.assertAlmostEqual(info["position"], antes + 0.2, places=6)
+        p.resume()
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual(p.stats.messages, 20)
+
+    def test_stop_en_la_espera_sale_enseguida(self):
+        p, _, out = self._esperando()
+        t = time.monotonic()
+        s = p.stop()
+        self.assertLess(time.monotonic() - t, 5.0, "el plazo de esta prueba es de 15 s")
+        self.assertEqual((s.messages, s.unanswered), (0, {}))
+        self.assertEqual(out.getvalue(), "")
+
+    # --- lo que salió antes de que el hub contestara, se dice (RFC 0013 §5.1, B6) ---
+
+    AVISO = ("[agmen] ⚠ '{}': {} no haber llegado a nadie. Revisa que el hub (agmen run o agmen hub) esté corriendo "
+             "y no esté saturado, y reproduce otra vez")
+
+    def _avisos(self, out) -> list[str]:
+        return [x for x in out.getvalue().splitlines() if "⚠" in x]
+
+    def test_hub_que_contesta_despues_del_plazo_lo_dice(self):
+        """El aviso lleva los que de verdad no llegaron: los que el suscriptor no recibió."""
+        from agmen.msgs import JointCommand
+
+        self._presupuesto(0.4, 0.2)
+        path = self._patas(40)
+        self._hub_tarde(senal=self._senal_al_mandar(5), joints=False)
+        sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")
+        self.addCleanup(sub.close)
+        out = io.StringIO()
+        p = play.Player(path, out=out, quiet=True)
+        self.addCleanup(p.stop)
+        p.start()
+        got = []
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            s = sub.receive(0.05)
+            if s is not None:
+                got.append(s.message.position[0])
+            elif p.wait(0):
+                until = min(until, time.monotonic() + 0.5)
+        self.assertTrue(p.wait(0), out.getvalue())
+        n = 40 - len(got)
+        self.assertGreaterEqual(n, 5)
+        self.assertLess(n, 40, "el hub sí contestó a media reproducción")
+        self.assertEqual(got, [float(i) for i in range(n, 40)])
+        self.assertEqual(p.stats.messages, 40)      # se siguen contando como reproducidos
+        self.assertEqual(p.stats.unanswered, {"/patas/cmd": n})
+        self.assertEqual(self._avisos(out), [self.AVISO.format(
+            "/patas/cmd", f"{n} mensajes salieron antes de que el hub contestara y pueden")])
+
+    def test_sin_hub_lo_dice_una_vez_por_topic_con_la_suma(self):
+        path = os.path.join(self.dir, "fuentes.mcap")
+        w = _mcap.Writer(path, profile="agmen")
+        sc = w.add_schema("ImuSample", "agmen", wire.ImuSample.SCHEMA_TEXT.encode())
+        chs = {t: w.add_channel(t, "agmen", sc) for t in ("/a", "/b")}
+        # /a con dos fuentes (3 + 2 mensajes) y /b con un solo mensaje.
+        for i, (topic, src) in enumerate((("/a", 1), ("/a", 1), ("/b", 3), ("/a", 1), ("/a", 2), ("/a", 2))):
+            t = T0 + i * STEP
+            w.add_message(chs[topic], t, t, i, wire.encode(imu(i), i, t, t, topic=topic, source_id=src,
+                                                           clock=wire.CLOCK_REAL))
+        w.close()
+        self._env(puerto_sin_hub())
+        out = io.StringIO()
+        with contextlib.redirect_stderr(io.StringIO()):
+            p = play.Player(path, out=out, quiet=True)
+            p.start()
+            self.assertTrue(p.wait(20), out.getvalue())
+            s = p.stop()
+        self.assertEqual(s.topics, {"/a": 5, "/b": 1})
+        self.assertEqual(s.unanswered, {"/a": 5, "/b": 1})
+        self.assertEqual(self._avisos(out), [
+            self.AVISO.format("/a", "5 mensajes salieron antes de que el hub contestara y pueden"),
+            self.AVISO.format("/b", "1 mensaje salió antes de que el hub contestara y puede")])
+
+    def test_en_bucle_lo_dice_sin_esperar_a_que_lo_detengan(self):
+        self._presupuesto(0.4, 0.2)
+        path = self._patas(20)            # el hub contesta a media primera vuelta (le quedan ~0.8 s)
+        self._hub_tarde(senal=self._senal_al_mandar(3), joints=False)
+        out = io.StringIO()
+        p = play.Player(path, out=out, quiet=True, loop=True)
+        self.addCleanup(p.stop)
+        p.start()
+        self.assertTrue(until_true(lambda: self._avisos(out), 20), "no lo dijo mientras corría")
+        vueltas = p.stats.passes
+        self.assertTrue(until_true(lambda: p.stats.passes >= vueltas + 2, 20))
+        s = p.stop()
+        self.assertEqual(len(self._avisos(out)), 1, out.getvalue())
+        self.assertIn(f"'/patas/cmd': {s.unanswered['/patas/cmd']} mensajes salieron antes de que", out.getvalue())
+
+    def test_en_bucle_sin_hub_lo_dice_en_la_primera_vuelta(self):
+        """El hub nunca contesta: se dice al acabar la primera vuelta, una sola vez, y como el número sigue creciendo
+        no se afirma un total."""
+        self._presupuesto(0.4, 0.2)
+        self._env(puerto_sin_hub())
+        out = io.StringIO()
+        with contextlib.redirect_stderr(io.StringIO()):
+            p = play.Player(self._patas(5), out=out, quiet=True, loop=True)
+            self.addCleanup(p.stop)
+            p.start()
+            self.assertTrue(until_true(lambda: p.stats.passes >= 3, 20))
+            self.assertEqual(self._avisos(out), [self.AVISO.format(
+                "/patas/cmd", "5 mensajes salieron hasta ahora sin que el hub conteste y pueden")])
+            s = p.stop()
+        self.assertEqual(len(self._avisos(out)), 1, out.getvalue())
+        self.assertGreaterEqual(s.unanswered["/patas/cmd"], 15)      # la cuenta sí queda completa
+        self.assertEqual(s.unanswered["/patas/cmd"], s.messages)
+
+    def test_si_falla_a_la_mitad_tambien_dice_lo_pendiente(self):
+        """Lo pendiente al fallar se cuenta y se dice, sin el mensaje que no salió; el error sale en stop()."""
+        mandados = [0]
+
+        def falla(pub, data, dest):       # con el hub callado no hay destinos: se le pone uno (ver abajo)
+            mandados[0] += 1
+            if mandados[0] > 3:
+                raise OSError("se rompió al mandar")
+            return True
+
+        self._env(puerto_sin_hub())
+        out = io.StringIO()
+        crear = play._ReplayPublisher.__init__
+
+        def con_destino(pub, *a, **k):
+            crear(pub, *a, **k)
+            pub.dests = [("127.0.0.1", 9)]
+            pub._announced_at = time.monotonic() + 1000     # sin anuncios: _send_any solo ve los mensajes
+
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(play._ReplayPublisher, "_send_any", falla), \
+                mock.patch.object(play._ReplayPublisher, "__init__", con_destino):
+            p = play.Player(self._patas(10), out=out, quiet=True)
+            p.start()
+            self.assertTrue(p.wait(20), out.getvalue())
+            with self.assertRaisesRegex(OSError, "se rompió al mandar"):
+                p.stop()
+        self.assertEqual((p.stats.messages, p.stats.unanswered), (3, {"/patas/cmd": 3}))   # el 4.º no salió
+        self.assertEqual(self._avisos(out), [self.AVISO.format(
+            "/patas/cmd", "3 mensajes salieron antes de que el hub contestara y pueden")])
+
+    # --- /clock rechazado por el hub: los datos se reproducen igual ---
+
+    def test_clock_rechazado_no_impide_reproducir(self):
+        """Otro nodo ya publica /clock con otro tipo: el hilo del reloj lo dice, y los datos llegan todos."""
+        from agmen.msgs import JointCommand
+
+        self._hub_tarde(0.0, joints=False)
+        otro = agmen.Publisher(OtroClock, "/clock")
+        self.addCleanup(otro.close)
+        sub = agmen.Subscriber(JointCommand[3], "/patas/cmd")
+        self.addCleanup(sub.close)
+        # Que el hub ya conozca el otro /clock: si no, ganaría el del reproductor.
+        def lo_conoce():
+            try:
+                return any(f.get("topic") == "/clock" for _, f in hubmod.query(os.environ["AGMEN_HUB"], timeout=0.5))
+            except ConnectionError:       # el hub todavía arranca
+                return False
+
+        self.assertTrue(until_true(lo_conoce, 10))
+        antes = set(threading.enumerate())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            p = play.Player(self._patas(10), out=io.StringIO(), quiet=True)
+            p.start()                     # antes lanzaba HubRejected
+            got = []
+            until = time.monotonic() + 20
+            while time.monotonic() < until and len(got) < 10:
+                s = sub.receive(0.05)
+                if s is not None:
+                    got.append(s.message.position[0])
+            self.assertTrue(p.wait(20))
+            with contextlib.suppress(wire.HubRejected):   # la pausa del final sí lo reporta (como antes de B7)
+                p.stop()
+        self.assertEqual(got, [float(i) for i in range(10)])
+        self.assertEqual(p.stats.messages, 10)
+        self.assertIn("⚠ /clock: el hub rechazó publicar en '/clock'", err.getvalue())
+        self.assertTrue(until_true(lambda: not set(threading.enumerate()) - antes, 10),
+                        [t.name for t in set(threading.enumerate()) - antes])
+
+    def test_hub_normal_no_avisa(self):
+        self._hub_tarde(0.0, joints=False)
+        time.sleep(0.2)                   # el hub ya contesta
+        out = io.StringIO()
+        p = play.Player(self._patas(5), out=out)
+        self.addCleanup(p.stop)
+        p.start()
+        self.assertTrue(p.wait(20), out.getvalue())
+        self.assertEqual((p.stats.messages, p.stats.unanswered), (5, {}))
+        self.assertEqual(self._avisos(out), [])
+
+
+class TestPlayRechazoPorTipo(unittest.TestCase):
+    """El hub rechaza por el tipo (otro nodo ya usa el topic con otro tipo): el qué hacer de agmen play no afirma que
+    sea por la lista de nombres, y con la marca de agmen run no sugiere agmen run --play."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+        self.path = os.path.join(self.dir, "patas.mcap")
+        grabacion_de_patas(self.path)
+        self.hub = hubmod.Hub("127.0.0.1:0", log=lambda t: None)
+        parar = threading.Event()
+        threading.Thread(target=self.hub.serve, args=(parar,), daemon=True).start()
+        self.addCleanup(parar.set)
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{self.hub.sock.getsockname()[1]}"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(clock.configure, clock.REAL)
+        otro = agmen.Publisher(wire.ImuSample, "/patas/cmd")   # el topic ya es de tipo ImuSample
+        self.addCleanup(otro.close)
+
+    def reproducir(self, **kw) -> tuple[str, play.PlayStats]:
+        out = io.StringIO()
+        p = play.Player(self.path, out=out, **kw)
+        p.start()
+        self.assertTrue(p.wait(20), out.getvalue())
+        s = p.stop()
+        return out.getvalue(), s
+
+    def linea(self, texto: str) -> str:
+        lineas = [x for x in texto.splitlines() if "el hub rechazó publicar en '/patas/cmd'" in x]
+        self.assertEqual(len(lineas), 1, texto)
+        return lineas[0]
+
+    def test_suelto(self):
+        texto, s = self.reproducir()
+        linea = self.linea(texto)
+        self.assertIn("'/patas/cmd' ya es de tipo ImuSample", linea)
+        self.assertIn("Un topic, un tipo", linea)                # el qué hacer del hub, entero
+        self.assertIn("No reproduzco '/patas/cmd' mientras el hub lo rechace. Si el rechazo es por la lista de "
+                      "nombres de un [[joints]], reproduce con agmen run robot.toml --play patas.mcap: declara la "
+                      "lista de robot.toml", linea)
+        self.assertNotIn("Si es el topic de un [[joints]]", linea)
+        self.assertNotIn("Declaré", linea)
+        self.assertEqual((s.messages, s.rejected), (0, {"/patas/cmd": 40}))
+
+    def test_desde_agmen_run_sin_lista(self):
+        texto, s = self.reproducir(from_run=True)
+        linea = self.linea(texto)
+        self.assertIn("'/patas/cmd' ya es de tipo ImuSample", linea)
+        self.assertTrue(linea.endswith("No reproduzco '/patas/cmd' mientras el hub lo rechace."), linea)
+        self.assertNotIn("agmen run robot.toml --play", texto)
+        self.assertNotIn("[[joints]]", linea)
+        self.assertEqual((s.messages, s.rejected), (0, {"/patas/cmd": 40}))
+
+    def test_desde_agmen_run_con_lista(self):
+        texto, s = self.reproducir(from_run=True, names={"/patas/cmd": NOMBRES3})
+        linea = self.linea(texto)
+        self.assertIn("'/patas/cmd' ya es de tipo ImuSample", linea)
+        self.assertIn("No reproduzco '/patas/cmd' mientras el hub lo rechace. Si el rechazo es por la lista de "
+                      "nombres de un [[joints]]: declaré la de robot.toml; corrígela ahí o, si el hub ya corría, "
+                      "reinicia el robot (ese hub puede ser de otro robot.toml)", linea)
+        self.assertNotIn("agmen run robot.toml --play", texto)
+        self.assertNotIn("Declaré", linea)
+
+    def test_desde_agmen_run_con_otro_numero(self):
+        texto, s = self.reproducir(from_run=True, names={"/patas/cmd": ("a", "b")})
+        linea = self.linea(texto)
+        self.assertIn("No reproduzco '/patas/cmd' mientras el hub lo rechace. Si el rechazo es por la lista de "
+                      "nombres de un [[joints]]: la grabación trae JointCommand de 3 articulaciones y [[joints]] "
+                      "nombra 2, así que no declaré la lista; corrige [[joints]] en robot.toml o usa una grabación "
+                      "con ese número de articulaciones", linea)
+        self.assertNotIn("agmen run robot.toml --play", texto)
 
 
 if __name__ == "__main__":

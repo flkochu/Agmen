@@ -2282,6 +2282,105 @@ class TestSesion(ServerCase):
         self.assertTrue(any("la laptop usa Agmen 0.0.1" in t for t, _ in self.said), self.said)
 
 
+class TestHubAnteriorEnElAgente(ServerCase):
+    """RFC 0013 D6 = d: en la otra computadora ya corre un agmen hub anterior (no compara names=). El agente lo
+    reusa y el aviso llega a la laptop (a la pantalla de quien corrió agmen run), una vez."""
+
+    JOINTS = ('\n[[joints]]\nname = "patas"\nstate = "/patas/estado"\ncommand = "/patas/cmd"\n'
+              'names = ["cadera", "rodilla"]\n')
+
+    def propia(self, version):
+        p = mock.patch("agmen._version.__version__", version)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def avisos(self, version_del_hub: str, extra: str) -> list[str]:
+        self.propia("0.15.0")
+        p = mock.patch("agmen.hub.ping", lambda addr, *a, **k: version_del_hub)
+        p.start()
+        self.addCleanup(p.stop)
+        self.start_server(write=False)
+        self.write_toml(extra, **{"[hub]\nenabled = false\n": ""})
+        cli, fin = self.sesion()
+        self.assertEqual(fin["op"], "sesion_ok", fin)
+        self.assertTrue(cli.wait(lambda ms: any(m["op"] == "log" and "sesión de" in m.get("linea", "") for m in ms)),
+                        cli.msgs)
+        time.sleep(0.3)
+        return [m["linea"] for m in cli.all("log", nodo="agmen") if "anterior a 0.15.0" in m["linea"]]
+
+    def test_el_aviso_llega_a_la_laptop_una_vez(self):
+        avisos = self.avisos("0.14.0", self.JOINTS)
+        self.assertEqual(len(avisos), 1, avisos)
+        # El aviso se lee en la laptop: nombra la computadora donde corre ese hub, no "esta computadora", y dice que
+        # ahí el hub nuevo lo arranca agmen agent.
+        self.assertRegex(avisos[0], r"el agmen hub de 'robot' que ya corre en \S+ es Agmen 0\.14\.0, anterior a "
+                                    r"0\.15\.0: ")
+        self.assertIn("no compara los nombres de las articulaciones", avisos[0])
+        self.assertTrue(avisos[0].endswith("Actualiza Agmen en 'robot' y detén ese agmen hub (o el agmen run que lo "
+                                           "arrancó) para que agmen agent arranque uno al día"), avisos[0])
+        self.assertNotIn("esta computadora", avisos[0])
+        self.assertNotIn("agmen run arranque", avisos[0])
+
+    def test_sin_joints_no_hay_aviso(self):
+        self.assertEqual(self.avisos("0.14.0", ""), [])
+
+    def test_hub_al_dia_no_hay_aviso(self):
+        self.assertEqual(self.avisos("0.15.0", self.JOINTS), [])
+
+
+class TestHubAnteriorEnElAgenteBordes(TestHubAnteriorEnElAgente):
+    """Confirmación del bloque 2: el aviso del hub anterior, en sesiones seguidas y con versiones raras. (Hereda y repite
+    las de arriba.)"""
+
+    def lineas(self, cli):
+        return [m["linea"] for m in cli.all("log", nodo="agmen") if "anterior a 0.15.0" in m["linea"]]
+
+    def prepara(self, version_del_hub):
+        self.propia("0.15.0")
+        self.version = [version_del_hub]
+        p = mock.patch("agmen.hub.ping", lambda addr, *a, **k: self.version[0])
+        p.start()
+        self.addCleanup(p.stop)
+        self.start_server(write=False)
+        self.write_toml(self.JOINTS, **{"[hub]\nenabled = false\n": ""})
+
+    def abre(self):
+        cli, fin = self.sesion()
+        self.assertEqual(fin["op"], "sesion_ok", fin)
+        self.assertTrue(cli.wait(lambda ms: any(m["op"] == "log" and "sesión de" in m.get("linea", "") for m in ms)),
+                        cli.msgs)
+        time.sleep(0.3)
+        return cli
+
+    def test_dos_sesiones_seguidas_cada_una_oye_el_aviso_una_sola_vez(self):
+        """El aviso es por sesión (la laptop nueva debe enterarse); dentro de una sesión no se repite."""
+        self.prepara("0.14.0")
+        cli = self.abre()
+        self.assertEqual(len(self.lineas(cli)), 1, self.lineas(cli))
+        cli.send({"op": "adios"})
+        self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+        cli2 = self.abre()
+        self.assertEqual(len(self.lineas(cli2)), 1, self.lineas(cli2))
+        self.assertEqual(len(self.lineas(cli)), 1, "la primera sesión recibió el aviso otra vez")
+
+    def test_versiones_raras_el_aviso_sale_limpio_y_corto(self):
+        raras = {"control": "0.14.0\x1b[31m\x07\r\nFALSO", "gigante": "9" * 5000, "sufijo_gigante": "0.14.0-" + "a" * 5000,
+                 "vacia": "", "pregunta": "?"}
+        for nombre, v in raras.items():
+            with self.subTest(version=nombre):
+                if nombre == "control":
+                    self.prepara(v)
+                self.version[0] = v
+                cli = self.abre()
+                avisos = self.lineas(cli)
+                self.assertEqual(len(avisos), 1, avisos)
+                for a in avisos:
+                    self.assertFalse([c for c in a if ord(c) < 32 or ord(c) == 127], repr(a[:200]))
+                    self.assertLess(len(a), 1500, len(a))
+                cli.send({"op": "adios"})
+                self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+
+
 class EspiaPopen:
     """Anota cada subprocess.Popen (y deja que se haga de verdad)."""
 

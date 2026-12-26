@@ -8,8 +8,15 @@
    válido (sin la palabra NaN).
 4. `agmen record` -> `agmen info` -> `agmen play` -> `agmen export --parquet` y `--foxglove`, y el
    .mcap leído por mcap.js + agmen.js (el lector del panel, si hay Node).
+5. Articulaciones (RFC 0013 §3.4, bloque 2): la plantilla de C++ (`JointState<12>` y
+   `JointCommand<12>` de <agmen/joints.hpp>, tests/joints_peer.cpp) y `JointState[12]` /
+   `JointCommand[12]` de Python, en los dos sentidos y con los dos núcleos: bytes, t_data y NaN
+   intactos. Y el número es parte del tipo: C++ con `JointState<2>` en un topic que ya es de
+   `JointState[12]` es rechazado por el hub, y el aviso muestra `f32[2]`. Y los nombres declarados al
+   hub (RFC 0013 D6, `names=`): C++ y Python con la misma lista se entienden en los dos sentidos, y el
+   segundo con la lista en otro orden es rechazado (con el texto del hub).
 
-    python scripts/estandar_smoke.py              # requiere haber compilado antes (build/bin/estandar_peer)
+    python scripts/estandar_smoke.py              # requiere haber compilado antes (build/bin/estandar_peer y joints_peer)
     python scripts/estandar_smoke.py --required   # en el CI: sin núcleo de C++, Node o pyarrow, falla
 """
 
@@ -56,6 +63,70 @@ def make(kind: str, i: int):
     if i % 2 == 1:
         u.orientation = msgs.Quaternionf.from_wxyz(0.5, 0.5, -0.5, 0.5)
     return u
+
+
+def make_joint(kind: str, n: int, i: int):
+    """El mensaje i de las articulaciones: el mismo que arma tests/joints_peer.cpp.
+    Estado: position[j] = i + j/8; velocity[j] = -(i + j) en las impares, NaN en las pares; effort, NaN.
+    Comando: position[j] = i + j/2; velocity 0; effort = -j/4; kp = 20 + j en los i impares y NaN en los
+    pares; kd, NaN siempre."""
+    from agmen.msgs import JointCommand, JointState
+
+    if kind == "state":
+        return JointState[n](position=[i + 0.125 * j for j in range(n)],
+                             velocity=[-(i + j) if j % 2 == 1 else math.nan for j in range(n)])
+    c = JointCommand[n](position=[i + 0.5 * j for j in range(n)], effort=[-0.25 * j for j in range(n)])
+    if i % 2 == 1:
+        c.kp = [20.0 + j for j in range(n)]
+    return c
+
+
+def worker_joints() -> int:
+    """`--pyj pub|sub|rechazo state|command N /topic K [--names a,b,...]`: el lado de Python de las
+    articulaciones. Con --names declara esa lista al hub. `rechazo` publica hasta que el hub lo rechace
+    (máx. 15 s) e imprime "RECHAZADO <motivo>"; si nunca lo rechaza, termina con 3."""
+    import agmen
+    from agmen import wire
+    from agmen.msgs import JointCommand, JointState
+
+    args = sys.argv[2:]
+    names = None
+    if len(args) >= 2 and args[-2] == "--names":
+        names, args = args[-1].split(","), args[:-2]
+    mode, kind, n, topic, k = args[0], args[1], int(args[2]), args[3], int(args[4])
+    cls = (JointState if kind == "state" else JointCommand)[n]
+    if mode == "rechazo":
+        pub = agmen.Publisher(cls, topic, names=names)
+        end = time.monotonic() + 15
+        try:
+            while time.monotonic() < end:
+                pub.publish(cls())
+                time.sleep(0.02)
+        except wire.HubRejected as e:
+            print(f"RECHAZADO {e}", flush=True)
+            return 0
+        finally:
+            pub.close()
+        print("NO LO RECHAZÓ en 15 s", flush=True)
+        return 3
+    if mode == "pub":
+        pub = agmen.Publisher(cls, topic, names=names)
+        for i in range(k):
+            pub.publish(make_joint(kind, n, i), t_data=T0 + 1000 * i)
+            time.sleep(0.01)
+        pub.close()
+        return 0
+    sub = agmen.Subscriber(cls, topic, names=names)
+    print("LISTO", flush=True)
+    got, end = 0, time.monotonic() + 20
+    while got < k and time.monotonic() < end:
+        s = sub.receive(0.1)
+        if s is not None:
+            sys.stdout.write(f"RX {s.envelope.t_data} {s.message.encode_payload().hex()}\n")   # una escritura por línea
+            sys.stdout.flush()
+            got += 1
+    sub.close()
+    return 0 if got else 2
 
 
 def worker() -> int:
@@ -107,6 +178,43 @@ def missing(what: str) -> None:
         failures += 1
     else:
         print(f"OMITIDO {what}", flush=True)
+
+
+def run(cmd, env, timeout: float = 60) -> subprocess.CompletedProcess:
+    """subprocess.run con la salida como texto (lo que no sea UTF-8 se reemplaza, no truena). Si se vence el
+    tope, no sale un traceback: devuelve código -1 y lo dice en stderr, y la FALLA que lo revisa lo muestra."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                              timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as e:
+        def text(x):
+            return x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+        return subprocess.CompletedProcess(cmd, -1, text(e.stdout),
+                                           text(e.stderr) + f"\n[se venció el tope de {timeout:g} s: {cmd[0]} no terminó]")
+
+
+def parities(rows) -> tuple[int, int]:
+    """Cuántos mensajes pares e impares llegaron (por su t_data). Es UDP: no se exigen todos, pero sí de los
+    dos tipos (en Imu, los impares traen orientación y los pares NaN)."""
+    idx = [(t - T0) // 1000 for t, _ in rows]
+    return sum(1 for i in idx if i % 2 == 0), sum(1 for i in idx if i % 2 == 1)
+
+
+def check_imu_nans(rows, label) -> None:
+    """Decodificado de verdad, en TODOS los que llegaron: orientación NaN en los pares, la puesta en los impares."""
+    from agmen import msgs
+
+    bad = []
+    for t_data, h in rows:
+        i = (t_data - T0) // 1000
+        o = msgs.Imu.decode_payload(bytes.fromhex(h)).orientation
+        vals = (o.w, o.x, o.y, o.z)
+        ok = all(math.isnan(v) for v in vals) if i % 2 == 0 else vals == (0.5, 0.5, -0.5, 0.5)
+        if not ok:
+            bad.append(f"i={i}: {vals}")
+    even, odd = parities(rows)
+    check(f"  {label}: la orientación sin medir llega como NaN ({even} pares y {odd} impares revisados)",
+          even > 0 and odd > 0 and not bad, str(bad[:3]))
 
 
 def wait_for(cond, timeout: float, every: float = 0.05) -> bool:
@@ -286,8 +394,152 @@ def check_bytes(rows, kind, n):
     return bad
 
 
+def check_bytes_joints(rows, kind, n, k):
+    bad = []
+    for t_data, h in rows:
+        i = (t_data - T0) // 1000
+        if t_data != T0 + 1000 * i or not 0 <= i < k:
+            bad.append(f"t_data inesperado {t_data}")
+        elif bytes.fromhex(h) != make_joint(kind, n, i).encode_payload():
+            bad.append(f"bytes distintos en i={i}")
+    return bad
+
+
+def check_joint_nans(rows, kind, n, label):
+    """Decodificado de verdad con la clase de Python: los NaN están donde los puso quien publicó."""
+    from agmen.msgs import JointCommand, JointState
+
+    bad = []
+    for t_data, h in rows:
+        i = (t_data - T0) // 1000
+        if kind == "state":
+            m = JointState[n].decode_payload(bytes.fromhex(h))
+            ok = (all(math.isnan(e) for e in m.effort)
+                  and all(math.isnan(v) == (j % 2 == 0) for j, v in enumerate(m.velocity))
+                  and m.position[n - 1] == i + 0.125 * (n - 1))
+        else:
+            m = JointCommand[n].decode_payload(bytes.fromhex(h))
+            ok = (all(math.isnan(x) for x in m.kd) and all(math.isnan(x) == (i % 2 == 0) for x in m.kp)
+                  and m.velocity == [0.0] * n and m.position[1] == i + 0.5)
+        if not ok:
+            bad.append(f"i={i}: {m!r}")
+    check(f"  {label}: los NaN llegan donde estaban ({len(rows)} revisados)", bool(rows) and not bad, str(bad[:2]))
+
+
+def joints_smoke(py, env0, backends, hub_addr, procs) -> None:
+    """5) Articulaciones: C++ (JointState<12>, JointCommand<12>) <-> Python (JointState[12], JointCommand[12])."""
+    jpeer = str(BIN / f"joints_peer{EXE}")
+    if not Path(jpeer).exists():
+        check("articulaciones: existe joints_peer", False, f"no existe {jpeer}: compila antes (cmake --build build)")
+        return
+    n, k = 12, 40
+    for backend in backends:
+        env = {**env0, "AGMEN_BACKEND": backend}
+        for kind in ("state", "command"):
+            name = {"state": "JointState", "command": "JointCommand"}[kind]
+            topic = f"/joints_{kind}_{backend}"
+            # C++ -> Python
+            sub = Proc("receptor de Python", py + [str(Path(__file__)), "--pyj", "sub", kind, str(n), topic, str(k)], env)
+            procs.append(sub)
+            ready = sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic, sub), 15, 0.1)
+            cpp = run([jpeer, "pub", kind, str(n), topic, str(k)], env)
+            sub.wait(30)
+            rows = rx_lines(sub, f"C++ -> Python {name}<{n}> ({backend})")
+            bad = check_bytes_joints(rows, kind, n, k)
+            even, odd = parities(rows)
+            check(f"C++ publica {name}<{n}> -> Python {name}[{n}] ({backend}): bytes y t_data intactos "
+                  f"({len(rows)}/{k} llegaron: {even} pares, {odd} impares)",
+                  ready and cpp.returncode == 0 and len(rows) >= k // 2 and even and odd and not bad,
+                  f"{bad[:3]}\npeer: {cpp.stdout}{cpp.stderr}\npython: {sub.everything()}")
+            check_joint_nans(rows, kind, n, f"C++ -> Python {name} ({backend})")
+            # Python -> C++
+            topic2 = topic + "_rev"
+            cpp_sub = Proc("receptor de C++", [jpeer, "sub", kind, str(n), topic2, str(k)], env)
+            procs.append(cpp_sub)
+            ready = cpp_sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic2, cpp_sub), 15, 0.1)
+            pyp = run(py + [str(Path(__file__)), "--pyj", "pub", kind, str(n), topic2, str(k)], env)
+            cpp_sub.wait(20)
+            rows = rx_lines(cpp_sub, f"Python -> C++ {name} ({backend})")
+            bad = check_bytes_joints(rows, kind, n, k)
+            even, odd = parities(rows)
+            check(f"Python {name}[{n}] ({backend}) publica -> C++ {name}<{n}>: bytes y t_data intactos "
+                  f"({len(rows)}/{k}: {even} pares, {odd} impares)",
+                  ready and pyp.returncode == 0 and len(rows) >= k // 2 and even and odd and not bad,
+                  f"{bad[:3]}\npython: {pyp.stdout}{pyp.stderr}\ncpp: {cpp_sub.everything()}")
+            check_joint_nans(rows, kind, n, f"Python -> C++ {name} ({backend})")
+        # El número es parte del tipo: con Python escuchando JointState[12], C++ con JointState<2> no entra.
+        topic = f"/joints_mezcla_{backend}"
+        sub = Proc("receptor de Python", py + [str(Path(__file__)), "--pyj", "sub", "state", "12", topic, "1"], env)
+        procs.append(sub)
+        ready = sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic, sub), 15, 0.1)
+        rej = run([jpeer, "rechazo", "state", "2", topic], env)
+        sub.stop()
+        # El aviso dice en qué cambian (RFC 0013 §3.4): el Subscriber de Python no manda su esquema, el
+        # Publisher de C++ sí, así que se ve la forma del que llega.
+        check(f"el hub rechaza JointState<2> de C++ en un topic de JointState[12] ({backend}) y muestra f32[2]",
+              ready and rej.returncode == 0 and "RECHAZADO" in rej.stdout and "ya es de tipo JointState" in rej.stdout
+              and "el que llega es JointState{f32[2] position;" in rej.stdout,
+              f"código {rej.returncode}\n{rej.stdout}{rej.stderr}")
+        joints_names_smoke(py, env, backend, jpeer, hub_addr, procs)
+
+
+def rx_lines_quiet(proc: "Proc") -> list[str]:
+    """Las líneas RX que lleva `proc` (sin revisar nada)."""
+    return [ln for ln in proc.text().splitlines() if ln.startswith("RX ")]
+
+
+PATAS = ("FR_hip", "FR_thigh", "FR_calf", "FL_hip", "FL_thigh", "FL_calf",
+         "RR_hip", "RR_thigh", "RR_calf", "RL_hip", "RL_thigh", "RL_calf")
+PATAS_OTRO_ORDEN = PATAS[3:6] + PATAS[:3] + PATAS[6:]
+
+
+def joints_names_smoke(py, env, backend, jpeer, hub_addr, procs) -> None:
+    """5b) Los nombres declarados al hub (RFC 0013 §3.4, D6 = d) entre C++ y Python: con la misma lista los datos
+    llegan; el segundo que declara la lista en otro orden es rechazado por el hub (con el texto del hub)."""
+    n, k = 12, 20
+    sigue = str(10 * k)   # el receptor sigue registrado (con su lista) mientras llega el del otro orden
+    bien, mal = ["--names", ",".join(PATAS)], ["--names", ",".join(PATAS_OTRO_ORDEN)]
+    me = [str(Path(__file__)), "--pyj"]
+    # C++ publica con la lista -> Python (backend) escucha con la misma; luego C++ con otro orden: rechazado.
+    topic = f"/joints_nombres_{backend}"
+    sub = Proc("receptor de Python con names", py + me + ["sub", "command", str(n), topic, sigue] + bien, env)
+    procs.append(sub)
+    ready = sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic, sub), 15, 0.1)
+    cpp = run([jpeer, "pub", "command", str(n), topic, str(k)] + bien, env)
+    wait_for(lambda: len(rx_lines_quiet(sub)) >= k, 15, 0.1)
+    rej = run([jpeer, "rechazo", "command", str(n), topic] + mal, env)
+    sub.stop()
+    rows = rx_lines(sub, f"C++ -> Python con names ({backend})")
+    bad = check_bytes_joints(rows, "command", n, k)
+    check(f"names: C++ publica JointCommand<12> con la lista -> Python ({backend}) con la misma: llegan "
+          f"({len(rows)}/{k})", ready and cpp.returncode == 0 and len(rows) >= k // 2 and not bad,
+          f"{bad[:3]}\npeer: {cpp.stdout}{cpp.stderr}\npython: {sub.everything()}")
+    check(f"names: C++ con la lista en otro orden es rechazado por el hub ({backend}), con el texto del hub",
+          rej.returncode == 0 and f"RECHAZADO el hub rechazó publicar en '{topic}': '{topic}': " in rej.stdout
+          and "declara FL_hip, FL_thigh…" in rej.stdout and "FR_hip, FR_thigh…" in rej.stdout,
+          f"código {rej.returncode}\n{rej.stdout}{rej.stderr}")
+    # Al revés: C++ escucha con la lista -> Python (backend) publica con la misma; luego Python con otro orden.
+    topic2 = topic + "_rev"
+    cpp_sub = Proc("receptor de C++ con names", [jpeer, "sub", "command", str(n), topic2, sigue] + bien, env)
+    procs.append(cpp_sub)
+    ready = cpp_sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic2, cpp_sub), 15, 0.1)
+    pyp = run(py + me + ["pub", "command", str(n), topic2, str(k)] + bien, env)
+    wait_for(lambda: len(rx_lines_quiet(cpp_sub)) >= k, 15, 0.1)
+    pyr = run(py + me + ["rechazo", "command", str(n), topic2, "0"] + mal, env)
+    cpp_sub.stop()
+    rows = rx_lines(cpp_sub, f"Python -> C++ con names ({backend})")
+    bad = check_bytes_joints(rows, "command", n, k)
+    check(f"names: Python ({backend}) publica JointCommand[12] con la lista -> C++ con la misma: llegan "
+          f"({len(rows)}/{k})", ready and pyp.returncode == 0 and len(rows) >= k // 2 and not bad,
+          f"{bad[:3]}\npython: {pyp.stdout}{pyp.stderr}\ncpp: {cpp_sub.everything()}")
+    check(f"names: Python ({backend}) con la lista en otro orden es rechazado por el hub, con el texto del hub",
+          pyr.returncode == 0 and f"RECHAZADO el hub rechazó publicar en '{topic2}': '{topic2}': " in pyr.stdout
+          and "declara FL_hip, FL_thigh…" in pyr.stdout and "FR_hip, FR_thigh…" in pyr.stdout,
+          f"código {pyr.returncode}\n{pyr.stdout}{pyr.stderr}")
+
+
 def main() -> int:
-    from agmen import _backend, msgs
+    from agmen import _backend
     from agmen.hub import ping
 
     hub_addr = f"127.0.0.1:{free_port()}"
@@ -318,34 +570,36 @@ def main() -> int:
                 sub = Proc("receptor de Python", py + [str(Path(__file__)), "--py", "sub", kind, topic, str(n)], env)
                 procs.append(sub)
                 ready = sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic, sub), 15, 0.1)
-                cpp = subprocess.run([peer, "pub", kind, topic, str(n)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
-                                     timeout=60)
+                cpp = run([peer, "pub", kind, topic, str(n)], env)
                 sub.wait(30)                   # termina solo al recibir n (o a los 20 s del propio receptor)
                 rows = rx_lines(sub, f"C++ -> Python {kind} ({backend})")
                 bad = check_bytes(rows, kind, n)
-                check(f"C++ publica {kind} -> Python ({backend}): bytes y t_data intactos ({len(rows)}/{n} llegaron)",
-                      ready and cpp.returncode == 0 and len(rows) >= n // 2 and not bad,
+                even, odd = parities(rows)
+                check(f"C++ publica {kind} -> Python ({backend}): bytes y t_data intactos ({len(rows)}/{n} llegaron: "
+                      f"{even} pares, {odd} impares)",
+                      ready and cpp.returncode == 0 and len(rows) >= n // 2 and even and odd and not bad,
                       f"{bad[:3]}\npeer: {cpp.stdout}{cpp.stderr}\npython: {sub.everything()}")
-                if kind == "imu" and rows:
-                    # decodificado de verdad: NaN en pares, valores en impares
-                    t0, h0 = rows[0]
-                    m = msgs.Imu.decode_payload(bytes.fromhex(h0))
-                    i = (t0 - T0) // 1000
-                    check(f"  la orientación sin medir llega como NaN ({backend})",
-                          math.isnan(m.orientation.w) == (i % 2 == 0), repr(m))
+                if kind == "imu":
+                    check_imu_nans(rows, f"C++ -> Python ({backend})")
                 # 2) Python -> C++
                 topic2 = topic + "_rev"
                 cpp_sub = Proc("receptor de C++", [peer, "sub", kind, topic2, str(n)], env)
                 procs.append(cpp_sub)
                 ready = cpp_sub.wait_line("LISTO") and wait_for(lambda: hub_has_sub(hub_addr, topic2, cpp_sub), 15, 0.1)
-                pyp = subprocess.run(py + [str(Path(__file__)), "--py", "pub", kind, topic2, str(n)],
-                                     capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60)
+                pyp = run(py + [str(Path(__file__)), "--py", "pub", kind, topic2, str(n)], env)
                 cpp_sub.wait(20)
                 rows = rx_lines(cpp_sub, f"Python -> C++ {kind} ({backend})")
                 bad = check_bytes(rows, kind, n)
-                check(f"Python ({backend}) publica {kind} -> C++: bytes y t_data intactos ({len(rows)}/{n})",
-                      ready and pyp.returncode == 0 and len(rows) >= n // 2 and not bad,
+                even, odd = parities(rows)
+                check(f"Python ({backend}) publica {kind} -> C++: bytes y t_data intactos ({len(rows)}/{n}: "
+                      f"{even} pares, {odd} impares)",
+                      ready and pyp.returncode == 0 and len(rows) >= n // 2 and even and odd and not bad,
                       f"{bad[:3]}\npython: {pyp.stdout}{pyp.stderr}\ncpp: {cpp_sub.everything()}")
+                if kind == "imu":
+                    check_imu_nans(rows, f"Python ({backend}) -> C++")
+
+        # 5) articulaciones (RFC 0013 §3.4): aquí, mientras no hay grabador en el hub
+        joints_smoke(py, env0, backends, hub_addr, procs)
 
         # 3) topic echo con Imu sin orientación (los pares)
         for k, flag in enumerate(([], ["--json"])):
@@ -356,7 +610,9 @@ def main() -> int:
             ready = wait_for(lambda: hub_has_sub(hub_addr, topic, echo), 20, 0.1)
             if not ready:
                 print(f"      agmen topic echo no apareció en el hub como suscriptor de {topic}: {echo.everything()}")
-            subprocess.run([peer, "pub", "imu", topic, "60"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env0, timeout=60)
+            pub = run([peer, "pub", "imu", topic, "60"], env0)
+            if pub.returncode != 0:
+                print(f"      estandar_peer pub terminó con código {pub.returncode}: {pub.stdout}{pub.stderr}")
             code = echo.wait(20)
             out = echo.text()
             if flag:
@@ -372,8 +628,10 @@ def main() -> int:
                       ready and code == 0 and rows >= 1 and not bad_lines,
                       f"{len(bad_lines)} líneas que no son JSON válido: {bad_lines[:2]}\n{echo.everything()[:1500]}")
             else:
-                check("agmen topic echo (texto) con Imu sin orientación: no falla y escribe nan",
-                      ready and code == 0 and "Traceback" not in echo.everything() and "nan" in out.lower(),
+                # el estilo YAML del echo: "orientation:" y debajo "    w: nan" (la w solo la trae el cuaternión)
+                nan_w = re.search(r"^\s+w: nan\s*$", out, re.MULTILINE)
+                check("agmen topic echo (texto) con Imu sin orientación: no falla y escribe w: nan",
+                      ready and code == 0 and "Traceback" not in echo.everything() and nan_w is not None,
                       echo.everything()[:1500])
 
         # 4) record -> info -> play -> export
@@ -383,7 +641,9 @@ def main() -> int:
         rec = Proc("agmen record", py + ["-m", "agmen", "record", "/imu_rec", "-o", mcap, "--duration", "8s"], env0)
         procs.append(rec)
         ready = rec.wait_line("grabando") and wait_for(lambda: hub_has_sub(hub_addr, "/imu_rec", rec), 15, 0.1)
-        subprocess.run([peer, "pub", "imu", "/imu_rec", "40"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env0, timeout=60)
+        pub = run([peer, "pub", "imu", "/imu_rec", "40"], env0)
+        if pub.returncode != 0:
+            print(f"      estandar_peer pub terminó con código {pub.returncode}: {pub.stdout}{pub.stderr}")
         code = rec.wait(60)
         summary = next((x for x in rec.lines + rec.err if "⏹" in x), "")
         found = re.search(r"(\d+) mensajes", summary)
@@ -394,8 +654,7 @@ def main() -> int:
               f"{'no llegó a decir que estaba grabando' if not ready else 'no recibió nada'}\n{rec.everything()}")
 
         def cli(*args, timeout=60):
-            return subprocess.run(py + ["-m", "agmen", *args], capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", env=env0, timeout=timeout)
+            return run(py + ["-m", "agmen", *args], env0, timeout)
 
         info = cli("info", mcap)
         check("agmen info lee la grabación con Imu", info.returncode == 0 and "/imu_rec" in info.stdout
@@ -444,8 +703,7 @@ const M = require(process.argv[2]), A = require(process.argv[3]), fs = require("
             jsf = Path(tmp) / "lee.js"
             jsf.write_text(js, encoding="utf-8")
             pn = ROOT / "python" / "agmen" / "panel"
-            r = subprocess.run(["node", str(jsf), str(pn / "mcap.js"), str(pn / "agmen.js"), mcap], capture_output=True,
-                               text=True, encoding="utf-8", timeout=60)
+            r = run(["node", str(jsf), str(pn / "mcap.js"), str(pn / "agmen.js"), mcap], env0)
             try:
                 res = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
             except ValueError:
@@ -478,4 +736,5 @@ def _has(cmd: str) -> bool:
 
 
 if __name__ == "__main__":
-    sys.exit(worker() if len(sys.argv) > 1 and sys.argv[1] == "--py" else main())
+    _mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    sys.exit(worker() if _mode == "--py" else worker_joints() if _mode == "--pyj" else main())

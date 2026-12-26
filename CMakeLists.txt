@@ -349,6 +349,49 @@ if(AGMEN_BUILD_TESTS)
     target_link_libraries(estandar_peer PRIVATE agmen::core)
     agmen_set_warnings(estandar_peer)
 
+    # JointState<N> y JointCommand<N> de <agmen/joints.hpp> (RFC 0013 §3.4, D5 = f): contra sus vectores
+    # (los mismos de Python y JavaScript), contra el mismo tipo escrito en un .agmen normal, código general
+    # sobre N y el header solo en otra unidad de traducción; y el compañero de C++ de scripts/estandar_smoke.py.
+    agmen_add_messages(joints_usuario_msgs tests/joints_usuario.agmen)
+    add_executable(test_joints tests/test_joints.cpp tests/test_joints_solo.cpp)
+    target_link_libraries(test_joints PRIVATE joints_usuario_msgs)
+    target_compile_definitions(test_joints PRIVATE
+        AGMEN_JOINTS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/joints.txt")
+    agmen_set_warnings(test_joints)
+    add_test(NAME joints COMMAND test_joints)
+
+    # Las ganancias de [[joints]] para quien aplica el comando (RFC 0013 §5.1, B2): contra los mismos casos que
+    # Python (python/test_ganancias.py), con <agmen/gains.hpp> en dos unidades de traducción.
+    add_executable(test_gains tests/test_gains.cpp tests/test_gains_solo.cpp)
+    target_link_libraries(test_gains PRIVATE agmen::core)
+    target_compile_definitions(test_gains PRIVATE
+        AGMEN_GAINS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/ganancias.txt")
+    agmen_set_warnings(test_gains)
+    add_test(NAME gains COMMAND test_gains)
+
+    # <agmen/gains.hpp> compilado como lo haría un driver con -ffast-math: un NaN no debe llegar al motor.
+    add_executable(test_gains_fast tests/test_gains_fast.cpp)
+    target_link_libraries(test_gains_fast PRIVATE agmen::core)
+    agmen_set_warnings(test_gains_fast)
+    if(MSVC)
+        target_compile_options(test_gains_fast PRIVATE /fp:fast)
+    else()
+        # -O2 también en Debug: sin optimizar, el compilador no aprovecha lo que supone -ffast-math.
+        target_compile_options(test_gains_fast PRIVATE -O2 -ffast-math)
+        target_link_options(test_gains_fast PRIVATE -ffast-math)
+    endif()
+    add_test(NAME gains_fast COMMAND test_gains_fast)
+
+    # Los nombres de las articulaciones declarados al hub desde C++ (RFC 0013 §3.4, D6 = d).
+    add_executable(test_nombres tests/test_nombres.cpp)
+    target_link_libraries(test_nombres PRIVATE agmen::core)
+    agmen_set_warnings(test_nombres)
+    add_test(NAME nombres COMMAND test_nombres)
+
+    add_executable(joints_peer tests/joints_peer.cpp)
+    target_link_libraries(joints_peer PRIVATE agmen::core)
+    agmen_set_warnings(joints_peer)
+
     # Fuzzers (tests/fuzz). Las entradas que alguna vez rompieron el
     # decodificador (tests/fuzz/regresiones/) se vuelven a correr con cualquier
     # compilador; con AGMEN_FUZZ=ON (Clang) además salen los fuzzers de libFuzzer.

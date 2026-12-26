@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| **Estado** | ✅ **Aceptado** (2026-11-14: D5 = f, D6 = d, D14 = b; las demás, a); en curso en Agmen 0.15.0, por bloques según la [sección 7](#7-plan-por-bloques): el bloque 1 hecho (mensajes chicos, `nan` por defecto, cuaternión y vectores de prueba). El mapeo de los mensajes chicos a Foxglove (`Pose` → `foxglove.PoseInFrame`, `Odometry` → `foxglove.Odometry`) pasa del bloque 1 al bloque 3, cuando existan los marcos, **por decisión del consejo (2 votos contra 1) la noche del 2026-11-16, por delegación de Adán, que Adán puede revertir**; el bloque 3 no se da por cerrado sin ese mapeo. Decisiones en la [sección 5](#5-decisiones). Propuesto el 2026-11-13 |
+| **Estado** | ✅ **Aceptado** (2026-11-14: D5 = f, D6 = d, D14 = b; las demás, a); por bloques según la [sección 7](#7-plan-por-bloques): el bloque 1 salió en Agmen 0.14.0 (mensajes chicos, `nan` por defecto, cuaternión y vectores de prueba); los demás, en curso para 0.15.0. El mapeo de los mensajes chicos a Foxglove (`Pose` → `foxglove.PoseInFrame`, `Odometry` → `foxglove.Odometry`) pasa del bloque 1 al bloque 3, cuando existan los marcos, **por decisión del consejo (2 votos contra 1) la noche del 2026-11-16, por delegación de Adán, que Adán puede revertir**; el bloque 3 no se da por cerrado sin ese mapeo. Decisiones en la [sección 5](#5-decisiones). Propuesto el 2026-11-13 |
 | **Depende de** | RFC 0001 (sobre v1, `compact` y `arrow`), RFC 0004 (el hub y su protocolo `agmen-hub/1`), RFC 0005 (archivos `.agmen`), RFC 0006 (el reloj de Agmen y los grupos de un nodo), RFC 0008 (datos grandes; D4: los mismos campos que Foxglove), RFC 0010 (grabaciones), RFC 0011 (`robot.toml` con perfiles; el mundo de MuJoCo), RFC 0012 (`[[mux]]`) |
-| **Versión** | Agmen 0.15.0, después del nivel 10 (D1 = a) |
+| **Versión** | Agmen 0.15.0, después del nivel 10 (D1 = a); el bloque 1 salió antes, en la 0.14.0, por decisión de Adán |
 | **Requisitos** | a (datos grandes sin copias), c (grabaciones que sirven como datasets), d (misma interfaz en simulación y en el robot real), f (microcontroladores) |
 
 Este RFC **no cambia el formato de los mensajes**: no toca el sobre, ni
@@ -894,6 +894,28 @@ Aprobadas por Adán el 2026-11-14, y con ellas aceptó el RFC. En D5 pidió inve
 | **D16** | ¿Cómo es una trayectoria de articulaciones? | (a) **Un tensor `[T, N]`** por magnitud (`positions`, `velocities`…), con `time_from_start` de T instantes, (b) una lista de puntos, cada uno con sus arreglos, como `trajectory_msgs/JointTrajectory` | **(a)** | ✅ **(a)** | Llega a NumPy y a PyTorch sin copiar, y es la misma forma que el bloque de acciones que saca una política de imitación. (b) es lo que espera un puente con ROS, que puede convertirlo |
 | **D17** | ¿Cómo es un mapa de ocupación? | (a) **Una `Grid` (los campos de `foxglove.Grid`) con un campo `occupancy` `INT8`: −1 no se sabe, 0 libre, 100 ocupado**, (b) lo mismo con 0 libre, 1 ocupado y −1 no se sabe (lo que el `.msg` de ROS llama "frecuente"), (c) un tipo propio `OccupancyGrid` con resolución, ancho, alto y datos, como `nav_msgs/OccupancyGrid` | **(a)** | ✅ **(a)** | Foxglove lo dibuja tal cual, y los valores son los que usa Nav2, así que un puente no convierte nada. (b) pierde el "quizá ocupado". (c) es más fácil de leer, pero es un tipo más que Foxglove no conoce |
 | **D18** | Si el robot ya tiene un modelo (MJCF o URDF), ¿de dónde sale el árbol de marcos? | (a) **Del modelo, cada vez que arranca**: `[robot] model = "robot.xml"`; `robot.toml` solo agrega lo que el modelo no sabe, y contradecirlo es un error (§3.6), (b) un comando que lee el modelo **una vez** y escribe las tablas `[[frame]]` en `robot.toml`, (c) siempre a mano en `robot.toml` | **(a)** | ✅ **(a)** | El árbol ya existe en el modelo que usa el simulador: con (a) hay una sola fuente y no se pueden separar. (b) es más fácil de hacer y de leer, pero el día que cambie el modelo, `robot.toml` se queda viejo sin que nadie lo note. (c) es escribir dos veces lo mismo. El costo de (a): leer un MJCF bien pide el paquete `mujoco` en cada computadora que arranque nodos, también en la del robot real (el URDF no pide nada), y mete en este RFC una parte de "leer el modelo" que iba con el visualizador |
+
+### 5.1 Lo que quedó por decidir en el bloque 2
+
+El 2026-12-25 Adán le encargó al orquestador elegir la mejor opción de cada una.
+Adán puede revertir cualquiera. Ninguna cambia los bytes de la red.
+
+| # | Pregunta | Elegido | Por qué |
+|---|---|---|---|
+| **B1** | Un `JointCommand` con los valores por defecto trae `NaN`, y el `[[mux]]` descarta lo no finito | El mux deja pasar `NaN` **solo** en `position`, `kp` y `kd` de `JointCommand<N>`. Un `NaN` en `velocity` o `effort`, un infinito en cualquier campo, o un `NaN` en cualquier otro tipo se descartan como hasta ahora | Son los tres campos donde §3.4 le da significado al `NaN` (y donde es el valor por defecto) |
+| **B2** | ¿Cómo le llegan `kp` y `kd` de `[[joints]]` al driver o al simulador? | **Una función de la biblioteca** (Python y C++) que las da y rellena los `NaN` del comando; `agmen run` se las pasa a cada nodo al arrancarlo. Dice una vez qué ganancias aplica | El núcleo sigue sin tocar los mensajes, y el nodo las tiene antes del primer comando. `/frames` (bloque 3) las publica además para quien no lanza `agmen run` |
+| **B3** | ¿Una lista de nombres para topics que no son de `[[joints]]`? | **No.** Los nombres van solo en `[[joints]]` | Una sola lista, un solo lugar (D6). Se agrega si aparece un caso real |
+| **B4** | ¿Guardar la lista de nombres en las grabaciones? | **No se agrega un formato aparte**: `/frames` (bloque 3) ya lleva `JointGroup.names`, y se graba como cualquier topic. El bloque 3 debe probarlo, y hacer que `agmen run --play` compare esa lista con la de `robot.toml` | El dato queda en la grabación sin cambiar el perfil de MCAP |
+| **B5** | `[web.teleop]` (o un mando de otro tipo) hacia un topic con lista heredada | **Sigue siendo un error al cargar** | Un topic tiene un solo tipo: ese mando no podría funcionar nunca |
+| **B6** | `agmen play` cuenta como reproducidos mensajes que salieron antes de que el hub contestara | **Lo dice, una vez por topic**, con cuántos fueron | Nunca fallar en silencio |
+| **B7** | El tiempo de la grabación corre mientras `agmen play` espera al hub, y los primeros mensajes salen en ráfaga | **El tiempo de la grabación se detiene** durante esa espera | Cada mensaje sale a su tiempo (RFC 0010 D6). A cambio, sin respuesta del hub, la reproducción dura hasta ~1 s más |
+
+**Pendiente de decidir (Adán):** cada computadora toma `kp` y `kd` de su propio
+`robot.toml`. Si no son iguales en la laptop y en el robot, cada nodo dice las
+que aplica, pero nadie avisa que no coinciden. Detectarlo pide un campo nuevo en
+la sesión del agente (`agmen-agent/1`). Opciones: rechazar la sesión y decir qué
+ganancia difiere, como ya se hace con `cmd` y `env` de un nodo (recomendada), o
+solo avisar.
 
 ## 6. Las partes difíciles
 

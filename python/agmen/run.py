@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import math
 import os
 import re
 import shlex
@@ -66,6 +67,7 @@ class NodeConfig:
     profiles: tuple[str, ...] = ()   # en qué perfiles corre (RFC 0011); vacía = en todos
     machine: str = ""                # en qué [[machine]] corre (RFC 0011 §3.4); vacío = donde corre agmen run
     raw: dict = field(default_factory=dict)   # la tabla tal como se escribió en robot.toml (para comparar dos copias)
+    joint_gains: str = ""            # AGMEN_JOINT_GAINS para este nodo (RFC 0013 §5.1, B2); vacío = no se le pone
 
 
 @dataclass
@@ -144,6 +146,35 @@ class MuxConfig:
 
 
 @dataclass
+class JointsConfig:
+    """Un grupo [[joints]] de robot.toml (RFC 0013 §3.4, D6), ya revisado: los nombres y el orden de
+    las articulaciones van aquí una sola vez. agmen run le pasa al hub la lista de cada topic del grupo
+    (--names) y require_names (--require-names): el hub la compara con la que declara cada nodo (D6 = d)."""
+    name: str
+    names: tuple[str, ...]                 # ESTE es el orden (en el robot, el simulador y la política)
+    state: str = ""                        # topic de JointState<N>; vacío = el grupo no tiene estado
+    command: str = ""                      # topic de JointCommand<N>; vacío = el grupo no tiene comando
+    kp: tuple[float, ...] | None = None    # una por articulación (N·m/rad); None = no se declararon
+    kd: tuple[float, ...] | None = None    # una por articulación (N·m·s/rad); None = no se declararon
+    require_names: bool = False            # exigir la lista a quien publique el comando (lo aplica el hub)
+    profiles: tuple[str, ...] = ()         # en qué perfiles se usa (RFC 0011); vacía = en todos
+
+
+@dataclass
+class InheritedNames:
+    """Una entrada (topic) de un [[mux]] que lleva la lista de un [[joints]] (RFC 0013 D6 = d): la salida del mux
+    es un topic del grupo (o la entrada de otro mux que lo es). agmen run le pasa la lista al hub también para esta
+    entrada, y require_names si la hereda del command del grupo: quien publica hacia el mux se compara igual que
+    quien publica en el comando."""
+    topic: str                   # la entrada
+    group: str                   # el [[joints]] del que viene la lista
+    names: tuple[str, ...]
+    require: bool                # require_names del grupo (heredado de su command)
+    mux: str                     # el [[mux]] de esta entrada
+    input: str                   # el name de la entrada
+
+
+@dataclass
 class RobotConfig:
     name: str
     base_dir: Path
@@ -163,14 +194,18 @@ class RobotConfig:
     local: bool = False                                      # [profile.X] local (RFC 0011 §3.4): se ignora machine
     machines: list[MachineConfig] = field(default_factory=list)   # [[machine]] (RFC 0011 §3.4)
     warnings: list[str] = field(default_factory=list)        # avisos (no errores) de robot.toml, ej. un perfil mal escrito
+    joints: list[JointsConfig] = field(default_factory=list)   # [[joints]] del perfil activo (RFC 0013 §3.4)
+    # Las entradas de [[mux]] (del perfil activo) que heredan la lista de un [[joints]] (RFC 0013 D6 = d).
+    inherited: list[InheritedNames] = field(default_factory=list)
 
     def topics_used(self) -> set[str]:
         """Los topics que este robot.toml dice que usa: [[topic]], los de los [[mux]],
-        el de [web.teleop] y /clock si el tiempo es simulado. Los nodos pueden usar
-        más (eso solo lo sabe el hub cuando corren)."""
+        los de [[joints]], el de [web.teleop] y /clock si el tiempo es simulado. Los
+        nodos pueden usar más (eso solo lo sabe el hub cuando corren)."""
         from .mux import state_topic
 
         out = {t.name for t in self.topics}
+        out.update(x for j in self.joints for x in (j.state, j.command) if x)
         for m in self.muxes:
             out.update(x for x in [m.output, *(i[1] for i in m.inputs)] if x.startswith("/"))
             if self.hub:
@@ -250,7 +285,7 @@ def _of_profiles(profiles: tuple[str, ...]) -> str:
     return ("del " if len(profiles) == 1 else "de los ") + _fmt_profiles(profiles)
 
 
-def _typo_warnings(mentions: list[tuple[str, str, tuple[str, ...]]], tables) -> list[str]:
+def _typo_warnings(mentions: list[tuple[str, str, tuple[str, ...]]], tables, joints: bool = False) -> list[str]:
     """Avisos (RFC 0011 §3.2, reto 1) para un perfil que parece un error de dedo
     de real/sim/replay: no es de Agmen, no tiene [profile.P] y solo lo nombra un
     lugar del archivo. No es error: inventar perfiles se vale (ej. "mesa")."""
@@ -267,11 +302,13 @@ def _typo_warnings(mentions: list[tuple[str, str, tuple[str, ...]]], tables) -> 
             if not hint:
                 continue
             meant = " o ".join(f"'{h}'" for h in hint)   # "rela" se parece a real y a replay: se dicen los dos
-            verb = "se espera" if where.startswith("[[topic]]") else "corre"
+            verb = ("se espera" if where.startswith("[[topic]]")
+                    else "se usa" if where.startswith("[[joints]]") else "corre")
             so = (f"Así, '{name}' solo {verb} con --profile {p}" if len(profiles) == 1
                   else f"Así, '{name}' {verb} con --profile {p}"
                   + (f" y no con --profile {hint[0]}" if len(hint) == 1 and hint[0] not in profiles else ""))
-            out.append(f"{where}: profile = \"{p}\" y ningún otro [[node]], [[mux]] o [[topic]] nombra ese "
+            others = "[[node]], [[mux]], [[topic]] o [[joints]]" if joints else "[[node]], [[mux]] o [[topic]]"
+            out.append(f"{where}: profile = \"{p}\" y ningún otro {others} nombra ese "
                        f"perfil. ¿Quisiste decir {meant}? {so}. Si el perfil es a propósito, declara "
                        f"[profile.{p}] y este aviso se quita")
     return out
@@ -389,6 +426,439 @@ def _parse_machine(raw: dict, where: str, machines: list[MachineConfig]) -> str:
                       f"Sin machine, corre donde corres agmen run")
 
 
+# [[joints]] (RFC 0013 §3.4, D6). Un nombre de articulación viaja después en una línea de texto del hub
+# (D6 = d, campo `names`): la regla y los topes son los de agmen.hubproto (una sola definición).
+JOINTS_KEYS = {"name", "state", "command", "kp", "kd", "names", "require_names", "profile"}
+_JOINT_KIND = {"state": "JointState", "command": "JointCommand"}
+_F32_MAX = 3.4028234663852886e38   # el f32 finito más grande
+GAINS_ENV = "AGMEN_JOINT_GAINS"   # la misma que agmen.joints.GAINS_ENV (que aquí se importa solo si hace falta)
+_GAIN_HELP = {"kp": "de posición (N·m/rad)", "kd": "de velocidad (N·m·s/rad)"}
+
+
+def _parse_gains(raw: dict, key: str, n: int, where: str) -> tuple[float, ...] | None:
+    """kp o kd: un número finito ≥ 0 para todas, o una lista con uno por articulación. Se expande a n valores."""
+    if key not in raw:
+        return None
+    value = raw[key]
+    rule = (f"{where}: {key} es la ganancia {_GAIN_HELP[key]} que se usa cuando el comando trae NaN: un número "
+            f"≥ 0 para todas (ej. {key} = {20.0 if key == 'kp' else 0.5}) o una lista con uno por articulación "
+            f"({n} números, en el orden de names)")
+
+    def number(v, label: str) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ConfigError(f"{rule}. {label} = {v!r} no es un número")
+        try:
+            x = float(v)            # TOML admite enteros de cualquier tamaño: 10**400 no cabe ni en f64
+        except OverflowError:
+            shown = str(v) if len(str(v)) <= 20 else f"{str(v)[:12]}… ({len(str(v))} dígitos)"
+            raise ConfigError(f"{rule}. {label} = {shown} no es un número finito (es demasiado grande)") from None
+        if not math.isfinite(x):
+            raise ConfigError(f"{rule}. {label} = {v} no es un número finito (ni nan ni inf)")
+        if x < 0:
+            raise ConfigError(f"{rule}. {label} = {v} es negativo")
+        if x > _F32_MAX:            # el comando lleva las ganancias en f32 (RFC 0013 §3.4): sería inf en el driver
+            raise ConfigError(f"{rule}. {label} = {v:g} no cabe en el f32 del comando (máximo {_F32_MAX:g}); "
+                              f"en el driver sería inf")
+        return x + 0.0              # -0.0 se guarda como 0.0
+
+    if isinstance(value, list):
+        if len(value) != n:
+            raise ConfigError(f"{rule}. La lista de {key} tiene {len(value)} y names tiene {n}")
+        return tuple(number(v, f"{key}[{i}]") for i, v in enumerate(value))
+    return (number(value, key),) * n
+
+
+def _parse_joints(data: dict, topics: list[TopicConfig]) -> list[JointsConfig]:
+    """Los [[joints]] de todo el archivo (de todos los perfiles), revisados ANTES de arrancar
+    (RFC 0013 §3.4): nombres repetidos, topics que chocan, ganancias y límites del tipo. Lo que
+    solo se sabe al correr (el N del tipo que se anuncia) lo revisa el hub."""
+    raw_groups = data.get("joints", [])
+    if not isinstance(raw_groups, list) or not all(isinstance(g, dict) for g in raw_groups):
+        raise ConfigError("'joints' se declara como [[joints]] (un grupo de articulaciones por tabla), ej.\n\n"
+                          "  [[joints]]\n  name = \"patas\"\n  state = \"/patas/estado\"\n"
+                          "  command = \"/patas/cmd\"\n  names = [\"cadera\", \"rodilla\"]")
+    if not raw_groups:
+        return []
+    from . import hubproto as hp
+    from .hub import builtin_type
+    from .joints import max_joints
+
+    out: list[JointsConfig] = []
+    for i, raw in enumerate(raw_groups, start=1):
+        where = f"[[joints]] #{i}"
+        _check_keys(raw, JOINTS_KEYS, where)
+        name = raw.get("name")
+        if name is None:
+            raise ConfigError(f"{where}: falta 'name' (cómo se llama este grupo de articulaciones), "
+                              f"ej. name = \"patas\"")
+        if not isinstance(name, str) or not _PROFILE_NAME.fullmatch(name):
+            raise ConfigError(f"{where}: {name!r} no es un nombre de grupo válido. Usa letras (sin acentos), "
+                              f"dígitos, '_' o '-', ej. \"patas\" o \"brazo_izq\"")
+        where = f"[[joints]] '{name}'"
+        profiles = _parse_profiles(raw, where)
+        for other in out:
+            shared = _shared(profiles, other.profiles) if other.name == name else None
+            if shared is None:
+                continue
+            if not profiles and not other.profiles:
+                raise ConfigError(f"hay dos [[joints]] llamados '{name}': los nombres de grupo deben ser únicos "
+                                  f"(o, si nunca se usan juntos, ponles perfiles distintos: profile = \"real\" en "
+                                  f"uno y profile = \"sim\" en el otro)")
+            raise ConfigError(f"hay dos [[joints]] llamados '{name}' que se usan juntos {shared} (uno: "
+                              f"{_fmt_profiles(other.profiles)}; el otro: {_fmt_profiles(profiles)}). Cambia el "
+                              f"name de uno, o ponles perfiles que no se repitan")
+
+        # Los topics: al menos uno; válidos; ni entre sí, ni con otro grupo, ni con un tipo que no es el suyo.
+        found: dict[str, str] = {}
+        for key, kind in _JOINT_KIND.items():
+            if key not in raw:
+                continue
+            topic = raw[key]
+            if not isinstance(topic, str):
+                raise ConfigError(f"{where}: {key} es el topic de {kind} del grupo, un texto que empieza con '/', "
+                                  f"ej. {key} = \"/{name}/{'estado' if key == 'state' else 'cmd'}\"")
+            try:
+                hp.check_topic(topic)
+            except hp.ProtocolError as e:
+                raise ConfigError(f"{where} {key}: {e}") from None
+            found[key] = topic
+        if not found:
+            raise ConfigError(f"{where}: falta 'state' (el topic de JointState) o 'command' (el topic de "
+                              f"JointCommand). Pon al menos uno, ej. state = \"/{name}/estado\" y "
+                              f"command = \"/{name}/cmd\"")
+        if found.get("state") is not None and found.get("state") == found.get("command"):
+            raise ConfigError(f"{where}: state y command son el mismo topic ('{found['state']}'): el estado "
+                              f"(JointState) y el comando (JointCommand) son tipos distintos y un topic tiene un "
+                              f"solo tipo. Usa dos topics, ej. state = \"/{name}/estado\" y command = \"/{name}/cmd\"")
+        for key, topic in found.items():
+            kind = _JOINT_KIND[key]
+            fixed = builtin_type(topic)
+            if fixed is not None:
+                raise ConfigError(f"{where}: {key} = '{topic}' es un topic de Agmen (de tipo {fixed}). Usa otro "
+                                  f"topic para {kind}, ej. \"/{name}/{'estado' if key == 'state' else 'cmd'}\"")
+            for other in out:
+                shared = _shared(profiles, other.profiles)
+                if shared is None:
+                    continue
+                for okey in _JOINT_KIND:
+                    if getattr(other, okey) == topic:
+                        when = "" if not profiles and not other.profiles else f" (los dos se usan {shared})"
+                        raise ConfigError(f"{where}: {key} = '{topic}' ya es el {okey} del [[joints]] "
+                                          f"'{other.name}'{when}. Cada grupo usa sus propios topics (dos listas "
+                                          f"de nombres en un topic no se pueden distinguir): cambia uno")
+            for t in topics:
+                if t.name != topic or not t.type or t.type == kind:
+                    continue   # sin type en [[topic]] no se sabe el tipo: lo revisa el hub al correr
+                shared = _shared(profiles, t.profiles)
+                if shared is None:
+                    continue
+                when = "" if not profiles and not t.profiles else f" (los dos se usan {shared})"
+                raise ConfigError(f"{where}: {key} = '{topic}' es un topic de {kind}, pero [[topic]] '{topic}' "
+                                  f"dice type = \"{t.type}\"{when}. Un topic, un tipo: corrige el type de "
+                                  f"[[topic]] (type = \"{kind}\") o usa otro topic")
+
+        # names: el orden. Una lista no vacía de nombres válidos, sin repetir, que quepa en el tipo.
+        if "names" not in raw:
+            raise ConfigError(f"{where}: falta 'names', la lista de las articulaciones en orden (ESTE es el orden "
+                              f"en el robot, el simulador y la política), ej. names = [\"cadera\", \"rodilla\"]")
+        names = raw["names"]
+        if not isinstance(names, list) or not names:
+            raise ConfigError(f"{where}: names es una lista no vacía de nombres de articulación, en orden, "
+                              f"ej. names = [\"cadera\", \"rodilla\"]")
+        for key in found:
+            kind = _JOINT_KIND[key]
+            top = max_joints(kind)
+            if len(names) > top:
+                raise ConfigError(f"{where}: names tiene {len(names)} articulaciones y un {kind} cabe en un paquete "
+                                  f"UDP con hasta {top}. Reparte las articulaciones en varios [[joints]], cada uno "
+                                  f"con sus topics")
+        # La misma revisión que hace el hub con la lista que declara un nodo (y los mismos topes): textos (no
+        # números ni listas), nombres válidos, sin repetir, de hasta hp.JOINT_NAME_MAX caracteres y
+        # hp.JOINT_NAMES_MAX en total.
+        try:
+            hp.check_joint_names(names)
+        except hp.ProtocolError as e:
+            raise ConfigError(f"{where}: {e}") from None
+        for other in out:
+            shared = _shared(profiles, other.profiles)
+            if shared is None:
+                continue
+            dup = next((n for n in names if n in other.names), None)
+            if dup is not None:
+                raise ConfigError(f"la articulación '{dup}' está en dos grupos que se usan juntos {shared}: "
+                                  f"[[joints]] '{other.name}' y [[joints]] '{name}'. Una articulación es de un "
+                                  f"solo grupo: quítala de uno (o, si los grupos nunca se usan juntos, ponles "
+                                  f"perfiles distintos)")
+
+        require = raw.get("require_names", False)
+        if not isinstance(require, bool):
+            raise ConfigError(f"{where}: require_names es true o false (true = quien publique el comando debe "
+                              f"declarar su lista de nombres)")
+        if require and "command" not in found:
+            raise ConfigError(f"{where}: require_names = true exige la lista de nombres a quien publique el "
+                              f"comando, y este grupo no tiene command. Agrega command = \"/{name}/cmd\" o quita "
+                              f"require_names")
+        out.append(JointsConfig(name=name, names=tuple(names), state=found.get("state", ""),
+                                command=found.get("command", ""),
+                                kp=_parse_gains(raw, "kp", len(names), where),
+                                kd=_parse_gains(raw, "kd", len(names), where),
+                                require_names=require, profiles=profiles))
+    return out
+
+
+def _check_joints_web(joints: list[JointsConfig], web: WebConfig, table: str = "web", note: str = "",
+                      carries: dict | None = None) -> list[str]:
+    """Un topic de [[joints]] que el panel usa con otro tipo ([web.teleop] manda MotorCommand; cada
+    [[web.command]], el tipo de su layout). Se llama una vez por perfil, con el [web] que usa ese perfil
+    (`table`: "web" o "profile.sim.web") y los [[joints]] que corren en él; `note` dice en qué perfil.
+    `carries` (de inherit_joint_names, del mismo perfil): también las entradas de [[mux]] que heredan la lista,
+    que llevan el tipo del topic de [[joints]] al que escribe el mux.
+
+    También el número de articulaciones (RFC 0013 D6 = d): un [[web.command]] cuyo tipo dice N (`f32[N] position`,
+    como JointCommand[N]) hacia un topic con una lista de otro largo se publica sin lista (pubsub.declared_names).
+    Devuelve ese aviso; si el topic exige la lista (require_names), ConfigError: el hub lo rechazaría siempre."""
+    uses = []
+    if web.teleop is not None:
+        uses.append((f"[{table}.teleop]", web.teleop.target, "MotorCommand"))
+    for c in web.commands:
+        uses.append((f"[[{table}.command]] '{c.name}'", c.target, c.layout.name))
+    for j in joints:
+        for key, kind in _JOINT_KIND.items():
+            topic = getattr(j, key)
+            for who, target, type_name in uses:
+                if topic and target == topic and type_name != kind:
+                    raise ConfigError(f"[[joints]] '{j.name}': {key} = '{topic}' es un topic de {kind}, pero "
+                                      f"{who} manda {type_name} a ese topic{note}. Un topic, un tipo: usa otro "
+                                      f"topic en uno de los dos")
+    own = {getattr(j, key) for j in joints for key in _JOINT_KIND}
+    for topic, carry in (carries or {}).items():
+        if topic in own or not carry.kind:
+            continue
+        for who, target, type_name in uses:
+            if target == topic and type_name != carry.kind:
+                raise ConfigError(f"'{topic}' es {carry.origin} y lleva la lista del [[joints]] '{carry.group}' "
+                                  f"(el mux reenvía {carry.kind}), pero {who} manda {type_name} a ese topic{note}. "
+                                  f"Un topic, un tipo: usa otro topic en uno de los dos")
+    from . import hubproto as hp
+
+    # Lo que lleva cada topic: (lista, de qué [[joints]], si se exige). Los [[joints]] primero; luego lo heredado.
+    lists: dict[str, tuple[tuple[str, ...], str, bool]] = {}
+    for j in joints:
+        if j.state:
+            lists.setdefault(j.state, (j.names, j.name, False))
+        if j.command:
+            lists[j.command] = (j.names, j.name, j.require_names)
+    for topic, carry in (carries or {}).items():
+        lists.setdefault(topic, (carry.names, carry.group, carry.require))
+    warnings = []
+    for c in web.commands:
+        found = lists.get(c.target)
+        n = hp.schema_joint_count(c.layout.text) if found is not None else None
+        if n is None or n == len(found[0]):
+            continue
+        names, group, required = found
+        what = (f"[[{table}.command]] '{c.name}' manda {c.layout.name} de {n} articulaciones a '{c.target}', y "
+                f"[[joints]] '{group}' nombra {_short_names(names)}{note}")
+        if required:
+            raise ConfigError(f"{what}: el panel no puede declarar esa lista y '{c.target}' la exige "
+                              f"(require_names = true), así que el hub rechazaría siempre ese mando. Usa un tipo de "
+                              f"{len(names)} articulaciones (ej. JointCommand[{len(names)}]) o corrige names de "
+                              f"[[joints]] '{group}'")
+        warnings.append(f"{what}: el panel publica ese mando sin la lista y el hub no puede revisar el orden (avisa "
+                        f"que el número no coincide). Usa un tipo de {len(names)} articulaciones (ej. "
+                        f"JointCommand[{len(names)}]) o corrige names de [[joints]] '{group}'")
+    return warnings
+
+
+@dataclass
+class _Carry:
+    """Lo que lleva un topic: la lista, de qué [[joints]], si se exige y por qué (para los errores)."""
+    names: tuple[str, ...]
+    group: str
+    require: bool
+    origin: str
+    kind: str = ""        # el tipo del topic de [[joints]] del que viene: "JointState" o "JointCommand"
+
+
+def _short_names(names: tuple[str, ...]) -> str:
+    from .hub import _names_hint
+
+    return _names_hint(names)
+
+
+def _is_gains_env(key: str) -> bool:
+    """¿Es AGMEN_JOINT_GAINS? En Windows los nombres de las variables no distinguen mayúsculas."""
+    return (key.upper() if os.name == "nt" else key) == GAINS_ENV
+
+
+def joint_gains_text(joints: list[JointsConfig], note: str = "") -> str:
+    """El valor de AGMEN_JOINT_GAINS (la gramática, en agmen/joints.py): kp y kd de los [[joints]] con command, para
+    que cada nodo cambie los NaN del comando (RFC 0013 §5.1, B2). ConfigError si no cabe en una variable de Windows;
+    en todos los sistemas, para que un robot.toml que carga en Linux cargue también allá."""
+    groups = [j for j in joints if j.command]
+    if not groups:
+        return "-"          # lo lanzó agmen run, y no hay ganancias que pasarle
+    from .joints import GAINS_MAX, format_gains
+
+    text = format_gains([(j.command, len(j.names), j.kp, j.kd) for j in groups])
+    if len(text) > GAINS_MAX:
+        size, worst = max((len(format_gains([(j.command, len(j.names), j.kp, j.kd)])), j.name) for j in groups)
+        raise ConfigError(f"las ganancias (kp y kd) de los [[joints]] no caben en la variable de entorno {GAINS_ENV}, con "
+                          f"la que agmen run se las pasa a cada nodo{note}: ocupan {len(text)} caracteres y caben "
+                          f"{GAINS_MAX} (el tope de Windows). El grupo que más ocupa es '{worst}' ({size}). Usa un solo "
+                          f"número (ej. kp = 20.0) donde todas las articulaciones de un grupo lleven la misma ganancia, o "
+                          f"quita kp y kd de un grupo y dale esas ganancias a su driver")
+    return text
+
+
+def inherit_joint_names(muxes: list[MuxConfig],
+                        joints: list[JointsConfig]) -> tuple[list[InheritedNames], dict[str, _Carry], list[str]]:
+    """El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d). Un topic lleva la lista L si es state o command
+    de un [[joints]] con names = L, o si es una entrada (topic) de un [[mux]] cuya salida lleva L. Es transitivo (la
+    entrada de un mux puede ser la salida de otro): se repite hasta que nada cambia. require_names se hereda del
+    command. Solo los [[mux]] y [[joints]] que se pasan (los del perfil activo).
+
+    Devuelve (las entradas heredadas, lo que lleva cada topic, los avisos). ConfigError si un topic heredaría dos
+    listas distintas, o si una entrada por dirección (sin hub) tendría que cumplir require_names."""
+    from . import hubproto as hp
+
+    carries: dict[str, _Carry] = {}
+    states = {j.state: j.name for j in joints if j.state}   # topic → su [[joints]] (lleva JointState)
+    for j in joints:
+        if j.state:
+            carries[j.state] = _Carry(j.names, j.name, False, f"el state del [[joints]] '{j.name}'",
+                                      _JOINT_KIND["state"])
+        if j.command:
+            carries[j.command] = _Carry(j.names, j.name, j.require_names, f"el command del [[joints]] '{j.name}'",
+                                        _JOINT_KIND["command"])
+    inherited: dict[str, InheritedNames] = {}
+    changed = True
+    while changed:
+        changed = False
+        for m in muxes:
+            out = carries.get(m.output)
+            if out is None:
+                continue
+            for name, listen, _ in m.inputs:
+                if not hp.is_topic(listen):
+                    continue
+                origin = f"la entrada '{name}' del [[mux]] '{m.name}' (que escribe en '{m.output}')"
+                if out.require and states.get(listen) == out.group and m.output not in states:
+                    # El state lleva JointState y el mux reenvía comandos; y esa entrada se quedaría sin
+                    # require_names (el state no lo lleva): el comando se podría mandar sin lista por ahí. (Sin
+                    # require_names no se rechaza: test_run.TestMuxHeredaLista.test_la_misma_lista_no_es_choque lo
+                    # acepta.)
+                    raise ConfigError(
+                        f"[[mux]] '{m.name}': la entrada '{name}' escucha '{listen}', que es el state del [[joints]] "
+                        f"'{out.group}' (JointState), y la salida '{m.output}' lleva los comandos de ese grupo "
+                        f"({out.origin}): el mux reenvía comandos, no estados. Usa otro topic para esa entrada, "
+                        f"ej. topic = \"/cmd/politica\"")
+                have = carries.get(listen)
+                if have is None:
+                    carries[listen] = _Carry(out.names, out.group, out.require, origin, out.kind)
+                    inherited[listen] = InheritedNames(listen, out.group, out.names, out.require, m.name, name)
+                    changed = True
+                elif have.names != out.names:
+                    raise ConfigError(
+                        f"'{listen}' llevaría dos listas de nombres distintas: como {origin} lleva la del [[joints]] "
+                        f"'{out.group}' ({_short_names(out.names)}), y como {have.origin} lleva la del [[joints]] "
+                        f"'{have.group}' ({_short_names(have.names)}). El hub compara cada topic contra una sola "
+                        f"lista: usa otro topic para la entrada '{name}' del [[mux]] '{m.name}'")
+                elif out.require and not have.require and listen in inherited:
+                    have.require = inherited[listen].require = True   # la misma lista, por otro camino que la exige
+                    changed = True
+    warnings: list[str] = []
+    for m in muxes:
+        out = carries.get(m.output)
+        if out is None:
+            continue
+        for name, listen, _ in m.inputs:
+            if hp.is_topic(listen):
+                continue
+            if out.require:
+                raise ConfigError(
+                    f"[[mux]] '{m.name}': la entrada '{name}' escucha en una dirección ({listen}), sin hub, y la "
+                    f"salida '{m.output}' lleva la lista del [[joints]] '{out.group}', que tiene require_names = "
+                    f"true: se exige la lista a quien publique el comando, y en una dirección nadie puede revisarla. "
+                    f"Usa un topic en esa entrada (topic = \"/...\" en lugar de listen), o quita require_names del "
+                    f"[[joints]] '{out.group}'")
+            warnings.append(
+                f"[[mux]] '{m.name}': la entrada '{name}' escucha en una dirección ({listen}), sin hub, y la salida "
+                f"'{m.output}' lleva la lista del [[joints]] '{out.group}': quien mande a esa entrada no declara su "
+                f"lista y nadie revisa que use el orden de robot.toml. Para que se revise, usa un topic en esa "
+                f"entrada (topic = \"/...\" en lugar de listen)")
+    return list(inherited.values()), carries, warnings
+
+
+def old_hub_text(version: str, subject: str, fix: str) -> str | None:
+    """El aviso de un hub anterior a hp.NAMES_SINCE (RFC 0013 D6 = d: un hub anterior ignora `names` y no compara),
+    o None si no hay que darlo. `subject` dice de quién es la versión, con el verbo ("el agmen hub que ya corre en
+    127.0.0.1:7390 es", "robot (192.168.1.20:7391) tiene"); `fix`, qué hacer. Mientras la versión propia sea
+    anterior a hp.NAMES_SINCE no se avisa nada: no hay forma de distinguir un hub viejo de uno como este."""
+    from . import _version
+    from . import hubproto as hp
+
+    if not hp.version_at_least(_version.__version__, hp.NAMES_SINCE) or hp.version_at_least(version, hp.NAMES_SINCE):
+        return None
+    # Siempre limpia (sin caracteres de control) y acotada: la versión llega de la red o de otro proceso.
+    shown = f"Agmen {_clip(str(version).strip())}" if hp.version_key(version) is not None else \
+        f"una versión de Agmen que no se entiende ({_clip(version) or 'vacía'})"
+    return (f"{subject} {shown}, anterior a {hp.NAMES_SINCE}: ese agmen hub no compara los nombres de las "
+            f"articulaciones (names=), así que ahí no se revisa que los nodos usen el orden de [[joints]] de "
+            f"robot.toml (una lista con el orden cambiado entra sin aviso y require_names no se exige). {fix}")
+
+
+def joint_names_table(config: RobotConfig) -> dict[str, tuple[str, ...]]:
+    """{topic: lista de nombres} de los topics que llevan lista en el perfil activo (RFC 0013 D6 = d): el state y el
+    command de cada [[joints]] y las entradas de [[mux]] que la heredan. Lo que publica agmen run por su cuenta (los
+    mandos del panel, --play) la declara al hub en esos topics, como un nodo. Vacía sin [[joints]]."""
+    table: dict[str, tuple[str, ...]] = {}
+    for j in config.joints:
+        for key in _JOINT_KIND:
+            if getattr(j, key):
+                table[getattr(j, key)] = j.names
+    for e in config.inherited:
+        table.setdefault(e.topic, e.names)
+    return table
+
+
+def _clip(text, limit: int = 40) -> str:
+    text = "".join(c if c.isprintable() else "?" for c in str(text))
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def joints_lines(config: RobotConfig) -> list[str]:
+    """Una línea por [[joints]] del perfil activo, para el arranque de agmen run (un comando, una pantalla)."""
+    def gains(key: str, values: tuple[float, ...] | None) -> str:
+        if values is None:
+            return ""
+        if all(v == values[0] for v in values):
+            return f"{key} {values[0]:g}"
+        return f"{key} por articulación ({min(values):g} a {max(values):g})"
+
+    out = []
+    for j in config.joints:
+        shown = ", ".join(j.names) if len(j.names) <= 4 else f"{', '.join(j.names[:2])} … {j.names[-1]}"
+        parts = [f"articulaciones '{j.name}': {len(j.names)} ({shown})"]
+        if j.state:
+            parts.append(f"estado {j.state}")
+        if j.command:
+            parts.append(f"comando {j.command}")
+        g = ", ".join(x for x in (gains("kp", j.kp), gains("kd", j.kd)) if x)
+        if j.command:
+            parts.append(g or "sin kp ni kd (se usan las del driver)")
+        elif g:
+            parts.append(g)
+        if j.require_names:
+            parts.append("require_names")
+        via = [e for e in config.inherited if e.group == j.name]
+        if via:   # RFC 0013 D6 = d: el [[mux]] hereda la lista
+            parts.append("la lista vale también en " + ", ".join(
+                f"la entrada '{e.input}' del mux '{e.mux}' ({e.topic})" for e in via))
+        out.append(" · ".join(parts))
+    return out
+
+
 def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     """Lee robot.toml y lo resuelve para un perfil (RFC 0011): nodes, muxes y
     topics traen solo lo que corre en él. Sin `profile`, usa [robot] profile o
@@ -401,8 +871,8 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name} no es TOML válido: {e}") from None
 
-    _check_keys(data, {"robot", "node", "mux", "topic", "hub", "web", "clock", "record", "profile", "machine"},
-                path.name)
+    _check_keys(data, {"robot", "node", "mux", "topic", "hub", "web", "clock", "record", "profile", "machine",
+                       "joints"}, path.name)
     robot = data.get("robot", {})
     _check_keys(robot, {"name", "before", "profile"}, "[robot]")
     base_dir = path.parent
@@ -455,6 +925,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         raise ConfigError("'mux' se declara como [[mux]] (puede haber varios)")
     muxes: list[NodeConfig] = []
     mux_configs: list[MuxConfig] = []
+    mux_nodes: list[tuple[MuxConfig, NodeConfig]] = []   # cada [[mux]] con su nodo (para --names, más abajo)
     for i, raw in enumerate(raw_muxes, start=1):
         where = f"[[mux]] #{i}"
         _check_keys(raw, {"name", "output", "hold_ms", "input", "profile", "machine"}, where)
@@ -519,6 +990,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
             machine=machine,
             raw=copy.deepcopy(raw),
         ))
+        mux_nodes.append((mux_configs[-1], muxes[-1]))
     nodes = muxes + nodes   # los mux arrancan primero: ya escuchan cuando llegan comandos
 
     # [[topic]]: los topics que esperas (RFC 0004, D3).
@@ -554,6 +1026,11 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         topics.append(TopicConfig(raw["name"], str(raw.get("type", "")), bool(raw.get("required", False)),
                                   float(gap) if gap is not None else None, profiles))
 
+    # [[joints]]: los nombres y el orden de las articulaciones (RFC 0013 §3.4), de todos los perfiles.
+    joints_all = _parse_joints(data, topics)   # el estado de un [[mux]] (/mux/…) ya es de Agmen: builtin_type
+    for j in joints_all:
+        mentions.append((f"[[joints]] '{j.name}'", j.name, j.profiles))
+
     # Perfiles conocidos y el activo (RFC 0011 §3.2).
     raw_tables = data.get("profile", {})
     if not isinstance(raw_tables, dict) or not all(isinstance(v, dict) for v in raw_tables.values()):
@@ -563,7 +1040,9 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         _check_keys(table, {"clock", "web", "record", "local"}, f"[profile.{x}]")
         if "local" in table and not isinstance(table["local"], bool):
             raise ConfigError(f"[profile.{x}] local: true o false (true = todo corre en esta computadora)")
-    named = {p for n in nodes for p in n.profiles} | {p for t in topics for p in t.profiles} | set(raw_tables)
+    named = ({p for n in nodes for p in n.profiles} | {p for t in topics for p in t.profiles}
+             | {p for j in joints_all for p in j.profiles} | set(raw_tables))
+    who_names = "[[node]], [[mux]], [[topic]] o [[joints]]" if joints_all else "[[node]], [[mux]] o [[topic]]"
     known = PROFILES + tuple(sorted(named - set(PROFILES)))
 
     def check_known(name: str, source_of: str) -> None:
@@ -572,7 +1051,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
             extra = (f" ¿Quisiste decir '{hint[0]}'?" if hint
                      else f" Perfiles conocidos: {', '.join(known)}.")
             raise ConfigError(f"{source_of}{extra} Un perfil existe si "
-                              f"algún [[node]], [[mux]] o [[topic]] lo nombra en su profile, o si tiene su tabla "
+                              f"algún {who_names} lo nombra en su profile, o si tiene su tabla "
                               f"[profile.{name}]")
 
     # [robot] profile se revisa siempre, aunque --profile o --sim lo reemplacen.
@@ -599,12 +1078,42 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     active = raw_tables.get(profile, {})
     skipped_nodes = [n for n in nodes if not _runs_in(n.profiles, profile)]
     nodes = [n for n in nodes if _runs_in(n.profiles, profile)]
+    mux_all = mux_configs
     mux_configs = [m for m in mux_configs if _runs_in(m.profiles, profile)]
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
+    joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
+    # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al
+    # hub (--names) en su salida y en sus entradas que son topics.
+    inherited, carries, mux_warnings = inherit_joint_names(mux_configs, joints)
+    for mc, node in mux_nodes:
+        if any(mc is x for x in mux_configs) and mc.output in carries:
+            node.cmd += ["--names", hp.format_joint_names(carries[mc.output].names)]
 
-    web = _parse_web(data.get("web", {}), base_dir)   # con [profile.X] web no se usa, pero se revisa
+    top_web = web = _parse_web(data.get("web", {}), base_dir)   # con [profile.X] web no se usa, pero se revisa
     if "web" in active:
         web = _parse_web(active["web"], base_dir, f"[profile.{profile}.web]")
+    # El panel contra [[joints]], en cada perfil (como las tablas [profile.X]: un choque en 'sim' no espera
+    # a que corras --sim). Primero el activo.
+    for x in (profile, *(k for k in known if k != profile)):
+        table_x = raw_tables.get(x, {})
+        own = "web" in table_x
+        web_x = web if x == profile else (_parse_web(table_x["web"], base_dir, f"[profile.{x}.web]") if own
+                                          else top_web)
+        note = "" if x == profile else f" (en el perfil '{x}', que se revisa aunque ahora uses '{profile}')"
+        joints_x = [j for j in joints_all if _runs_in(j.profiles, x)]
+        gains_x = joint_gains_text(joints_x, note)
+        if x == profile:
+            carries_x = carries
+        else:
+            try:   # (un choque de listas en otro perfil se dice al usar ese perfil, no aquí)
+                _, carries_x, _ = inherit_joint_names([m for m in mux_all if _runs_in(m.profiles, x)], joints_x)
+            except ConfigError:
+                carries_x = None
+        joints_web_x = _check_joints_web(joints_x, web_x, f"profile.{x}.web" if own else "web", note, carries_x)
+        if x == profile:   # los avisos, del perfil que corre (los errores, de todos)
+            joints_web_warnings = joints_web_x
+            for n in nodes:
+                n.joint_gains = gains_x
 
     top_clock = data.get("clock", {})
     if "clock" in active:
@@ -617,6 +1126,10 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         clock = _parse_clock(top_clock, nodes, "[clock]", skipped_nodes, profile)
     for n in nodes:
         n.env.update(clock.env())   # todos con el mismo reloj: nadie lo olvida
+
+    gains_warnings = [f"[[node]] '{n.name}': env trae {GAINS_ENV}, y no se usa: esa variable es interna, la pone agmen "
+                      f"run con las ganancias de [[joints]]. Quítala de env y declara kp y kd en [[joints]]"
+                      for n in nodes if any(_is_gains_env(k) for k in n.env)]
 
     before = [_parse_cmd(c, "[robot] before") for c in robot.get("before", [])]
     if "record" in active:
@@ -631,7 +1144,9 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                        muxes=mux_configs, profile=profile, profiles=known,
                        skipped=[(n.name, n.profiles) for n in skipped_nodes],
                        local=bool(active.get("local", False)), machines=machines,
-                       warnings=_typo_warnings(mentions, raw_tables))
+                       warnings=_typo_warnings(mentions, raw_tables, bool(joints_all)) + mux_warnings
+                       + joints_web_warnings + gains_warnings, joints=joints,
+                       inherited=inherited)
 
 
 def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
@@ -751,23 +1266,84 @@ def _parse_clock(raw, nodes: list[NodeConfig], where: str = "[clock]",
     return ClockConfig(mode=mode, speed=float(speed), source=source, paused=bool(raw.get("paused", False)))
 
 
+# La línea de comandos del agmen hub, como mucho (Windows admite 32767 caracteres en CreateProcess): las listas de
+# [[joints]] van ahí (--names), y una que no cabe tiene que decirse antes de arrancar, no fallar al lanzar el hub.
+HUB_CMD_MAX = 30000
+
+
 def prepare_hub(config: RobotConfig, ping=None) -> tuple[RobotConfig, str]:
     """Agrega el nodo 'hub' al robot, salvo que ya haya un agmen hub vivo en
-    esta máquina (entonces se reutiliza). Devuelve la config y qué se hizo."""
+    esta máquina (entonces se reutiliza). Devuelve la config y qué se hizo. Los avisos (un hub anterior que no
+    compara los nombres de [[joints]]) van al final de `warnings` de la config."""
+    config, note, warnings = prepare_hub_apart(config, ping)
+    if warnings:
+        from dataclasses import replace
+        config = replace(config, warnings=[*config.warnings, *warnings])
+    return config, note
+
+
+def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None) -> tuple[RobotConfig, str, list[str]]:
+    """Como prepare_hub, pero los avisos van aparte (la config no los lleva): (config, qué se hizo, avisos).
+    `machine`: el nombre de esta computadora cuando el aviso se lee en otra (agmen agent: llega a la laptop); así
+    dice en cuál corre ese hub y dónde actualizar. Sin `machine`, habla de "esta computadora"."""
     if not config.hub:
-        return config, "sin agmen hub ([hub] enabled = false): los topics no funcionarán"
+        return config, "sin agmen hub ([hub] enabled = false): los topics no funcionarán", []
     if ping is None:
         from .hub import ping
     from .pubsub import hub_address
     alive = ping(hub_address())
     if alive is not None:
-        note = " (los [[topic]] de este robot.toml no se revisan)" if config.topics else ""
-        return config, f"usando el agmen hub {alive} que ya corre en {hub_address()}{note}"
+        # Ese hub no conoce este robot.toml: ni sus [[topic]] ni las listas de sus [[joints]] (no compara nombres).
+        what = " y ".join(x for x, on in (("[[topic]]", config.topics), ("[[joints]]", config.joints)) if on)
+        note = f" (los {what} de este robot.toml no se revisan)" if what else ""
+        # Y si además es anterior a hp.NAMES_SINCE, ni siquiera compara las listas que declaran los nodos (D6 = d).
+        if machine is None:
+            subject = f"el agmen hub que ya corre en {hub_address()} es"
+            fix = ("Actualiza Agmen en esta computadora y detén ese agmen hub (o el agmen run que lo arrancó) para "
+                   "que agmen run arranque uno al día")
+        else:   # visto desde otra computadora: ahí el hub nuevo lo arranca agmen agent
+            where = _clip(machine, 64)
+            subject = f"el agmen hub de '{where}' que ya corre en {hub_address()} es"
+            fix = (f"Actualiza Agmen en '{where}' y detén ese agmen hub (o el agmen run que lo arrancó) para que "
+                   f"agmen agent arranque uno al día")
+        old = old_hub_text(alive, subject, fix) if config.joints else None
+        return config, f"usando el agmen hub {_clip(alive)} que ya corre en {hub_address()}{note}", \
+            [old] if old is not None else []
     args = ["-m", "agmen", "hub", "--listen", hub_address(), "--robot", config.name]
     for t in config.topics:
         args += ["--expect", f"{t.name}={t.type}" if t.type else t.name]
         if t.required:
             args += ["--require", t.name]
+    if config.topics:
+        # Los topics de [[joints]] también están declarados (RFC 0013 §3.4), con su tipo. El hub compara el
+        # NOMBRE del tipo, y es "JointState" o "JointCommand" para cualquier N. Solo si hay [[topic]]: sin
+        # ellos el hub no revisa nombres (no avisa de los topics que no se declararon), y así sigue.
+        for j in config.joints:
+            for key, kind in _JOINT_KIND.items():
+                if getattr(j, key):
+                    args += ["--expect", f"{getattr(j, key)}={kind}"]
+    # D6 = d: la lista de cada [[joints]] para sus topics, SIEMPRE (haya o no [[topic]]): no es un --expect, así
+    # que no enciende el aviso de "no declarado" de los demás topics. require_names, para su command.
+    from . import hubproto as hp
+
+    for j in config.joints:
+        for key in _JOINT_KIND:
+            if getattr(j, key):
+                args += ["--names", f"{getattr(j, key)}={hp.format_joint_names(j.names)}"]
+        if j.require_names and j.command:
+            args += ["--require-names", j.command]
+    # Las entradas de [[mux]] que heredan la lista (RFC 0013 D6 = d): el hub compara a quien publica hacia el mux
+    # igual que a quien publica en el comando, y les exige la lista si el grupo tiene require_names.
+    for e in config.inherited:
+        args += ["--names", f"{e.topic}={hp.format_joint_names(e.names)}"]
+        if e.require:
+            args += ["--require-names", e.topic]
+    size = sum(len(a) + 1 for a in [sys.executable, *args])
+    if size > HUB_CMD_MAX:
+        also = " (y las entradas de [[mux]] que heredan su lista)" if config.inherited else ""
+        raise ConfigError(f"los nombres de [[joints]]{also} no caben en la línea de comandos del agmen hub: ocupan "
+                          f"{size} caracteres y el máximo es {HUB_CMD_MAX} (lo que admite Windows, con margen). Usa "
+                          f"nombres más cortos o menos grupos")
     hub_node = NodeConfig(name="hub", cmd=[sys.executable, *args], restart="always",
                           env={"PYTHONPATH": os.pathsep.join(
                               [str(Path(__file__).resolve().parent.parent),
@@ -775,7 +1351,7 @@ def prepare_hub(config: RobotConfig, ping=None) -> tuple[RobotConfig, str]:
     if any(n.name == "hub" for n in config.nodes):
         raise ConfigError("hay un nodo llamado 'hub': ese nombre lo usa Agmen para el directorio de topics")
     from dataclasses import replace
-    return replace(config, nodes=[hub_node, *config.nodes]), f"agmen hub en {hub_address()}"
+    return replace(config, nodes=[hub_node, *config.nodes]), f"agmen hub en {hub_address()}", []
 
 
 def other_robot(config: RobotConfig, query=None) -> list[str]:
@@ -921,6 +1497,11 @@ class Node:
         cwd = self.cfg.cwd or self.base_dir
         env = {**os.environ, **self.cfg.env,
                "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "AGMEN_NODE": self.cfg.name}
+        # Las ganancias de [[joints]] (RFC 0013 §5.1, B2): siempre las de este robot.toml, o ninguna. Nunca las de un
+        # agmen run de afuera (os.environ) ni las de `env` del nodo.
+        env = {k: v for k, v in env.items() if not _is_gains_env(k)}
+        if self.cfg.joint_gains:
+            env[GAINS_ENV] = self.cfg.joint_gains
         kwargs: dict = {}
         if os.name == "nt":
             # Grupo propio: el Ctrl+C de la terminal no le llega directo; lo

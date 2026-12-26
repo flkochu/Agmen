@@ -1,4 +1,5 @@
 #include "agmen/net.hpp"
+#include "agmen/hubproto.hpp"
 
 #include "agmen/log.hpp"
 
@@ -212,7 +213,10 @@ UdpSocket UdpSocket::bind(std::string_view address) {
     // too long" (RFC 0008 §1.2). Se pide lo que cabe en un datagrama en todos los
     // sistemas: así un mensaje compact de 64 KB sale igual en Windows, Linux y macOS.
     {
-        const int want = 65507;
+        // hub::kMaxDatagram (65507): el mismo que joints_detail::kMaxPayload más el sobre (los compara un
+        // static_assert en src/pubsub.cpp).
+        constexpr int want = static_cast<int>(hub::kMaxDatagram);
+        static_assert(want == 65507, "lo que cabe en un datagrama UDP (IPv4)");
         int have = 0;
         socklen_t len = sizeof have;
         if (::getsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&have), &len) != 0 || have < want) {

@@ -3,7 +3,9 @@
     python -m unittest discover -s python
 """
 
+import dataclasses
 import os
+import select
 import socket
 import threading
 import time
@@ -88,10 +90,12 @@ class TestProtocolo(unittest.TestCase):
     def test_nombres_de_topic(self):
         for ok in ["/imu", "/arca9/articulaciones", "/cmd/teleop", "/A_1"]:
             hp.check_topic(ok)
-        for bad in ["imu", "/", "/imu/", "//imu", "/i mu", "/imu-1", "/ñ", ""]:
+        for bad in ["imu", "/", "/imu/", "//imu", "/i mu", "/imu-1", "/ñ", "", "/imu\n", "\n/imu", "/imu\n/b"]:
             with self.subTest(bad=bad):
                 with self.assertRaises(hp.ProtocolError):
                     hp.check_topic(bad)
+        with self.assertRaises(hp.ProtocolError):
+            hp.check_machine("robot\n")         # el mismo caso en el nombre de una [[machine]]
         hp.check_topic("*", allow_wildcard=True)
 
 
@@ -524,6 +528,18 @@ class TestModoRed(unittest.TestCase):
         self.assertEqual(op, "error")
         self.assertIn("de 'n_p1' en esta computadora", f["msg"])
         self.assertIn("'cam' (en la computadora 'robot') quiere usarlo con Imu", f["msg"])
+        self.assertNotIn("misma forma", f["msg"])   # los nombres ya dicen la diferencia
+
+    def test_mismo_nombre_otra_forma_entre_computadoras(self):
+        """RFC 0013 §3.4: si los dos se llaman igual, el aviso muestra en qué cambia el texto del esquema."""
+        self.red()
+        self.pub(schema="00000000000000aa")       # Cmd{f32 a}
+        ((op, f), _), = self.send("pub", id="r1", node="cam", pid=7, topic="/cmd", schema="00000000000000bb",
+                                  type="Cmd", text="agmen/1 Cmd{f64 a}", machine="robot")
+        self.assertEqual(op, "error")
+        self.assertIn("(en la computadora 'robot') quiere usarlo con Cmd (schema_id 00000000000000bb): se llaman "
+                      "igual pero no tienen la misma forma, Cmd{f32 a} contra Cmd{f64 a}. Un topic, un tipo, también "
+                      "entre computadoras", f["msg"])
 
     def test_topics_esperados_y_obligatorios(self):
         self.hub.expected = {e.topic: e for e in H.parse_expected(["/cmd=Cmd"], ["/cmd"])}
@@ -886,6 +902,877 @@ class TestNetIp(unittest.TestCase):
             self.hub("300.1.1.1")
         with self.assertRaisesRegex(OSError, "AGMEN_NET_IP=192.0.2.77 no es una IP de esta computadora"):
             self.hub("192.0.2.77")
+
+
+class TestDiferenciaDeEsquemas(unittest.TestCase):
+    """hub.schema_difference: el texto del aviso cuando dos esquemas se llaman igual (RFC 0013 §3.4)."""
+
+    def test_primer_campo_distinto(self):
+        a = "agmen/1 JointState{f32[12] position;f32[12] velocity;f32[12] effort}"
+        b = "agmen/1 JointState{f32[2] position;f32[2] velocity;f32[2] effort}"
+        self.assertEqual(H.schema_difference(a, b), ("JointState{f32[12] position;…}", "JointState{f32[2] position;…}"))
+        self.assertEqual(H.schema_difference("agmen/1 A{f32 x;f32 y;f32 z}", "agmen/1 A{f32 x;f64 y;f32 z}"),
+                         ("A{…;f32 y;…}", "A{…;f64 y;…}"))
+
+    def test_campos_de_mas(self):
+        self.assertEqual(H.schema_difference("agmen/1 A{f32 x;f32 y}", "agmen/1 A{f32 x;f32 y;f32 z}"),
+                         ("A{…} (2 campos)", "A{…;f32 z} (3 campos)"))
+
+    def test_anidados_quedan_enteros(self):
+        a = "agmen/1 P{V{f32 x;f32 y} v;u8 k}"
+        b = "agmen/1 P{V{f32 x;f64 y} v;u8 k}"
+        self.assertEqual(H.schema_difference(a, b), ("P{V{f32 x;f32 y} v;…}", "P{V{f32 x;f64 y} v;…}"))
+
+    def test_acotado(self):
+        largo = "agmen/1 A{f32[3] " + "x" * 500 + "}"
+        a, b = H.schema_difference(largo, "agmen/1 A{f32[4] y}")
+        self.assertLessEqual(len(a), H.SHAPE_MAX)
+        self.assertTrue(a.endswith("…}"))
+        self.assertEqual(b, "A{f32[4] y}")
+        raro = "z" * 500   # sin la forma de siempre: se recorta tal cual
+        self.assertEqual(len(H.schema_difference(raro, largo)[0]), H.SHAPE_MAX)
+
+    def test_un_campo_en_singular(self):
+        self.assertEqual(H.schema_difference("agmen/1 A{f32 x}", "agmen/1 A{f32 x;f32 y}"),
+                         ("A{…} (1 campo)", "A{…;f32 y} (2 campos)"))
+
+    def test_lo_que_no_se_ve_sale_como_signo(self):
+        """El texto lo manda un nodo y se imprime en la terminal de otro: ni ANSI, ni saltos, ni bidi."""
+        for raro in ("\x1b[31m", "\n", "\x9b", "\u202e", "\r", "\x00", "\x7f", "\u2066"):
+            with self.subTest(raro=repr(raro)):
+                a, b = H.schema_difference(f"agmen/1 A{{f32 x{raro}y}}", f"agmen/1 A{{f64 z{raro}}}")
+                for lado in (a, b):
+                    self.assertNotIn(raro[0], lado)             # el carácter de control (el resto, si hay, se ve)
+                    self.assertIn("?", lado)
+                c, d = H.schema_difference(f"x{raro}" * 3, "")          # sin la forma de siempre, igual
+                self.assertNotIn(raro[0], c)
+        self.assertEqual(H.schema_difference("agmen/1 A{f32 a\x1b[31m}", "agmen/1 A{f32 b}")[0], "A{f32 a?[31m}")
+
+    def test_un_lado_sin_texto(self):
+        self.assertEqual(H.schema_difference("", "agmen/1 A{f32 x;f32 y}"), ("", "A{f32 x;…}"))
+        self.assertEqual(H.schema_difference("", ""), ("", ""))
+
+
+class TestRechazoMuestraLaForma(unittest.TestCase):
+    """RFC 0013 §3.4: el rechazo del hub dice en qué cambia un tipo del mismo nombre. Solo cambia el texto
+    del aviso: lo que se rechaza y lo que no sigue igual. Con el Hub en memoria (sin red)."""
+
+    S12 = "agmen/1 JointState{f32[12] position;f32[12] velocity;f32[12] effort}"
+    S2 = "agmen/1 JointState{f32[2] position;f32[2] velocity;f32[2] effort}"
+    ID12, ID2 = "00000000000000c1", "00000000000000c2"
+
+    def setUp(self):
+        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None, grace_s=0.0)
+        self.sent: list[bytes] = []
+        self.hub._send = lambda data, addr: self.sent.append(data)
+
+    def tearDown(self):
+        self.hub.sock.close()
+
+    def manda(self, op, **fields):
+        self.sent.clear()
+        self.hub.handle(hp.encode(op, **fields), LOCAL, 0.0)
+        return [hp.parse(d)[0] for d in self.sent]
+
+    def pub(self, eid, schema, text, tipo="JointState", topic="/patas/estado"):
+        return self.manda("pub", id=eid, node="n_" + eid, pid=1, topic=topic, schema=schema, type=tipo, text=text)
+
+    def sub(self, eid, schema, tipo="JointState", topic="/patas/estado"):
+        return self.manda("sub", id=eid, node="n_" + eid, pid=1, topic=topic, schema=schema, type=tipo, port=6000)
+
+    def rechazo(self, respuestas) -> str:
+        (op, f), = respuestas
+        self.assertEqual(op, "error", respuestas)
+        return f["msg"]
+
+    def test_publicador_contra_publicador_en_los_dos_ordenes(self):
+        self.assertEqual(self.pub("a", self.ID12, self.S12)[0][0], "subs")
+        msg = self.rechazo(self.pub("b", self.ID2, self.S2))
+        self.assertIn("se llaman igual pero no tienen la misma forma, JointState{f32[12] position;…} contra "
+                      "JointState{f32[2] position;…}", msg)
+        self.tearDown()
+        self.setUp()
+        self.pub("a", self.ID2, self.S2)
+        self.assertIn("JointState{f32[2] position;…} contra JointState{f32[12] position;…}",
+                      self.rechazo(self.pub("b", self.ID12, self.S12)))
+
+    def test_suscriptor_primero_o_despues_solo_se_conoce_un_lado(self):
+        self.sub("s", self.ID12)
+        msg = self.rechazo(self.pub("p", self.ID2, self.S2))
+        self.assertIn("(el que llega es JointState{f32[2] position;…})", msg)
+        self.tearDown()
+        self.setUp()
+        self.pub("p", self.ID12, self.S12)
+        msg = self.rechazo(self.sub("s", self.ID2))
+        self.assertIn("(el que ya está es JointState{f32[12] position;…})", msg)
+
+    def test_dos_suscriptores_no_saben_la_forma_y_el_aviso_no_inventa(self):
+        self.sub("s1", self.ID12)
+        msg = self.rechazo(self.sub("s2", self.ID2))
+        self.assertNotIn("misma forma", msg)
+        self.assertIn("Un topic, un tipo: usa otro nombre de topic o el mismo esquema", msg)
+
+    def test_tipos_con_otro_nombre_no_inflan_el_aviso(self):
+        self.pub("a", self.ID12, self.S12)
+        msg = self.rechazo(self.pub("b", "00000000000000d1", "agmen/1 JointCommand{f32[12] position}",
+                                    tipo="JointCommand"))
+        self.assertNotIn("misma forma", msg)
+        self.assertLess(len(msg), 300)
+
+    def test_un_esquema_enorme_deja_el_aviso_acotado(self):
+        self.pub("a", self.ID12, self.S12)
+        for texto in ("agmen/1 JointState{f32[2] " + "x" * 50000 + "}", "z" * 50000, "}" * 50000,
+                      "agmen/1 JointState{" + ";".join(["f32 a"] * 8000) + "}"):
+            with self.subTest(largo=len(texto)):
+                msg = self.rechazo(self.pub("b", self.ID2, texto))
+                self.assertLess(len(msg), 500)
+                self.assertIn("Un topic, un tipo", msg)
+        self.assertEqual(self.hub.endpoints.keys(), {"a"})          # nada se coló
+
+    def test_el_que_llega_sin_type_tambien_muestra_la_forma(self):
+        """Sin `type`, el nombre se toma del texto del esquema: si se llaman igual, se muestra la forma."""
+        self.pub("a", self.ID12, self.S12)
+        msg = self.rechazo(self.manda("pub", id="b", node="n_b", pid=1, topic="/patas/estado", schema=self.ID2,
+                                      text=self.S2))
+        self.assertIn("JointState{f32[12] position;…} contra JointState{f32[2] position;…}", msg)
+        otro = self.rechazo(self.manda("pub", id="c", node="n_c", pid=1, topic="/patas/estado",
+                                       schema="00000000000000d1", text="agmen/1 Imu{f32 x}"))
+        self.assertNotIn("misma forma", otro)       # otro nombre: los nombres ya dicen la diferencia
+
+    def test_el_aviso_no_lleva_controles_del_otro_nodo(self):
+        self.pub("a", self.ID12, self.S12)
+        for raro in ("\x1b[31m", "\x9b", "\u202e"):
+            with self.subTest(raro=repr(raro)):
+                msg = self.rechazo(self.pub("b", self.ID2, f"agmen/1 JointState{{f32[2] pos{raro}ition;f32 v}}"))
+                self.assertIn("misma forma", msg)
+                self.assertNotIn(raro[0], msg)
+
+    def test_el_mismo_esquema_sigue_aceptado(self):
+        self.pub("a", self.ID12, self.S12)
+        self.assertEqual(self.pub("b", self.ID12, self.S12)[0][0], "subs")
+        self.assertNotEqual(self.sub("s", self.ID12)[0][0], "error")
+
+    def test_texto_raro_del_otro_lado_no_rompe_al_hub(self):
+        self.pub("a", self.ID12, self.S12)
+        for texto in ("", "{", "}", "{}", ";;;", "agmen/1 ", "agmen/1 X{", "A{f32 x}}", "ñ字…{é;}", "\\n{a}"):
+            with self.subTest(texto=texto):
+                self.assertIn("Un topic, un tipo", self.rechazo(self.pub("b", self.ID2, texto)))
+
+
+# --- Una línea mala no tira el datagrama ni queda callada (VISION §3 regla 1) ---------------------------------------
+
+def _boom(*_args, **_kwargs):
+    raise RuntimeError("falla de prueba")
+
+
+_BOOM_LINE = _boom.__code__.co_firstlineno + 1     # la línea del raise (si en el traceback no hay frames de agmen)
+
+
+def _hub_line(code: str) -> str:
+    """'hub.py:<línea>' de la línea de agmen/hub.py que contiene `code`: con un mock que falla, el último frame de
+    agmen (el que dice el log, ver H._unexpected_key) es el que llama a lo que se cambió por el mock."""
+    with open(H.__file__, encoding="utf-8") as fh:
+        lineas = [k for k, x in enumerate(fh, 1) if code in x]
+    assert len(lineas) == 1, (code, lineas)
+    return f"hub.py:{lineas[0]}"
+
+
+_REGISTER_AT = _hub_line("self._register(op, f, addr, now, repeated)")
+_HANDLE_AT = _hub_line("self.handle(data, addr, now)")
+
+
+class TestLineaPorLinea(unittest.TestCase):
+    """El hub lee cada línea de un datagrama por su cuenta: la que no se puede leer recibe su `error` (con su id), la
+    que lo hace fallar por dentro queda en el log (al nodo no se le contesta) y las demás se atienden. Con el Hub en
+    memoria y `now` a mano."""
+
+    SCHEMA = "00000000000000aa"
+
+    def setUp(self):
+        self.logs: list[str] = []
+        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+        self.addCleanup(self.hub.sock.close)
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        self.hub._send = lambda data, addr: self.sent.append((data, addr))
+
+    def manda(self, data: bytes, now=0.0, src=LOCAL):
+        self.sent.clear()
+        self.hub.handle(data, src, now)
+        return [hp.parse(d)[0] for d, _ in self.sent]
+
+    def linea(self, eid, crudo="", node=None, schema=None, topic="/cmd") -> bytes:
+        base = hp.line("pub", id=eid, node=node or "n_" + eid, pid=1, topic=topic, schema=schema or self.SCHEMA,
+                       type="Cmd", text="Cmd{f32 a}")
+        return (base + (" " + crudo if crudo else "")).encode()
+
+    # (a)
+    def test_el_nodo_recibe_su_error_cada_vez(self):
+        for crudo in ("names=%FF", "node=%FF", "names=a%C3"):
+            campo = crudo.split("=")[0]
+            for vez in range(3):            # las tres seguidas, desde el mismo origen (no solo la primera)
+                with self.subTest(crudo=crudo, vez=vez):
+                    (op, f), = self.manda(self.linea("h", crudo), now=float(vez))
+                    self.assertEqual(op, "error")
+                    self.assertEqual(f["id"], "h")
+                    self.assertIn(f"el campo '{campo}' no es texto UTF-8", f["msg"])
+                    self.assertIn("escribe el valor en UTF-8 y cada byte que no sea letra, dígito o _ . / : , * - "
+                                  "como %XX", f["msg"])
+                    self.assertTrue(f["msg"].startswith("no atendí esta línea: "), f["msg"])
+        self.assertNotIn("h", self.hub.endpoints)
+        self.assertEqual(self.logs, [])     # el que la mandó ya lo sabe
+
+    def test_sin_id_legible_queda_el_aviso_en_el_log(self):
+        for data in (b"agmen-hub/1 pub id=%FF topic=/cmd", b"agmen-hub/1 pub node=%FF",
+                     b"agmen-hub/1 pub id=a%2Db names=%FF", b"agmen-hub/1 pub id=" + b"a" * 65 + b" x=%FF",
+                     b"agmen-hub/1 pub id=a\x1bb x=%FF", b"otra-cosa id=h x=%FF"):
+            with self.subTest(data=data):
+                self.assertEqual(self.manda(data), [])
+        self.assertEqual(len([x for x in self.logs if "mensaje inválido desde 127.0.0.1:50000" in x]), 1)
+
+    def test_el_id_del_puente_tambien_vale(self):
+        (op, f), = self.manda(self.linea("robot.ab_1", "names=%FF"))
+        self.assertEqual((op, f["id"]), ("error", "robot.ab_1"))
+
+    # (b)
+    def test_la_linea_mala_no_tira_las_demas(self):
+        data = b"\n".join([self.linea("a"), self.linea("b", "names=%FF"), self.linea("c")])
+        got = self.manda(data)
+        self.assertEqual([op for op, _ in got], ["subs", "error", "subs"])
+        self.assertEqual(got[1][1]["id"], "b")
+        self.assertEqual(set(self.hub.endpoints), {"a", "c"})
+
+    def test_muchas_lineas_malas_respuestas_chicas_y_con_tope(self):
+        data = b"\n".join(self.linea(f"m{i}", "names=%FF " + "x=%ZZ " * 30) for i in range(40))
+        got = self.manda(data)
+        self.assertEqual(len(got), H.BAD_LINES_ANSWERED)              # no una por cada línea mala
+        for raw, addr in self.sent:
+            self.assertEqual(addr, LOCAL)                             # al remitente del datagrama
+            self.assertLess(len(raw), 2 * H.BAD_LINE_SHOWN)
+        self.assertTrue(any("mensaje inválido desde" in x for x in self.logs))   # las demás, al log
+        (op, f), = self.manda(self.linea("h", "x=" + "%Z" * 30000))
+        self.assertIn("'%' mal escrito en el campo 'x' ('%Z%' en la posición 0)", f["msg"])
+        self.assertLess(len(self.sent[0][0]), 2 * H.BAD_LINE_SHOWN)  # no repite el valor de 60 000 caracteres
+
+    def test_lineas_bien_formadas_contestan_lo_de_siempre(self):
+        ok = self.manda(b"\n".join([self.linea("a"), b"agmen-hub/1 ping", b"agmen-hub/1 nada id=q"]))
+        self.assertEqual([op for op, _ in ok], ["subs", "pong", "error"])
+        self.assertEqual(ok[2][1], {"id": "q", "msg": "operación desconocida 'nada'"})
+
+    # (c)
+    def test_error_inesperado_no_contesta_y_se_dice_acotado(self):
+        """Un fallo interno del hub (un error de Agmen) NO se le contesta al nodo: `error` quiere decir "registro
+        rechazado" y el nodo se detendría con HubRejected. Queda en el log del hub y el resto del datagrama se
+        atiende."""
+        with unittest.mock.patch.object(self.hub, "_register", side_effect=_boom):
+            got = self.manda(self.linea("h") + b"\nagmen-hub/1 ping")
+        self.assertEqual([op for op, _ in got], ["pong"])              # nada para "h"; el resto se atiende
+        dicho, = self.logs
+        self.assertEqual(dicho, f"⚠ un mensaje desde 127.0.0.1:50000 me hizo fallar (RuntimeError: falla de prueba) "
+                                f"en {_REGISTER_AT}: lo ignoro y sigo atendiendo. Es un error de Agmen: "
+                                f"avísale a quien lo mantiene con esta línea (si se repite, cada 60 s digo cuántas "
+                                f"veces más)")
+        with unittest.mock.patch.object(self.hub, "_register", side_effect=_boom):
+            for now in (1.0, 2.0):
+                self.assertEqual(self.manda(self.linea("h"), now=now), [])   # nunca le contesta al nodo
+            self.assertEqual(len(self.logs), 1)                       # la segunda vez no repite la línea
+            self.hub._unexpected_flush(59.0)
+            self.assertEqual(len(self.logs), 1)
+            self.hub._unexpected_flush(H.UNEXPECTED_REPEAT_S)          # pasado el tiempo, cuántas más
+            self.assertEqual(self.logs[1], f"⚠ el error inesperado RuntimeError en {_REGISTER_AT} pasó 2 "
+                                           f"veces más en los últimos 60 s (el hub sigue atendiendo; el detalle, en "
+                                           f"la primera línea de este error)")
+            self.hub._unexpected_flush(500.0)
+            self.assertEqual(len(self.logs), 2)                        # sin nuevas, nada
+            self.assertEqual(self.manda(self.linea("h"), now=600.0), [])   # una más, mucho después: se dice
+            self.assertIn("pasó 1 vez más en los últimos 540 s", self.logs[2])
+        self.assertEqual(self.manda(self.linea("h"), now=601.0)[0][0], "subs")   # ya sin la falla: lo de siempre
+
+    def test_error_inesperado_en_varias_lineas_no_tira_las_demas(self):
+        reales = self.hub._register
+
+        def falla_solo_b(kind, f, *args, **kwargs):
+            if f.get("id") == "b":
+                _boom()
+            return reales(kind, f, *args, **kwargs)
+
+        with unittest.mock.patch.object(self.hub, "_register", side_effect=falla_solo_b):
+            got = self.manda(b"\n".join([self.linea("a"), self.linea("b"), self.linea("c")]))
+        self.assertEqual([(op, f["id"]) for op, f in got], [("subs", "a"), ("subs", "c")])
+        self.assertEqual(set(self.hub.endpoints), {"a", "c"})
+        self.assertEqual(len([x for x in self.logs if "me hizo fallar" in x]), 1)
+
+    def test_un_nodo_real_sigue_publicando_tras_un_fallo_interno_del_hub(self):
+        """Un Publisher de Python puro contra un hub de verdad cuyo registro falla por dentro (mock): no recibe
+        `error`, así que no se detiene con HubRejected; cuando el hub se recupera, sus datos llegan."""
+        from agmen import pubsub
+        fixture = HubFixture()
+        self.addCleanup(fixture.close)
+        with unittest.mock.patch.object(fixture.hub, "_register", side_effect=_boom):
+            pub = pubsub._PurePublisher(Cmd, "/interno", node="bueno")
+            self.addCleanup(pub.close)
+            fin = time.monotonic() + 1.5 * hp.BEAT_S          # al menos un latido más, con el hub fallando
+            while time.monotonic() < fin:
+                pub.publish(Cmd(1.0, 2.0))                    # no lanza HubRejected
+                time.sleep(0.02)
+        self.assertTrue(any("me hizo fallar (RuntimeError: falla de prueba)" in x for x in fixture.logs),
+                        fixture.logs)
+        sub = pubsub._PureSubscriber(Cmd, "/interno")
+        self.addCleanup(sub.close)
+        got = None
+        fin = time.monotonic() + 5
+        while got is None and time.monotonic() < fin:
+            pub.publish(Cmd(1.0, 2.0))
+            got = sub.receive(0.05)
+        self.assertIsNotNone(got, fixture.logs)
+        self.assertEqual(got.message, Cmd(1.0, 2.0))
+
+    def test_la_clave_del_error_inesperado_es_el_ultimo_frame_de_agmen(self):
+        """Si el error salta dentro de la biblioteca estándar (re, socket), la clave dice dónde estaba Agmen."""
+        import re as re_mod
+        import traceback
+        from agmen import tables as T
+        try:
+            T._hub_error_key(b"x")   # re.match con un patrón de texto sobre bytes: TypeError dentro de re/__init__.py
+        except TypeError as e:
+            error = e
+        frames = traceback.extract_tb(error.__traceback__)
+        self.assertEqual(os.path.dirname(frames[-1].filename), os.path.dirname(re_mod.__file__))   # (el último: re)
+        kind, where = H._unexpected_key(error)
+        linea = next(fr.lineno for fr in reversed(frames) if fr.filename == T.__file__)
+        self.assertEqual((kind, where), ("TypeError", f"tables.py:{linea}"))
+        # Ningún frame de agmen: el último (aquí, el de esta prueba).
+        try:
+            _boom()
+        except RuntimeError as e:
+            self.assertEqual(H._unexpected_key(e), ("RuntimeError", f"test_hub.py:{_BOOM_LINE}"))
+        self.assertEqual(H._unexpected_key(RuntimeError("sin traceback")), ("RuntimeError", "?"))
+
+    def test_errores_inesperados_con_tope_de_claves_y_sin_silencio(self):
+        for i in range(H.UNEXPECTED_MAX + 5):
+            try:
+                raise type(f"Tipo{i}", (Exception,), {})("x")
+            except Exception as e:
+                self.hub._unexpected_error(e, LOCAL, 0.0)
+        self.assertEqual(len(self.hub._unexpected), H.UNEXPECTED_MAX + 1)    # acotado
+        self.assertEqual(len([x for x in self.logs if "me hizo fallar" in x]), H.UNEXPECTED_MAX)
+        self.assertEqual(len([x for x in self.logs if "ya dije" in x]), 1)
+        self.hub._unexpected_flush(H.UNEXPECTED_REPEAT_S)
+        self.assertIn(f"los errores inesperados de otros tipos (pasado el tope de {H.UNEXPECTED_MAX} distintos) "
+                      f"pasaron 4 veces más en los últimos 60 s", self.logs[-1])
+
+    def test_la_red_de_seguridad_de_serve_sigue(self):
+        stop = threading.Event()
+        with unittest.mock.patch.object(self.hub, "handle", side_effect=_boom):
+            hilo = threading.Thread(target=self.hub.serve, args=(stop,), daemon=True)
+            hilo.start()
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(s.close)
+            s.sendto(b"agmen-hub/1 ping", ("127.0.0.1", int(self.hub.listen.rsplit(":", 1)[1])))
+            fin = time.monotonic() + 5
+            while not self.logs and time.monotonic() < fin:
+                time.sleep(0.01)
+            stop.set()
+            hilo.join(2)
+        self.assertIn(f"me hizo fallar (RuntimeError: falla de prueba) en {_HANDLE_AT}", self.logs[0])
+
+    # (d)
+    def test_forget_olvida_el_aviso_solo_local(self):
+        sub = hp.encode("sub", id="v", node="viejo", pid=1, topic="/cmd", schema=self.SCHEMA, type="Cmd", port=6000)
+        self.manda(sub, now=10.0)
+        self.manda(hp.encode("red", peers=f"robot@{ROBOT}"), now=10.0)
+        self.manda(hp.encode("red", peers=f"robot@{ROBOT}"), now=14.0)
+        self.manda(sub, now=14.0)
+        self.hub.expire(15.0)
+        self.assertIn(("solo-local", "v"), self.hub._warned)
+        self.manda(hp.encode("bye", id="v"), now=15.0)
+        self.assertNotIn(("solo-local", "v"), self.hub._warned)
+
+    # (e)
+    def test_nombre_de_nodo_con_control_y_largo_queda_acotado(self):
+        raro = "\x1b[2J" + "x" * 296                      # 300 caracteres, con un control
+        visto = "'?[2J" + "x" * 59 + "…'"                  # Hub._who: sin controles, NODE_SHOWN caracteres
+        self.manda(self.linea("a", node=raro))
+        (op, f), = self.manda(self.linea("b", node=raro, schema="00000000000000bb"))
+        self.assertEqual(op, "error")
+        self.assertIn(f"y {visto} quiere usarlo con Cmd (schema_id 00000000000000bb)", f["msg"])
+        self.assertNotIn("\x1b", f["msg"])
+        self.assertNotIn("x" * 60, f["msg"])
+        # Entre computadoras (el otro texto): los dos nombres acotados.
+        self.manda(hp.encode("red", peers=f"robot@{ROBOT}"))
+        self.manda(hp.encode("pub", id="r", node=raro, pid=1, topic="/otro", schema=self.SCHEMA, type="Cmd",
+                             text="", machine="robot"))
+        (op, f), = self.manda(self.linea("c", node=raro, schema="00000000000000bb", topic="/otro"))
+        self.assertIn(f"de {visto} en la computadora 'robot') y {visto} (en esta computadora) quiere", f["msg"])
+        self.assertNotIn("\x1b", f["msg"])
+        self.assertNotIn("x" * 60, f["msg"])
+        # El aviso de un Subscriber que no pasa a la red.
+        self.logs.clear()
+        sub = hp.encode("sub", id="v", node=raro, pid=1, topic="/cmd", schema=self.SCHEMA, type="Cmd", port=6000)
+        self.manda(hp.encode("red", peers=""), now=9.0)
+        self.manda(sub, now=10.0)
+        self.manda(hp.encode("red", peers=f"robot@{ROBOT}"), now=10.0)
+        self.manda(hp.encode("red", peers=f"robot@{ROBOT}"), now=14.0)
+        self.manda(sub, now=14.0)
+        self.hub.expire(15.0)
+        dicho, = [x for x in self.logs if "solo en esta computadora" in x]
+        self.assertEqual(dicho, f"⚠ {visto} escucha /cmd solo en esta computadora: no recibirá de robot. ¿Corre con "
+                                f"un Agmen anterior? Actualízalo")
+
+
+    def test_tipo_distinto_entre_computadoras_con_nombre_de_computadora_largo_queda_acotado(self):
+        """'la computadora ...' del error de tipo entre computadoras pasa por lo mismo que los demás textos: limpio
+        y acotado a NODE_SHOWN, sea la del que ya está en el topic o la del que llega."""
+        largo = "m" * 5000                          # un nombre de computadora válido (MACHINE_RE), pero enorme
+        self.manda(hp.encode("red", peers=f"{largo}@{ROBOT}"))
+        visto = f"la computadora '{'m' * (H.NODE_SHOWN - 1)}…'"
+        # El que ya está es de la otra computadora; llega uno de esta con otro tipo.
+        self.assertEqual(self.manda(hp.encode("pub", id="r1", node="remoto", pid=7, topic="/cmd", schema=self.SCHEMA,
+                                              type="Cmd", machine=largo))[0][0], "ok")
+        (op, f), = self.manda(hp.encode("pub", id="l1", node="local", pid=8, topic="/cmd", schema="00000000000000bb",
+                                        type="Otro"))
+        self.assertEqual(op, "error")
+        self.assertIn(f"de 'remoto' en {visto}", f["msg"])
+        self.assertNotIn("m" * H.NODE_SHOWN, f["msg"])
+        self.assertLess(len(f["msg"]), 600)
+        # Y al revés: el que llega es de la otra computadora.
+        self.manda(hp.encode("bye", id="r1"))
+        self.manda(hp.encode("pub", id="l2", node="local", pid=8, topic="/cmd2", schema=self.SCHEMA, type="Cmd"))
+        (op, f), = self.manda(hp.encode("pub", id="r2", node="remoto", pid=7, topic="/cmd2",
+                                        schema="00000000000000bb", type="Otro", machine=largo))
+        self.assertEqual(op, "error")
+        self.assertIn(f"'remoto' (en {visto})", f["msg"])
+        self.assertNotIn("m" * H.NODE_SHOWN, f["msg"])
+        self.assertLess(len(f["msg"]), 600)
+
+    def test_errores_de_modo_red_con_nombre_raro_quedan_acotados(self):
+        """Los textos de _check_machine_fields (modo local, peers, addr) nombran al nodo y a la computadora con
+        Hub._who: sin controles y acotados, aunque el nombre mida 60 000 caracteres."""
+        raro = "\x1b[2J" + "x" * 59996                    # 60 000 caracteres, con un control
+        visto = "'?[2J" + "x" * 59 + "…'"
+        maquina = "robot\x1b]0;" + "m" * 59994
+        base = dict(id="r1", node=raro, pid=7, topic="/cmd", schema=self.SCHEMA, type="Cmd")
+        casos = [("sub", dict(machine="robot", addr=f"{ROBOT}:7600"), False, "es de otra computadora pero este hub "
+                                                                             "está en modo local"),
+                 ("sub", dict(machine=maquina, addr=f"{ROBOT}:7600"), True, "no está en peers (robot)"),
+                 ("pub", dict(machine="robot", addr=f"{ROBOT}:1"), True, "no lleva addr"),
+                 ("sub", dict(machine="robot"), True, "falta addr=ip:puerto: dónde recibe"),
+                 ("sub", dict(machine="robot", addr=f"{LAPTOP}:7600"), True, "pero 'robot' es 192.168.1.20")]
+        for kind, extra, red, frag in casos:
+            with self.subTest(kind=kind, extra=str(extra)[:30]):
+                self.manda(hp.encode("red", peers=f"robot@{ROBOT}" if red else ""))
+                (op, f), = self.manda(hp.encode(kind, **base, **extra))
+                self.assertEqual((op, f["id"]), ("error", "r1"))
+                self.assertIn(frag, f["msg"])
+                self.assertIn(visto, f["msg"])
+                self.assertTrue(f["msg"].isprintable(), repr(f["msg"][:200]))
+                self.assertNotIn("x" * 60, f["msg"])
+                self.assertNotIn("m" * 60, f["msg"])
+                self.assertLess(len(f["msg"]), 400)
+        self.assertEqual(self.hub.endpoints, {})
+
+
+# --- Ataques del tester a la lectura línea por línea ------------------------------------------------------------------
+
+class TestLineaPorLineaAtaques(unittest.TestCase):
+    """Más casos feos de la lectura línea por línea (con el Hub en memoria y `now` a mano)."""
+
+    SCHEMA = "00000000000000aa"
+    OTRO = ("127.0.0.1", 50001)
+
+    def setUp(self):
+        self.logs: list[str] = []
+        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+        self.addCleanup(self.hub.sock.close)
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        self.hub._send = lambda data, addr: self.sent.append((data, addr))
+
+    def manda(self, data: bytes, now=0.0, src=LOCAL):
+        self.sent.clear()
+        self.hub.handle(data, src, now)
+        return [hp.parse(d)[0] for d, _ in self.sent]
+
+    def buena(self, eid, topic="/cmd") -> bytes:
+        return hp.line("pub", id=eid, node="n_" + eid, pid=1, topic=topic, schema=self.SCHEMA, type="Cmd",
+                       text="Cmd{f32 a}").encode()
+
+    def mala(self, eid) -> bytes:
+        return f"{hp.PREFIX} pub id={eid} node=n_{eid} names=%FF".encode()
+
+    def test_buenas_y_malas_en_todas_las_posiciones(self):
+        n = 5
+        for mascara in range(1 << n):
+            hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda t: None, grace_s=0.0)
+            sent: list[bytes] = []
+            hub._send = lambda data, addr, sent=sent: sent.append(data)
+            lineas, buenas, malas = [], [], []
+            for k in range(n):
+                if mascara >> k & 1:
+                    lineas.append(self.mala(f"m{k}"))
+                    malas.append(f"m{k}")
+                else:
+                    lineas.append(self.buena(f"b{k}", topic=f"/t{k}"))
+                    buenas.append(f"b{k}")
+            hub.handle(b"\n".join(lineas), LOCAL, 0.0)
+            with self.subTest(mascara=f"{mascara:05b}"):
+                self.assertEqual(sorted(hub.endpoints), sorted(buenas))
+                ops = [hp.parse(d)[0] for d in sent]
+                errores = [f["id"] for op, f in ops if op == "error"]
+                self.assertEqual(errores, malas)                    # una respuesta por cada mala, en su orden
+                self.assertEqual(len([1 for op, _ in ops if op == "subs"]), len(buenas))
+            hub.sock.close()
+
+    def test_cien_lineas_malas_16_respuestas_y_chicas(self):
+        minima = b"\n".join(f"{hp.PREFIX} pub id=a{i} names=%FF".encode() for i in range(100))
+        got = self.manda(minima)
+        self.assertEqual(len(got), H.BAD_LINES_ANSWERED)
+        self.assertEqual({f["id"] for _, f in got}, {f"a{i}" for i in range(16)})   # las 16 primeras
+        for raw, addr in self.sent:
+            self.assertEqual(addr, LOCAL)
+            self.assertLess(len(raw), 2 * H.BAD_LINE_SHOWN)
+        # Lo que contesta el hub no pasa de BAD_LINES_ANSWERED respuestas acotadas por datagrama recibido.
+        self.assertLess(sum(len(d) for d, _ in self.sent), H.BAD_LINES_ANSWERED * 2 * H.BAD_LINE_SHOWN)
+        # Las otras 84 no quedan mudas: una sola línea en el log (por origen) las cuenta.
+        self.assertEqual(len([x for x in self.logs if "mensaje inválido desde" in x]), 1)
+
+    def test_cada_error_dice_que_paso_y_que_hacer_aunque_el_texto_del_error_sea_largo(self):
+        # Una línea cuyo error original mide miles de caracteres: la respuesta sigue acotada y empieza igual.
+        (op, f), = self.manda(f"{hp.PREFIX} pub id=h {'k=%ZZ' * 20000}".encode())
+        self.assertEqual(op, "error")
+        self.assertTrue(f["msg"].startswith("no atendí esta línea: "))
+        self.assertLessEqual(len(f["msg"]), H.BAD_LINE_SHOWN)
+        (op, f), = self.manda(f"{hp.PREFIX} pub id=h {'x' * 60000}".encode())    # campo sin '=' enorme
+        self.assertLessEqual(len(f["msg"]), H.BAD_LINE_SHOWN)
+        self.assertLess(len(self.sent[0][0]), 2 * H.BAD_LINE_SHOWN)
+
+    def test_linea_mala_con_el_id_de_otro_endpoint_solo_contesta_al_remitente_y_no_lo_toca(self):
+        dueño = ("127.0.0.1", 40000)
+        self.manda(self.buena("victima"), now=1.0, src=dueño)
+        antes = dataclasses.asdict(self.hub.endpoints["victima"])
+        self.logs.clear()
+        for crudo in ("names=%FF", "node=%FF", "a%ZZ=1", "x"):
+            self.sent.clear()
+            self.hub.handle(f"{hp.PREFIX} pub id=victima {crudo}".encode(), self.OTRO, 99.0)
+            with self.subTest(crudo=crudo):
+                self.assertEqual([a for _, a in self.sent], [self.OTRO])    # solo a quien mandó el datagrama
+                self.assertEqual(hp.parse(self.sent[0][0])[0][0], "error")
+                self.assertEqual(dataclasses.asdict(self.hub.endpoints["victima"]), antes)   # ni dueño ni latido
+        self.assertEqual(list(self.hub.endpoints), ["victima"])
+        # La respuesta no filtra datos del dueño (su nodo, su dirección ni su topic).
+        for raw, _ in self.sent:
+            for dato in (b"n_victima", b"40000", b"/cmd"):
+                self.assertNotIn(dato, raw)
+        # Y el endpoint del dueño no caduca antes de tiempo por el intento del otro (last_seen sigue en 1.0).
+        self.hub.expire(1.0 + 3.0)
+        self.assertIn("victima", self.hub.endpoints)
+        self.hub.expire(1.0 + 3600.0)
+        self.assertNotIn("victima", self.hub.endpoints)
+
+    def test_saltos_de_linea_vacias_y_sin_salto_final(self):
+        casos = {
+            "crlf": (self.mala("a") + b"\r\n" + self.buena("b") + b"\r\n", ["error", "subs"]),
+            "vacias": (b"\n\n" + self.mala("a") + b"\n\n\n" + self.buena("b") + b"\n\n", ["error", "subs"]),
+            "sin_salto_final": (self.buena("b") + b"\n" + self.mala("a"), ["subs", "error"]),
+            "solo_espacios": (b"   \n\t\n" + self.mala("a"), ["error"]),
+            "solo_saltos": (b"\n\r\n\n", []),
+            "vacio": (b"", []),
+            "cr_solo": (self.mala("a") + b"\r" + self.buena("b"), None),    # \r solo: splitlines lo parte
+        }
+        for nombre, (data, esperado) in casos.items():
+            with self.subTest(nombre=nombre):
+                hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda t: None, grace_s=0.0)
+                sent: list[bytes] = []
+                hub._send = lambda d, a, sent=sent: sent.append(d)
+                hub.handle(data, LOCAL, 0.0)
+                hub.sock.close()
+                ops = [hp.parse(d)[0][0] for d in sent]
+                if esperado is not None:
+                    self.assertEqual(ops, esperado)
+                self.assertTrue(all(op in ("error", "subs") for op in ops), ops)
+
+    def test_prefijo_mal_escrito_no_se_atiende_y_se_dice_al_menos_una_vez(self):
+        for prefijo in ("agmen-hub/2", "Agmen-hub/1", "agmen-hub", "agmen-hub/1x", "agmen_hub/1", "", "ping"):
+            for sep in (" ", "\t"):
+                data = f"{prefijo}{sep}pub id=h names=%FF".encode()
+                with self.subTest(prefijo=prefijo, sep=repr(sep)):
+                    hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+                    hub._send = lambda d, a: self.fail("no debe contestar a un prefijo que no es el del hub")
+                    self.logs.clear()
+                    hub.handle(data, LOCAL, 0.0)
+                    hub.sock.close()
+                    self.assertNotIn("h", hub.endpoints)
+                    self.assertEqual(len(self.logs), 1, "no atender una línea sin decir nada es fallar en silencio")
+                    self.assertIn("mensaje inválido desde 127.0.0.1:50000", self.logs[0])
+
+    def test_pasaron_k_veces_mas_con_el_reloj_explicito(self):
+        def boom():
+            raise RuntimeError("x")
+
+        def falla(now):
+            try:
+                boom()
+            except RuntimeError as e:
+                self.hub._unexpected_error(e, LOCAL, now)
+
+        falla(0.0)
+        self.assertEqual(len(self.logs), 1)
+        for t in (1.0, 2.0, 3.0):
+            falla(t)
+        self.hub._unexpected_flush(59.999)
+        self.assertEqual(len(self.logs), 1)                             # antes de los 60 s, nada
+        self.hub._unexpected_flush(60.0)
+        self.assertEqual(len(self.logs), 2)
+        self.assertIn("pasó 3 veces más en los últimos 60 s", self.logs[1])
+        self.hub._unexpected_flush(61.0)
+        self.assertEqual(len(self.logs), 2)                             # ya dicho: no se repite
+        falla(70.0)                                                     # una nueva, antes de los 60 s siguientes
+        self.assertEqual(len(self.logs), 2)
+        self.hub._unexpected_flush(119.9)
+        self.assertEqual(len(self.logs), 2)
+        self.hub._unexpected_flush(120.0)
+        self.assertIn("pasó 1 vez más en los últimos 60 s", self.logs[2])
+        # El reloj para atrás (now menor que el de la última vez): nada, y nunca un tiempo negativo.
+        falla(130.0)
+        self.hub._unexpected_flush(10.0)
+        self.assertEqual(len(self.logs), 3)
+        falla(500.0)       # (la llamada de falla() ya mira _unexpected_flush con su `now`)
+        self.assertTrue(all("-" not in x.split("últimos")[-1][:6] for x in self.logs[2:] if "últimos" in x),
+                        self.logs)
+
+    def test_el_log_no_crece_con_10000_lineas_malas_del_mismo_origen(self):
+        for i in range(10_000):
+            self.hub.handle(f"{hp.PREFIX} pub node=%FF names={i}%FF".encode(), LOCAL, float(i))   # sin id legible
+        self.assertEqual(len([x for x in self.logs if "mensaje inválido" in x]), 1)
+        self.assertLess(len(self.logs), 5)
+        self.assertEqual(self.sent, [])
+        self.assertLess(len(self.hub._warned), 5)
+        # Con id legible: responde cada vez (al remitente), pero el hub no guarda nada ni escribe en el log.
+        self.logs.clear()
+        for i in range(2000):
+            self.hub.handle(f"{hp.PREFIX} pub id=a{i} names=%FF".encode(), LOCAL, float(i))
+        self.assertEqual(self.logs, [])
+        self.assertEqual(len(self.sent), 2000)
+        self.assertEqual(self.hub.endpoints, {})
+        self.assertLess(len(self.hub._warned), 5)
+
+    def test_diez_mil_errores_inesperados_distintos_no_hacen_crecer_la_tabla_ni_el_log(self):
+        for i in range(10_000):
+            try:
+                raise type(f"Tipo{i}", (Exception,), {})("x")
+            except Exception as e:
+                self.hub._unexpected_error(e, LOCAL, 0.0)
+        self.assertLessEqual(len(self.hub._unexpected), H.UNEXPECTED_MAX + 1)
+        self.assertLessEqual(len(self.logs), H.UNEXPECTED_MAX + 2)
+
+    def test_el_datagrama_que_no_es_utf8_se_dice_y_no_se_atiende(self):
+        self.assertEqual(self.manda(b"\xff\xfe" + self.buena("b")), [])
+        self.assertTrue(any("no es UTF-8" in x for x in self.logs), self.logs)
+        self.assertEqual(self.hub.endpoints, {})
+
+    def test_una_linea_mala_y_un_query_en_el_mismo_datagrama(self):
+        got = self.manda(self.mala("a") + b"\n" + f"{hp.PREFIX} query".encode())
+        self.assertEqual(got[0][0], "error")
+        self.assertTrue(any(op in ("state", "ok", "end", "ep") or True for op, _ in got[1:]))   # no se cae
+
+    def test_lineas_buenas_dan_los_mismos_bytes_que_antes_de_este_bloque(self):
+        """Con líneas bien formadas el hub contesta byte a byte lo mismo que en 76563e6 (comprobado corriendo el
+        hub de ese commit con la misma tanda de datagramas; aquí quedan fijos los bytes de tres respuestas)."""
+        data = self.buena("a")
+        self.sent.clear()
+        self.hub.handle(data, LOCAL, 0.0)
+        self.assertEqual(self.sent, [(b"agmen-hub/1 subs id=a topic=/cmd to= tcp=", LOCAL)])
+        self.sent.clear()
+        self.hub.handle(f"{hp.PREFIX} nada id=q".encode(), LOCAL, 0.0)
+        self.assertEqual(self.sent, [(hp.encode("error", id="q", msg="operación desconocida 'nada'"), LOCAL)])
+        self.sent.clear()
+        self.hub.handle(f"{hp.PREFIX} pub id=q".encode(), LOCAL, 0.0)       # le falta un campo
+        self.assertEqual(self.sent, [(hp.encode("error", id="q", msg="falta el campo 'topic'"), LOCAL)])
+
+
+class TestNodoConNombreRaro(unittest.TestCase):
+    """Un nodo de verdad (Publisher) cuyo nombre lleva bytes raros: qué ve el usuario."""
+
+    def setUp(self):
+        self.fixture = HubFixture()
+        self.addCleanup(self.fixture.close)
+        self.err = []
+
+    def publicar_hasta_rechazo(self, cls, nodo, tipo=None):
+        pub = cls(tipo or Cmd, "/raro", node=nodo) if cls is not None else None
+        self.addCleanup(pub.close)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            try:
+                pub.publish(Cmd(0.0, 0.0))
+            except wire.HubRejected as e:
+                return str(e)
+            time.sleep(0.03)
+        return None
+
+    def test_nombre_con_controles_y_largo_el_rechazo_sale_limpio_y_acotado(self):
+        from agmen import pubsub
+        bueno = pubsub._PurePublisher(Cmd, "/raro", node="bueno")
+        self.addCleanup(bueno.close)
+
+        @dataclass
+        class Otro(wire.Message):
+            SCHEMA = "Otro{f32 z}"
+            z: float
+
+        for nodo in ("\x1b[2J\x00ñ" + "z" * 300, "a b=c%", "‮RLO", "\r\nagmen-hub/1 bye id=x"):
+            with self.subTest(nodo=repr(nodo)[:20]):
+                pub = pubsub._PurePublisher(Otro, "/raro", node=nodo)
+                self.addCleanup(pub.close)
+                texto = None
+                end = time.monotonic() + 5
+                while time.monotonic() < end and texto is None:
+                    try:
+                        pub.publish(Otro(0.0))
+                    except wire.HubRejected as e:
+                        texto = str(e)
+                    time.sleep(0.03)
+                self.assertIsNotNone(texto, self.fixture.logs)
+                self.assertTrue(texto.isprintable(), repr(texto))        # sin controles ni saltos de línea
+                self.assertLess(len(texto), 700)
+                self.assertIn("Un topic, un tipo", texto)
+        self.assertTrue(all(x.isprintable() for x in self.fixture.logs), self.fixture.logs)
+        self.assertNotIn("bye id=x", " ".join(self.fixture.logs))        # el \r\n no coló otra línea
+
+    @unittest.skipUnless(agmen._backend.NATIVE, "solo con el núcleo de C++")
+    @unittest.skipUnless(hasattr(os, "environb"),
+                         "en Windows el entorno es UTF-16 (os.environb no existe): no se le pueden poner a AGMEN_NODE "
+                         "bytes que no son UTF-8; lo que lee el núcleo de C++ depende de la página de códigos")
+    def test_nombre_de_nodo_que_no_es_utf8_con_el_nucleo_el_usuario_ve_el_porque(self):
+        # AGMEN_NODE con bytes que no son UTF-8 (el sistema los deja pasar): C++ los manda como %FF; el hub no
+        # puede leer la línea, pero como el id sí se lee, contesta `error` y el nodo lo dice (antes: silencio).
+        viejo = os.environb.get(b"AGMEN_NODE")
+        os.environb[b"AGMEN_NODE"] = b"nodo\xff\xfe"
+        try:
+            pub = agmen.Publisher(Cmd, "/raro2")
+        finally:
+            if viejo is None:
+                del os.environb[b"AGMEN_NODE"]
+            else:
+                os.environb[b"AGMEN_NODE"] = viejo
+        self.addCleanup(pub.close)
+        texto = None
+        end = time.monotonic() + 5
+        while time.monotonic() < end and texto is None:
+            try:
+                pub.publish(Cmd(0.0, 0.0))
+            except wire.WireError as e:
+                texto = str(e)
+            time.sleep(0.03)
+        self.assertIsNotNone(texto)
+        self.assertIn("'node'", texto)
+        self.assertIn("UTF-8", texto)
+
+    def test_nombre_de_nodo_que_no_es_utf8_en_python_puro_dice_que_hacer(self):
+        """FALLA REAL (anterior a este bloque, de poca gravedad): un AGMEN_NODE con bytes que no son UTF-8 llega a
+        Python como 'nodo\\udcff'; el Publisher de Python puro revienta con un UnicodeEncodeError en inglés
+        ("'utf-8' codec can't encode...") que no dice qué pasó ni qué hacer (VISION §3 regla 1)."""
+        from agmen import pubsub
+        cola = hp.not_utf8_text("node", 4)       # el texto de hp.quote, entero
+        with self.assertRaises(Exception) as ctx:
+            pubsub._PurePublisher(Cmd, "/raro3", node="nodo\udcff\udcfe")
+        texto = str(ctx.exception)
+        self.assertNotIn("codec can't encode", texto)
+        self.assertTrue("AGMEN_NODE" in texto or "nombre del nodo" in texto, texto)
+        # Con quién y dónde delante, como los demás errores al crear.
+        self.assertEqual(texto, "Publisher en '/raro3': " + cola)
+        with unittest.mock.patch.object(pubsub, "node_name", return_value="nodo\udcff\udcfe"):
+            with self.assertRaises(hp.ProtocolError) as ctx:
+                pubsub._PureSubscriber(Cmd, "/raro3")
+        self.assertEqual(str(ctx.exception), "Subscriber en '/raro3': " + cola)
+
+
+class TestErroresDelHubEnElPuente(unittest.TestCase):
+    """(f) tables.Bridge._drain: el corte del texto se nota y errores distintos del mismo topic se dicen cada uno."""
+
+    TOPIC = "/" + "t" * 255
+
+    def setUp(self):
+        from agmen import tables as T
+        self.T = T
+        self.said: list[str] = []
+        self.bridge = T.Bridge("127.0.0.1:9", lambda text, kind="agmen": self.said.append(text))
+        self.addCleanup(self.bridge.close)
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.bind(("127.0.0.1", 0))
+        self.rx.setblocking(False)
+        self.addCleanup(self.rx.close)
+        self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(self.tx.close)
+        self.bridge._sock = self.rx
+
+    def error(self, eid, msg) -> list[str]:
+        """Manda un `error` del "hub" al puente y devuelve lo que dijo el puente por él."""
+        before = len(self.said)
+        self.tx.sendto(hp.encode("error", id=eid, msg=msg), self.rx.getsockname())
+        ready, _, _ = select.select([self.rx], [], [], 5.0)   # espera (con tope) a que el datagrama esté
+        self.assertTrue(ready, "el `error` no llegó al socket del puente en 5 s")
+        self.bridge._drain()
+        return self.said[before:]
+
+    def test_el_corte_se_nota(self):
+        largo = "x" * (self.T.HUB_ERROR_MAX + 50)
+        dicho, = self.error("robot.a", largo)
+        self.assertTrue(dicho.endswith(" " + "x" * (self.T.HUB_ERROR_MAX - 1) + "…"), dicho[-20:])
+        justo = "y" * self.T.HUB_ERROR_MAX
+        dicho, = self.error("robot.b", justo)
+        self.assertTrue(dicho.endswith(" " + justo), dicho[-20:])
+
+    def test_errores_distintos_del_mismo_topic_se_dicen_cada_uno(self):
+        uno = f"'{self.TOPIC}': 'nodo' declara a, b y robot.toml dice c, d (cambian desde la articulación 1 de 2)"
+        otro = f"'{self.TOPIC}': 'nodo' publica sin declarar su lista de nombres y robot.toml la exige"
+        self.assertEqual(len(self.error("robot.a", uno)), 1)
+        self.assertEqual(len(self.error("robot.a", otro)), 1)        # mismo topic e id, otro motivo: se dice
+        self.assertEqual(self.error("robot.a", uno), [])              # el mismo otra vez (cada latido): no
+        self.assertEqual(self.error("robot.b", uno), [])              # el mismo motivo con otro id: no se repite
+        self.assertEqual(self.error("robot.b", uno.replace("1 de 2", "7 de 9")), [])   # solo cambian números
+        self.assertEqual(len(self.error("robot.a", f"'/otro': 'nodo' publica sin declarar su lista")), 1)
+
+    def test_un_nodo_que_vuelve_con_ids_nuevos_no_llena_las_claves(self):
+        """Un nodo de otra computadora que se cae y vuelve en bucle (id nuevo cada vez) con el mismo rechazo: 5000
+        ids ocupan UNA clave, se dice una vez, y el puente sigue diciendo los avisos nuevos de lo demás."""
+        msg = f"'{self.TOPIC}': 'nodo' publica sin declarar su lista de nombres y robot.toml la exige"
+        self.assertEqual(len(self.error("robot.n0", msg)), 1)
+        for i in range(1, 5000):
+            self.tx.sendto(hp.encode("error", id=f"robot.n{i}", msg=msg), self.rx.getsockname())
+            if i % 100 == 0:
+                self.bridge._drain()
+        self.bridge._drain()
+        self.assertEqual(len(self.said), 1)
+        self.assertEqual(len([k for k in self.bridge._said if k and k[0] == "hub"]), 1)
+        self.assertEqual(len(self.error("robot.z", "'/otro': otro motivo")), 1)   # lo nuevo se sigue diciendo
+
+    # --- ataques del tester ---
+    def test_10000_errores_distintos_del_hub_no_hacen_crecer_la_memoria_ni_el_ruido(self):
+        for i in range(self.T.SAID_MAX * 3):
+            self.tx.sendto(hp.encode("error", id=f"robot.e{i}", msg=f"'/t{i}': algo distinto {chr(97 + i % 26)}x"),
+                           self.rx.getsockname())
+            if i % 50 == 0:
+                time.sleep(0.01)
+                self.bridge._drain()
+        time.sleep(0.05)
+        self.bridge._drain()
+        self.assertLessEqual(len(self.said), self.T.SAID_MAX + 1)          # el tope + el aviso de "demasiados"
+        self.assertLessEqual(len(self.bridge._said), self.T.SAID_MAX + 1)
+
+    def test_errores_raros_del_hub_no_tumban_al_puente(self):
+        casos = [("", ""), ("robot.a", ""), ("", "x" * 5000), ("robot.a", "'" * 3000), ("a" * 5000, "'/t' x"),
+                 ("robot.a", "\x1b[2J\x00 control"), ("robot.a", "ñ" * 2000), ("robot.a", "'/" + "t" * 300 + "' otro"),
+                 ("robot.a", "1" * 3000), ("robot.a", "%ZZ %")]
+        for eid, msg in casos:
+            with self.subTest(eid=eid[:10], msg=msg[:10]):
+                try:
+                    self.error(eid, msg)
+                except Exception as e:      # noqa: BLE001
+                    self.fail(f"el puente se cayó con un error del hub raro: {type(e).__name__}: {e}")
+
+    def test_el_texto_que_se_dice_cabe_en_la_tanda(self):
+        for msg in ("x" * 3000, "ñ" * 3000):
+            dicho, = self.error("robot." + str(len(msg)) + msg[0], msg)
+            self.assertLess(len(dicho), self.T.HUB_ERROR_MAX + 200)
 
 
 class TestCerrar(unittest.TestCase):

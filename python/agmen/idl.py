@@ -25,7 +25,7 @@ el mismo texto canónico de siempre (RFC 0001), así que los bytes no cambian.
 - Un enum viaja como su entero (`u8`).
 - Las constantes, los valores por defecto y el `package` no viajan: viven
   solo en el código generado.
-- Desde Agmen 0.15 (RFC 0013), un campo f32 o f64 puede empezar en `nan`
+- Desde Agmen 0.14 (RFC 0013), un campo f32 o f64 puede empezar en `nan`
   ("no se mide o no se manda"): `f32 x = nan`, `f32[3] v = nan`. Es un NaN
   quieto con los mismos bits en C++ y en Python (f32 0x7FC00000,
   f64 0x7FF8000000000000). En cualquier otro tipo, `nan` es un error.

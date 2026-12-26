@@ -24,7 +24,17 @@ Reglas de seguridad:
     mux reenvía uno por segundo para que el receptor siga sabiendo el tipo.
   - Un comando con un número no finito (NaN, +inf, −inf) se descarta y no
     cuenta como hablar: si era del que manda, el freno por silencio del
-    receptor actúa como siempre. Se avisa una vez por entrada y se cuenta.
+    receptor actúa como siempre. Se cuenta en no_finitos y se avisa una vez
+    por entrada y campo (sin el índice), con un tope de 8 campos por entrada.
+  - La excepción (RFC 0013 §5.1, B1): en el JointCommand<N> estándar, NaN pasa
+    en position, kp y kd, donde quiere decir "sin objetivo de posición" y "las
+    ganancias de [[joints]]". Ese comando cuenta como hablar y sale con los
+    mismos bytes: rellenar los NaN es del driver. Un NaN en velocity o effort
+    (ahí "nada" es 0), un infinito en cualquier campo o un NaN en otro tipo,
+    aunque se llame JointCommand, se descartan.
+  - Un comando que no mide lo que mide su tipo, o que no viene en compact, se
+    descarta como un error y tampoco cuenta como hablar: el actuador no lo
+    podría leer. El primero de cada entrada se avisa siempre.
   - Mientras no llega el anuncio del tipo (el mux arrancó o se reinició
     después que el publicador), no se sabe qué bytes son números: no se
     reenvía ningún comando (tampoco cuenta como hablar). Se avisa una vez y se
@@ -35,6 +45,12 @@ el mux publica un agmen.msgs.MuxEstado cada vez que cambia el mando y una vez
 por segundo: la entrada que manda, su prioridad, desde cuándo y si la anterior
 se calló. Lo que reenvía no cambia.
 
+Nombres de articulaciones (RFC 0013 D6 = d): si la salida es un topic de
+[[joints]], agmen run pone `--names a,b,c` (la lista de robot.toml) y el mux
+la declara al hub en su salida y en cada entrada que es un topic. Así el hub
+compara contra robot.toml a quien publica en una entrada, igual que a quien
+publica en el comando, y require_names no deja al actuador sin dueño.
+
 Uso directo (agmen run lo arma solo desde [[mux]] en robot.toml):
 
     agmen mux --out 127.0.0.1:7500 --hold-ms 300 \\
@@ -43,8 +59,10 @@ Uso directo (agmen run lo arma solo desde [[mux]] en robot.toml):
 
 from __future__ import annotations
 
+import collections.abc
 import math
 import os
+import re
 import selectors
 import struct
 import sys
@@ -53,8 +71,8 @@ import time
 from dataclasses import dataclass
 
 from . import hubproto as hp
-from . import schema, wire
-from .pubsub import RawPublisher, RawSubscriber
+from . import joints, schema, wire
+from .pubsub import RawPublisher, RawSubscriber, joint_names_for
 
 
 @dataclass
@@ -86,6 +104,19 @@ def _addr(text: str) -> tuple[str, int]:
     return host, int(port)
 
 
+# Los campos del JointCommand<N> estándar donde NaN quiere decir algo (RFC 0013 §3.4 y §5.1, B1).
+JOINT_COMMAND_NAN_OK = ("position", "kp", "kd")
+
+
+def is_joint_command(root: schema.Struct) -> bool:
+    """¿Es el JointCommand<N> estándar, para algún N? Compara el esquema completo con el que arma agmen.joints: un
+    tipo propio que solo se llama igual, no lo es."""
+    first = root.fields[0].type if root.fields else None
+    return isinstance(first, schema.Array) and root.canonical() == joints.schema_body("JointCommand", first.n)
+
+
+NONFINITE_MAX_WARNINGS = 8     # avisos de valor no finito por entrada, uno por campo (un tipo puede tener cientos)
+
 STATE_EVERY_S = 1.0      # el estado se repite cada segundo: quien llega tarde lo sabe en ~1 s
 
 
@@ -98,11 +129,23 @@ def state_topic(name: str) -> str:
 
 class Mux:
     def __init__(self, inputs: list[MuxInput], output: str, hold_ms: float = 300.0, log=print,
-                 state: str | None = None, name: str = "") -> None:
+                 state: str | None = None, name: str = "", names=None) -> None:
+        """`names`: la lista de [[joints]] que lleva la salida (RFC 0013 D6 = d; agmen run la pasa con --names
+        cuando la salida es el topic de un [[joints]]). El mux la declara al hub en su salida y en cada entrada
+        que es un topic: así el hub compara contra robot.toml a quien publica en una entrada."""
         if not inputs:
             raise ValueError("el mux necesita al menos una entrada")
-        names = [i.name for i in inputs]
-        if len(set(names)) != len(names):
+        if names is not None:
+            if not hp.is_topic(output):
+                raise ValueError(f"--names va con una salida que es un topic (la lista se le declara al hub), y "
+                                 f"'{output}' es una dirección. Usa un topic en --out, o no pases --names")
+            # La misma revisión que un Publisher (también rechaza set y dict: no tienen orden fijo). Un set o un dict
+            # solo llega desde Python (por la consola --names es un texto): ese error habla de `names`.
+            unordered = isinstance(names, (collections.abc.Set, collections.abc.Mapping))
+            names = joint_names_for(None, output, names, "Mux", "names" if unordered else "--names")
+        self.names: tuple[str, ...] | None = names
+        labels = [i.name for i in inputs]
+        if len(set(labels)) != len(labels):
             raise ValueError("dos entradas del mux tienen el mismo nombre")
         prios = [i.priority for i in inputs]
         if len(set(prios)) != len(prios):
@@ -115,14 +158,22 @@ class Mux:
         self.rx: dict[str, RawSubscriber] = {}
         for inp in self.inputs:
             try:
-                rx = RawSubscriber(inp.listen)    # un topic ("/cmd/teleop") o una dirección
+                # Un topic ("/cmd/teleop") o una dirección. En un topic, con la lista heredada (si hay).
+                rx = RawSubscriber(inp.listen, names=names if hp.is_topic(inp.listen) else None)
             except OSError as e:
                 self.close()
                 raise OSError(f"no se pudo escuchar la entrada '{inp.name}' en {inp.listen}: {e}") from None
+            except ValueError as e:   # (el registro con la lista no cabe en un datagrama: lo dice el texto)
+                self.close()
+                raise ValueError(f"la entrada '{inp.name}': {e}") from None
             self.sel.register(rx._sock, selectors.EVENT_READ, inp)
             self.rx[inp.name] = rx
         # Salida: a un topic (se registra en el hub al conocer el tipo) o a una dirección.
-        self.pub = RawPublisher(output) if hp.is_topic(output) else None
+        try:
+            self.pub = RawPublisher(output, names=names) if hp.is_topic(output) else None
+        except (OSError, ValueError):
+            self.close()
+            raise
         self.dest = None if self.pub else _addr(output)
         self.out = wire.udp_socket()
         self.source_id = wire.new_source_id()
@@ -130,6 +181,7 @@ class Mux:
         self.type_id: int | None = None         # schema_id del primer anuncio aceptado (los datos no lo fijan)
         self._type_from: str | None = None      # la entrada que trajo ese primer anuncio
         self._other_type_warned: set[str] = set()
+        self._unreadable_warned: set[tuple[str, str]] = set()   # (entrada, motivo) ya avisados
         self.schema_text: str | None = None
         self._announced_at: float | None = None
         self.out_seq = 0
@@ -138,10 +190,14 @@ class Mux:
         self.dropped = {i.name: 0 for i in self.inputs}
         self.errors = {i.name: 0 for i in self.inputs}
         self.nonfinite = {i.name: 0 for i in self.inputs}   # comandos con NaN o infinito, descartados
-        self._nonfinite_warned: set[str] = set()
+        self._nonfinite_warned: dict[str, set[str]] = {i.name: set() for i in self.inputs}   # campos ya avisados
         self.untyped = {i.name: 0 for i in self.inputs}     # comandos antes del anuncio del tipo, descartados
         self._untyped_warned = False
-        self._floats: tuple[struct.Struct, list[tuple[int, str]]] | None = None   # (formato, [(índice, campo)])
+        # (formato, los [(índice, campo)] que deben ser finitos, y los que aceptan NaN pero no infinito)
+        self._floats: tuple[struct.Struct, list[tuple[int, str]], list[tuple[int, str]]] | None = None
+        self._joint_command = False             # el tipo es el JointCommand<N> estándar
+        self._type_name = ""
+        self._size = 0                          # bytes del payload del tipo (lo fija _set_type)
         self._last_error_log = 0.0
         # Quién manda (RFC 0012): agmen.msgs.MuxEstado en `state` (ej. /mux/ruedas).
         self.name = name or "mux"
@@ -218,10 +274,13 @@ class Mux:
             self.log(f"⚠ '{inp.name}': {text} (descartado; {self.errors[inp.name]} en total)")
             self._last_error_log = now
 
-    def _set_floats(self, text: str) -> None:
-        """Con el esquema ya conocido: dónde están sus números de punto flotante (los únicos que pueden ser NaN o
-        infinito), en el orden en que los da el struct.Struct del tipo."""
+    def _set_type(self, text: str) -> None:
+        """Con el esquema ya conocido: su nombre, cuánto mide y dónde están sus números de punto flotante (los únicos
+        que pueden ser NaN o infinito), en el orden en que los da el struct.Struct del tipo, y en cuáles vale NaN
+        (solo en position, kp y kd del JointCommand<N> estándar)."""
         layout = schema.Layout(text)
+        self._type_name = layout.name
+        self._size = layout.size
         paths: list[str | None] = []
 
         def walk(t, where: str) -> None:
@@ -236,28 +295,54 @@ class Mux:
 
         walk(layout.root, "")
         floats = [(k, p) for k, p in enumerate(paths) if p is not None]
-        self._floats = (layout._struct, floats) if floats else None
+        self._joint_command = is_joint_command(layout.root)
+        nan_ok = JOINT_COMMAND_NAN_OK if self._joint_command else ()
+        strict = [(k, p) for k, p in floats if p.split("[", 1)[0] not in nan_ok]
+        lax = [(k, p) for k, p in floats if p.split("[", 1)[0] in nan_ok]
+        self._floats = (layout._struct, strict, lax) if floats else None
 
     def _non_finite(self, payload) -> tuple[str, float] | None:
-        """El primer campo no finito del comando (campo, valor), o None. Sin esquema conocido no se puede ver."""
+        """Un campo del comando con un valor no finito que ahí no vale (campo, valor), o None. Primero los que deben
+        ser finitos y luego los que aceptan NaN. `payload` ya mide lo que mide el tipo."""
         if self._floats is None:
             return None
-        fmt, floats = self._floats
-        try:
-            vals = fmt.unpack_from(payload)
-        except struct.error:
-            return None        # (tamaño equivocado: lo dice quien lo decodifique)
-        for k, name in floats:
+        fmt, strict, lax = self._floats
+        vals = fmt.unpack(payload)
+        for k, name in strict:
             if not math.isfinite(vals[k]):
+                return name, vals[k]
+        for k, name in lax:
+            if math.isinf(vals[k]):
                 return name, vals[k]
         return None
 
     def _drop_non_finite(self, inp: MuxInput, field: str, value: float) -> None:
         self.nonfinite[inp.name] += 1
-        if inp.name not in self._nonfinite_warned:
-            self._nonfinite_warned.add(inp.name)
-            print(f"[agmen] ⚠ mux '{self.output}': descarté un comando de '{inp.name}' con un valor no finito "
-                  f"({field}={value}). Revisa ese nodo.", file=sys.stderr, flush=True)
+        warned = self._nonfinite_warned[inp.name]
+        if len(warned) >= NONFINITE_MAX_WARNINGS:
+            return
+        base = re.sub(r"\[\d+\]", "", field)        # una vez por campo, no por articulación
+        if base in warned:
+            return
+        warned.add(base)
+        what_to_do = "Revisa ese nodo."
+        if self._joint_command and base not in JOINT_COMMAND_NAN_OK:      # velocity o effort
+            bad = "NaN" if math.isnan(value) else "infinito"
+            what_to_do = (f"En JointCommand, '{base}' no acepta {bad}: si no quieres nada ahí, manda 0 (NaN solo vale "
+                          f"en position, kp y kd). Corrige ese nodo.")
+        elif self._joint_command:       # position, kp o kd: aquí solo llega un infinito
+            meaning = "sin objetivo de posición" if base == "position" else "se usa la ganancia de [[joints]]"
+            what_to_do = (f"En JointCommand, '{base}' no acepta infinito: si no quieres nada ahí, manda NaN "
+                          f"({meaning}). Corrige ese nodo.")
+        elif self._type_name == "JointCommand":
+            what_to_do = ("Ese tipo se llama JointCommand, pero su esquema no es el estándar: por eso no se acepta NaN "
+                          "en ningún campo (y un infinito no se acepta en ningún tipo). Usa JointCommand[N] de "
+                          "agmen.msgs (en C++, agmen::msgs::JointCommand<N>), o manda números finitos.")
+        if len(warned) == NONFINITE_MAX_WARNINGS:
+            what_to_do += (f" (Ya van {NONFINITE_MAX_WARNINGS} campos de '{inp.name}' con este problema: no aviso de "
+                           f"más; la cuenta sigue en no_finitos.)")
+        print(f"[agmen] ⚠ mux '{self.output}': descarté un comando de '{inp.name}' con un valor no finito "
+              f"({field}={value}). {what_to_do}", file=sys.stderr, flush=True)
 
     def _drop_untyped(self, inp: MuxInput) -> None:
         self.untyped[inp.name] += 1
@@ -278,6 +363,18 @@ class Mux:
               f"{schema_id:#018x}{what}); el mux ya usa {expected}, que anunció primero '{self._type_from}'. "
               f"Descarto lo de '{inp.name}': revisa ese nodo.", file=sys.stderr, flush=True)
         self._last_error_log = time.monotonic()     # el siguiente descarte no repite el aviso enseguida por _error
+
+    def _drop_unreadable(self, inp: MuxInput, problem: str, text: str) -> None:
+        """Un comando del tipo bueno que el receptor no podría leer. `problem`: cuál de los motivos ("tamaño",
+        "encoding"); el primero de cada entrada se dice siempre, aunque otra entrada llene el tope de _error."""
+        if (inp.name, problem) in self._unreadable_warned:
+            self._error(inp, text)
+            return
+        self._unreadable_warned.add((inp.name, problem))
+        self.errors[inp.name] += 1
+        print(f"[agmen] ⚠ mux '{self.output}': la entrada '{inp.name}' {text}. Lo descarto.",
+              file=sys.stderr, flush=True)
+        self._last_error_log = time.monotonic()     # como en _drop_other_type
 
     def _forward(self, data: bytes, seq: int | None) -> None:
         out = bytearray(data)
@@ -322,7 +419,7 @@ class Mux:
                 self.type_id = env.schema_id
                 self._type_from = inp.name
             if self.schema_text != text:
-                self._set_floats(text)
+                self._set_type(text)
             self.schema_text = text
             if self.pub is not None:      # con topic, el RawPublisher anuncia por su cuenta
                 self.pub.set_schema(text, schema.parse(text).name, env.schema_id)
@@ -334,6 +431,17 @@ class Mux:
         if self.schema_text is None:  # sin el tipo no se ve si trae NaN: no toma ni sostiene el mando, no sale
             self._drop_untyped(inp)
             return False
+        # Lo que el receptor no podría leer no toma ni sostiene el mando.
+        if env.encoding != wire.ENC_COMPACT:
+            self._drop_unreadable(inp, "encoding",
+                                  f"mandó un comando con encoding={wire.ENCODINGS[env.encoding]} y {self._type_name} "
+                                  f"va en compact: el receptor lo rechazaría. Revisa ese nodo")
+            return False
+        if len(payload) != self._size:
+            self._drop_unreadable(inp, "tamaño",
+                                  f"mandó un comando de {len(payload)} bytes y {self._type_name} mide {self._size}: "
+                                  f"está incompleto o mal armado. Revisa ese nodo")
+            return False
         bad = self._non_finite(payload)
         if bad is not None:          # como si esa entrada no hubiera hablado: no toma ni sostiene el mando
             self._drop_non_finite(inp, *bad)
@@ -344,7 +452,18 @@ class Mux:
         if who is None or who.name != inp.name:
             self.dropped[inp.name] += 1
             return False
-        self._forward(data, self.out_seq)
+        try:
+            self._forward(data, self.out_seq)
+        except wire.HubRejected as e:   # el hub no dejó registrar la salida: se dice igual que en una entrada
+            # El texto del hub, sin caracteres de control y sin su punto final (el de aquí no se duplica).
+            said = "".join(c if c.isprintable() else "?" for c in str(e)).rstrip(" .")
+            # El qué hacer, como posibilidades: el hub también rechaza si otro nodo del topic declaró otra lista o
+            # usa otro tipo, y ahí reiniciar no arregla nada.
+            self._error(inp, f"{said}. Mientras el hub rechace la salida, nada llega a '{self.output}'. Si corres "
+                             f"agmen mux a mano, pasa --names con la lista de [[joints]] de robot.toml, en ese orden. "
+                             f"Si lo lanzó agmen run: si el hub ya corría, puede ser de otro robot.toml (reinicia el "
+                             f"robot); si otro nodo del topic declara otra lista o usa otro tipo, corrige ese nodo")
+            return False
         self.out_seq += 1
         self.forwarded[inp.name] += 1
         return True
@@ -352,6 +471,11 @@ class Mux:
     def run(self, stop: threading.Event) -> None:
         names = ", ".join(f"{i.name}={i.listen} (prioridad {i.priority})" for i in self.inputs)
         self.log(f"entradas: {names} → salida {self.output} · soltar el mando tras {self.hold * 1000:.0f} ms")
+        if self.names is not None:
+            n = len(self.names)
+            shown = ", ".join(self.names) if n <= 4 else f"{', '.join(self.names[:2])} … {self.names[-1]}"
+            self.log(f"declaro al hub la lista de robot.toml ({n} articulaciones: {shown}) en la salida y en las "
+                     f"entradas que son topics")
         if self.state_pub is not None:
             self.log(f"quién manda: en {self.state_pub.topic} (agmen.msgs.MuxEstado)")
             self.publish_state(time.monotonic())
@@ -369,7 +493,7 @@ class Mux:
                         break
                     self.handle(inp, got[0], time.monotonic())
             if self.pub is not None:
-                self.pub._drain()                     # receptores nuevos de la salida
+                self.pub._drain_locked()              # receptores nuevos de la salida (con el candado, como el latido)
             now = time.monotonic()
             self._update_active(now)                  # detecta cuando la fuente activa se calla
             if self.state_pub is not None and (self._state_at is None or now - self._state_at >= STATE_EVERY_S):
@@ -408,8 +532,17 @@ def main(args) -> int:
 
     try:
         inputs = [parse_input(t) for t in args.inputs]
+        names_arg = getattr(args, "names", None)
+        names = None
+        if names_arg is not None:
+            try:
+                names = hp.parse_joint_names(names_arg)
+            except hp.ProtocolError as e:
+                # El argumento, acotado y sin caracteres de control (como los demás textos de nombres: '?').
+                shown = "".join(c if c.isprintable() else "?" for c in names_arg[:80])
+                raise ValueError(f"--names {shown}{'…' if len(names_arg) > 80 else ''}: {e}") from None
         mux = Mux(inputs, args.out, args.hold_ms, log, state=getattr(args, "state", None),
-                  name=getattr(args, "name", "") or os.environ.get("AGMEN_NODE", ""))
+                  name=getattr(args, "name", "") or os.environ.get("AGMEN_NODE", ""), names=names)
     except (ValueError, OSError) as e:
         print(f"[mux] error: {e}", file=sys.stderr)
         return 2

@@ -9,9 +9,17 @@
 #include <thread>
 
 #include "agmen/clock.hpp"
+#include "agmen/joints.hpp"
 #include "agmen/log.hpp"
 #include "agmen/platform.hpp"
 #include "agmen/shm.hpp"
+
+// El 65507 de un datagrama está en tres lugares de C++: hub::kMaxDatagram (hubproto.hpp), joints_detail::kMaxPayload
+// más el sobre (joints.hpp) y el SO_SNDBUF de src/net.cpp (que usa hub::kMaxDatagram). Aquí se ven los dos primeros:
+// no pueden divergir sin que la biblioteca deje de compilar.
+static_assert(agmen::hub::kMaxDatagram == agmen::msgs::joints_detail::kMaxPayload + agmen::wire::kEnvelopeLen,
+              "hub::kMaxDatagram (hubproto.hpp) y joints_detail::kMaxPayload + el sobre (joints.hpp) deben ser el "
+              "mismo datagrama: 65507");
 
 namespace agmen {
 
@@ -23,6 +31,129 @@ void check_topic_or_throw(const std::string& topic) {
     } catch (const std::invalid_argument& e) {
         throw wire::WireError(wire::WireError::Kind::HubRejected, e.what());
     }
+}
+
+/// TopicOptions::names de un Publisher o Subscriber (RFC 0013 §3.4, D6 = d), revisada al crear y antes de
+/// abrir nada, con los mismos textos que joint_names_for de python/agmen/pubsub.py: una lista de nombres
+/// válidos, sin repetir, dentro de los topes y, si el esquema dice cuántas articulaciones son
+/// (`f32[N] position`), con N nombres. Devuelve el valor del campo `names` ("" = sin lista).
+std::string joint_names_field(const std::string& where, const TypeInfo& type, const std::vector<std::string>& names,
+                              const std::string& who) {
+    if (names.empty()) return {};
+    if (!hub::is_topic(where)) {
+        throw wire::WireError(wire::WireError::Kind::HubRejected,
+                              who + ": names= va con un topic (la lista se le declara al hub, que la compara), y '" +
+                                  where + "' no es un topic. Usa un topic, ej. '/patas/cmd', o no pases names=");
+    }
+    check_topic_or_throw(where);
+    try {
+        hub::check_joint_names(names);
+    } catch (const std::invalid_argument& e) {
+        throw wire::WireError(wire::WireError::Kind::HubRejected, who + " en '" + where + "': " + e.what());
+    }
+    if (const auto n = hub::schema_joint_count(type.schema_text); n && *n != names.size()) {
+        throw wire::WireError(wire::WireError::Kind::HubRejected,
+                              who + " en '" + where + "': names tiene " + std::to_string(names.size()) + " nombre" +
+                                  (names.size() == 1 ? "" : "s") + " y " + type.name + " es de " + std::to_string(*n) +
+                                  " articulaciones (f32[" + std::to_string(*n) +
+                                  "] position): pasa un nombre por articulación, en el orden de los arreglos");
+    }
+    return hub::format_joint_names(names);
+}
+
+/// La línea de registro de un Publisher en el hub. Sin lista (`names` vacío), la de siempre, byte a byte;
+/// con lista, el campo `names` al final (como _PurePublisher en python/agmen/pubsub.py).
+std::string pub_line(const std::string& id, const std::string& topic, const TypeInfo& type, const std::string& names) {
+    std::vector<std::pair<std::string, std::string>> fields{{"id", id},
+                                                           {"node", hub::node_name()},
+                                                           {"pid", hub::process_id()},
+                                                           {"topic", topic},
+                                                           {"schema", hub::hex16(type.schema_id)},
+                                                           {"type", type.name},
+                                                           {"text", type.schema_text}};
+    if (!names.empty()) fields.emplace_back("names", names);
+    return hub::line("pub", fields);
+}
+
+/// El puerto más largo que puede tener un Subscriber en su registro: el tamaño se mide antes de abrir nada, con el
+/// peor caso: `port` de 5 dígitos, `tcp` solo con un tipo arrow (como lo manda el Subscriber de C++; también de 5
+/// dígitos) y net=1, que se añade si el hub pasa a modo red. Igual que check_registration_fits de
+/// python/agmen/pubsub.py.
+constexpr const char* kWorstPort = "65535";
+
+/// La línea de registro de un Publisher (`kind` "pub") o un Subscriber ("sub") de topic debe caber en un
+/// datagrama (hub::kMaxDatagram): si no, el registro nunca sale y el usuario solo vería "no hay un agmen hub". Se
+/// revisa al crear, antes de abrir nada, con o sin names. El error dice cuánto mide, cuánto ocupa cada parte grande
+/// (ya escrita como va en la línea) y qué hacer según cuál es la mayor: el mismo texto que
+/// check_registration_fits de python/agmen/pubsub.py.
+void registration_fits_or_throw(const std::string& kind, const std::string& who, const std::string& where,
+                                const TypeInfo& type, const std::string& names) {
+    const std::string node = hub::node_name();
+    std::vector<std::pair<std::string, std::string>> fields{{"id", std::string(16, '0')},
+                                                           {"node", node},
+                                                           {"pid", hub::process_id()},
+                                                           {"topic", where},
+                                                           {"schema", std::string(16, '0')},
+                                                           {"type", type.name}};
+    const bool pub = kind == "pub";
+    if (pub) {
+        fields.emplace_back("text", type.schema_text);
+    } else {
+        fields.emplace_back("port", kWorstPort);
+        // tcp como lo manda de verdad el Subscriber de C++: solo con un tipo arrow (sin arrow no va el campo; Python
+        // puro manda `tcp=` vacío y lo mide así en sub_tcp_field de python/agmen/pubsub.py).
+        if (type.arrow) fields.emplace_back("tcp", kWorstPort);
+    }
+    if (!names.empty()) fields.emplace_back("names", names);
+    if (!pub) fields.emplace_back("net", "1");
+    const auto size = hub::line(kind, fields).size();
+    if (size <= hub::kMaxDatagram) return;
+    struct Part {
+        std::string name;
+        std::size_t bytes;
+        std::string fix;
+    };
+    // En este orden gana la primera si dos miden lo mismo.
+    std::vector<Part> parts{{"el nombre del nodo", hub::quote(node).size(),
+                             "usa un nombre de nodo más corto (AGMEN_NODE, o el name de su [[node]] en robot.toml)"}};
+    if (pub) {
+        parts.push_back({"el esquema de " + type.name, hub::quote(type.schema_text).size(),
+                         "usa un tipo más chico que " + type.name});
+    }
+    if (!names.empty()) parts.push_back({"names", hub::quote(names).size(), "usa nombres de articulaciones más cortos"});
+    const Part* big = &parts.front();
+    std::string shown;
+    for (const auto& p : parts) {
+        if (p.bytes > big->bytes) big = &p;
+        if (!shown.empty()) shown += "; ";
+        shown += p.name + ", " + std::to_string(p.bytes) + " bytes";
+    }
+    throw wire::WireError(wire::WireError::Kind::HubRejected,
+                          who + " en '" + where + "': el registro en el hub mide " + std::to_string(size) +
+                              " bytes y en un datagrama caben " + std::to_string(hub::kMaxDatagram) +
+                              " (lo que más ocupa, escrito como va en la línea: " + shown + "). Lo más largo es " +
+                              big->name + ": " + big->fix);
+}
+
+/// names de un Publisher, revisada, y que su registro (con o sin lista; el texto del esquema también va en él)
+/// quepa en un datagrama. Antes de abrir nada.
+std::string pub_names_field(const std::string& to, const TypeInfo& type, const TopicOptions& options) {
+    auto names = joint_names_field(to, type, options.names, "Publisher");
+    if (hub::is_topic(to)) {
+        check_topic_or_throw(to);
+        registration_fits_or_throw("pub", "Publisher", to, type, names);
+    }
+    return names;
+}
+
+/// Lo mismo para un Subscriber.
+std::string sub_names_field(const std::string& where, const TypeInfo& type, const TopicOptions& options) {
+    auto names = joint_names_field(where, type, options.names, "Subscriber");
+    if (hub::is_topic(where)) {
+        check_topic_or_throw(where);
+        registration_fits_or_throw("sub", "Subscriber", where, type, names);
+    }
+    return names;
 }
 
 const char* clock_name(wire::Clock c) {
@@ -1239,7 +1370,7 @@ struct PublisherCore::State {
     std::set<std::string> unreach_warned;
     std::atomic<std::uint64_t> rejected{0};   // control que no vino del hub (RFC 0011 §9.1)
 
-    State(const std::string& to, TypeInfo t, std::string label)
+    State(const std::string& to, TypeInfo t, std::string label, const std::string& names)
         // Por topic todo es local (nivel 2): 127.0.0.1, así Windows no pregunta por el firewall.
         : type(std::move(t)),
           net_ip(hub::is_topic(to) ? net_ip_from_env() : std::string()),   // antes de abrir nada
@@ -1251,13 +1382,7 @@ struct PublisherCore::State {
         if (hub::is_topic(to)) {
             check_topic_or_throw(to);
             const auto id = hub::hex16(source_id);
-            link.emplace(id, hub::line("pub", {{"id", id},
-                                               {"node", hub::node_name()},
-                                               {"pid", hub::process_id()},
-                                               {"topic", topic},
-                                               {"schema", hub::hex16(type.schema_id)},
-                                               {"type", type.name},
-                                               {"text", type.schema_text}}));
+            link.emplace(id, pub_line(id, topic, type, names));
             link->beat(socket);
             // Espera breve a la primera respuesta del hub: si ya hay receptores,
             // el primer mensaje no se pierde por no saber a quién mandarlo.
@@ -1393,8 +1518,10 @@ struct PublisherCore::State {
     }
 };
 
-PublisherCore::PublisherCore(const std::string& to, const TypeInfo& type, std::string topic)
-    : s_(std::make_unique<State>(to, type, std::move(topic))) {}
+PublisherCore::PublisherCore(const std::string& to, const TypeInfo& type, std::string topic,
+                             const TopicOptions& options)
+    // La lista se revisa antes de abrir nada: si no sirve, no queda ningún socket abierto.
+    : s_(std::make_unique<State>(to, type, std::move(topic), pub_names_field(to, type, options))) {}
 PublisherCore::PublisherCore(PublisherCore&&) noexcept = default;
 PublisherCore& PublisherCore::operator=(PublisherCore&&) noexcept = default;
 PublisherCore::~PublisherCore() = default;
@@ -1525,7 +1652,7 @@ struct SubscriberCore::State {
         tcp->forget_idle(now);
     }
 
-    State(const std::string& w, TypeInfo t)
+    State(const std::string& w, TypeInfo t, const std::string& names)
         : type(std::move(t)),
           where(w),
           net_ip(hub::is_topic(w) ? net_ip_from_env() : std::string()),   // antes de abrir nada: error claro
@@ -1548,6 +1675,8 @@ struct SubscriberCore::State {
                                                                     {"type", type.name},
                                                                     {"port", std::to_string(socket.local_port())}};
             if (tcp) beat.emplace_back("tcp", std::to_string(tcp->listener.local_port()));
+            // Al final (y antes de net=1, que go_net() añade después); sin lista, la línea de siempre (RFC 0013 D6).
+            if (!names.empty()) beat.emplace_back("names", names);
             link.emplace(id, hub::line("sub", beat));
             link->beat(socket);
             fields = std::move(beat);
@@ -1870,8 +1999,9 @@ struct SubscriberCore::State {
     }
 };
 
-SubscriberCore::SubscriberCore(const std::string& where, const TypeInfo& type)
-    : s_(std::make_unique<State>(where, type)) {}
+SubscriberCore::SubscriberCore(const std::string& where, const TypeInfo& type, const TopicOptions& options)
+    // La lista se revisa antes de abrir nada: si no sirve, no queda ningún socket abierto.
+    : s_(std::make_unique<State>(where, type, sub_names_field(where, type, options))) {}
 SubscriberCore::SubscriberCore(SubscriberCore&&) noexcept = default;
 SubscriberCore& SubscriberCore::operator=(SubscriberCore&&) noexcept = default;
 SubscriberCore::~SubscriberCore() = default;

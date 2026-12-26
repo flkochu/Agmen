@@ -8,10 +8,159 @@ Todos los cambios importantes de Agmen se anotan aquí. Formato basado en
 ## [Sin publicar]
 
 **En curso: mensajes estándar y marcos de referencia (RFC 0013, para 0.15.0).**
-El bloque 1 del plan salió en la 0.14.0. Faltan los bloques 2 a 7. El mapeo de
-los mensajes chicos a Foxglove pasa del bloque 1 al bloque 3 (con los marcos):
-lo decidió el consejo (2 votos contra 1) la noche del 2026-11-16, por delegación
-de Adán, que puede revertirlo.
+El bloque 1 del plan salió en la 0.14.0. Del bloque 2 están hechas las plantillas de
+articulaciones, `[[joints]]` en `robot.toml`, los nombres declarados al hub, las
+ganancias de `[[joints]]` para el driver, la herencia de la lista por el `[[mux]]` y el
+aviso de hub anterior (con el capítulo 19
+del tutorial). Faltan los bloques 3 a 7. El mapeo de los mensajes chicos a Foxglove
+pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
+1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
+
+### Agregado
+- **El `[[mux]]` hereda la lista de `[[joints]]`** (RFC 0013 D6 = d). Si la salida del
+  mux es el `command` de un `[[joints]]`, el mux declara su lista al hub en la salida y
+  en cada entrada que es un topic. Cadenas de mux también heredan. `agmen run` lo dice al
+  arrancar. Quien publica en una entrada (la política, el teleop) declara la misma lista
+  con `names=[...]`. Con `require_names`, también se exige en esas entradas.
+- **`agmen mux --names a,b,c`** para quien corre el mux a mano: la lista de `[[joints]]`
+  en orden. Va con una salida que es un topic. Lo revisa igual que un `Publisher`.
+- **El panel web y `agmen run --play` declaran la lista solos** cuando su topic la lleva.
+  `[web.teleop]` (que manda `MotorCommand`) hacia un topic con lista es un error al
+  cargar `robot.toml`.
+- **Errores nuevos de `robot.toml`**: una entrada de `[[mux]]` que es el `state` de un
+  grupo con `require_names`; dos listas distintas que llegan al mismo topic por herencia;
+  una entrada por dirección (`listen`) cuando el grupo tiene `require_names`. Cada error
+  dice qué topic es, de qué grupo viene la lista y qué hacer.
+- **Aviso de un hub anterior**: si el hub que ya corre en esta computadora, o el de otra
+  computadora (también el que reusa el agente), es anterior a 0.15.0, `agmen run` avisa
+  que ese hub no revisa los nombres y qué hacer. Si está en otra computadora, el aviso
+  la nombra (`en 'robot'`) y dice dónde actualizar. El aviso sale desde la versión
+  0.15.0; con 0.14.0 no sale.
+- **`agmen run robot.toml --play` dice qué lista usa**: una vez por topic, `declaro en
+  '<topic>' la lista de robot.toml; la grabación no guarda la suya, así que no se revisa
+  que coincida con la de cuando se grabó`. El formato de la grabación no cambia.
+- **Un mando con otro número de articulaciones que su topic**: si un `[[web.command]]`
+  (o una entrada de `[[mux]]` que hereda la lista) manda, por ejemplo,
+  `JointCommand[3]` a un topic de `[[joints]]` con 4 nombres, `agmen run` avisa al cargar
+  `robot.toml`. Con `require_names = true` es un error al cargar, porque el hub
+  rechazaría siempre ese mando.
+- **`RawPublisher(topic, names=...)` y `RawSubscriber(where, names=...)`** en Python, para
+  herramientas como el mux.
+- **`tutorial_check` vigila el capítulo 19**: los bloques marcados con
+  `<!-- tutorial_check: … -->` se comparan con la salida real de `agmen run`, de
+  `agmen topic` y de los errores de `names=`.
+- **Plantillas de articulaciones** (RFC 0013 bloque 2, en curso; solo esta
+  parte): `agmen::msgs::JointState<N>` y `JointCommand<N>` en
+  `<agmen/joints.hpp>` (C++), y `agmen.msgs.JointState[N]` y `JointCommand[N]`
+  (Python), con N el número de articulaciones. Son los mismos bytes y el mismo
+  texto canónico que un `.agmen` con `f32[N]`, con el mismo nombre y, por tanto,
+  el mismo `schema_id`. `JointState` mide 12·N bytes (posición, velocidad y
+  par) y `JointCommand` 20·N (esos tres más `kp` y `kd`). Como los demás
+  mensajes con NaN, no se comparan con `==`. Las adelantó el consejo (3 votos a
+  0), por delegación de Adán. Tienen capítulo en el tutorial (el 19).
+- **`[[joints]]` en `robot.toml`** (RFC 0013 §3.4, D6): un grupo de articulaciones
+  con `state` (JointState), `command` (JointCommand), `kp` y `kd` (un número, o una
+  lista con uno por articulación), `names` (el orden, una vez) y `require_names`. Con
+  `profile` se usa igual que `[[node]]`. `agmen run` lo revisa antes de arrancar
+  (nombres repetidos, topics que chocan, ganancias) y muestra una línea por grupo.
+- **`names=` en Python y C++**: `Publisher`, `Subscriber`, `node.publisher` y
+  `node.on` (Python) aceptan `names=[...]`; en C++, `{.names = {...}}` en
+  `Publisher`, `Subscriber`, `node.publisher` y `node.subscribe`. Quien trae su
+  propia lista la declara al hub, que la compara. En C++, una lista vacía quiere
+  decir "no declaro lista"; en Python, `names=[]` es un error (sin lista es no
+  pasar `names`). Para exigir la lista en un topic, `require_names = true`.
+- **Campo `names` del hub (`agmen-hub/1`)**: opcional, en `pub`, `sub` y en la
+  línea `ep` de `state`, y clave `"names"` en las tablas entre computadoras. El hub
+  rechaza la lista que no es igual a la de `robot.toml` o a la de otro endpoint del
+  mismo topic, y rechaza un Publisher sin lista si el topic tiene `require_names`.
+  Sin lista, la línea es la de siempre. El número de versión del protocolo no cambia.
+  Los topes son provisionales: 64 caracteres por nombre y 8192 en el campo.
+- **`agmen hub --names TOPIC=a,b,…` y `--require-names TOPIC`**: la lista de cada
+  `[[joints]]` y la exigencia de declararla. Los pasa `agmen run`.
+- **`agmen topic info`** muestra `articulaciones (N): …` cuando el nodo declaró su
+  lista (con más de seis nombres, los tres primeros y el último).
+- **Ganancias de `[[joints]]` para el driver** (RFC 0013 §5.1, B2): `agmen.msgs.gains(topic,
+  n, kp=…, kd=…)` en Python y `agmen::joint_gains<N>(topic, kp, kd)` en `<agmen/gains.hpp>`
+  (C++). Dan `kp` y `kd` por articulación y cambian los `nan` de un `JointCommand` con
+  `.fill(cmd)`. `agmen run` y `agmen agent` pasan a cada nodo las ganancias de su
+  `[[joints]]`, con la variable interna `AGMEN_JOINT_GAINS`. Si `robot.toml` no las declara,
+  sirve el respaldo que pasa el driver, con un aviso que dice por qué. Sin ninguna, es un
+  error: nunca se pone cero. Con su sección en el capítulo 19. No cambia ningún byte de la red.
+
+### Cambiado
+- **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
+  dos `schema_id`, muestra los dos esquemas alrededor del campo que cambia, por
+  ejemplo `JointState{f32[4] position;…}` contra `JointState{f32[2] position;…}`.
+- **Un rechazo del hub llega a Python como `wire.HubRejected`** cuando el núcleo de
+  C++ está compilado. Antes llegaba como `WireError` a secas. `HubRejected` es una
+  subclase de `WireError`: quien atrapa `WireError` sigue funcionando.
+- **Los textos del hub que nombran un nodo o una computadora** quitan los caracteres
+  de control y se cortan a 64 caracteres.
+- **En C++, `Publisher<M>(to, {})` con llaves vacías ya no compila**: el `{}` es
+  ambiguo entre el texto de `topic` y las opciones (`TopicOptions`). Si no pasas
+  opciones, omite el argumento.
+- **El mux deja pasar los `nan` de `position`, `kp` y `kd` en `JointCommand[N]`** (RFC 0013
+  §5.1, B1). Antes los descartaba todos. Ese comando cuenta como hablar y sale con los mismos
+  bytes. **El driver ahora los recibe**: debe rellenarlos con `gains(...).fill(cmd)`, o
+  tratar `position` en `nan` como "sin objetivo de posición". Un `nan` en `velocity` o
+  `effort`, y cualquier infinito, siguen descartándose; el aviso dice qué mandar.
+- **El aviso de valor no finito sale una vez por entrada y campo** (antes, una por
+  entrada), con un tope de 8 campos por entrada, y dice qué hacer con `position`, `kp`,
+  `kd`, `velocity` y `effort` de `JointCommand`.
+- **`agmen play` detiene el tiempo de la grabación mientras espera al hub** (RFC 0013 §5.1,
+  B7): al crear cada publicador, los primeros mensajes ya no salen en ráfaga. Pausa,
+  velocidad y paso siguen valiendo. La espera sigue siendo como mucho 1 s en total, no por
+  topic, y la reproducción se alarga lo mismo.
+
+### Corregido
+- **El mux ya no calla cuando el hub rechaza su salida.** Antes, el rechazo del hub a la
+  salida (por ejemplo, con una lista distinta a la de `robot.toml`) no pasaba por el aviso
+  del mux: no decía qué hacer y no se contaba como descartado. Ahora el mux avisa una vez
+  por segundo como mucho, con el texto del hub sin caracteres de control; dice qué hacer
+  como posibilidades (`agmen mux` a mano: pasar `--names` con la lista en ese orden; si lo
+  lanzó `agmen run`: si el hub que ya corría es de otro `robot.toml`, reiniciar el robot; si
+  otro nodo del topic declara otra lista o usa otro tipo, corregir ese nodo), y cuenta los
+  comandos descartados.
+- **`agmen play` ya no calla cuando el hub rechaza un topic.** Antes, si el hub
+  rechazaba un topic (por ejemplo, `agmen play` sin lista a un topic con `require_names`),
+  los mensajes se contaban como reproducidos y no se decía nada. Ahora lo dice una vez
+  por topic, con qué hacer; no cuenta esos mensajes como reproducidos y sale con código
+  1 si de algún topic no salió nada. Vale para cualquier rechazo del hub, no solo para
+  `[[joints]]`. Si el hub no contesta, espera como mucho 1 s de más en total, no por cada topic.
+- **Un datagrama con bytes que no son UTF-8 tras leer sus `%XX`** (por ejemplo,
+  `%FF`) dejaba sordo al hub. Ahora es un error de esa línea, y el resto se atiende.
+- **Una línea mala del hub ya no tira el datagrama entero**, y el nodo ya no se
+  queda sin saberlo: el hub lee cada línea por su cuenta, y si trae un `id=`
+  legible, le contesta `error` a quien la mandó. Ver `docs/PROTOCOLO.md`.
+- **Un error inesperado al atender una línea ya no mata el hilo del hub**, y ya no se
+  le contesta `error` al nodo (eso lo detenía con `HubRejected` por un error de Agmen
+  que no era suyo). El hub lo dice en su log, con el archivo y la línea de Agmen, la
+  primera vez y luego "pasó K veces más" como mucho cada 60 s; las demás líneas del
+  datagrama se atienden y el nodo sigue. Ver `docs/PROTOCOLO.md`.
+- **Un registro que no cabe en un datagrama ya da un error claro al crearlo**: un
+  `Publisher` o `Subscriber` de topic, con o sin `names`, revisa antes de abrir nada que
+  su línea de registro quepa en 65 507 bytes. Si no cabe, dice cuánto mide, qué parte
+  ocupa más (el nombre del nodo, el esquema o `names`) y qué hacer. Antes, el registro
+  no salía y se veía "no hay un agmen hub en esta máquina". Python y C++ dicen lo
+  mismo.
+- **`names=` con un `set`, `frozenset` o `dict` da `TypeError`** en lugar de aceptar un
+  orden que no existe: el orden es lo que el hub compara. Lista y tupla valen.
+- **Un nombre de nodo con bytes que no son UTF-8, en Python puro**, da un error claro
+  en español que dice qué campo es y cómo arreglarlo (por ejemplo, `AGMEN_NODE` con
+  una codificación que no es UTF-8), en lugar de un `UnicodeEncodeError` en inglés.
+- **El puente entre computadoras dice una vez cada motivo de rechazo por topic**, y
+  ya no una vez por id de endpoint. Antes, un nodo de otra computadora que se cae y
+  vuelve en bucle (con un id nuevo cada vez) llenaba la lista de avisos ya dichos, y
+  el puente dejaba de decir cualquier aviso nuevo.
+- **`agmen play` dice cuántos mensajes salieron antes de que el hub contestara** (RFC 0013
+  §5.1, B6). Antes se contaban como reproducidos sin decir nada. Ahora lo dice una vez por
+  topic, con qué hacer.
+- **Un comando de tamaño o `encoding` equivocado ya no se queda con el mando del mux.** Un
+  `JointCommand` de otro tamaño, o que no viene en compact, se descarta como error y no
+  toma ni sostiene el mando. El primero de cada entrada se avisa siempre, con los bytes que
+  llegaron y los que se esperaban.
+- **Un topic o un nombre de computadora con salto de línea al final ya no se acepta en
+  Python**, como ya pasaba en C++. Antes `"/patas/cmd\n"` pasaba la revisión.
 
 ## [0.14.0] — 2026-12-24
 

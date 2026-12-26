@@ -6,10 +6,13 @@
 import socket
 import struct
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
+import agmen
 from agmen import wire
 from agmen.mux import Mux, MuxInput, parse_input
 from agmen.run import ConfigError, load_config
@@ -258,7 +261,7 @@ class TestMux(unittest.TestCase):
         env, _ = wire.parse(self.rx.recv(65536))                 # el mux reenvía el anuncio a la salida
         self.assertEqual(env.encoding, wire.ENC_SCHEMA)
 
-    def test_no_finito_se_descarta_avisa_una_vez_y_el_freno_actua(self):
+    def test_no_finito_se_descarta_avisa_una_vez_por_campo_y_el_freno_actua(self):
         import contextlib
         import io
 
@@ -275,6 +278,8 @@ class TestMux(unittest.TestCase):
         self.assertEqual(avisos, [
             f"[agmen] ⚠ mux '{self.mux.output}': descarté un comando de 'teleop' con un valor no finito "
             "(left=nan). Revisa ese nodo.",
+            f"[agmen] ⚠ mux '{self.mux.output}': descarté un comando de 'teleop' con un valor no finito "
+            "(right=inf). Revisa ese nodo.",            # otro campo: otro aviso (el segundo de left, ya no)
             f"[agmen] ⚠ mux '{self.mux.output}': descarté un comando de 'cerebro' con un valor no finito "
             "(right=nan). Revisa ese nodo."])
         # Los descartados no sostienen el mando: a los 300 ms del último bueno, nadie manda y el receptor frena.
@@ -343,7 +348,8 @@ class TestMux(unittest.TestCase):
         self.assertEqual((ok, nan_p, inf_q), (True, False, False))
         self.assertEqual(self.mux.nonfinite["cerebro"], 2)
         self.assertIn("(p[1]=nan)", err.getvalue())
-        self.assertEqual(err.getvalue().count("\n"), 1)        # una vez por entrada
+        self.assertIn("(q.w=-inf)", err.getvalue())
+        self.assertEqual(err.getvalue().count("\n"), 2)        # una vez por entrada y campo
 
     def test_prioridades_repetidas(self):
         with self.assertRaises(ValueError):
@@ -510,6 +516,629 @@ class TestMuxConfig(unittest.TestCase):
                 self.assertIn(msg, str(ctx.exception))
 
 
+class TestMuxConNames(unittest.TestCase):
+    """El mux declara la lista de [[joints]] (RFC 0013 D6 = d) en su salida y en sus entradas que son topics."""
+
+    NAMES = ("cadera", "rodilla", "tobillo")
+
+    def setUp(self):
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)     # un "hub" que no contesta: nada de la red real
+        s.bind(("127.0.0.1", 0))
+        self.addCleanup(s.close)
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{s.getsockname()[1]}"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.err = io.StringIO()
+        ctx = contextlib.redirect_stderr(self.err)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    def test_la_lista_va_a_la_salida_y_a_las_entradas_topic(self):
+        mux = Mux([MuxInput("ia", "/cmd/ia", 1), MuxInput("teleop", "127.0.0.1:0", 10)], "/patas/cmd",
+                  log=lambda t: None, names=list(self.NAMES))
+        self.addCleanup(mux.close)
+        self.assertEqual(mux.names, self.NAMES)
+        self.assertEqual(mux.pub.names, self.NAMES)
+        self.assertEqual(mux.rx["ia"].names, self.NAMES)
+        self.assertIsNone(mux.rx["teleop"].names)          # una dirección: sin hub, no se declara nada
+        self.assertTrue(mux.rx["ia"]._link.beat_msg.endswith(b" names=cadera,rodilla,tobillo"))
+
+    def test_sin_names_nada_cambia(self):
+        mux = Mux([MuxInput("ia", "/cmd/ia", 1)], "/patas/cmd", log=lambda t: None)
+        self.addCleanup(mux.close)
+        self.assertIsNone(mux.names)
+        self.assertIsNone(mux.pub.names)
+        self.assertIsNone(mux.rx["ia"].names)
+        self.assertNotIn(b"names", mux.rx["ia"]._link.beat_msg)
+
+    def test_errores(self):
+        with self.assertRaisesRegex(ValueError, "--names va con una salida que es un topic"):
+            Mux([MuxInput("ia", "/cmd/ia", 1)], "127.0.0.1:7500", log=lambda t: None, names=["a"])
+        with self.assertRaisesRegex(ValueError, "está dos veces en --names"):
+            Mux([MuxInput("ia", "/cmd/ia", 1)], "/patas/cmd", log=lambda t: None, names=["a", "a"])
+
+    def test_main_con_names_malo_sale_con_2_y_lo_dice(self):
+        import argparse
+        import contextlib
+        import io
+
+        from agmen.mux import main
+
+        args = argparse.Namespace(inputs=["ia=/cmd/ia@1"], out="/patas/cmd", hold_ms=300.0, state=None, name="",
+                                  names="a,,b")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 2)
+        self.assertIn("[mux] error: --names a,,b: names[1] = '' no es un nombre de articulación válido", err.getvalue())
+
+    def test_names_con_caracteres_de_control_no_se_repiten_en_el_error(self):
+        """Confirmación bloque 2: --names con ESC, BEL, CR/LF o NUL en un nombre: sale con 2 y el texto del error no
+        trae ningún carácter de control (no pinta ni falsifica líneas en la terminal)."""
+        import argparse
+        import contextlib
+        import io
+
+        from agmen.mux import main
+
+        for malo in ("a\x1b[31m,b", "a\x07,b", "a\r\n[mux] FALSO,b", "a\x00,b", "a\x7f,b", "a\u202e,b", "a\u0085,b"):
+            with self.subTest(names=repr(malo)):
+                args = argparse.Namespace(inputs=["ia=/cmd/ia@1"], out="/patas/cmd", hold_ms=300.0, state=None,
+                                          name="", names=malo)
+                err, out = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                    self.assertEqual(main(args), 2)
+                texto = err.getvalue() + out.getvalue()
+                self.assertTrue(texto.strip(), "salió con 2 sin decir nada")
+                feos = [c for c in texto if (ord(c) < 32 and c not in "\n") or ord(c) == 127 or ord(c) in (0x85, 0x202E)]
+                self.assertEqual(feos, [], repr(texto))
+                self.assertEqual(len([l for l in texto.splitlines() if l.startswith("[mux]")]), 1, repr(texto))
+
+    def test_registro_que_no_cabe_se_mide_una_vez_mientras_nada_cambie(self):
+        """Confirmación bloque 2 (ítem 7): set_schema repetido con lo mismo no vuelve a medir; si cambia el esquema,
+        el tipo o el nombre del nodo, sí."""
+        from unittest import mock
+
+        from agmen import pubsub
+
+        pub = pubsub.RawPublisher("/patas/cmd", names=list(self.NAMES))
+        self.addCleanup(pub.close)
+        enorme = "Grande{" + ";".join(f"f32 campo_{i:05d}" for i in range(5000)) + "}"
+        otro = "Grande{" + ";".join(f"f32 otro_{i:05d}" for i in range(5000)) + "}"
+        real = pubsub.check_registration_fits
+        with mock.patch.object(pubsub, "check_registration_fits", side_effect=real) as medir:
+            for _ in range(20):
+                pub.set_schema(enorme, "Grande", 0x1234)
+            self.assertEqual(medir.call_count, 1)
+            pub.set_schema(otro, "Grande", 0x1234)              # otro esquema: se mide otra vez
+            self.assertEqual(medir.call_count, 2)
+            with mock.patch.object(pubsub, "node_name", return_value="otro_nodo"):
+                pub.set_schema(otro, "Grande", 0x1234)          # otro nombre de nodo: también
+                self.assertEqual(medir.call_count, 3)
+                for _ in range(5):
+                    pub.set_schema(otro, "Grande", 0x1234)
+                self.assertEqual(medir.call_count, 3)
+        self.assertEqual(self.err.getvalue().count("el registro en el hub mide"), 1, self.err.getvalue())
+
+    def test_registro_que_no_cabe_se_dice_una_vez_y_el_mux_sigue(self):
+        from agmen.pubsub import RawPublisher
+
+        pub = RawPublisher("/patas/cmd", names=list(self.NAMES))
+        self.addCleanup(pub.close)
+        enorme = "Grande{" + ";".join(f"f32 campo_{i:05d}" for i in range(5000)) + "}"
+        for _ in range(3):
+            pub.set_schema(enorme, "Grande", 0x1234)       # no lanza: el mux sigue arbitrando
+        self.assertIsNone(pub._link)
+        texto = self.err.getvalue()
+        self.assertEqual(texto.count("el registro en el hub mide"), 1, texto)
+        self.assertIn("RawPublisher en '/patas/cmd': el registro en el hub mide", texto)
+        self.assertIn("y en un datagrama caben 65507", texto)
+        self.assertIn("Lo más largo es el esquema de Grande: usa un tipo más chico que Grande", texto)
+        self.assertIn("Mientras tanto no me registro en el hub", texto)
+        self.assertFalse(pub.send(bytearray(wire.encode(Cmd(1, 1), 1, 1))))   # nadie a quién mandar, sin error
+
+
+class TestMuxConNamesBordes(unittest.TestCase):
+    """Formas feas de pasar --names al mux (RFC 0013 D6 = d)."""
+
+    def setUp(self):
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)     # un "hub" que no contesta
+        s.bind(("127.0.0.1", 0))
+        self.addCleanup(s.close)
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{s.getsockname()[1]}"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.err = io.StringIO()
+        ctx = contextlib.redirect_stderr(self.err)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    @staticmethod
+    def _siguiente_fd():
+        import os
+
+        fd = os.dup(0)
+        os.close(fd)
+        return fd
+
+    def test_names_malos_no_dejan_sockets_abiertos(self):
+        antes = self._siguiente_fd()
+        for names in ("abc", ["a", "a"], [], [""], ["a b"], ["x" * 65], 7):
+            with self.subTest(names=repr(names)[:20]):
+                with self.assertRaises((ValueError, TypeError)) as ctx:
+                    Mux([MuxInput("ia", "/cmd/ia", 1), MuxInput("t", "127.0.0.1:0", 2)], "/patas/cmd",
+                        log=lambda t: None, names=names)
+                self.assertIn("names", str(ctx.exception))
+        self.assertEqual(self._siguiente_fd(), antes)            # sin fuga de sockets
+
+    def test_names_sin_orden_no_vale_en_el_mux(self):
+        """Mux(names=...) desde Python con un set, frozenset o dict: TypeError "no tiene orden fijo", como
+        Publisher, RawPublisher y RawSubscriber (el orden es justo lo que el hub compara)."""
+        for names in ({"a", "b"}, frozenset({"a", "b"}), {"a": 1, "b": 2}):
+            with self.subTest(names=type(names).__name__):
+                try:
+                    mux = Mux([MuxInput("ia", "/cmd/ia", 1)], "/patas/cmd", log=lambda t: None, names=names)
+                except TypeError as e:
+                    self.assertIn("no tiene orden fijo", str(e))
+                    self.assertIn("names debe ser una lista", str(e))
+                    self.assertNotIn("--names", str(e))       # desde Python se llama names (--names es la consola)
+                else:
+                    mux.close()
+                    self.fail(f"Mux aceptó names={type(names).__name__}: quedó con {mux.names} (orden arbitrario)")
+
+    def test_el_aviso_de_arranque_cuenta_y_acorta_la_lista(self):
+        import threading
+
+        for lista, esperado in ((["a", "b"], "(2 articulaciones: a, b)"),
+                                (["a", "b", "c", "d"], "(4 articulaciones: a, b, c, d)"),
+                                ([f"j{i}" for i in range(12)], "(12 articulaciones: j0, j1 … j11)")):
+            with self.subTest(n=len(lista)):
+                logs: list[str] = []
+                mux = Mux([MuxInput("ia", "/cmd/ia", 1)], "/patas/cmd", log=logs.append, names=lista)
+                stop = threading.Event()
+                stop.set()
+                mux.run(stop)
+                mux.close()
+                self.assertTrue(any(esperado in ln for ln in logs), logs)
+
+    def test_solo_direcciones_en_las_entradas_la_salida_igual_lleva_la_lista(self):
+        mux = Mux([MuxInput("a", "127.0.0.1:0", 1), MuxInput("b", "127.0.0.1:0", 2)], "/patas/cmd",
+                  log=lambda t: None, names=["x", "y"])
+        self.addCleanup(mux.close)
+        self.assertEqual(mux.pub.names, ("x", "y"))
+        self.assertTrue(all(rx.names is None for rx in mux.rx.values()))
+
+    def test_con_state_el_estado_no_lleva_la_lista(self):
+        mux = Mux([MuxInput("ia", "/cmd/ia", 1)], "/patas/cmd", log=lambda t: None, names=["x"], state="/mux/ruedas")
+        self.addCleanup(mux.close)
+        self.assertFalse(getattr(mux.state_pub, "names", None))
+
+    def test_close_dos_veces_y_despues_de_names(self):
+        mux = Mux([MuxInput("ia", "/cmd/ia", 1)], "/patas/cmd", log=lambda t: None, names=["x"])
+        mux.close()
+        mux.close()
+
+
+class TestMuxJointCommand(unittest.TestCase):
+    """RFC 0013 §5.1, B1: en el JointCommand<N> estándar, NaN pasa en position, kp y kd (ahí quiere decir "sin
+    objetivo de posición" y "las ganancias de [[joints]]"). Todo lo demás no finito se descarta como siempre."""
+
+    NAN, INF = float("nan"), float("inf")
+    CAMPOS = ("position", "velocity", "effort", "kp", "kd")
+
+    def setUp(self):
+        import contextlib
+        import io
+
+        self.err = io.StringIO()
+        ctx = contextlib.redirect_stderr(self.err)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    def arma(self, schema_text):
+        """Un mux por dirección (como --in ia=ip:puerto@1) que ya conoce el tipo, y el socket de su salida."""
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rx.bind(("127.0.0.1", 0))
+        rx.settimeout(2)
+        self.addCleanup(rx.close)
+        mux = Mux([parse_input("ia=127.0.0.1:0@1"), parse_input("teleop=127.0.0.1:0@10")],
+                  f"127.0.0.1:{rx.getsockname()[1]}", hold_ms=300, log=lambda t: None)
+        self.addCleanup(mux.close)
+        teleop, ia = mux.inputs
+        self.assertFalse(mux.handle(ia, wire.encode_announcement(schema_text, "/cmd"), 0.0))
+        self.assertEqual(wire.parse(rx.recv(65536))[0].encoding, wire.ENC_SCHEMA)
+        return mux, ia, teleop, rx
+
+    def nada_mas(self, rx):
+        rx.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            rx.recv(65536)
+        rx.settimeout(2)
+
+    @staticmethod
+    def lleno(n, **campos):
+        """Un JointCommand[n] con todo finito, menos lo que se pida."""
+        from agmen.msgs import JointCommand
+
+        base = dict(position=[1.0] * n, velocity=[0.5] * n, effort=[0.0] * n, kp=[20.0] * n, kd=[0.5] * n)
+        return JointCommand[n](**{**base, **campos})
+
+    def con(self, n, campo, k, valor):
+        v = [1.0] * n
+        v[k] = valor
+        return self.lleno(n, **{campo: v})
+
+    def test_los_valores_por_defecto_pasan_con_los_mismos_bytes(self):
+        from agmen.msgs import JointCommand
+
+        for n in (1, 12):
+            with self.subTest(n=n):
+                T = JointCommand[n]
+                mux, ia, _, rx = self.arma(T.SCHEMA_TEXT)
+                casos = [T(), T(position=[0.25] * n)]                     # sin llenar; y solo la posición
+                casos += [self.con(n, c, k, self.NAN) for c in ("position", "kp", "kd") for k in {0, n - 1}]
+                for seq, m in enumerate(casos):
+                    data = wire.encode(m, 100 + seq, 1)
+                    self.assertTrue(mux.handle(ia, data, 0.01 * seq))
+                    env, payload = wire.parse(rx.recv(65536))
+                    self.assertEqual(bytes(payload), bytes(wire.parse(data)[1]))
+                    self.assertEqual(env.seq, seq)
+                self.assertEqual(mux.last_rx["ia"], 0.01 * (len(casos) - 1))   # cuenta como hablar
+                self.assertEqual(mux.active, "ia")
+                self.assertEqual((mux.nonfinite["ia"], mux.forwarded["ia"]), (0, len(casos)))
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_un_nan_raro_sale_igual_bit_por_bit(self):
+        """Un NaN con signo y con datos dentro no se cambia por otro NaN al pasar por el mux."""
+        from agmen.msgs import JointCommand
+
+        T = JointCommand[1]
+        mux, ia, _, rx = self.arma(T.SCHEMA_TEXT)
+        payload = struct.pack("<I2f2I", 0xFFC12345, 0.0, 0.0, 0x7FA00001, 0x7FC00000)
+        data = wire.encode(T(), 1, 1)
+        data = data[:-len(payload)] + payload
+        self.assertTrue(mux.handle(ia, data, 0.0))
+        self.assertEqual(bytes(wire.parse(rx.recv(65536))[1]), payload)
+
+    def test_nan_en_velocity_o_effort_se_descarta_y_el_aviso_dice_que_hacer(self):
+        from agmen.msgs import JointCommand
+
+        for n in (1, 12):
+            for campo in ("velocity", "effort"):
+                with self.subTest(n=n, campo=campo):
+                    self.err.seek(0)
+                    self.err.truncate()
+                    mux, ia, _, rx = self.arma(JointCommand[n].SCHEMA_TEXT)
+                    for k in range(n):
+                        self.assertFalse(mux.handle(ia, wire.encode(self.con(n, campo, k, self.NAN), k, 1), 0.01))
+                    # Con position, kp y kd en NaN (los valores por defecto) tampoco pasa, y el aviso no los culpa.
+                    self.assertFalse(mux.handle(ia, wire.encode(JointCommand[n](**{campo: [self.NAN] * n}), 99, 1), 0.02))
+                    self.assertEqual(mux.nonfinite["ia"], n + 1)
+                    self.assertNotIn("ia", mux.last_rx)
+                    self.assertIsNone(mux.active)
+                    self.nada_mas(rx)
+                    self.assertEqual(self.err.getvalue().splitlines(), [
+                        f"[agmen] ⚠ mux '{mux.output}': descarté un comando de 'ia' con un valor no finito "
+                        f"({campo}[0]=nan). En JointCommand, '{campo}' no acepta NaN: si no quieres nada ahí, manda 0 "
+                        f"(NaN solo vale en position, kp y kd). Corrige ese nodo."])
+
+    def test_el_aviso_culpa_al_campo_malo_aunque_antes_vengan_nan_permitidos(self):
+        from agmen.msgs import JointCommand
+
+        mux, ia, _, _ = self.arma(JointCommand[12].SCHEMA_TEXT)
+        m = JointCommand[12]()                                            # position en NaN: ese vale
+        m.effort[7] = self.NAN
+        self.assertFalse(mux.handle(ia, wire.encode(m, 1, 1), 0.0))
+        self.assertIn("(effort[7]=nan)", self.err.getvalue())
+
+    def test_infinito_en_cualquier_campo_se_descarta(self):
+        from agmen.msgs import JointCommand
+
+        for n in (1, 12):
+            mux, ia, _, rx = self.arma(JointCommand[n].SCHEMA_TEXT)
+            malos = 0
+            for campo in self.CAMPOS:
+                for k in {0, n - 1}:
+                    for valor in (self.INF, -self.INF):
+                        with self.subTest(n=n, campo=campo, k=k, valor=valor):
+                            malos += 1
+                            self.assertFalse(mux.handle(ia, wire.encode(self.con(n, campo, k, valor), malos, 1), 0.01))
+                            self.assertEqual(mux.nonfinite["ia"], malos)
+            # También entre NaN permitidos del mismo campo.
+            m = JointCommand[n]()
+            m.kd[n - 1] = self.INF
+            self.assertFalse(mux.handle(ia, wire.encode(m, 99, 1), 0.02))
+            self.assertNotIn("ia", mux.last_rx)
+            self.nada_mas(rx)
+        self.assertEqual(self.err.getvalue().count("\n"), 10)       # una vez por campo en cada uno de los dos mux
+
+    def test_el_aviso_de_un_infinito_dice_que_mandar(self):
+        from agmen.msgs import JointCommand
+
+        mux, ia, _, _ = self.arma(JointCommand[3].SCHEMA_TEXT)
+        for campo, valor in (("position", self.INF), ("kp", -self.INF), ("kd", self.INF), ("effort", self.INF)):
+            self.assertFalse(mux.handle(ia, wire.encode(self.con(3, campo, 1, valor), 1, 1), 0.0))
+        inicio = f"[agmen] ⚠ mux '{mux.output}': descarté un comando de 'ia' con un valor no finito "
+        self.assertEqual(self.err.getvalue().splitlines(), [
+            inicio + "(position[1]=inf). En JointCommand, 'position' no acepta infinito: si no quieres nada ahí, manda "
+                     "NaN (sin objetivo de posición). Corrige ese nodo.",
+            inicio + "(kp[1]=-inf). En JointCommand, 'kp' no acepta infinito: si no quieres nada ahí, manda NaN (se "
+                     "usa la ganancia de [[joints]]). Corrige ese nodo.",
+            inicio + "(kd[1]=inf). En JointCommand, 'kd' no acepta infinito: si no quieres nada ahí, manda NaN (se "
+                     "usa la ganancia de [[joints]]). Corrige ese nodo.",
+            inicio + "(effort[1]=inf). En JointCommand, 'effort' no acepta infinito: si no quieres nada ahí, manda 0 (NaN "
+            "solo vale en position, kp y kd). Corrige ese nodo."])
+
+    def test_un_segundo_problema_en_otro_campo_tambien_se_dice(self):
+        """Primero un infinito en position y luego un NaN en velocity: son dos cosas que arreglar, dos avisos. El
+        mismo campo en otra articulación no repite el aviso, y otra entrada tiene los suyos."""
+        from agmen.msgs import JointCommand
+
+        mux, ia, teleop, _ = self.arma(JointCommand[12].SCHEMA_TEXT)
+        for inp in (ia, teleop):
+            for campo, k, valor in (("position", 0, self.INF), ("velocity", 0, self.NAN), ("velocity", 7, self.NAN),
+                                    ("position", 3, -self.INF)):
+                self.assertFalse(mux.handle(inp, wire.encode(self.con(12, campo, k, valor), 1, 1), 0.0))
+        avisos = self.err.getvalue().splitlines()
+        self.assertEqual(len(avisos), 4, avisos)
+        for quien, dos in (("ia", avisos[:2]), ("teleop", avisos[2:])):
+            self.assertIn(f"de '{quien}' con un valor no finito (position[0]=inf)", dos[0])
+            self.assertIn(f"de '{quien}' con un valor no finito (velocity[0]=nan)", dos[1])
+            self.assertIn("manda 0", dos[1])
+        self.assertEqual(mux.nonfinite, {"ia": 4, "teleop": 4})              # la cuenta, de todos
+
+    def test_un_tipo_con_muchos_campos_no_llena_la_pantalla(self):
+        class Muchos(wire.Message):
+            SCHEMA = "Muchos{" + ";".join(f"f32 c{k}" for k in range(20)) + "}"
+
+        mux, ia, _, _ = self.arma(Muchos.SCHEMA_TEXT)
+        for k in range(20):
+            v = [0.0] * 20
+            v[k] = self.NAN
+            self.assertFalse(mux.handle(ia, self.paquete(Muchos, struct.pack("<20f", *v)), 0.0))
+        avisos = self.err.getvalue().splitlines()
+        self.assertEqual(len(avisos), 8, avisos)
+        self.assertNotIn("no aviso de más", avisos[6])
+        self.assertTrue(avisos[7].endswith("(c7=nan). Revisa ese nodo. (Ya van 8 campos de 'ia' con este problema: no "
+                                           "aviso de más; la cuenta sigue en no_finitos.)"), avisos[7])
+        self.assertEqual(mux.nonfinite["ia"], 20)
+
+    @staticmethod
+    def paquete(tipo, payload, seq=1, encoding=wire.ENC_COMPACT):
+        """Un comando de `tipo` con esos bytes, midan lo que midan."""
+        return wire.Envelope(encoding, 0, tipo.SCHEMA_ID, wire.topic_id("/cmd"), 1, seq, 1, 1, len(payload),
+                             0).pack() + payload
+
+    def test_un_comando_que_el_receptor_no_podria_leer_no_toma_ni_sostiene_el_mando(self):
+        from agmen.msgs import JointCommand
+
+        class Enteros(wire.Message):                                      # sin números de punto flotante
+            SCHEMA = "Enteros{i32[10] pasos}"
+
+        for T in (JointCommand[2], Enteros):                              # los dos miden 40 bytes
+            casos = [(self.paquete(T, bytes(largo)),
+                      f"mandó un comando de {largo} bytes y {T.NAME} mide 40: está incompleto o mal armado")
+                     for largo in (0, 36, 39, 41, 80)]
+            casos += [(self.paquete(T, bytes(40), encoding=enc),          # el tamaño correcto, pero no en compact
+                       f"mandó un comando con encoding={nombre} y {T.NAME} va en compact: el receptor lo rechazaría")
+                      for enc, nombre in ((wire.ENC_ARROW, "arrow"), (wire.ENC_NONE, "none"))]
+            for malo, motivo in casos:
+                with self.subTest(tipo=T.NAME, motivo=motivo):
+                    self.err.seek(0)
+                    self.err.truncate()
+                    mux, ia, teleop, rx = self.arma(T.SCHEMA_TEXT)
+                    logs = []
+                    mux.log = logs.append
+                    bueno = self.paquete(T, bytes(40))
+                    self.assertFalse(mux.handle(teleop, malo, 0.0))
+                    self.assertIsNone(mux.active)                                   # no lo toma sin nadie
+                    self.assertNotIn("teleop", mux.last_rx)
+                    self.assertTrue(mux.handle(ia, bueno, 0.1))
+                    self.assertFalse(mux.handle(teleop, malo, 0.15))                # ni se lo quita a otra
+                    self.assertEqual(mux.active, "ia")
+                    self.assertTrue(mux.handle(teleop, bueno, 0.2))
+                    self.assertFalse(mux.handle(teleop, malo, 0.45))                # ni lo sostiene
+                    self.assertTrue(mux.handle(ia, bueno, 0.6))
+                    self.assertEqual((mux.errors["teleop"], mux.nonfinite["teleop"]), (3, 0))
+                    self.assertEqual([len(wire.parse(rx.recv(65536))[1]) for _ in range(3)], [40, 40, 40])
+                    self.nada_mas(rx)
+                    self.assertEqual(self.err.getvalue(), f"[agmen] ⚠ mux '{mux.output}': la entrada 'teleop' "
+                                                          f"{motivo}. Revisa ese nodo. Lo descarto.\n")
+                    self.assertFalse([line for line in logs if "teleop': mandó" in line], logs)   # el mismo segundo
+
+    def test_dos_entradas_fallando_a_la_vez_las_dos_se_dicen(self):
+        """_error deja un aviso por segundo para todo el mux: una entrada que falla a 100 Hz no debe tapar a otra."""
+        from unittest import mock
+
+        from agmen.msgs import JointCommand
+
+        T = JointCommand[2]
+        mux, ia, teleop, _ = self.arma(T.SCHEMA_TEXT)
+        logs = []
+        mux.log = logs.append
+        corto = self.paquete(T, bytes(36))
+        arrow = self.paquete(T, bytes(40), encoding=wire.ENC_ARROW)
+        with mock.patch("agmen.mux.time") as reloj:
+            for k in range(300):                              # 3 s: teleop a 100 Hz; ia, justo después y menos seguido
+                reloj.monotonic.return_value = 100.0 + k * 0.01
+                self.assertFalse(mux.handle(teleop, corto, k * 0.01))
+                if k % 10 == 5:
+                    self.assertFalse(mux.handle(ia, corto if k < 150 else arrow, k * 0.01))
+        self.assertEqual(mux.errors, {"teleop": 300, "ia": 30})
+        avisos = self.err.getvalue().splitlines()
+        self.assertEqual(len(avisos), 3, avisos)              # el primero de cada entrada, y de cada motivo
+        self.assertIn("la entrada 'teleop' mandó un comando de 36 bytes", avisos[0])
+        self.assertIn("la entrada 'ia' mandó un comando de 36 bytes", avisos[1])
+        self.assertIn("la entrada 'ia' mandó un comando con encoding=arrow", avisos[2])
+        self.assertTrue(1 <= len(logs) <= 3, logs)            # los siguientes, máx. uno por segundo
+        self.assertRegex(logs[0], r"^⚠ '\w+': mandó un comando de 36 bytes y JointCommand mide 40: está incompleto o "
+                                  r"mal armado\. Revisa ese nodo \(descartado; \d+ en total\)$")
+
+    def test_otro_tipo_con_nan_se_descarta_aunque_se_llame_joint_command(self):
+        cinco = "f32[{n}] position;f32[{n}] velocity;f32[{n}] effort;f32[{n}] kp;f32[{n}] kd"
+        for n in (1, 12):
+            casos = {
+                "otro nombre": "MiComando{" + cinco.format(n=n) + "}",
+                "un campo de más": "JointCommand{" + cinco.format(n=n) + f";f32[{n}] ki" + "}",
+                "un campo de menos": f"JointCommand{{f32[{n}] position;f32[{n}] kp;f32[{n}] kd}}",
+                "otro orden": f"JointCommand{{f32[{n}] position;f32[{n}] effort;f32[{n}] velocity;f32[{n}] kp;"
+                              f"f32[{n}] kd}}",
+                "f64": "JointCommand{" + cinco.format(n=n).replace("f32", "f64") + "}",
+                "otro N en un campo": "JointCommand{" + cinco.format(n=n).replace(f"f32[{n}] kd", f"f32[{n + 1}] kd")
+                                      + "}",
+                "sin arreglo": "JointCommand{f32 position;f32 velocity;f32 effort;f32 kp;f32 kd}",
+                "JointState": f"JointState{{f32[{n}] position;f32[{n}] velocity;f32[{n}] effort}}",
+                "el estándar, dentro de otro": "Sobre{JointCommand{" + cinco.format(n=n) + "} cmd}",
+            }
+            for nombre, esquema in casos.items():
+                with self.subTest(n=n, caso=nombre):
+                    self.err.seek(0)
+                    self.err.truncate()
+                    Tipo = type("Propio", (wire.Message,), {"SCHEMA": esquema})
+                    mux, ia, _, rx = self.arma(Tipo.SCHEMA_TEXT)
+                    fmt = struct.Struct(f"<{Tipo.LAYOUT.size // (8 if 'f64' in esquema else 4)}"
+                                        f"{'d' if 'f64' in esquema else 'f'}")
+                    cuantos = fmt.size // struct.calcsize(fmt.format[-1])
+
+                    def paquete(valores, seq):
+                        return self.paquete(Tipo, fmt.pack(*valores), seq)
+
+                    self.assertTrue(mux.handle(ia, paquete([1.0] * cuantos, 0), 0.0))     # finito: pasa
+                    rx.recv(65536)
+                    self.assertFalse(mux.handle(ia, paquete([self.NAN] + [1.0] * (cuantos - 1), 1), 0.1))
+                    self.assertFalse(mux.handle(ia, paquete([1.0] * (cuantos - 1) + [self.NAN], 2), 0.1))
+                    self.assertEqual(mux.nonfinite["ia"], 2)
+                    self.assertEqual(mux.last_rx["ia"], 0.0)
+                    self.nada_mas(rx)
+                    if esquema.startswith("JointCommand{"):
+                        que_hacer = self.NO_ES_EL_ESTANDAR
+                    else:
+                        que_hacer = "Revisa ese nodo."
+                    for aviso in self.err.getvalue().splitlines():
+                        self.assertTrue(aviso.endswith("=nan). " + que_hacer), aviso)
+                    self.assertEqual(self.err.getvalue().count("\n"), 2)     # el primer campo y el último
+                    self.assertNotIn("NaN solo vale", self.err.getvalue())
+
+    NO_ES_EL_ESTANDAR = ("Ese tipo se llama JointCommand, pero su esquema no es el estándar: por eso no se acepta NaN "
+                         "en ningún campo (y un infinito no se acepta en ningún tipo). Usa JointCommand[N] de "
+                         "agmen.msgs (en C++, agmen::msgs::JointCommand<N>), o manda números finitos.")
+
+    def test_infinito_y_luego_nan_en_un_joint_command_propio_dice_que_no_es_el_estandar(self):
+        class Propio(wire.Message):
+            SCHEMA = "JointCommand{f32 position;f32 velocity}"
+
+        mux, ia, _, _ = self.arma(Propio.SCHEMA_TEXT)
+        for valor in (self.INF, self.NAN):
+            self.assertFalse(mux.handle(ia, self.paquete(Propio, struct.pack("<2f", valor, 0.0)), 0.0))
+        self.assertEqual(self.err.getvalue(), f"[agmen] ⚠ mux '{mux.output}': descarté un comando de 'ia' con un valor "
+                                              f"no finito (position=inf). {self.NO_ES_EL_ESTANDAR}\n")
+        self.assertEqual(mux.nonfinite["ia"], 2)
+
+    def test_el_mismo_esquema_escrito_en_un_agmen_es_el_estandar(self):
+        """El mismo texto canónico es el mismo tipo en la red (RFC 0013 §3.4), venga de donde venga."""
+        class Propio(wire.Message):
+            SCHEMA = "JointCommand{f32[2] position; f32[2] velocity; f32[2] effort; f32[2] kp; f32[2] kd}"
+
+        from agmen.msgs import JointCommand
+
+        self.assertEqual(Propio.SCHEMA_ID, JointCommand[2].SCHEMA_ID)
+        mux, ia, _, _ = self.arma(Propio.SCHEMA_TEXT)
+        self.assertTrue(mux.handle(ia, wire.encode(JointCommand[2](), 1, 1), 0.0))
+
+    def test_la_de_prioridad_alta_conserva_el_mando_con_nan_permitido(self):
+        from agmen.msgs import JointCommand
+
+        for n in (1, 12):
+            with self.subTest(n=n):
+                T = JointCommand[n]
+                mux, ia, teleop, _ = self.arma(T.SCHEMA_TEXT)
+                self.assertTrue(mux.handle(teleop, wire.encode(self.lleno(n), 0, 1), 0.0))
+                for k in range(1, 6):                                     # 1 s: más de tres veces el hold (300 ms)
+                    self.assertTrue(mux.handle(teleop, wire.encode(T(), k, 1), 0.2 * k))
+                    self.assertFalse(mux.handle(ia, wire.encode(self.lleno(n), k, 2), 0.2 * k + 0.1))
+                self.assertEqual((mux.active, mux.changes, mux.dropped["ia"]), ("teleop", 1, 5))
+
+    def test_la_de_prioridad_alta_no_toma_ni_sostiene_el_mando_con_infinito(self):
+        from agmen.msgs import JointCommand
+
+        for n in (1, 12):
+            with self.subTest(n=n):
+                T = JointCommand[n]
+                mux, ia, teleop, _ = self.arma(T.SCHEMA_TEXT)
+                malo = wire.encode(T(position=[self.INF] * n), 1, 1)
+                self.assertTrue(mux.handle(ia, wire.encode(T(), 0, 2), 0.0))
+                self.assertFalse(mux.handle(teleop, malo, 0.05))
+                self.assertEqual((mux.active, mux.changes), ("ia", 1))              # no lo toma
+                self.assertTrue(mux.handle(ia, wire.encode(T(), 1, 2), 0.1))
+                self.assertTrue(mux.handle(teleop, wire.encode(T(), 2, 1), 0.2))    # con uno bueno, sí
+                self.assertFalse(mux.handle(teleop, malo, 0.4))
+                self.assertTrue(mux.handle(ia, wire.encode(T(), 2, 2), 0.6))        # y con malos lo pierde
+
+    def test_por_topic_con_un_hub_de_verdad(self):
+        """--in por topic: publicadores, hub y suscriptor de verdad. La de prioridad alta manda los valores por
+        defecto (pasa y manda ella); luego solo infinitos (no sale ninguno y el mando regresa a la otra)."""
+        import os
+        from unittest import mock
+
+        from agmen.msgs import JointCommand
+        from test_hub import HubFixture
+
+        for n in (1, 12):
+            with self.subTest(n=n), mock.patch.dict(os.environ):
+                T = JointCommand[n]
+                cierres = []
+                try:
+                    cierres.append(HubFixture().close)
+                    mux = Mux([parse_input("ia=/cmd/ia@1"), parse_input("teleop=/cmd/teleop@10")], "/patas/cmd",
+                              hold_ms=300, log=lambda t: None)
+                    cierres.append(mux.close)
+                    sub = agmen.Subscriber(T, "/patas/cmd")
+                    cierres.append(sub.close)
+                    ia = agmen.Publisher(T, "/cmd/ia")
+                    cierres.append(ia.close)
+                    teleop = agmen.Publisher(T, "/cmd/teleop")
+                    cierres.append(teleop.close)
+                    stop = threading.Event()
+                    th = threading.Thread(target=mux.run, args=(stop,), daemon=True)
+                    th.start()
+                    cierres.append(lambda: (stop.set(), th.join(5)))
+
+                    def hasta(cond, de_teleop):
+                        """Publican las dos hasta que llegue un comando que cumpla `cond`; lo devuelve."""
+                        fin = time.monotonic() + 15
+                        while time.monotonic() < fin:
+                            ia.publish(self.lleno(n))                     # effort = 0
+                            teleop.publish(de_teleop)
+                            r = sub.receive(0.02)
+                            while r is not None:
+                                m = r.message
+                                self.assertFalse(any(abs(x) == self.INF for c in self.CAMPOS for x in getattr(m, c)))
+                                if cond(m):
+                                    return m
+                                r = sub.receive(0)
+                        self.fail(f"no llegó lo esperado: {mux.summary()} {self.err.getvalue()}")
+
+                    m = hasta(lambda m: m.effort[0] == 3.0, T(effort=[3.0] * n))
+                    for campo in ("position", "kp", "kd"):
+                        self.assertTrue(all(x != x for x in getattr(m, campo)), campo)     # los NaN, sin rellenar
+                    self.assertEqual((mux.active, mux.nonfinite["teleop"]), ("teleop", 0))
+                    hasta(lambda m: m.effort[0] == 0.0, T(effort=[3.0] * n, kp=[self.INF] * n))
+                    self.assertGreater(mux.nonfinite["teleop"], 0)
+                    self.assertEqual(mux.active, "ia")
+                finally:
+                    for cerrar in reversed(cierres):
+                        cerrar()
+
+
 def _motor_bin():
     base = Path(__file__).resolve().parent.parent / "build" / "bin"
     for nombre in ("tutorial_motor", "tutorial_motor.exe", "Release/tutorial_motor.exe"):
@@ -573,6 +1202,205 @@ class TestMotorDelTutorial(unittest.TestCase):
         self.assertNotIn("nan", out.lower(), out)
         self.assertEqual(err.count("valor no finito"), 2, err)
         self.assertEqual(p.returncode, 0, out + err)
+
+
+class TestMuxContraUnHubReal(unittest.TestCase):
+    """Confirmación RFC 0013 bloque 2: el mux contra un hub de verdad con [[joints]]. El tipo se fija con el
+    anuncio (fusión de main) y la salida rechazada se dice, no se cuenta como reenviada, y el mux se recupera."""
+
+    NAMES = ("cadera", "rodilla", "tobillo")
+    TOPIC = "/patas/cmd"
+
+    def arranca_hub(self, puerto, names, required=False):
+        from agmen import hub as H
+        logs = []
+        joints = [H.JointNames(self.TOPIC, tuple(names), required)]
+        hub = H.Hub(f"127.0.0.1:{puerto}", log=logs.append, grace_s=0.0, joints=joints)
+        stop = threading.Event()
+        th = threading.Thread(target=hub.serve, args=(stop,), daemon=True)
+        th.start()
+
+        def parar():
+            stop.set()
+            th.join(5)
+        return hub, parar
+
+    def setUp(self):
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        self.puerto = s.getsockname()[1]
+        s.close()
+        p = mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{self.puerto}"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.err = io.StringIO()
+        ctx = contextlib.redirect_stderr(self.err)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.logs = []
+
+    def mux(self, names, entrada="127.0.0.1:0"):
+        m = Mux([MuxInput("ia", entrada, 1)], self.TOPIC, log=self.logs.append, names=names)
+        self.addCleanup(m.close)
+        return m
+
+    def espera(self, cond, tope=10.0):
+        fin = time.monotonic() + tope
+        while time.monotonic() < fin:
+            if cond():
+                return True
+            time.sleep(0.02)
+        return cond()
+
+    def anuncia_y_manda(self, m, n=3):
+        from agmen.msgs import JointCommand
+        T = JointCommand[n]
+        ia = m.inputs[0]
+        m.handle(ia, wire.encode_announcement(T.SCHEMA_TEXT, "/cmd"), 0.0)
+        msg = T()
+        msg.position, msg.kp, msg.kd = [1.0] * n, [1.0] * n, [0.1] * n
+        return ia, lambda seq, t: m.handle(ia, wire.encode(msg, seq, 1), t)
+
+    def test_lista_buena_llega_y_no_hay_rechazo(self):
+        from agmen.msgs import JointCommand
+        hub, parar = self.arranca_hub(self.puerto, self.NAMES)
+        self.addCleanup(parar)
+        sub = agmen.Subscriber(JointCommand[3], self.TOPIC, names=list(self.NAMES))
+        self.addCleanup(sub.close)
+        m = self.mux(self.NAMES)
+        ia, manda = self.anuncia_y_manda(m)
+        got = []
+        t0 = time.monotonic()
+        seq = 0
+        while time.monotonic() - t0 < 10 and not got:
+            seq += 1
+            manda(seq, 0.0 + seq * 0.01)
+            r = sub.receive(0.05)
+            if r is not None:
+                got.append(r)
+        self.assertTrue(got, "la lista buena no llegó al suscriptor")
+        self.assertEqual(m.errors["ia"], 0, self.logs)
+        self.assertEqual(m.forwarded["ia"], seq)
+
+    def test_lista_distinta_se_dice_y_no_cuenta_como_reenviada(self):
+        hub, parar = self.arranca_hub(self.puerto, self.NAMES)
+        self.addCleanup(parar)
+        m = self.mux(("a", "b", "c"))
+        ia, manda = self.anuncia_y_manda(m)
+        self.assertTrue(self.espera(lambda: (m.pub._drain(), m.pub._link.error)[1]), "el hub no rechazó")
+        self.assertFalse(manda(1, 0.1))
+        self.assertEqual(m.forwarded["ia"], 0)
+        self.assertEqual(m.errors["ia"], 1)
+        texto = "\n".join(self.logs)
+        self.assertIn("rechaz", texto)
+        self.assertIn("--names", texto)             # dice qué hacer
+        self.assertNotIn("Traceback", texto)
+
+    def test_sin_lista_con_require_names_se_dice(self):
+        hub, parar = self.arranca_hub(self.puerto, self.NAMES, required=True)
+        self.addCleanup(parar)
+        m = self.mux(None)
+        ia, manda = self.anuncia_y_manda(m)
+        self.assertTrue(self.espera(lambda: (m.pub._drain(), m.pub._link.error)[1]), "el hub no rechazó")
+        self.assertFalse(manda(1, 0.1))
+        self.assertEqual(m.forwarded["ia"], 0)
+        self.assertIn("require", "\n".join(self.logs).lower() + self.err.getvalue().lower())
+
+    def test_rechazo_tardio_aviso_con_tope_y_recuperacion(self):
+        """El hub se reinicia con otra lista tras haber reenviado un rato; luego vuelve a aceptar."""
+        hub, parar = self.arranca_hub(self.puerto, self.NAMES)
+        m = self.mux(self.NAMES)
+        ia, manda = self.anuncia_y_manda(m)
+        for k in range(1, 4):   # con el hub aceptando, cada uno se reenvía (handle devuelve True)
+            self.assertTrue(manda(k, 0.01 * k), f"el mensaje {k} no se reenvió: {self.logs}")
+        buenos = m.forwarded["ia"]
+        self.assertEqual(buenos, 3)
+        parar()
+        hub.sock.close()
+        hub2, parar2 = self.arranca_hub(self.puerto, ("x", "y", "z"))      # otra lista
+        self.addCleanup(parar2)
+
+        def rechazado():
+            m.pub._drain()
+            return bool(m.pub._link.error)
+        t0 = time.monotonic()
+        while not rechazado() and time.monotonic() - t0 < 15:
+            m.pub._link.maybe_beat()
+            time.sleep(0.05)
+        self.assertTrue(rechazado(), "el hub nuevo no rechazó al mux")
+        antes = len(self.logs)
+        res = [manda(100 + k, 1.0 + 0.001 * k) for k in range(200)]
+        self.assertFalse(any(res), "algo se contó como reenviado con el hub rechazando")
+        self.assertEqual(m.forwarded["ia"], buenos)
+        avisos = [l for l in self.logs[antes:] if "rechaz" in l]
+        self.assertLessEqual(len(avisos), 1, f"el aviso se repitió {len(avisos)} veces en una ráfaga")
+        self.assertGreaterEqual(m.errors["ia"], 200)
+        # El hub vuelve a aceptar: se reinicia con la lista buena.
+        parar2()
+        hub2.sock.close()
+        hub3, parar3 = self.arranca_hub(self.puerto, self.NAMES)
+        self.addCleanup(parar3)
+        t0 = time.monotonic()
+        seq = 1000
+        ok = False
+        while time.monotonic() - t0 < 20 and not ok:
+            seq += 1
+            ok = manda(seq, 2.0 + (time.monotonic() - t0))
+            time.sleep(0.05)
+        self.assertTrue(ok, "el mux no se recuperó cuando el hub volvió a aceptar")
+        despues = m.forwarded["ia"]
+        self.assertGreater(despues, buenos)
+        self.assertEqual(despues - buenos, 1 + 0, "forwarded cuenta algo que no salió")
+        self.assertEqual(m.summary().count(f"reenviados={despues}"), 1)
+
+
+class TestMuxSalidaRechazadaSinRed(unittest.TestCase):
+    """handle() con una salida falsa cuyo send() lanza wire.HubRejected (sin hub ni red): el reenvío no se cuenta,
+    sube errors, y el aviso dice el texto del hub sin '..' y qué hacer en los dos casos (a mano y con agmen run)."""
+
+    class _PubQueRechaza:
+        def __init__(self, texto):
+            self.texto = texto
+            self.enviados = 0
+
+        def set_schema(self, text, name, schema_id):
+            pass
+
+        def send(self, packet):
+            self.enviados += 1
+            raise wire.HubRejected(f"el hub rechazó publicar en '/patas/cmd': {self.texto}")
+
+        def close(self):
+            pass
+
+    def test_no_cuenta_el_reenvio_y_sube_errors(self):
+        for texto in ("la lista no coincide.", "la lista no coincide", "con\x1bcontrol."):
+            with self.subTest(texto=texto):
+                logs = []
+                m = Mux([MuxInput("ia", "127.0.0.1:0", 1)], "127.0.0.1:9", log=logs.append)
+                self.addCleanup(m.close)
+                m.pub = self._PubQueRechaza(texto)
+                m.output = "/patas/cmd"
+                ia = m.inputs[0]
+                m.handle(ia, wire.encode_announcement(Cmd.SCHEMA_TEXT, "/cmd"), 0.0)
+                self.assertFalse(m.handle(ia, wire.encode(Cmd(1.0, 1.0), 1, 1), 0.01))
+                self.assertEqual(m.pub.enviados, 1)
+                self.assertEqual(m.forwarded["ia"], 0)
+                self.assertEqual(m.errors["ia"], 1)
+                self.assertEqual(m.out_seq, 0)
+                aviso = next(l for l in logs if "rechaz" in l)
+                self.assertIn("el hub rechazó publicar en '/patas/cmd'", aviso)
+                self.assertNotIn("..", aviso)
+                self.assertNotIn("\x1b", aviso)
+                self.assertIn("Mientras el hub rechace la salida, nada llega a '/patas/cmd'. Si corres agmen mux a "
+                              "mano, pasa --names con la lista de [[joints]] de robot.toml, en ese orden. Si lo lanzó "
+                              "agmen run: si el hub ya corría, puede ser de otro robot.toml (reinicia el robot); si "
+                              "otro nodo del topic declara otra lista o usa otro tipo, corrige ese nodo", aviso)
 
 
 if __name__ == "__main__":

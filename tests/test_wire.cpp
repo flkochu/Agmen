@@ -469,7 +469,7 @@ void hub_protocolo() {
             ++g_failures;
         }
     }
-    for (const char* bad : {"imu", "/", "/imu/", "//imu", "/i mu", "/imu-1", ""}) {
+    for (const char* bad : {"imu", "/", "/imu/", "//imu", "/i mu", "/imu-1", "", "/imu\n", "\n/imu", "/imu\n/b"}) {
         bool threw = false;
         try {
             hub::check_topic(bad);
