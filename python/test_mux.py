@@ -5,6 +5,7 @@
 
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 import agmen
 from agmen import wire
 from agmen.mux import Mux, MuxInput, parse_input
+from agmen.pubsub import RawSubscriber
 from agmen.run import ConfigError, load_config
 
 
@@ -617,31 +619,119 @@ class TestMuxPasaALaRed(unittest.TestCase):
                     self.assertLessEqual(vueltas[0] - antes, 40)
                     self.assertGreater(vueltas[0] - antes, 0)
 
-    def test_si_select_no_puede_con_todas_las_revisa_una_por_una(self):
-        """En Windows select() no acepta más de 512 sockets: el mux lo dice una vez y sigue arbitrando."""
+    def test_el_hub_ya_estaba_en_modo_red_cuando_arranca_el_mux(self):
+        """Un mux que se reinicia (o arranca tarde) en un robot de dos computadoras: pasa a la red en el primer
+        `ok`."""
+        from test_red import until
+
+        self.h.red("otra@192.0.2.10")
+        mux = self.corre(["ia=/cmd/ia@1", "teleop=/cmd/teleop@10"])
+        motor = self.abre(agmen.Subscriber, Cmd, "/motor")
+        ia = self.abre(agmen.Publisher, Cmd, "/cmd/ia")
+        teleop = self.abre(agmen.Publisher, Cmd, "/cmd/teleop")
+        self.assertTrue(until(lambda: self.en_la_red(mux)), "las entradas no pasaron a la red")
+        got = [0.0]
+
+        def paso(con_teleop=False):
+            ia.publish(Cmd(0, 1))
+            if con_teleop:
+                teleop.publish(Cmd(0, 2))
+            r = motor.receive(0.02)
+            while r is not None:
+                got.append(r.message.right)
+                r = motor.receive(0)
+
+        self.assertTrue(until(lambda: got.count(1) >= 20, every=paso), f"no llega la ia: {mux.summary()} {self.logs}")
+        self.assertTrue(until(lambda: got[-1] == 2, every=lambda: paso(True)), f"teleop no manda: {mux.summary()}")
+        self.assertEqual(mux.active, "teleop")
+        n = len(got)
+        self.assertTrue(until(lambda: got[n:].count(1) >= 20, every=paso), f"no regresó a la ia: {mux.summary()}")
+        self.assertEqual(mux.active, "ia")
+
+    def test_si_select_no_acepta_tantos_sockets_juntos_las_revisa_una_por_una(self):
+        """Windows: select() acepta a lo más 512 sockets por llamada, pero los de una sola entrada sí. El mux lo dice
+        una vez, lee todas y sigue arbitrando."""
+        import select
         from types import SimpleNamespace
         from unittest import mock
 
         from test_red import until
 
-        def lleno(*a):
-            raise ValueError("too many file descriptors in select()")
+        def pocos(r, w, x, t):
+            if len(r) > 5:          # las cuatro juntas nunca caben (2 sockets cada una); una sola, siempre
+                raise ValueError("too many file descriptors in select()")
+            return select.select(r, w, x, t)
 
-        with mock.patch("agmen.mux.select", SimpleNamespace(select=lleno)):
-            mux = self.corre(["ia=/cmd/ia@1", "teleop=/cmd/teleop@10"])
+        with mock.patch("agmen.mux.select", SimpleNamespace(select=pocos)):
+            mux = self.corre([f"e{i}=/cmd/e{i}@{i}" for i in range(4)])
             motor = self.abre(agmen.Subscriber, Cmd, "/motor")
-            teleop = self.abre(agmen.Publisher, Cmd, "/cmd/teleop")
-            got = []
+            pubs = [self.abre(agmen.Publisher, Cmd, f"/cmd/e{i}") for i in range(4)]
+            for i, pub in enumerate(pubs):          # todas se leen: cada una le gana a la anterior
+                got = []
 
-            def paso():
-                teleop.publish(Cmd(1, 2))
-                if motor.receive(0.02) is not None:
-                    got.append(1)
-            self.assertTrue(until(lambda: len(got) >= 10, every=paso), mux.summary())
-        avisos = [t for t in self.logs if "no pude esperar" in t]
+                def paso():
+                    pub.publish(Cmd(i, 2))
+                    r = motor.receive(0.02)
+                    if r is not None and r.message.left == i:
+                        got.append(1)
+                self.assertTrue(until(lambda: len(got) >= 5, every=paso), f"no llega e{i}: {mux.forwarded}")
+        avisos = [t for t in self.logs if t.startswith("⚠")]
         self.assertEqual(len(avisos), 1, self.logs)
-        self.assertIn("too many file descriptors", avisos[0])
-        self.assertIn("[[mux]]", avisos[0])
+        for texto in ("no pude esperar a las 4 entradas a la vez", "too many file descriptors", "Todas se leen",
+                      "[[mux]]"):
+            self.assertIn(texto, avisos[0])
+
+    @unittest.skipIf(sys.platform == "win32", "en Windows select() limita cuántos sockets, no el número de cada uno")
+    def test_una_entrada_con_un_descriptor_de_1024_o_mas_se_dice_y_las_demas_siguen(self):
+        """Linux y macOS, de verdad: esa entrada no se puede leer (select() no la acepta ni sola). El mux la nombra,
+        dice que sus comandos no llegan y qué hacer; no dice que la revisa."""
+        import os
+        import resource
+
+        from test_red import until
+
+        antes = resource.getrlimit(resource.RLIMIT_NOFILE)
+        tope = antes[1] if antes[1] != resource.RLIM_INFINITY else 4096
+        if tope < 1200:
+            self.skipTest(f"este sistema no deja abrir más de {tope} archivos")
+        if antes[0] < 1200:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1200, antes[1]))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, antes)
+        motor = self.abre(agmen.Subscriber, Cmd, "/motor")
+        ia = self.abre(agmen.Publisher, Cmd, "/cmd/ia")
+        mux = Mux([parse_input("ia=/cmd/ia@1")], "/motor", hold_ms=300, log=self.logs.append)
+        self.addCleanup(mux.close)
+        relleno = [os.open(os.devnull, os.O_RDONLY)]
+        try:
+            while relleno[-1] < 1024:
+                relleno.append(os.dup(relleno[0]))
+            alta = RawSubscriber("/cmd/teleop")
+        finally:
+            for fd in relleno:
+                os.close(fd)
+        self.assertGreaterEqual(min(s.fileno() for s in alta.filenos()), 1024)
+        teleop = parse_input("teleop=/cmd/teleop@10")
+        mux.rx["teleop"] = alta
+        mux.inputs.insert(0, teleop)
+        for cuenta in (mux.forwarded, mux.dropped, mux.errors, mux.nonfinite, mux.untyped):
+            cuenta["teleop"] = 0
+        mux._nonfinite_warned["teleop"] = set()
+        stop = threading.Event()
+        th = threading.Thread(target=mux.run, args=(stop,), daemon=True)
+        th.start()
+        self.addCleanup(lambda: (stop.set(), th.join(5)))
+        got = []
+
+        def paso():
+            ia.publish(Cmd(1, 1))
+            if motor.receive(0.02) is not None:
+                got.append(1)
+        self.assertTrue(until(lambda: len(got) >= 10, every=paso), f"la otra entrada no sigue: {mux.summary()}")
+        avisos = [t for t in self.logs if t.startswith("⚠")]
+        self.assertEqual(len(avisos), 1, self.logs)
+        for texto in ("no puedo leer 'teleop'", "NO llega a '/motor'", "Las demás entradas siguen", "varios [[mux]]"):
+            self.assertIn(texto, avisos[0])
+        self.assertNotIn("una por una", avisos[0])
 
     def test_muchas_entradas_a_la_vez(self):
         from test_red import until
@@ -656,6 +746,132 @@ class TestMuxPasaALaRed(unittest.TestCase):
                                   every=lambda: (pub.publish(Cmd(i, 1)), time.sleep(0.01))),
                             f"no manda e{i}, sino {mux.active}; reenviados: {mux.forwarded}")
         self.assertFalse(any("no pude esperar" in t for t in self.logs), self.logs)
+
+
+class TestMuxInundado(unittest.TestCase):
+    """Una entrada que manda sin parar no retrasa a la de mayor prioridad (tope DRAIN_MAX por vuelta). Sin red ni
+    reloj: las entradas dan mensajes ya encolados, y se mira en qué orden se atienden."""
+
+    class Cola:
+        """Una entrada falsa. Su socket está listo mientras tenga mensajes; con
+        `listo_solo_al_principio`, solo hasta la primera lectura."""
+
+        def __init__(self, listo_solo_al_principio=False):
+            self.a, self.b = socket.socketpair()
+            self.msgs = []
+            self.una_vez = listo_solo_al_principio
+            self.al_leer = None
+
+        def pon(self, msgs):
+            self.msgs.extend(msgs)
+            self.b.send(b"x")                    # desde ya, select() la da por lista
+
+        def filenos(self):
+            return [self.a]
+
+        def _apaga(self):
+            self.a.setblocking(False)
+            try:
+                self.a.recv(4096)
+            except BlockingIOError:
+                pass
+
+        def receive_raw(self, timeout=None):
+            if self.al_leer is not None:
+                self.al_leer()
+            if self.una_vez or not self.msgs:
+                self._apaga()
+            return (self.msgs.pop(0), "127.0.0.1:1") if self.msgs else None
+
+        def close(self):
+            self.a.close()
+            self.b.close()
+
+    def setUp(self):
+        import select
+        from types import SimpleNamespace
+        from unittest import mock
+
+        self.mux = Mux([MuxInput("ia", "127.0.0.1:0", 1), MuxInput("teleop", "127.0.0.1:0", 10)], "127.0.0.1:9",
+                       log=lambda t: None)
+        self.addCleanup(self.mux.close)
+        self.orden = []             # (entrada, número) en el orden en que se atienden
+        self.mux.handle = lambda inp, data, now: self.orden.append((inp.name, data))
+        self.esperas = []           # lo que pide esperar cada select()
+
+        def anota(r, w, x, t):
+            self.esperas.append((t, len(self.orden)))
+            return select.select(r, w, x, t)
+        p = mock.patch("agmen.mux.select", SimpleNamespace(select=anota))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def pon(self, nombre, **kw):
+        self.mux.rx[nombre].close()
+        self.mux.rx[nombre] = c = self.Cola(**kw)
+        return c
+
+    def corre_hasta(self, cond, tope=10.0):
+        stop = threading.Event()
+        th = threading.Thread(target=self.mux.run, args=(stop,), daemon=True)
+        th.start()
+        fin = time.monotonic() + tope
+        while not cond() and time.monotonic() < fin:
+            time.sleep(0.005)
+        ok = cond()
+        stop.set()
+        th.join(5)
+        self.assertFalse(th.is_alive(), "run() no terminó")
+        self.assertTrue(ok, f"solo se atendieron {len(self.orden)}")
+
+    def test_la_de_mayor_prioridad_no_espera_a_que_se_vacie_la_que_inunda(self):
+        from agmen.mux import DRAIN_MAX
+
+        n = DRAIN_MAX * 20 + 7
+        ia, teleop = self.pon("ia"), self.pon("teleop")
+        ia.pon(range(n))
+        # Un comando de teleop llega justo cuando se lee el mensaje 0, 100, 200… de la ia.
+        llego = {}
+
+        def al_leer():
+            k = n - len(ia.msgs)
+            if k % 100 == 0 and k // 100 not in llego and k < n:
+                llego[k // 100] = len(self.orden)
+                teleop.pon([k // 100])
+        ia.al_leer = al_leer
+        self.corre_hasta(lambda: len(self.orden) >= n + n // 100 + 1)
+        lugar = {k: i for i, (quien, k) in enumerate(self.orden) if quien == "teleop"}
+        self.assertEqual(sorted(lugar), sorted(llego))
+        for k, i in lugar.items():
+            self.assertLessEqual(i - llego[k], DRAIN_MAX, f"el comando {k} de teleop esperó demasiado")
+        # Ni un mensaje perdido, repetido o fuera de orden por el tope.
+        self.assertEqual([k for quien, k in self.orden if quien == "ia"], list(range(n)))
+
+    def test_al_llegar_al_tope_no_espera_y_en_vacio_si(self):
+        """También si lo que falta ya no está en el socket (la conexión TCP lo leyó junto): select() no lo ve, y
+        esperar dejaría esos comandos para después, o para nunca."""
+        from agmen.mux import DRAIN_MAX, WAIT_S
+
+        n = DRAIN_MAX * 5                       # justo un múltiplo: una vuelta más, y ya
+        self.pon("teleop")
+        self.pon("ia", listo_solo_al_principio=True).pon(range(n))
+        self.corre_hasta(lambda: len(self.orden) == n and len(self.esperas) >= 9)
+        self.assertEqual([k for _, k in self.orden], list(range(n)))
+        self.assertEqual(self.esperas[1:6], [(0, DRAIN_MAX * k) for k in range(1, 6)])
+        self.assertEqual({t for t, _ in [self.esperas[0], *self.esperas[6:]]}, {WAIT_S})
+
+    def test_se_detiene_aunque_una_entrada_no_se_vacie_nunca(self):
+        ia = self.pon("ia")
+        self.pon("teleop")
+        ia.pon([0])
+        parar = [False]
+
+        def al_leer():
+            if not parar[0]:
+                ia.msgs.append(0)
+        ia.al_leer = al_leer
+        self.addCleanup(lambda: parar.__setitem__(0, True))   # (si falla, que el hilo no siga para siempre)
+        self.corre_hasta(lambda: len(self.orden) > 500)
 
 
 class TestMuxConfig(unittest.TestCase):
