@@ -910,12 +910,19 @@ Adán puede revertir cualquiera. Ninguna cambia los bytes de la red.
 | **B6** | `agmen play` cuenta como reproducidos mensajes que salieron antes de que el hub contestara | **Lo dice, una vez por topic**, con cuántos fueron | Nunca fallar en silencio |
 | **B7** | El tiempo de la grabación corre mientras `agmen play` espera al hub, y los primeros mensajes salen en ráfaga | **El tiempo de la grabación se detiene** durante esa espera | Cada mensaje sale a su tiempo (RFC 0010 D6). A cambio, sin respuesta del hub, la reproducción dura hasta ~1 s más |
 
-**Pendiente de decidir (Adán):** cada computadora toma `kp` y `kd` de su propio
-`robot.toml`. Si no son iguales en la laptop y en el robot, cada nodo dice las
-que aplica, pero nadie avisa que no coinciden. Detectarlo pide un campo nuevo en
-la sesión del agente (`agmen-agent/1`). Opciones: rechazar la sesión y decir qué
-ganancia difiere, como ya se hace con `cmd` y `env` de un nodo (recomendada), o
-solo avisar.
+**Ganancias distintas en dos computadoras (lo decidió Adán el 2026-12-26):**
+`agmen run` **no arranca**. Cada computadora toma `kp` y `kd` de su propio
+`robot.toml`; si no son iguales en la laptop y en el robot, el agente rechaza la
+sesión y dice qué ganancia difiere, como ya hace con `cmd` y `env` de un nodo.
+
+- La laptop manda en `sesion` (`agmen-agent/1`) un campo nuevo, `ganancias`: el
+  mismo texto que `agmen run` le pasa a sus nodos (`topic=n:kp:kd`, B2), o `-` si
+  ningún `[[joints]]` del perfil tiene `command`. El agente lo compara con el de
+  su `robot.toml`, por topic, sin importar el orden de los grupos.
+- Si comparó, el agente lo dice en `sesion_ok` con `ganancias: 1`.
+- El campo es opcional: con una versión anterior en cualquiera de los dos lados la
+  sesión abre como hoy, y el lado nuevo avisa que las ganancias no se compararon,
+  si hay alguna.
 
 ## 6. Las partes difíciles
 
