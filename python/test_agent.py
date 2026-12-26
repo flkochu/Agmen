@@ -4231,6 +4231,74 @@ class E2E(E2EBase):
         self.assertNotIn("no comparó", self.texto(lr))
         self.assertEqual(self.detener(pr), 0, self.texto(lr))
 
+    def test_al_volver_con_una_sesion_nueva_y_otras_ganancias_lo_dice_no_arranca_alla_y_al_corregirlas_reconecta(self):
+        """RFC 0013 §5.1: el agente se cae, al robot.toml del robot le cambian kp (un git pull) y vuelve."""
+        base = self.toml.read_text(encoding="utf-8")
+        laptop = self.dir / "laptop.toml"
+        laptop.write_text(base + grupo_joints(kp=20), encoding="utf-8")
+        self.toml.write_text(base + grupo_joints(kp=20), encoding="utf-8")
+        pa, la, clave = self.agente()
+        pr, lr = self.correr(clave=clave, toml=laptop)
+        self.assertTrue(self.espera(lambda: all(self.vivo(n) for n in ("motor", "imu", "ia")), 60), self.texto(lr))
+        arranques = {n: (self.marks / f"arranque_{n}").read_text().split() for n in ("motor", "imu", "ia")}
+        self.assertEqual(self.detener(pa), 0, self.texto(la))
+        self.assertTrue(self.ninguno_vivo(("motor", "imu")), self.texto(la))
+        self.toml.write_text(base + grupo_joints(kp=25), encoding="utf-8")
+        pa2, la2, _ = self.agente()
+        self.assertTrue(self.espera(lambda: any("es distinta" in l for l in lr), 60), self.texto(lr))
+        self.assertIn("✖ robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo). Haz git "
+                      "pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo. Sigo intentando cada 5 s",
+                      self.texto(lr))
+        time.sleep(7)   # otro intento, con el mismo rechazo
+        self.assertEqual(self.texto(lr).count("es distinta"), 1, self.texto(lr))
+        self.assertIsNone(pr.poll(), "agmen run sigue con lo suyo")
+        self.assertTrue(self.vivo("ia"), "lo de la laptop sigue corriendo")
+        for n in ("motor", "imu"):
+            self.assertEqual((self.marks / f"arranque_{n}").read_text().split(), arranques[n], "no arrancó allá")
+        self.toml.write_text(base + grupo_joints(kp=20), encoding="utf-8")   # el agente lo lee en cada sesión
+        self.assertTrue(self.espera(lambda: any("reconectado tras" in l for l in lr), 60), self.texto(lr))
+        self.assertIn("ya había detenido sus nodos", self.texto(lr))
+        self.assertNotIn("Traceback", self.texto(lr) + self.texto(la2))
+        self.assertIsNone(pa2.poll(), self.texto(la2))
+        self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
+    def grabacion_chica(self) -> Path:
+        """Una grabación de 10 mensajes de /imu, cada 50 ms."""
+        from agmen import _mcap, wire
+
+        ruta = self.dir / "chica.mcap"
+        w = _mcap.Writer(str(ruta), profile="agmen")
+        canal = w.add_channel("/imu", "agmen", w.add_schema("ImuSample", "agmen", wire.ImuSample.SCHEMA_TEXT.encode()))
+        muestra = wire.ImuSample(accel=(0.0, 0.0, 9.8), gyro=(0.0, 0.0, 0.0))
+        for i in range(10):
+            t = 1_700_000_000_000_000_000 + i * 50_000_000
+            w.add_message(canal, t, t, i, wire.encode(muestra, i, t, topic="/imu"))
+        w.close()
+        return ruta
+
+    def test_play_con_ganancias_distintas_no_arranca_ni_reproduce_y_con_las_mismas_si(self):
+        """RFC 0013 §5.1 con agmen run --play: también ahí los nodos del robot reciben kp y kd."""
+        grabacion = self.grabacion_chica()
+        base = self.toml.read_text(encoding="utf-8")
+        self.toml.write_text(base + grupo_joints(kp=25), encoding="utf-8")
+        pa, la, clave = self.agente()
+        laptop = self.dir / "laptop.toml"
+        laptop.write_text(base + grupo_joints(kp=20), encoding="utf-8")
+        pr, lr = self.correr(clave=clave, toml=laptop, args=("--no-web", "--play", str(grabacion)))
+        self.assertEqual(self.fin(pr, 60), 2, self.texto(lr))
+        self.assertIn("error: robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo)",
+                      self.texto(lr))
+        self.assertNotIn("Traceback", self.texto(lr))
+        self.assertNotIn("todo arrancado", self.texto(lr))
+        self.assertFalse(list(self.marks.iterdir()), "no debe arrancar nada, ni lo local")
+        self.assertTrue(self.espera(lambda: any("rechacé la sesión" in l for l in la), 30), self.texto(la))
+        self.assertIsNone(pa.poll(), self.texto(la))
+        laptop.write_text(base + grupo_joints(kp=25), encoding="utf-8")
+        pr, lr = self.correr(clave=clave, toml=laptop, args=("--no-web", "--play", str(grabacion)))
+        self.assertTrue(self.espera(lambda: all(self.vivo(n) for n in ("motor", "imu", "ia")), 60), self.texto(lr))
+        self.assertNotIn("no comparó", self.texto(lr))
+        self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
     # --- cortes
     def test_matar_el_agente_con_todo_corriendo_agmen_run_sigue_reintenta_y_lo_dice(self):
         # 3c: perder un agente ya no detiene todo: agmen run lo dice, sigue con lo local y reintenta hasta Ctrl+C
