@@ -4650,6 +4650,35 @@ class TestNombresDePuntaAPunta(E2EBase):
         self.assertNotIn("no compar", self.texto(lr))
         self.assertEqual(self.detener(pr), 0, self.texto(lr))
 
+    def test_al_volver_el_agente_con_names_al_reves_lo_dice_no_arranca_alla_y_al_corregirlos_reconecta(self):
+        """RFC 0013 §5.1: con agmen run abierto, el agente vuelve con otro orden de names en su robot.toml."""
+        base = self.toml.read_text(encoding="utf-8")
+        igual, al_reves = base + grupo_nombres("a b c"), base + grupo_nombres("c b a")
+        laptop = self.dir / "laptop.toml"
+        laptop.write_text(igual, encoding="utf-8")
+        self.toml.write_text(igual, encoding="utf-8")
+        pa, la, clave = self.agente()
+        pr, lr = self.correr(clave=clave, toml=laptop)
+        self.assertTrue(self.espera(lambda: all(self.vivo(n) for n in ("motor", "imu", "ia")), 60), self.texto(lr))
+        arranques = {n: (self.marks / f"arranque_{n}").read_text().split() for n in ("motor", "imu")}
+        self.assertEqual(self.detener(pa), 0, self.texto(la))
+        self.assertTrue(self.ninguno_vivo(("motor", "imu")), self.texto(la))
+        self.toml.write_text(al_reves, encoding="utf-8")
+        _, la2, _ = self.agente()
+        self.assertTrue(self.espera(lambda: any("van en otro orden" in l for l in lr), 60), self.texto(lr))
+        self.assertIn("✖ robot: los nombres de [[joints]] de '/patas/estado' y '/patas/cmd' van en otro orden: la "
+                      "articulación 1 de 3 es c en su robot.toml y a en el tuyo", self.texto(lr))
+        time.sleep(7)   # otro intento, con el mismo rechazo
+        self.assertEqual(self.texto(lr).count("van en otro orden"), 1, self.texto(lr))
+        self.assertIsNone(pr.poll(), self.texto(lr))
+        self.assertTrue(self.vivo("ia"), "lo de la laptop sigue corriendo")
+        for n in ("motor", "imu"):
+            self.assertEqual((self.marks / f"arranque_{n}").read_text().split(), arranques[n], "no arrancó allá")
+        self.toml.write_text(igual, encoding="utf-8")
+        self.assertTrue(self.espera(lambda: any("reconectado tras" in l for l in lr), 60), self.texto(lr))
+        self.assertNotIn("Traceback", self.texto(lr) + self.texto(la2))
+        self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
 
 class TestRechazosQueCambianAlReconectar(E2EBase):
     """agmen run sigue intentando mientras alguien arregla el robot.toml del robot: lo que se ve es lo de ahora."""
