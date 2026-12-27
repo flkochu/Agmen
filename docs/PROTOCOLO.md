@@ -815,7 +815,8 @@ JSON sea un objeto con `"op"`. Si algo falla, cierra la conexión.
     topic a lista: una entrada por cada `state` y cada `command`, y `{}` si no hay ningún
     `[[joints]]`. La lista es un texto con la misma forma y los mismos topes que el campo
     [`names`](#nombres-de-las-articulaciones-names-desde-0150) del hub (nombres separados
-    por comas, en orden). Como mucho 1 024 topics. Ver la misma sección.
+    por comas, en orden). Cuántos topics caben lo limita solo la línea firmada (64 KiB).
+    Ver la misma sección.
   - `nodos`: objeto de nombre → lo escrito de ese nodo, con las claves `cmd`,
     `env`, `cwd`, `restart`, `autostart` y `profile`. Una clave que no está
     escrita no aparece.
@@ -1381,7 +1382,12 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
   lado es una diferencia, y un topic que está en un solo lado también. Un topic donde
   ninguno de los dos declara `kp` ni `kd` no tiene ganancias que comparar (sus nombres sí
   se comparan).
-- `require_names` no se compara: cada hub usa el de su robot.toml.
+- Las listas de `kp` y `kd` se comparan por posición. Si los nombres del topic van en otro
+  orden, se comparan por nombre; si no son las mismas articulaciones, no se comparan (el
+  error ya dice que los nombres difieren).
+- `require_names` no se compara: cada hub usa el de su robot.toml. Por eso, si está solo en
+  el del robot, su hub avisa en su log que un nodo de la laptop publica sin lista, pero **no
+  detiene** lo que ese nodo publica: el comando llega igual. Ponlo en los dos robot.toml.
 - Si algo difiere, `sesion_error` `distinto`: `agmen run` no arranca ningún nodo, en ninguna
   computadora.
 - `reanudar` no lleva `nombres` ni `ganancias`: la sesión es la misma. Si al volver la laptop

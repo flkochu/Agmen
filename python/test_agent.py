@@ -1407,9 +1407,9 @@ class TestDiffNombres(unittest.TestCase):
 
     def diff(self, laptop: str, robot: str) -> list[str]:
         a, b = (cargar(toml_con("", '[[node]]\nname = "m"\ncmd = "x"\n', j)) for j in (laptop, robot))
-        nombres, dichos = agent.diff_names("real", agent.joint_names(a), agent.joint_names(b))
-        return nombres + agent.diff_gains("real", parse_gains(agent.gains_text(a)), parse_gains(agent.gains_text(b)),
-                                          dichos)
+        nombres = agent.joint_names(a), agent.joint_names(b)
+        return agent.diff_names("real", *nombres) + agent.diff_gains(
+            "real", parse_gains(agent.gains_text(a)), parse_gains(agent.gains_text(b)), nombres)
 
     def test_iguales(self):
         a, b = grupo_nombres("x y z"), grupo_nombres("p q", "/brazo/estado", "", "brazo")
@@ -1457,6 +1457,30 @@ class TestDiffNombres(unittest.TestCase):
             out = self.diff(a, b)
             self.assertEqual(len(out), 1, out)
             self.assertIn("los topics '/patas/estado' y '/patas/cmd' de [[joints]]", out[0])
+
+    def test_en_otro_orden_las_ganancias_se_comparan_por_nombre(self):
+        def g(names, kp):
+            return grupo_nombres(names, extra=f"kp = {kp}\n")
+        casos = [
+            (g("a b c", [1, 2, 3]), g("c b a", [3, 2, 1]), []),     # cada articulación, la misma ganancia
+            (g("a b c", [1, 2, 3]), g("c b a", [3, 5, 1]),
+             ["la ganancia kp de b en '/patas/cmd' es distinta (5 en su robot.toml, 2 en el tuyo)"]),
+            (g("a b c", [1, 2, 3]), g("c b a", [1, 2, 3]),
+             ["la ganancia kp de a en '/patas/cmd' es distinta (3 en su robot.toml, 1 en el tuyo), y 1 más de esa lista"]),
+            (g("a b c", 20), g("c b a", [20, 20, 21]),
+             ["la ganancia kp de a en '/patas/cmd' es distinta (21 en su robot.toml, 20 en el tuyo)"]),
+            (g("a b c", 20), g("c b a", 25),
+             ["la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo)"]),
+            (g("a b c", [1, 2, 3]), g("a b d", [1, 2, 4]), []),     # otras articulaciones: ya se dijo
+            (g("a b c", [1, 2, 3]), g("a b", [1, 3]), []),
+            (g("a b c", [1, 2, 3]), grupo_nombres("c b a"),
+             ["la ganancia kp de '/patas/cmd' no está en su robot.toml y en el tuyo sí (una por articulación, de 1 a 3)"]),
+        ]
+        for laptop, robot, esperado in casos:
+            with self.subTest(laptop=laptop, robot=robot):
+                out = self.diff(laptop, robot)
+                self.assertIn("de '/patas/estado' y '/patas/cmd'", out[0])
+                self.assertEqual(out[1:], esperado)
 
     def test_muchos_grupos_se_acotan(self):
         def grupos(k, orden):
@@ -2516,14 +2540,36 @@ class TestNombresEnLaSesion(JointsCase):
 
     def test_kp_por_articulacion_igual_y_names_al_reves_no_abre(self):
         kp = "kp = [1, 2, 3]\n"
-        texto = self.rechaza(grupo_nombres("a b c", extra=kp), grupo_nombres("c b a", extra=kp), "van en otro orden")
-        self.assertNotIn("ganancia", texto)
+        # (a 'a' le tocaría otra ganancia en cada computadora: se comparan por nombre)
+        self.rechaza(grupo_nombres("a b c", extra=kp), grupo_nombres("c b a", extra=kp), "van en otro orden",
+                     "la ganancia kp de a en '/patas/cmd' es distinta (3 en su robot.toml, 1 en el tuyo)")
 
     def test_un_nombre_de_mas_y_un_topic_en_un_solo_lado(self):
         self.rechaza(grupo_nombres("a b"), grupo_nombres("a b c"), "el suyo trae además c")
         self.rechaza(grupo_nombres("a b"), grupo_nombres("a b", command=""),
                      "el topic '/patas/cmd' de [[joints]] no está en su robot.toml (en el perfil 'real')")
         self.rechaza("", grupo_nombres("a b"), "están en su robot.toml (en el perfil 'real') y no en el tuyo")
+
+    def test_las_ganancias_no_repiten_lo_que_ya_dijeron_los_nombres(self):
+        """Por la conexión: kp y otro número de articulaciones, un topic en un solo lado, y el orden al revés."""
+        kp = "kp = 20\n"
+        texto = self.rechaza(grupo_nombres("a b", extra=kp), grupo_nombres("a b c", extra=kp))
+        self.assertEqual(texto, "robot: el [[joints]] de '/patas/estado' y '/patas/cmd' tiene 3 articulaciones en su "
+                                "robot.toml y 2 en el tuyo: el suyo trae además c" + self.AYUDA)
+        dos = "robot: los topics '/patas/estado' y '/patas/cmd' de [[joints]] "
+        self.assertEqual(self.rechaza(grupo_nombres("a b", extra=kp), ""),
+                         dos + "no están en su robot.toml (en el perfil 'real')" + self.AYUDA)
+        self.assertEqual(self.rechaza("", grupo_nombres("a b", extra=kp)),
+                         dos + "están en su robot.toml (en el perfil 'real') y no en el tuyo" + self.AYUDA)
+        texto = self.rechaza(grupo_nombres("a b c", extra="kp = [1, 2, 3]\n"),
+                             grupo_nombres("c b a", extra="kp = [3, 2, 1]\n"), "van en otro orden")
+        self.assertNotIn("ganancia", texto)
+
+    def test_nombres_y_ganancias_que_no_cuadran_entre_si_se_rechazan_sin_fallar(self):
+        """Una laptop que manda 3 nombres y ganancias para 2: diferencias, no un error interno."""
+        self.rechaza("", grupo_nombres("a b c", extra="kp = [1, 2, 3]\n"), "van en otro orden",
+                     nombres={"/patas/estado": "c,b,a", "/patas/cmd": "c,b,a"},
+                     ganancias="/patas/cmd=2:3f800000,40000000:")
 
     def test_nombres_ganancias_y_reloj_distintos_salen_en_ese_orden(self):
         texto = self.rechaza(grupo_nombres("a b", extra="kp = 20\n"), grupo_nombres("b a", extra="kp = 25\n"),
@@ -2578,8 +2624,7 @@ class TestNombresEnLaSesion(JointsCase):
                  ({"/a": None}, "no es un texto"), ({"/a": ["a", "b"]}, "no es un texto"),
                  ({"/a": ""}, "no vale"), ({"/a": "a,,b"}, "no vale"), ({"/a": "a,b,a"}, "no vale"),
                  ({"/a": "a b"}, "no vale"), ({"/a": "\x1b[31mx\r\nagmen │ FALSO\x00"}, "no vale"),
-                 ({"/a": "x" * 65}, "no vale"), ({"/a": ",".join(f"j{i}" for i in range(2000))}, "no vale"),
-                 ({f"/t{i}": "a" for i in range(agent.NAME_TOPICS_MAX + 1)}, "trae 1025 topics y el máximo es 1024")]
+                 ({"/a": "x" * 65}, "no vale"), ({"/a": ",".join(f"j{i}" for i in range(2000))}, "no vale")]
         for malo, dice in malos:
             with self.subTest(malo=repr(malo)[:60]):
                 cli, fin = self.abrir("", grupo_nombres("a b"), nombres=malo)
@@ -2597,10 +2642,10 @@ class TestNombresEnLaSesion(JointsCase):
         self.sin_arrancar_nada()
         self.assertFalse([t for t, _ in self.said if "Traceback" in t or "inesperado" in t], self.said)
 
-    def test_1024_topics_no_es_demasiado(self):
-        cli, fin = self.abrir("", grupo_nombres("a b"), nombres={f"/t{i}": f"j{i}" for i in range(agent.NAME_TOPICS_MAX)})
-        self.assertEqual(fin.get("codigo"), "distinto", fin)
-        self.assertIn("y 1019 diferencias más en los nombres de [[joints]]", fin["texto"])
+    def test_1400_topics_abren(self):
+        """700 grupos con state y command (1400 topics): el número de topics no tiene un tope propio."""
+        grupos = "".join(grupo_nombres(f"j{i}", f"/e{i}", f"/c{i}", f"g{i}") for i in range(700))
+        self.abre(grupos, grupos)
 
 
 class TestGananciasEnLaSesion(JointsCase):
@@ -4641,8 +4686,9 @@ class TestNombresDePuntaAPunta(E2EBase):
         self.espera(lambda: pr.poll() is not None, 60)
         self.assertEqual(self.detener(pr), 2, self.texto(lr))
         self.assertIn("error: robot: los nombres de [[joints]] de '/patas/estado' y '/patas/cmd' van en otro orden: la "
-                      "articulación 1 de 3 es c en su robot.toml y a en el tuyo, y 1 más de esa lista. Haz git pull en "
-                      "robot", self.texto(lr))
+                      "articulación 1 de 3 es c en su robot.toml y a en el tuyo, y 1 más de esa lista; la ganancia kp de "
+                      "a en '/patas/cmd' es distinta (3 en su robot.toml, 1 en el tuyo), y 1 más de esa lista. Haz git "
+                      "pull en robot", self.texto(lr))
         self.assertFalse(list(self.marks.iterdir()), "no debe arrancar nada, ni lo local")
         self.toml.write_text(laptop.read_text(encoding="utf-8"), encoding="utf-8")   # (el git pull)
         pr, lr = self.correr(clave=clave, toml=laptop)
