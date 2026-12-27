@@ -937,6 +937,11 @@ cruzadas: lo contrario de lo que promete la §3.4.
 - Si comparó, el agente lo dice en `sesion_ok` con `nombres: 1`.
 - El campo es opcional, con la misma regla de versiones que `ganancias`: si el otro
   lado es anterior, la sesión abre y el lado nuevo avisa que no se compararon.
+- **`require_names` también se compara (lo decidió Adán el 2026-12-27).** Si está solo en
+  el robot, su hub avisa, pero no detiene a un nodo de la laptop que publica sin
+  `names`. La laptop manda, junto con `nombres`, el campo `nombres_exigidos`: los topics
+  con `require_names = true`. Si no son los mismos en los dos lados, `agmen run` no
+  arranca. `nombres: 1` en `sesion_ok` dice que se compararon las dos cosas.
 
 ## 6. Las partes difíciles
 
