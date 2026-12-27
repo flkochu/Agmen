@@ -336,8 +336,8 @@ driver    │ agmen.joints.GainsError: ganancias de '/patas/cmd': no hay kp ni k
 driver    │ ✖ falló (código 1)
 ```
 
-⚠ **Si la laptop y el robot tienen `kp`, `kd` o `names` distintos en `[[joints]]`, `agmen run` no arranca.**
-Lo explica la sección de abajo.
+⚠ **Si la laptop y el robot tienen `kp`, `kd` o `names` distintos en `[[joints]]`,
+`agmen run` no arranca.** Lo explica la sección de abajo.
 
 ### Dos computadoras con `robot.toml` distintos
 
