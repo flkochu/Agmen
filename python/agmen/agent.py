@@ -41,6 +41,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from . import hubproto as hp
 from . import relojes
 from ._version import __version__
 from .run import Node, joint_gains_text
@@ -99,6 +100,8 @@ CLOCKS = ("real", "sim", "replay")
 ERROR_TEXT_MAX = 8000           # bytes del texto de un sesion_error
 ERROR_TEXT_OLD = 2000           # … a una laptop anterior a 0.15.0, que corta ahí lo que recibe
 GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
+NAME_DIFFS_MAX = 6              # lo mismo, de los nombres de [[joints]]
+NAME_TOPICS_MAX = 1024          # topics en `nombres` de una sesión
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -744,8 +747,93 @@ def join_diffs(machine: str, diffs: list[str], limit: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Las ganancias de [[joints]] (RFC 0013 §5.1)
+# Los nombres y las ganancias de [[joints]] (RFC 0013 §5.1)
 # ---------------------------------------------------------------------------
+
+def joint_names(config) -> dict[str, tuple[str, ...]]:
+    """{topic: la lista de nombres} del state y el command de cada [[joints]] del perfil activo."""
+    return {topic: j.names for j in getattr(config, "joints", None) or [] for topic in (j.state, j.command) if topic}
+
+
+def parse_names(value) -> dict[str, tuple[str, ...]]:
+    """El campo `nombres` de la sesión, revisado. hp.ProtocolError si no vale (su texto puede citar lo que llegó:
+    pásalo por _clean)."""
+    if not isinstance(value, dict):
+        raise hp.ProtocolError(f"llegó '{_clean(value)}' y se esperaba un objeto de topic a lista de nombres")
+    if len(value) > NAME_TOPICS_MAX:
+        raise hp.ProtocolError(f"trae {len(value)} topics y el máximo es {NAME_TOPICS_MAX}")
+    out = {}
+    for topic, names in value.items():
+        if not hp.TOPIC_RE.fullmatch(topic):
+            raise hp.ProtocolError(f"'{_clean(topic)}' no es un topic válido")
+        if not isinstance(names, str):
+            raise hp.ProtocolError(f"la lista de '{_clean(topic)}' no es un texto con los nombres separados por comas")
+        try:
+            out[topic] = hp.parse_joint_names(names)
+        except hp.ProtocolError as e:
+            raise hp.ProtocolError(f"la lista de '{_clean(topic)}' no vale: {e}") from None
+    return out
+
+
+def _first_diffs(diffs: list[str], limit: int, what: str) -> list[str]:
+    """Las primeras `limit` frases y, si hay más, cuántas son."""
+    more = len(diffs) - limit
+    if more <= 0:
+        return diffs
+    return [*diffs[:limit], f"y {more} diferencia{'' if more == 1 else 's'} más en {what} de [[joints]]"]
+
+
+def _joints_count(shown: str, theirs: int, mine: int) -> str:
+    return (f"el [[joints]] de {shown} tiene {mine} articulaci{'ón' if mine == 1 else 'ones'} en su robot.toml y "
+            f"{theirs} en el tuyo")
+
+
+def diff_names(profile: str, theirs: dict, mine: dict) -> tuple[list[str], set[str]]:
+    """Qué difiere entre los nombres de [[joints]] de la laptop (`theirs`) y los de esta computadora (`mine`), los dos
+    {topic: nombres en orden}: las frases, y en qué topics (diff_gains no repite lo que aquí ya se dijo). El orden de
+    los grupos no importa. Una articulación es de un solo grupo: dos topics con las mismas dos listas son el state y
+    el command de uno, y se dicen en una frase."""
+    same: dict[tuple, list[str]] = {}
+    for topic in dict.fromkeys([*theirs, *mine]):
+        pair = theirs.get(topic), mine.get(topic)
+        if pair[0] != pair[1]:
+            same.setdefault(pair, []).append(topic)
+    out = []
+    for (t, m), topics in same.items():
+        shown = " y ".join(f"'{_clean(topic)}'" for topic in topics)
+        if t is None or m is None:
+            one = len(topics) == 1
+            which, are = (f"el topic {shown}", "está") if one else (f"los topics {shown}", "están")
+            out.append(f"{which} de [[joints]] no {are} en su robot.toml (en el perfil '{profile}')" if m is None else
+                       f"{which} de [[joints]] {are} en su robot.toml (en el perfil '{profile}') y no en el tuyo")
+            continue
+        where = [i for i, (x, y) in enumerate(zip(t, m, strict=False)) if x != y]
+        if len(t) == len(m):
+            i, more = where[0], len(where) - 1
+            how = "van en otro orden" if set(t) == set(m) else "no son los mismos"
+            out.append(f"los nombres de [[joints]] de {shown} {how}: la articulación {i + 1} de {len(m)} es {m[i]} en "
+                       f"su robot.toml y {t[i]} en el tuyo" + (f", y {more} más de esa lista" if more else ""))
+        elif where:
+            i = where[0]
+            out.append(f"{_joints_count(shown, len(t), len(m))}, y cambian desde la {i + 1}: {m[i]} en el suyo y "
+                       f"{t[i]} en el tuyo")
+        else:
+            i = min(len(t), len(m))
+            longer, whose = (m, "suyo") if len(m) > i else (t, "tuyo")
+            more = len(longer) - i - 1
+            out.append(f"{_joints_count(shown, len(t), len(m))}: el {whose} trae además {longer[i]}"
+                       + (f" y {more} más" if more else ""))
+    return _first_diffs(out, NAME_DIFFS_MAX, "los nombres"), {topic for topics in same.values() for topic in topics}
+
+
+def _not_compared(names: bool, gains: bool) -> tuple[str, str]:
+    """Con un Agmen anterior del otro lado: qué de [[joints]] no se comparó, y qué pasa si no es lo mismo."""
+    if not gains:
+        return "names", "un comando puede llegarle a otra articulación"
+    if not names:
+        return "kp y kd", "cada computadora usa los suyos"
+    return "names, kp y kd", "un comando puede llegarle a otra articulación, y cada computadora usa sus ganancias"
+
 
 def gains_text(config) -> str:
     """Las `ganancias` de la sesión: el mismo texto que agmen run les pasa a los nodos (AGMEN_JOINT_GAINS), con los
@@ -758,9 +846,9 @@ def _any_gain(gains: dict) -> bool:
     return any(kp is not None or kd is not None for _, kp, kd in gains.values())
 
 
-def _says_gains(msg: dict | None) -> bool:
-    """¿El agente dijo que comparó las ganancias y son iguales ("ganancias": 1 en sesion_ok)?"""
-    value = (msg or {}).get("ganancias")
+def _says_equal(msg: dict | None, key: str) -> bool:
+    """¿El agente dijo que comparó los "nombres" (o las "ganancias") y son iguales (`key`: 1 en sesion_ok)?"""
+    value = (msg or {}).get(key)
     return type(value) is int and value == 1
 
 
@@ -779,10 +867,11 @@ def _gain_values(values: tuple[float, ...]) -> str:
     return f"una por articulación, de {_gain_number(min(values))} a {_gain_number(max(values))}"
 
 
-def diff_gains(profile: str, theirs: dict, mine: dict) -> list[str]:
+def diff_gains(profile: str, theirs: dict, mine: dict, told: set[str] | frozenset[str] = frozenset()) -> list[str]:
     """Qué difiere entre las ganancias de la laptop (`theirs`) y las de esta computadora (`mine`), en frases como las
     de diff_nodes. Las dos vienen de joints.parse_gains: {topic: (n, kp, kd)}. Vacía si son iguales; el orden de los
-    grupos no importa. Un topic donde ninguna de las dos declara kp ni kd no tiene ganancias que comparar."""
+    grupos no importa. Un topic donde ninguna de las dos declara kp ni kd no tiene ganancias que comparar. `told`: los
+    topics de los que diff_names ya dijo que faltan en un lado o que no tienen las mismas articulaciones."""
     out = []
 
     for topic in dict.fromkeys([*theirs, *mine]):
@@ -791,15 +880,16 @@ def diff_gains(profile: str, theirs: dict, mine: dict) -> list[str]:
             continue
         shown = _clean(topic)
         if t is None or m is None:
+            if topic in told:
+                continue
             what = ", ".join(f"{key} {_gain_values(v)}" for key, v in zip(("kp", "kd"), (t or m)[1:], strict=True)
                              if v is not None)
             group = f"el [[joints]] con command = \"{shown}\" ({what})"
             out.append(f"{group} no está en su robot.toml (en el perfil '{profile}')" if m is None else
                        f"{group} está en su robot.toml (en el perfil '{profile}') y no en el tuyo")
             continue
-        if t[0] != m[0]:
-            out.append(f"el [[joints]] de '{shown}' tiene {m[0]} articulaci{'ón' if m[0] == 1 else 'ones'} en su "
-                       f"robot.toml y {t[0]} en el tuyo")
+        if t[0] != m[0] and topic not in told:
+            out.append(_joints_count(f"'{shown}'", t[0], m[0]))
         for key, a, b in (("kp", t[1], m[1]), ("kd", t[2], m[2])):
             if a is None and b is None:
                 continue
@@ -819,10 +909,7 @@ def diff_gains(profile: str, theirs: dict, mine: dict) -> list[str]:
                     rest = f", y {more} más de esa lista" if more else ""
                     out.append(f"la ganancia {key}[{i}] de '{shown}' es distinta ({_gain_number(b[i])} en su "
                                f"robot.toml, {_gain_number(a[i])} en el tuyo){rest}")
-    if len(out) > GAIN_DIFFS_MAX:
-        more = len(out) - GAIN_DIFFS_MAX
-        out[GAIN_DIFFS_MAX:] = [f"y {more} diferencia{'' if more == 1 else 's'} más en las ganancias de [[joints]]"]
-    return out
+    return _first_diffs(out, GAIN_DIFFS_MAX, "las ganancias")
 
 
 # ---------------------------------------------------------------------------
@@ -876,8 +963,9 @@ class _Plan:
     profile: str
     held: tuple[str, ...] = ()   # no_arrancar: los que la laptop arranca después (o nunca: --skip)
     hub_warnings: tuple[str, ...] = ()   # los avisos de prepare_hub (un hub anterior que no compara los nombres)
-    gains_equal: bool = False    # la laptop mandó sus ganancias de [[joints]] y son las de aquí (RFC 0013 §5.1)
-    gains_warning: str = ""      # la laptop es anterior y no las mandó, y aquí hay alguna
+    names_equal: bool = False    # la laptop mandó los nombres de sus [[joints]] y son los de aquí (RFC 0013 §5.1)
+    gains_equal: bool = False    # … y sus ganancias
+    joints_warning: str = ""     # la laptop es anterior y no mandó algo de eso, y aquí hay [[joints]]
 
 
 class _Refused(Exception):
@@ -1414,7 +1502,13 @@ class AgentServer:
                 or not all(isinstance(v, dict) for v in theirs.values()):
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
         machine, profile, version = _clean(machine, 64), _clean(profile, 64), _clean(version, 40)
-        their_gains = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
+        their_names = their_gains = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
+        if "nombres" in msg:
+            try:
+                their_names = parse_names(msg["nombres"])
+            except hp.ProtocolError as e:
+                raise _Refused("protocolo", f"{m}: la sesión no trae bien los nombres de [[joints]]: {_clean(e, 300)}. "
+                                            f"¿Las dos computadoras tienen la misma versión de Agmen?") from None
         if "ganancias" in msg:
             text = msg["ganancias"]
             try:
@@ -1451,20 +1545,24 @@ class AgentServer:
                                      f"la laptop): no hace falta el agente. Haz git pull en {m} o en tu laptop")
         mine_nodes = [n for n in cfg.nodes if n.machine == m]
         theirs = {_clean(k, 64): v for k, v in theirs.items()}
-        # Primero lo que son pocas frases (las ganancias, el reloj): si no cabe todo, lo que se queda fuera son nodos.
-        diffs, gains_warning = [], ""
-        gains = parse_gains(gains_text(cfg))
+        # Primero lo más peligroso (los nombres) y lo que son pocas frases (las ganancias, el reloj): si no cabe todo,
+        # lo que se queda fuera son nodos.
+        diffs, told, joints_warning = [], set(), ""
+        if their_names is not None:
+            diffs, told = diff_names(profile, their_names, joint_names(cfg))
         if their_gains is not None:
-            diffs += diff_gains(profile, their_gains, gains)
-        elif _any_gain(gains):
-            gains_warning = (f"no comparé kp y kd de [[joints]] con los de la laptop: su Agmen ({version}) es anterior y "
-                             f"no los manda. Si no son los mismos en los dos robot.toml, cada computadora usa los suyos. "
-                             f"Actualiza Agmen en la laptop (pip install -U agmen) y vuelve a correr agmen run")
+            diffs += diff_gains(profile, their_gains, parse_gains(gains_text(cfg)), told)
+        if cfg.joints and (their_names is None or their_gains is None):
+            what, risk = _not_compared(their_names is None, their_gains is None)
+            joints_warning = (f"no comparé {what} de [[joints]] con los de la laptop: su Agmen ({version}) es anterior "
+                              f"y no los manda. Si no son los mismos en los dos robot.toml, {risk}. Actualiza Agmen en "
+                              f"la laptop (pip install -U agmen) y vuelve a correr agmen run")
         if clock != "replay" and clock != cfg.clock.mode:
             diffs.append(f"el reloj es distinto ({cfg.clock.mode} en su robot.toml, {clock} en el tuyo)")
         diffs += diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
-        if diffs:   # (una laptop que no manda sus ganancias es anterior: corta el texto antes)
-            raise _Refused("distinto", join_diffs(m, diffs, ERROR_TEXT_OLD if their_gains is None else ERROR_TEXT_MAX))
+        if diffs:   # (una laptop que no manda nombres ni ganancias es anterior: corta el texto antes)
+            old = their_names is None and their_gains is None
+            raise _Refused("distinto", join_diffs(m, diffs, ERROR_TEXT_OLD if old else ERROR_TEXT_MAX))
         if clock == "replay":   # agmen run --play: todos con el tiempo de la grabación (RFC 0010)
             for n in mine_nodes:
                 n.env.update({"AGMEN_CLOCK": "replay", "AGMEN_CLOCK_SOURCE": "agmen"})
@@ -1488,7 +1586,8 @@ class AgentServer:
         if version != __version__:
             self.say(f"⚠ la laptop usa Agmen {version} y esta computadora Agmen {__version__}")
         return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings,
-                     gains_equal=their_gains is not None, gains_warning=gains_warning)
+                     names_equal=their_names is not None, gains_equal=their_gains is not None,
+                     joints_warning=joints_warning)
 
 
 class _Outbox:
@@ -2060,7 +2159,7 @@ class _Session:
         self.say(f"laptop {self.ip} conectada · Agmen {_clean(first.get('agmen'), 40)} · perfil {plan.profile} · "
                  f"nodos de aquí: {shown}", "out")
         launcher.say(f"sesión de {self.ip}: {plan.hub_note}")
-        for w in (*plan.hub_warnings, *filter(None, [plan.gains_warning])):
+        for w in (*plan.hub_warnings, *filter(None, [plan.joints_warning])):
             launcher.say(f"⚠ {w}")   # (una vez por sesión: llega a la laptop como las demás líneas de agmen)
         if "hub" not in launcher.nodes and plan.config.hub:
             launcher.say(f"⚠ en {self.server.machine} ya corría un agmen hub sin nodos: lo reuso (sus [[topic]] no "
@@ -2191,7 +2290,9 @@ class _Session:
                 ok["sin_tablas"] = self._no_tables   # §8.6: la laptop pidió puente y aquí no se hace: por qué
             if _says_clocks(self._first):   # bloque 5 (8.5): solo si la laptop lo dijo (a una anterior, lo de antes)
                 ok["relojes"] = 1
-            if plan.gains_equal:   # RFC 0013 §5.1: solo si la laptop mandó las suyas (y son las de aquí)
+            if plan.names_equal:   # RFC 0013 §5.1: solo si la laptop mandó los suyos (y son los de aquí)
+                ok["nombres"] = 1
+            if plan.gains_equal:
                 ok["ganancias"] = 1
             self.send(ok)
             self.ready.set()
@@ -2770,7 +2871,9 @@ def session_message(config, machine: str, clock: str, desde: str | None = None, 
         msg["desde"] = desde
         if sonda:
             msg["sonda"] = 1
-    msg["ganancias"] = gains_text(config)   # RFC 0013 §5.1: el agente las compara con las suyas
+    # RFC 0013 §5.1: los nombres y las ganancias de [[joints]], para que el agente los compare con los suyos.
+    msg["nombres"] = {topic: hp.format_joint_names(names) for topic, names in joint_names(config).items()}
+    msg["ganancias"] = gains_text(config)
     msg["relojes"] = 1   # bloque 5 (8.5): mide la diferencia de relojes en ping/pong (con o sin puente)
     return msg
 
@@ -2925,7 +3028,7 @@ class AgentLink:
         self._tables = False
         self._no_tables = ""                # por qué el agente no hace puente, si lo dijo ("sin_tablas", §8.6)
         self._told_tables = False
-        self._told_gains = False            # ¿ya se dijo que ese agente no comparó las ganancias? (RFC 0013 §5.1)
+        self._told_joints = False           # ¿ya se dijo que ese agente no comparó los [[joints]]? (RFC 0013 §5.1)
         self._stopping = False              # finish()/close(): ya no sale ninguna tabla (§8.7)
         # La prueba de red (4c): si el agente dijo "sonda" en su último sesion_ok/reanudar_ok; la que espera ahora sus
         # sonda_ok/sonda_fin (una _Prueba, con su conexión; None: ninguna); cómo salió la última (None: no se sabe) y
@@ -3017,29 +3120,24 @@ class AgentLink:
         self._clock_cap(channel, ok)
         self._set_tables(ok, probe_ok=waited)
         self.version = _clean(channel.peer_version, 40)
-        self._check_gains(ok)
+        self._check_joints(ok)
         self.state_since = time.monotonic()
         self._reader = threading.Thread(target=self._read_loop, args=(channel, self._gen), daemon=True,
                                         name=f"agmen-agent-{self.name}")
         self._reader.start()
 
-    def _check_gains(self, ok: dict) -> None:
-        """RFC 0013 §5.1: si el agente no dijo que comparó las ganancias de [[joints]] (es anterior) y aquí hay
-        alguna, se avisa, una vez."""
-        from .joints import GainsError, parse_gains
-
-        if self._told_gains or _says_gains(ok):
+    def _check_joints(self, ok: dict) -> None:
+        """RFC 0013 §5.1: si el agente no dijo que comparó los nombres y las ganancias de [[joints]] (es anterior) y
+        aquí hay [[joints]], se avisa, una vez."""
+        names, gains = not _says_equal(ok, "nombres"), not _says_equal(ok, "ganancias")
+        if self._told_joints or not (names or gains) or not (self._session or {}).get("nombres"):
             return
-        try:
-            declared = _any_gain(parse_gains((self._session or {}).get("ganancias", "-")))
-        except GainsError:   # (una sesión armada a mano: el agente dice qué tiene)
-            return
-        if declared:
-            self._told_gains = True
-            self._notice(f"⚠ {self.name} ({self.shown}): no comparó kp y kd de [[joints]] con los de aquí: su Agmen "
-                         f"({self.version}) es anterior. Si no son los mismos en los dos robot.toml, cada computadora "
-                         f"usa los suyos. Actualiza Agmen en {self.name} (pip install -U agmen), arranca otra vez ahí "
-                         f"agmen agent y vuelve a correr agmen run")
+        self._told_joints = True
+        what, risk = _not_compared(names, gains)
+        self._notice(f"⚠ {self.name} ({self.shown}): no comparó {what} de [[joints]] con los de aquí: su Agmen "
+                     f"({self.version}) es anterior. Si no son los mismos en los dos robot.toml, {risk}. Actualiza "
+                     f"Agmen en {self.name} (pip install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr "
+                     f"agmen run")
 
     @property
     def waiting(self) -> bool:
@@ -3233,9 +3331,10 @@ class AgentLink:
             return len(json.dumps(session.get(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
         return (f"lo que hay que mandarle para abrir la sesión no cabe en un mensaje de {MAX_LINE} bytes: lo escrito de "
-                f"sus nodos en robot.toml ocupa {size('nodos')} y las ganancias de [[joints]] {size('ganancias')}. "
-                f"Acorta cmd y env de los nodos con machine = \"{self.name}\" (ej. pásales un archivo), o usa un solo "
-                f"número en kp y kd (ej. kp = 20.0) donde todas las articulaciones lleven la misma ganancia")
+                f"sus nodos en robot.toml ocupa {size('nodos')}, los nombres de [[joints]] {size('nombres')} y sus "
+                f"ganancias {size('ganancias')}. Acorta cmd y env de los nodos con machine = \"{self.name}\" (ej. "
+                f"pásales un archivo), usa nombres de articulación más cortos, o usa un solo número en kp y kd (ej. "
+                f"kp = 20.0) donde todas las articulaciones lleven la misma ganancia")
 
     @staticmethod
     def _confirmed(msg: dict, since: float) -> float:
@@ -4172,7 +4271,7 @@ class AgentLink:
             else:
                 self._took(ok or {}, contact if contact is not None else now)
                 self._clock_cap(channel, ok)
-                self._check_gains(ok or {})
+                self._check_joints(ok or {})
                 for node in self.nodes.values():
                     node.remote_state("detenido", None, None)
                 self._notice(f"{where}: reconectado tras {away} s sin conexión, pero ya había detenido sus nodos. "
