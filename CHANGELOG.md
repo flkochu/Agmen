@@ -90,12 +90,15 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   laptop manda sus `kp` y `kd` al conectarse, y el agente los compara con los de su
   `robot.toml`. Si no son iguales, `agmen run` no arranca nada y dice qué ganancia
   difiere y en qué computadora. Si una de las dos es anterior y no las compara, la
-  sesión abre y la nueva avisa una vez. Con su sección en el capítulo 19.
+  sesión abre y la nueva avisa una vez, en la misma línea que los nombres. Con su
+  sección en el capítulo 19.
 - **Los `names` de `[[joints]]` se comparan entre computadoras** (RFC 0013 §5.1). Si la
   lista de nombres, o su orden, no es igual en la laptop y en el robot, `agmen run` no
-  arranca y dice qué topic cambia. Un topic que está solo en una de las dos también
-  cuenta. Si una computadora es anterior, la sesión abre y la nueva avisa que no se
-  compararon.
+  arranca y dice qué topic cambia y qué articulación difiere. Un topic que está solo en
+  una de las dos también cuenta. Si una computadora es anterior, la sesión abre y la
+  nueva avisa una sola vez que no se compararon los nombres (y las ganancias, si tampoco).
+  La 0.14.0 no arranca con un `robot.toml` que tiene `[[joints]]` (dice `clave desconocida
+  'joints'`), así que conviene actualizar las dos computadoras a la vez.
 - **Avisos al reconectar**: si `agmen run` ya estaba corriendo y el robot cambia sus
   ganancias, vuelve a decir el rechazo cuando el motivo cambia, una vez por motivo, y
   reintenta cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la

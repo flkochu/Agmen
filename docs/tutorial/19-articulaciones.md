@@ -336,15 +336,15 @@ driver    │ agmen.joints.GainsError: ganancias de '/patas/cmd': no hay kp ni k
 driver    │ ✖ falló (código 1)
 ```
 
-⚠ **Si la laptop y el robot tienen `kp` o `kd` distintos, `agmen run` no arranca.**
+⚠ **Si la laptop y el robot tienen `kp`, `kd` o `names` distintos en `[[joints]]`, `agmen run` no arranca.**
 Lo explica la sección de abajo.
 
 ### Dos computadoras con `robot.toml` distintos
 
 Cuando la laptop y el robot corren el mismo perfil, las dos se comparan al
 conectarse. Si un `kp` o un `kd` de `[[joints]]` no es igual en las dos, `agmen run`
-**no arranca nada**. Lo probé con el agente y `agmen run` en 127.0.0.1, con `kp = 25`
-en el robot y `kp = 20` en la laptop. Salida real, recortada:
+**no arranca nada**. Se prueba aquí con el agente y `agmen run` en 127.0.0.1 (una sola
+computadora), con `kp = 25` en el robot y `kp = 20` en la laptop. Salida real, recortada:
 
 ```
 error: robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo). Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
@@ -365,15 +365,26 @@ Si `agmen run` ya estaba corriendo y el robot cambia sus ganancias, lo dice y vu
 intentar cada 5 s. Cuando coinciden, reconecta solo.
 
 **Los `names`.** La misma regla vale para los nombres de `[[joints]]`. Si la lista de
-nombres, o su orden, no es igual en las dos computadoras, `agmen run` tampoco arranca.
-Dice qué cambia: el topic, y la posición o el nombre que difiere. Un topic que está
-solo en una de las dos computadoras también cuenta como diferencia. Se arregla igual:
-`git pull` en las dos.
+nombres, o su orden, no es igual en las dos computadoras, `agmen run` **no arranca
+nada**. Se prueba aquí con el robot en `FR_hip, FR_thigh, FR_calf, FL_hip` y la laptop
+en `FL_hip, FR_hip, FR_thigh, FR_calf`, con las mismas ganancias. Salida real, recortada:
+
+```
+error: robot: los nombres de [[joints]] de '/patas/estado' y '/patas/cmd' van en otro orden: la articulación 1 de 4 es FR_hip en su robot.toml y FL_hip en el tuyo, y 3 más de esa lista. Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
+```
+
+Léelo así: la articulación 1 es `FR_hip` en el robot y `FL_hip` en la laptop. Por eso
+importa tanto. Un comando que la laptop manda a `FL_hip` llegaría al motor de `FR_hip`,
+porque las listas se comparan por posición. Si el error dice que una lista tiene un
+nombre de más, o que un topic está solo en una de las dos computadoras, es el mismo caso.
+Se arregla igual: `git pull` en las dos, como con las ganancias.
 
 **Si una computadora tiene un Agmen anterior.** Nada se rompe. La computadora con la
-versión nueva abre la sesión y avisa una vez que no pudo comparar. Dice qué hay que
-actualizar. Mientras las dos no estén al día, cada computadora usa su propio
-`robot.toml`, y la comparación no protege.
+versión nueva abre la sesión y avisa **una sola vez**, en una línea para los nombres y
+las ganancias juntos. La línea dice qué no se pudo comparar (los nombres, las ganancias
+o las dos), qué puede pasar si no son iguales, y qué actualizar y en qué computadora.
+Mientras las dos no estén al día, cada computadora usa su propio `robot.toml`, y la
+comparación no protege.
 
 **La 0.14.0 no conoce `[[joints]]`.** Con un `robot.toml` que lo tiene, la 0.14.0 no
 arranca, aunque las ganancias sean iguales. Salida real de `agmen run` con la 0.14.0,
