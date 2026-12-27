@@ -924,6 +924,20 @@ sesión y dice qué ganancia difiere, como ya hace con `cmd` y `env` de un nodo.
   sesión abre como hoy, y el lado nuevo avisa que las ganancias no se compararon,
   si hay alguna.
 
+**Nombres distintos en dos computadoras (lo decidió Adán el 2026-12-26):**
+`agmen run` **tampoco arranca** si los `names` de `[[joints]]` no son los mismos, y
+en el mismo orden, en la laptop y en el robot. Sin esto, cada hub compara solo con
+su propio `robot.toml`, y un comando puede llegar al driver con las articulaciones
+cruzadas: lo contrario de lo que promete la §3.4.
+
+- La laptop manda en `sesion` un campo nuevo, `nombres`: por cada topic de los
+  `[[joints]]` del perfil (`state` y `command`), su lista, escrita como en el campo
+  `names` del hub. El agente la compara con la de su `robot.toml`; un topic que está
+  en uno solo de los dos también es una diferencia.
+- Si comparó, el agente lo dice en `sesion_ok` con `nombres: 1`.
+- El campo es opcional, con la misma regla de versiones que `ganancias`: si el otro
+  lado es anterior, la sesión abre y el lado nuevo avisa que no se compararon.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |
