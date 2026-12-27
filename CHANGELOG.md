@@ -86,6 +86,20 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `[[joints]]`, con la variable interna `AGMEN_JOINT_GAINS`. Si `robot.toml` no las declara,
   sirve el respaldo que pasa el driver, con un aviso que dice por qué. Sin ninguna, es un
   error: nunca se pone cero. Con su sección en el capítulo 19. No cambia ningún byte de la red.
+- **Las ganancias de `[[joints]]` se comparan entre computadoras** (RFC 0013 §5.1). La
+  laptop manda sus `kp` y `kd` al conectarse, y el agente los compara con los de su
+  `robot.toml`. Si no son iguales, `agmen run` no arranca nada y dice qué ganancia
+  difiere y en qué computadora. Si una de las dos es anterior y no las compara, la
+  sesión abre y la nueva avisa una vez. Con su sección en el capítulo 19.
+- **Los `names` de `[[joints]]` se comparan entre computadoras** (RFC 0013 §5.1). Si la
+  lista de nombres, o su orden, no es igual en la laptop y en el robot, `agmen run` no
+  arranca y dice qué topic cambia. Un topic que está solo en una de las dos también
+  cuenta. Si una computadora es anterior, la sesión abre y la nueva avisa que no se
+  compararon.
+- **Avisos al reconectar**: si `agmen run` ya estaba corriendo y el robot cambia sus
+  ganancias, vuelve a decir el rechazo cuando el motivo cambia, una vez por motivo, y
+  reintenta cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
+  laptop, hay que volver a correr `agmen run`, porque solo lo lee al arrancar.
 
 ### Cambiado
 - **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
