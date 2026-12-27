@@ -815,7 +815,11 @@ JSON sea un objeto con `"op"`. Si algo falla, cierra la conexión.
     topic a lista: una entrada por cada `state` y cada `command`, y `{}` si no hay ningún
     `[[joints]]`. La lista es un texto con la misma forma y los mismos topes que el campo
     [`names`](#nombres-de-las-articulaciones-names-desde-0150) del hub (nombres separados
-    por comas, en orden). Como mucho 1 024 topics. Ver la misma sección.
+    por comas, en orden). Cuántos topics caben lo limita solo la línea firmada (64 KiB).
+    Ver la misma sección.
+  - `nombres_exigidos` (lista de textos, desde 0.15.0; va siempre junto con `nombres`): los
+    topics con `require_names = true`, o sea el `command` de cada `[[joints]]` del perfil
+    activo que lo declara, y `[]` si ninguno. Todos tienen que estar en `nombres`.
   - `nodos`: objeto de nombre → lo escrito de ese nodo, con las claves `cmd`,
     `env`, `cwd`, `restart`, `autostart` y `profile`. Una clave que no está
     escrita no aparece.
@@ -861,7 +865,7 @@ Desde 0.15.0 lleva además, por ejemplo con `kp = 20` y `kd = 0.5` para 12 artic
 y los nombres (aquí, los de un grupo de 3 articulaciones):
 
 ```
-"nombres":{"/brazo/estado":"base,hombro,codo","/brazo/cmd":"base,hombro,codo"}
+"nombres":{"/brazo/estado":"base,hombro,codo","/brazo/cmd":"base,hombro,codo"},"nombres_exigidos":["/brazo/cmd"]
 ```
 
 ### Mensajes del agente a la laptop
@@ -884,7 +888,8 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
     medir» (ver [La diferencia de relojes](#la-diferencia-de-relojes-relojes-desde-0140)).
   - Desde 0.15.0, además: `ganancias: 1` si la laptop mandó sus `ganancias`, el agente las
     comparó y son iguales. Si la laptop no las mandó, el campo no va. Si no lo dice, es un
-    agente anterior y nadie las comparó. Lo mismo `nombres: 1`, con sus `nombres`.
+    agente anterior y nadie las comparó. Lo mismo `nombres: 1`, con sus `nombres` y
+    `nombres_exigidos`: cubre los dos.
 - `sesion_error`: `codigo` y `texto`. El agente cierra después de mandarlo.
   - `ocupado`: ya hay otra laptop conectada (el texto dice desde qué IP). Si esa
     laptop se cortó y el agente la tiene en gracia, el texto dice cuántos segundos
@@ -895,8 +900,8 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
   - `maquina`: el nombre de `maquina` no es el de este agente.
   - `distinto`: un nodo, el reloj o (desde 0.15.0) los nombres o las ganancias de
     `[[joints]]` no coinciden con el robot.toml del agente. El texto trae juntas las
-    diferencias: primero los nombres y luego las ganancias (hasta 6 de cada cosa y cuántas
-    más), luego el reloj y luego los nodos. Si no caben
+    diferencias: primero los nombres (y `require_names`) y luego las ganancias (hasta 6 de
+    cada cosa y cuántas más), luego el reloj y luego los nodos. Si no caben
     en el tope del texto (ver [Límites](#límites)), trae las que quepan y `y N diferencias
     más`. El nombre de la computadora y qué hacer van siempre.
   - `perfil`: el agente no tiene ese perfil, o el perfil dice `local = true`.
@@ -906,7 +911,8 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
   - `config`: el robot.toml del agente tiene un error.
   - `sonda`: la laptop dejó de contestar mientras el agente esperaba su `sigue` (la
     prueba de red). No se preparó nada, y el agente queda libre. Desde la 4c.
-  - `protocolo`: campos inválidos (también `ganancias` o `nombres` mal escritos), lo primero no fue
+  - `protocolo`: campos inválidos (también `ganancias`, `nombres` o `nombres_exigidos` mal
+    escritos, o uno de los dos últimos sin el otro), lo primero no fue
     `sesion`, o `no_arrancar` nombra nodos que no son del agente.
   - `interno`: falló algo inesperado en el agente.
 - `estado`: `nodo`, `estado` (`corriendo`, `detenido`, `falló`, `reiniciando` o
@@ -1381,7 +1387,12 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
   lado es una diferencia, y un topic que está en un solo lado también. Un topic donde
   ninguno de los dos declara `kp` ni `kd` no tiene ganancias que comparar (sus nombres sí
   se comparan).
-- `require_names` no se compara: cada hub usa el de su robot.toml.
+- Las listas de `kp` y `kd` se comparan por posición. Si los nombres del topic van en otro
+  orden, se comparan por nombre; si no son las mismas articulaciones, no se comparan (el
+  error ya dice que los nombres difieren).
+- **`require_names`**: un topic que lo exige en un solo lado es una diferencia. Cada hub
+  aplica el de su robot.toml: si estuviera solo en el robot, su hub avisaría, pero no
+  detendría a un nodo de la laptop que publica sin `names`.
 - Si algo difiere, `sesion_error` `distinto`: `agmen run` no arranca ningún nodo, en ninguna
   computadora.
 - `reanudar` no lleva `nombres` ni `ganancias`: la sesión es la misma. Si al volver la laptop
