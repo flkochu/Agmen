@@ -754,6 +754,12 @@ def joint_names(config) -> dict[str, tuple[str, ...]]:
     return {topic: j.names for j in getattr(config, "joints", None) or [] for topic in (j.state, j.command) if topic}
 
 
+def required_names(config) -> list[str]:
+    """Los topics donde el hub exige la lista de nombres: el command de cada [[joints]] del perfil activo con
+    require_names = true (los que run.py le pasa con --require-names)."""
+    return [j.command for j in getattr(config, "joints", None) or [] if j.require_names and j.command]
+
+
 def parse_names(value) -> dict[str, tuple[str, ...]]:
     """El campo `nombres` de la sesión, revisado. hp.ProtocolError si no vale (su texto puede citar lo que llegó:
     pásalo por _clean). Cuántos topics trae no tiene un tope propio: ya lo acota el de la línea (MAX_LINE)."""
@@ -772,6 +778,19 @@ def parse_names(value) -> dict[str, tuple[str, ...]]:
     return out
 
 
+def parse_required(value, names: dict) -> set[str]:
+    """El campo `nombres_exigidos` de la sesión, revisado: topics que están en `names` (de parse_names).
+    hp.ProtocolError si no vale."""
+    if not isinstance(value, list):
+        raise hp.ProtocolError(f"en nombres_exigidos llegó '{_clean(value)}' y se esperaba una lista de topics")
+    for topic in value:
+        if not isinstance(topic, str) or not hp.TOPIC_RE.fullmatch(topic):
+            raise hp.ProtocolError(f"en nombres_exigidos, '{_clean(topic)}' no es un topic válido")
+        if topic not in names:
+            raise hp.ProtocolError(f"nombres_exigidos trae '{_clean(topic)}', que no está en nombres")
+    return set(value)
+
+
 def _first_diffs(diffs: list[str], limit: int, what: str) -> list[str]:
     """Las primeras `limit` frases y, si hay más, cuántas son."""
     more = len(diffs) - limit
@@ -785,10 +804,11 @@ def _joints_count(shown: str, theirs: int, mine: int) -> str:
             f"{theirs} en el tuyo")
 
 
-def diff_names(profile: str, theirs: dict, mine: dict) -> list[str]:
+def diff_names(profile: str, theirs: dict, mine: dict, required: tuple[set[str], set[str]]) -> list[str]:
     """Qué difiere entre los nombres de [[joints]] de la laptop (`theirs`) y los de esta computadora (`mine`), los dos
     {topic: nombres en orden}, en frases. El orden de los grupos no importa. Una articulación es de un solo grupo: dos
-    topics con las mismas dos listas son el state y el command de uno, y se dicen en una frase."""
+    topics con las mismas dos listas son el state y el command de uno, y se dicen en una frase. `required`: los topics
+    con require_names de cada lado (theirs, mine); uno que falta en un lado ya se dijo."""
     same: dict[tuple, list[str]] = {}
     for topic in dict.fromkeys([*theirs, *mine]):
         pair = theirs.get(topic), mine.get(topic)
@@ -819,6 +839,10 @@ def diff_names(profile: str, theirs: dict, mine: dict) -> list[str]:
             more = len(longer) - i - 1
             out.append(f"{_joints_count(shown, len(t), len(m))}: el {whose} trae además {longer[i]}"
                        + (f" y {more} más" if more else ""))
+    for topic in theirs:
+        if topic in mine and (topic in required[0]) != (topic in required[1]):
+            where = "en su robot.toml y no en el tuyo" if topic in required[1] else "en el tuyo y no en su robot.toml"
+            out.append(f"'{_clean(topic)}' exige la lista de nombres (require_names = true) {where}")
     return _first_diffs(out, NAME_DIFFS_MAX, "los nombres")
 
 
@@ -1512,9 +1536,14 @@ class AgentServer:
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
         machine, profile, version = _clean(machine, 64), _clean(profile, 64), _clean(version, 40)
         their_names = their_gains = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
-        if "nombres" in msg:
+        their_required: set[str] = set()
+        if "nombres" in msg or "nombres_exigidos" in msg:
             try:
+                for key in ("nombres", "nombres_exigidos"):
+                    if key not in msg:
+                        raise hp.ProtocolError(f"falta {key} (nombres y nombres_exigidos van juntos)")
                 their_names = parse_names(msg["nombres"])
+                their_required = parse_required(msg["nombres_exigidos"], their_names)
             except hp.ProtocolError as e:
                 raise _Refused("protocolo", f"{m}: la sesión no trae bien los nombres de [[joints]]: {_clean(e, 300)}. "
                                             f"¿Las dos computadoras tienen la misma versión de Agmen?") from None
@@ -1559,7 +1588,7 @@ class AgentServer:
         diffs, joints_warning, both_names = [], "", ({}, {})
         if their_names is not None:
             both_names = their_names, joint_names(cfg)
-            diffs += diff_names(profile, *both_names)
+            diffs += diff_names(profile, *both_names, (their_required, set(required_names(cfg))))
         if their_gains is not None:
             diffs += diff_gains(profile, their_gains, parse_gains(gains_text(cfg)), both_names)
         if cfg.joints and (their_names is None or their_gains is None):
@@ -2881,8 +2910,9 @@ def session_message(config, machine: str, clock: str, desde: str | None = None, 
         msg["desde"] = desde
         if sonda:
             msg["sonda"] = 1
-    # RFC 0013 §5.1: los nombres y las ganancias de [[joints]], para que el agente los compare con los suyos.
+    # RFC 0013 §5.1: los nombres (y dónde se exigen) y las ganancias de [[joints]]: el agente los compara con los suyos.
     msg["nombres"] = {topic: hp.format_joint_names(names) for topic, names in joint_names(config).items()}
+    msg["nombres_exigidos"] = required_names(config)
     msg["ganancias"] = gains_text(config)
     msg["relojes"] = 1   # bloque 5 (8.5): mide la diferencia de relojes en ping/pong (con o sin puente)
     return msg
@@ -3337,14 +3367,16 @@ class AgentLink:
 
     def _too_large(self, session: dict) -> str:
         """La sesión no cabe en una línea: qué la llena y qué hacer."""
-        def size(key: str) -> int:
-            return len(json.dumps(session.get(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        def size(*keys: str) -> int:
+            return sum(len(json.dumps(session.get(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                       for key in keys)
 
         return (f"lo que hay que mandarle para abrir la sesión no cabe en un mensaje de {MAX_LINE} bytes: lo escrito de "
-                f"sus nodos en robot.toml ocupa {size('nodos')}, los nombres de [[joints]] {size('nombres')} y sus "
-                f"ganancias {size('ganancias')}. Acorta cmd y env de los nodos con machine = \"{self.name}\" (ej. "
-                f"pásales un archivo), usa nombres de articulación más cortos, o usa un solo número en kp y kd (ej. "
-                f"kp = 20.0) donde todas las articulaciones lleven la misma ganancia")
+                f"sus nodos en robot.toml ocupa {size('nodos')}, los nombres de [[joints]] "
+                f"{size('nombres', 'nombres_exigidos')} y sus ganancias {size('ganancias')}. Acorta cmd y env de los "
+                f"nodos con machine = \"{self.name}\" (ej. pásales un archivo), usa nombres de articulación más cortos, "
+                f"o usa un solo número en kp y kd (ej. kp = 20.0) donde todas las articulaciones lleven la misma "
+                f"ganancia")
 
     @staticmethod
     def _confirmed(msg: dict, since: float) -> float:
