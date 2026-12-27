@@ -634,10 +634,30 @@ def main():
               str(antes))
         check("el agente sigue esperando al próximo agmen run", agente.vivo())
 
-        # --- 6. el firewall
         def arranques():
             return len((mar / "robot.arranques").read_text(encoding="utf-8").split())
 
+        # --- los nombres de [[joints]] en otro orden en cada computadora (RFC 0013 §5.1)
+        original = toml.read_text(encoding="utf-8")
+        grupo = '\n[[joints]]\nname = "brazo"\nstate = "/brazo/estado"\ncommand = "/brazo/cmd"\nnames = {}\n'
+        de_la_laptop = tmp / "laptop.toml"
+        de_la_laptop.write_text(original + grupo.format('["base", "hombro", "codo"]'), encoding="utf-8")
+        toml.write_text(original + grupo.format('["codo", "hombro", "base"]'), encoding="utf-8")
+        n0, b0, h0 = arranques(), befores_del_robot(), hubs_del_robot()
+        cruzados = lanzar("laptop", "run_nombres", ["run", str(de_la_laptop), "--no-browser", "--no-web"])
+        wait_for(lambda: not cruzados.vivo(), 60)
+        code = cruzados.p.poll()
+        if code is None:
+            code = cruzados.detener()
+        check("con los names de [[joints]] en otro orden, agmen run no arranca nada, sale con 2 y dice qué cambia",
+              code == 2 and not cruzados.dijo("todo arrancado") and arranques() == n0
+              and befores_del_robot() == b0 and hubs_del_robot() == h0
+              and cruzados.dijo("los nombres de [[joints]] de '/brazo/estado' y '/brazo/cmd' van en otro orden: la "
+                                "articulación 1 de 3 es codo en su robot.toml y base en el tuyo"),
+              f"código {code}\n{cruzados.out}")
+        toml.write_text(original, encoding="utf-8")
+
+        # --- 6. el firewall
         if not aislado:
             no_probado("con la entrada UDP bloqueada en el robot, agmen run no arranca nada",
                        "solo se puede en modo aislado (hace falta un firewall propio en el robot)")
