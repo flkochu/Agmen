@@ -336,10 +336,55 @@ driver    │ agmen.joints.GainsError: ganancias de '/patas/cmd': no hay kp ni k
 driver    │ ✖ falló (código 1)
 ```
 
-⚠ **Límite.** Cada computadora pone las ganancias de su propio `robot.toml`. Si la
-laptop y el robot tienen `kp` o `kd` distintos, cada nodo dice las suyas al
-arrancar, pero nadie avisa de que no coinciden. Compara la línea
-`[agmen] ganancias de '/patas/cmd': …` en las dos computadoras.
+⚠ **Si la laptop y el robot tienen `kp` o `kd` distintos, `agmen run` no arranca.**
+Lo explica la sección de abajo.
+
+### Dos computadoras con `robot.toml` distintos
+
+Cuando la laptop y el robot corren el mismo perfil, las dos se comparan al
+conectarse. Si un `kp` o un `kd` de `[[joints]]` no es igual en las dos, `agmen run`
+**no arranca nada**. Lo probé con el agente y `agmen run` en 127.0.0.1, con `kp = 25`
+en el robot y `kp = 20` en la laptop. Salida real, recortada:
+
+```
+error: robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo). Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
+```
+
+Léelo así: "su robot.toml" es la otra computadora, y "el tuyo" es la tuya. Cada
+diferencia dice el topic, la ganancia y los dos valores. Si hay varias, van
+separadas por punto y coma.
+
+**Qué hacer:**
+
+1. Haz `git pull` en las dos computadoras, o copia el mismo `robot.toml` a las dos.
+2. Si cambiaste el `robot.toml` de la laptop, vuelve a correr `agmen run`. Lo lee
+   solo al arrancar. Si cambiaste solo el del robot, no hace falta: el agente lo lee
+   cada vez que alguien se conecta.
+
+Si `agmen run` ya estaba corriendo y el robot cambia sus ganancias, lo dice y vuelve a
+intentar cada 5 s. Cuando coinciden, reconecta solo.
+
+**Los `names`.** La misma regla vale para los nombres de `[[joints]]`. Si la lista de
+nombres, o su orden, no es igual en las dos computadoras, `agmen run` tampoco arranca.
+Dice qué cambia: el topic, y la posición o el nombre que difiere. Un topic que está
+solo en una de las dos computadoras también cuenta como diferencia. Se arregla igual:
+`git pull` en las dos.
+
+**Si una computadora tiene un Agmen anterior.** Nada se rompe. La computadora con la
+versión nueva abre la sesión y avisa una vez que no pudo comparar. Dice qué hay que
+actualizar. Mientras las dos no estén al día, cada computadora usa su propio
+`robot.toml`, y la comparación no protege.
+
+**La 0.14.0 no conoce `[[joints]]`.** Con un `robot.toml` que lo tiene, la 0.14.0 no
+arranca, aunque las ganancias sean iguales. Salida real de `agmen run` con la 0.14.0,
+con la ruta acortada:
+
+```
+error en …/robot.toml: clave desconocida 'joints' en robot.toml. Claves válidas: clock, hub, machine, mux, node, profile, record, robot, topic, web
+```
+
+Por eso conviene actualizar las dos computadoras a la vez, a la misma versión, antes
+de usar este `robot.toml` en las dos.
 
 ### En C++
 
@@ -896,8 +941,6 @@ como reproducidos, pero ahora se sabe que pudieron perderse.
 
 Este capítulo muestra lo que ya funciona. Estas cosas **todavía no**:
 
-- **Las ganancias entre computadoras no se comparan.** Cada una pone las de su
-  `robot.toml`, y nadie avisa si no coinciden (sección 5, límite).
 - **El aviso de un hub anterior** ya está escrito, pero solo sale desde la versión 0.15.0
   (sección 10).
 
