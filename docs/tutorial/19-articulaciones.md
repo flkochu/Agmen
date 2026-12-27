@@ -379,6 +379,14 @@ porque las listas se comparan por posición. Si el error dice que una lista tien
 nombre de más, o que un topic está solo en una de las dos computadoras, es el mismo caso.
 Se arregla igual: `git pull` en las dos, como con las ganancias.
 
+**`require_names`.** También debe ser igual en las dos. Si `require_names = true` está
+solo en el robot, un nodo de la laptop podría mandar comandos sin declarar su lista, y
+llegarían al motor. Por eso `agmen run` tampoco arranca:
+
+```
+error: robot: '/patas/cmd' exige la lista de nombres (require_names = true) en su robot.toml y no en el tuyo. Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
+```
+
 **Si una computadora tiene un Agmen anterior.** Nada se rompe. La computadora con la
 versión nueva abre la sesión y avisa **una sola vez**, en una línea para los nombres y
 las ganancias juntos. La línea dice qué no se pudo comparar (los nombres, las ganancias

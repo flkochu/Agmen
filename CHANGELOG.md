@@ -94,11 +94,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   sección en el capítulo 19.
 - **Los `names` de `[[joints]]` se comparan entre computadoras** (RFC 0013 §5.1). Si la
   lista de nombres, o su orden, no es igual en la laptop y en el robot, `agmen run` no
-  arranca y dice qué topic cambia y qué articulación difiere. Un topic que está solo en
-  una de las dos también cuenta. Si una computadora es anterior, la sesión abre y la
-  nueva avisa una sola vez que no se compararon los nombres (y las ganancias, si tampoco).
-  La 0.14.0 no arranca con un `robot.toml` que tiene `[[joints]]` (dice `clave desconocida
-  'joints'`), así que conviene actualizar las dos computadoras a la vez.
+  arranca y dice qué topic cambia y qué articulación difiere. También cuenta un topic que
+  está solo en una de las dos, y un `require_names` que no es igual. Si una computadora es
+  anterior, la sesión abre y la nueva avisa una sola vez que no se compararon los nombres
+  (y las ganancias, si tampoco). La 0.14.0 no arranca con un `robot.toml` que tiene
+  `[[joints]]` (dice `clave desconocida 'joints'`), así que conviene actualizar las dos
+  computadoras a la vez.
 - **Avisos al reconectar**: si `agmen run` ya estaba corriendo y el robot cambia sus
   ganancias, vuelve a decir el rechazo cuando el motivo cambia, una vez por motivo, y
   reintenta cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
