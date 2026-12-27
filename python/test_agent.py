@@ -2599,6 +2599,16 @@ class TestNombresEnLaSesion(JointsCase):
         self.abre(con, con)
         self.abre(sin, sin)
 
+    def test_require_names_por_perfil_y_en_un_grupo_sin_state(self):
+        def solo(sim):
+            return (grupo_nombres("a b", extra='profile = "real"\n')
+                    + grupo_nombres("a b", extra=f'profile = "sim"\nrequire_names = {sim}\n'))
+        self.abre(solo("true"), solo("false"))   # en 'real' son iguales: lo de 'sim' no estorba
+        self.rechaza(solo("true"), solo("false"), "en el tuyo y no en su robot.toml", perfil="sim", clock="sim")
+        self.rechaza(solo("false"), solo("true"), "en su robot.toml y no en el tuyo", perfil="sim", clock="sim")
+        self.rechaza(grupo_nombres("a b", state=""), grupo_nombres("a b", state="", extra="require_names = true\n"),
+                     "'/patas/cmd' exige la lista de nombres")
+
     def test_require_names_con_otras_diferencias(self):
         exige = "require_names = true\n"
         self.rechaza(grupo_nombres("a b"), grupo_nombres("b a", extra=exige), "van en otro orden",

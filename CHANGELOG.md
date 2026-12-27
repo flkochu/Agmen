@@ -100,9 +100,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   (y las ganancias, si tampoco). La 0.14.0 no arranca con un `robot.toml` que tiene
   `[[joints]]` (dice `clave desconocida 'joints'`), así que conviene actualizar las dos
   computadoras a la vez.
-- **Avisos al reconectar**: si `agmen run` ya estaba corriendo y el robot cambia sus
-  ganancias, vuelve a decir el rechazo cuando el motivo cambia, una vez por motivo, y
-  reintenta cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
+- **Avisos al reconectar**: si el agente del robot vuelve con un `robot.toml` distinto y
+  rechaza la sesión, la laptop lo dice otra vez solo cuando el motivo cambia, y reintenta
+  cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
   laptop, hay que volver a correr `agmen run`, porque solo lo lee al arrancar.
 
 ### Cambiado

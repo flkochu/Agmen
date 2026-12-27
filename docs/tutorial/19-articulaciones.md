@@ -361,8 +361,10 @@ separadas por punto y coma.
    solo al arrancar. Si cambiaste solo el del robot, no hace falta: el agente lo lee
    cada vez que alguien se conecta.
 
-Si `agmen run` ya estaba corriendo y el robot cambia sus ganancias, lo dice y vuelve a
-intentar cada 5 s. Cuando coinciden, reconecta solo.
+La comparación se hace al abrir la sesión. Si cambias el `robot.toml` del robot con todo
+corriendo, no pasa nada hasta la siguiente sesión: por ejemplo, si reinicias `agmen agent`.
+Entonces la laptop dice qué difiere y vuelve a intentar cada 5 s. Cuando coinciden,
+reconecta solo.
 
 **Los `names`.** La misma regla vale para los nombres de `[[joints]]`. Si la lista de
 nombres, o su orden, no es igual en las dos computadoras, `agmen run` **no arranca
