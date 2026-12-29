@@ -1065,7 +1065,7 @@ revisión halló marcos falsos sin aviso).**
 ### 5.3 Lo que quedó por decidir en el bloque 5
 
 Las votó un consejo de tres agentes la noche del 2026-12-29, por delegación de Adán, que
-puede revertirlas. Las dos, 3 votos de 3.
+puede revertirlas. Las dos primeras, y D-a, D-b y D-c, 3 votos de 3.
 
 - **`NumericType` lleva `FLOAT16 = 9`.** Foxglove lo agregó en su SDK 0.32.0 y §3.5 promete
   sus mismos campos. Agregarlo después de publicar sería peor: el `schema_id` no cambia y un
@@ -1084,11 +1084,25 @@ puede revertirlas. Las dos, 3 votos de 3.
 - **`nan`** pasa en puntos, celdas y distancias, porque es normal en un sensor; en el tamaño
   de una celda o en los ángulos de un láser es un error.
 - **`JointTrajectory` trae `check()`**, igual en C++ y en Python: rechaza formas que no
-  cuadran, tiempos negativos o desordenados, posiciones `nan` o infinitas, y una trayectoria
-  sin grupo de articulaciones. No se llama al decodificar, para que `agmen topic echo` y las
-  grabaciones puedan mostrar un mensaje malo: **quien mueve el robot tiene que llamarlo**.
-- **`Grid.from_occupancy()` acepta solo enteros de -1 a 100.** Un mapa cuyo máximo es 1 es un
-  error: casi siempre es 0 libre y 1 ocupado, y se leería como "1 % ocupado", o sea, libre.
+  cuadran, tiempos negativos o desordenados, posiciones `nan` o infinitas, y `joints`
+  vacío: sin el grupo, nadie sabe qué motor mueve cada columna. No se llama al decodificar,
+  para que `agmen topic echo` y las grabaciones puedan mostrar un mensaje malo: **quien mueve
+  el robot tiene que llamarlo**.
+- **Los huecos entre campos salen siempre en cero** (D-a) al armar una nube o un mapa desde un
+  arreglo con campos con nombre, aunque el arreglo sea contiguo. NumPy no los limpia al
+  filtrar ni quita de ahí los campos que no se escogieron: se publicaría memoria vieja del
+  proceso. Con huecos se copia; sin huecos, no.
+- **Un arreglo con máscara (`np.ma`) es un error** (D-b), aunque no tape nada: la máscara no
+  viaja y se publicaría justo lo descartado. El error dice con qué llenar: `nan` en distancias
+  y puntos, -1 en mapas, nunca 0. Vale también si el arreglo se pone directo en un campo de un
+  mensaje `arrow`, y en `Imagen.from_array()`, que ya existía (D-c).
+- **`Grid.from_occupancy()` pide siempre `occupied=1` o `occupied=100`** (D-d): qué número es
+  "ocupado" en el arreglo. Con 1 trae -1, 0 y 1, y el 1 se publica como 100; con 100 va de -1 a
+  100. Solo enteros, y otro valor es un error: nada se recorta. Sin decirlo, un mapa 0/1 se
+  leería como "1 % ocupado", o sea, libre. Con `occupied=100` y un máximo de 1 sale un aviso,
+  una vez por proceso, nunca un error. Hubo 2 votos por pedirlo solo cuando el máximo es 1 y 1
+  por pedirlo siempre; el orquestador eligió pedirlo siempre, porque los tres señalaron el
+  mismo riesgo (un nodo que truena según los datos) y la función aún no se publica.
 
 ## 6. Las partes difíciles
 
