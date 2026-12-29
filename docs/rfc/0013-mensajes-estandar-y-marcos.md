@@ -1346,6 +1346,36 @@ Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se 
 - `max_age=` en `lookup`, para rechazar un `LATEST` demasiado viejo.
 - Una espera con tope para scripts, que no tienen `node.spin()`.
 
+### 5.5 Lo que quedó por decidir al consultar los marcos que llegan por `/tf`
+
+Lo votó otro consejo de tres agentes el 2026-12-29, por delegación de Adán, que puede revertirlo.
+En una frase: **un marco de `/tf` es como uno con topic sin `hold_ms`, con su propio dueño, que se
+olvida a los 10 s de no llegar.** Lo de `/frames` manda siempre. Los casos van en
+`tests/vectors/marcos_consulta.json`.
+
+| Qué | Votos | Por qué |
+|---|---|---|
+| **Al empezar a escuchar, `NO_DATA`** durante 1.5 s en tiempo real, y después `UNKNOWN_FRAME`. El texto sugiere el nombre parecido desde la primera vez | 3 de 3 | `@frames.on` no espera con `UNKNOWN_FRAME`: tiraría los primeros mensajes buenos |
+| **`/tf` se escucha desde la primera consulta que lo necesita, y ya no se deja.** Se avisa una vez, y `frames.topics()` lo muestra | 3 de 3 | Al volver a empezar se pierden el historial y el dueño: quien pregunta cada 15 s nunca tendría respuesta |
+| **Vale el `timestamp` de cada marco**; si es 0, la hora del sobre, con aviso. Si va más de 1 s después del sobre, esa muestra se tira y se avisa. El aviso de relojes es por marco | 3 de 3 (lo de 1 s, un votante) | Una detección tarda en calcularse: con la hora del sobre, un robot que gira la pone en otro lugar |
+| **Visto una sola vez:** `LATEST` lo contesta con su edad; un instante posterior es `NOT_YET`. A los 10 s de haber **llegado** ya no existe: se cuenta contra ahora, no contra la última muestra | 3 de 3 | Sostenerlo sería inventar que sigue ahí |
+| **Si cambia de padre, su historial se vacía**, y se avisa si va y viene (3 veces en 10 s). Un mensaje atrasado con el padre anterior no cambia nada. Preguntar por antes del cambio es `TOO_OLD`, con su propio texto | 3 de 3 | Nunca se interpola entre dos padres |
+| **10 s de historial, como los demás**, con el tope por topic que ya existe (20 000) usado por marco, los del puente (2000 marcos, 1 MiB por mensaje) y uno para todo `/tf`. Al llegar a él se recorta lo más viejo del marco que más ocupa, y `TOO_OLD` dice lo que de verdad se guarda | 2 de 3 | El tercero prefería 256 muestras por marco: a 100 Hz son 2.6 s, y §3.8 promete 10 |
+| **Un dueño por marco**, con la misma regla de §5.4 (3 de sus periodos, entre 1 y 3 s, con los dos relojes). Al cambiar se vacía el historial. El aviso dice "dales nombres distintos", no `[[mux]]` | 2 de 3 | En `/tf` publican varios nodos (§3.7), así que no puede ser por topic. El tercero prefería los 3 s fijos del puente, que bastan para dibujar |
+
+También, por lo que notaron los votantes:
+
+- **La regla de reinicio de §5.4 vale por marco**: una etiqueta de la corrida anterior no se junta
+  con el `/odom` nuevo.
+- **El topic que mueve al marco declarado se escucha desde la primera consulta**, aunque lo de `/tf`
+  todavía no llegue.
+- **En una grabación** tampoco se interpola entre dos padres. Vale el último padre, con aviso, y
+  preguntar por antes es `TOO_OLD`: lo mismo que contestaría en vivo al final. *Lo eligió el
+  orquestador entre dos propuestas; la otra es guardar el padre de cada tramo*, que contesta más
+  pero hace que el camino dependa del instante. Se puede agregar después sin romper nada.
+- **Límite:** pasados los 1.5 s, la imagen que llega antes que la primera noticia de su etiqueta se
+  tira con `UNKNOWN_FRAME`. Esperar siempre haría que un nombre mal escrito tardara en notarse.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |
