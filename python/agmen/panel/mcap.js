@@ -35,6 +35,7 @@
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });   // (un U+FEFF al principio se queda, como en Python)
 
   class McapError extends Error {}
+  class CannotDecompress extends McapError {}   // al archivo no le pasa nada: falta quien lo descomprima. No es un final cortado
 
   // ---------------- leer registros ----------------
   class Cursor {
@@ -170,7 +171,12 @@
       },
       decompress: chunkUrl ? async (chunk) => {
         const r = await fetch(`${chunkUrl}?start=${chunk.start}`, { credentials: "same-origin" });
-        if (r.status !== 200) throw new McapError(`el panel no pudo descomprimir el chunk (HTTP ${r.status})`);
+        if (r.status === 404) throw new McapError("el panel no pudo leer ese chunk: está dañado");
+        if (r.status !== 200) {
+          let why = `HTTP ${r.status}`;
+          try { why = (await r.json()).error || why; } catch (e) { /* sin explicación: queda el número */ }
+          throw new CannotDecompress(`el panel no pudo descomprimir la grabación: ${why}`);
+        }
         return new Uint8Array(await r.arrayBuffer());
       } : null,
     };
@@ -250,7 +256,7 @@
         else if (op === OP.CHUNK_INDEX) {
           const messageStartTime = r.u64(), messageEndTime = r.u64(), start = r.num(), length = r.num();
           if (start < this._dataStart || length < 9 || start + length > this.size) {
-            throw new McapError("el índice apunta fuera del archivo: está dañado (agmen info --reparar lo arregla)");
+            throw new McapError("el índice apunta fuera del archivo: está dañado (agmen info --reparar lo vuelve a escribir)");
           }
           const skip = r.u32();                // message_index_offsets
           r.need(skip); r.pos += skip;
@@ -283,13 +289,21 @@
       const size = this.size;
       while (pos + 9 <= size) {
         const h = await this.source.read(pos, Math.min(9 + 64, size - pos));
-        const c = new Cursor(h), op = c.u8(), n = c.num();
+        const c = new Cursor(h), op = c.u8(), n = Number(c.u64());
         if (pos + 9 + n > size) { this.truncated = true; break; }      // cortado a la mitad
+        if ((op === OP.DATA_END && n === 4) || (op === OP.FOOTER && n === 20)) break;
+        if (op === 0 || op === OP.DATA_END || op === OP.FOOTER) { this.truncated = true; break; }   // ceros, o dañado
         if (op === OP.CHUNK) {
-          const messageStartTime = c.u64(), messageEndTime = c.u64();
-          c.u64(); c.u32();
-          const chunk = { start: pos, length: 9 + n, messageStartTime, messageEndTime, compression: c.str() };
-          try { await this._chunkMessages(chunk); } catch (e) { this.truncated = true; break; }   // dañado: hasta aquí
+          let chunk;
+          try {
+            const messageStartTime = c.u64(), messageEndTime = c.u64();
+            c.u64(); c.u32();
+            chunk = { start: pos, length: 9 + n, messageStartTime, messageEndTime, compression: c.str() };
+            await this._chunkMessages(chunk);
+          } catch (e) {
+            if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
+            this.truncated = true; break;                                // dañado: hasta aquí
+          }
           this.chunks.push(chunk);
         } else if (op === OP.SCHEMA || op === OP.CHANNEL || op === OP.METADATA) {
           const b = await this.source.read(pos + 9, n), r = new Cursor(b);
@@ -298,7 +312,7 @@
           else this.metadata.push({ name: r.str(), values: r.strmap() });
         } else if (op === OP.MESSAGE) {
           throw new McapError("mensajes fuera de chunks: el panel solo abre grabaciones con chunks (como las de agmen record)");
-        } else if (op === OP.DATA_END || op === OP.FOOTER) break;
+        }
         pos += 9 + n;
       }
       await this._countFromChunks();
@@ -321,9 +335,13 @@
     async _records(chunk) {
       const raw = await this.source.read(chunk.start, chunk.length), c = new Cursor(raw);
       if (c.u8() !== OP.CHUNK) throw new McapError("el índice apunta a algo que no es un chunk");
-      c.num(); c.u64(); c.u64();
+      const length = c.num();
+      c.need(length); c.end = c.pos + length;
+      c.u64(); c.u64();
       const size = c.num(), crc = c.u32(), comp = c.str(), n = c.num();
       let rec = c.take(n);
+      // p. ej. ceros desde medio encabezado: parecería un bloque vacío y sano
+      if (c.pos !== c.end) throw new McapError("el chunk está dañado: sus datos no miden lo que mide el registro");
       if (size > MAX_CHUNK) throw new McapError("el chunk dice medir más de 2 GiB: está dañado");
       if (comp === "lz4") {
         if (size > n * 255 + 1024) throw new McapError("lz4: el chunk dice medir más de lo que cabe: está dañado");
@@ -331,7 +349,7 @@
       }
       else if (comp === "zstd") {
         if (!this.source.decompress) {
-          throw new McapError("la grabación está comprimida con zstd y el navegador no la sabe abrir. Ábrela con " +
+          throw new CannotDecompress("la grabación está comprimida con zstd y el navegador no la sabe abrir. Ábrela con " +
                               "'agmen web archivo.mcap', que la descomprime (o grábala sin --compress, o con lz4)");
         }
         rec = await this.source.decompress(chunk);

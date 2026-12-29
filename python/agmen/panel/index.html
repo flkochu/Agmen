@@ -1313,7 +1313,7 @@ function renderRecPlayer() {
   const i = rec.info, lost = Number(rec.lostMeta.total || 0);
   $("recmeta").textContent = `${rec.dur.toFixed(1)} s · ${Object.keys(rec.topics).length} topics` +
     (i.version ? ` · grabado con Agmen ${i.version}` + (i.computadora ? ` en ${i.computadora}` : "") : "") +
-    (i.reloj && i.reloj !== "real" ? ` · reloj ${i.reloj}` : "") + (i.perfil ? ` · perfil ${i.perfil}` : "") + (rec.reader.complete ? "" : (rec.reader.damaged ? " · ⚠ índice dañado; lo arregla agmen info --reparar" : " · sin índice") +
+    (i.reloj && i.reloj !== "real" ? ` · reloj ${i.reloj}` : "") + (i.perfil ? ` · perfil ${i.perfil}` : "") + (rec.reader.complete ? "" : (rec.reader.damaged ? " · ⚠ índice dañado; agmen info --reparar lo vuelve a escribir" : " · sin índice") +
       (rec.reader.truncated ? " (se leyó hasta donde se pudo)" : " (se leyó completa)"));
   $("recwarn").textContent = (lost ? `⚠ se perdieron ${lost} mensajes al grabar (agmen info dice cuáles). ` : "") + (rec.lastErr ? `⚠ ${rec.lastErr}` : "");
   $("recwarn").className = "note warn";

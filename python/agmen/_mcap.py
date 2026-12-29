@@ -21,8 +21,9 @@ las pruebas lo revisan (python/test_mcap.py). Con compresión (zstd o lz4) se
 necesitan los paquetes `zstandard` o `lz4`; sin compresión, nada.
 
 Si el archivo quedó cortado (el grabador se cayó), se lee de principio a fin
-hasta el último registro completo, y `repair()` le vuelve a escribir el índice.
-Lo mismo si el resumen del final está dañado (su CRC no coincide): no se usa, y se avisa.
+hasta el último registro completo, y `repair_in_place()` le vuelve a escribir el
+índice (o, si hay una parte dañada, rescata lo demás en otro archivo). Lo mismo si
+el resumen del final está dañado (su CRC no coincide): no se usa, y se avisa.
 """
 
 from __future__ import annotations
@@ -32,8 +33,11 @@ import heapq
 import inspect
 import mmap
 import os
+import re
+import shutil
 import struct
 import sys
+import tempfile
 import time
 import weakref
 import zlib
@@ -49,10 +53,16 @@ _REC = struct.Struct("<BQ")             # opcode, largo del contenido
 _MSG = struct.Struct("<BQHIQQ")         # registro Message hasta antes de los datos
 _U16, _U32, _U64 = struct.Struct("<H"), struct.Struct("<I"), struct.Struct("<Q")
 _FOOTER_LEN = 9 + 8 + 8 + 4             # registro Footer completo
+# El principio de un registro Chunk: opcode, largo, horas, tamaño, CRC y una compresión que existe
+_CHUNK_HEAD = re.compile(rb"\x06(?=.{36}(?:\0{4}|\x04\0{3}zstd|\x03\0{3}lz4))", re.DOTALL)
 
 
 class McapError(ValueError):
     """El archivo no es MCAP, está dañado o usa algo que no se puede leer."""
+
+
+class MissingPackage(McapError):
+    """Al archivo no le pasa nada: falta instalar el paquete que lo descomprime. No es un final cortado."""
 
 
 # Al salir por un error se limpian SOLO los marcos de Agmen del traceback (por módulo: agmen y agmen.*). Guardan
@@ -178,8 +188,8 @@ def _need(kind: str):
         pkg = {"zstd": "zstandard", "lz4": "lz4"}.get(kind)
         if pkg is None:                    # p. ej. ceros: se fue la luz y el sistema no alcanzó a escribir esa parte
             raise McapError(f"el archivo está dañado: un bloque dice usar la compresión {kind[:20]!a}, y solo hay zstd y lz4")
-        raise McapError(f"el archivo usa compresión '{kind}' y falta el paquete {pkg}: "
-                        f"pip install agmen[grabar]")
+        raise MissingPackage(f"el archivo usa compresión '{kind}' y falta el paquete {pkg}: "
+                             f"pip install agmen[grabar]")
     return found[kind]
 
 
@@ -224,8 +234,14 @@ class Writer:
         self._chunk_t0 = self._chunk_t1 = 0
         self._chunk_opened = 0.0                # time.monotonic() del primer mensaje del chunk
         self._closed = False
-        self._write(MAGIC)
-        self._write(_record(OP_HEADER, _str(profile) + _str(library)))
+        try:
+            self._write(MAGIC)
+            self._write(_record(OP_HEADER, _str(profile) + _str(library)))
+        except BaseException:
+            if self._own:                       # disco lleno: en Windows, abierto no se podría borrar
+                with contextlib.suppress(OSError):
+                    self._f.close()
+            raise
 
     # --- bytes al archivo ---
     def _write(self, data) -> None:
@@ -444,8 +460,12 @@ class Reader:
     """Lee un MCAP. Con el resumen del final usa sus índices; si el archivo quedó
     cortado (sin resumen), lo recorre de principio a fin hasta el último
     registro completo (`complete` = False, `truncated` = True si el último
-    registro quedó a medias). Igual si el resumen está dañado (`summary_damaged`):
+    registro quedó a medias o está dañado; `damaged` = True si no es solo un final
+    sin terminar: hay una parte dañada). Igual si el resumen está dañado (`summary_damaged`):
     un índice con un número cambiado haría saltarse bloques enteros sin decir nada.
+
+    `salvage` (lo usa repair_in_place): lo recorre siempre entero y sigue después de
+    lo dañado; lo que se saltó queda en `gaps`, [(desde qué byte, hasta cuál)].
 
     `source`: una ruta (se mapea a memoria: los mensajes son vistas, sin copiar)
     o bytes.
@@ -455,7 +475,7 @@ class Reader:
     soltar: close() lo avisa una vez y el archivo se suelta solo cuando eso se
     libera (o con otro close()). Lo leído sigue sirviendo; el lector, no."""
 
-    def __init__(self, source) -> None:
+    def __init__(self, source, salvage: bool = False) -> None:
         self._file = None
         self._mm = None
         self._mm_left = None               # el mapa que close() no pudo cerrar (weakref): se cierra en otro close()
@@ -491,14 +511,24 @@ class Reader:
         self._loose: list[int] = []        # mensajes fuera de chunks (offsets)
         self.complete = False
         self.truncated = False
+        self.damaged = False
+        self._salvage = salvage
         self.summary_damaged = False
+        self.gaps: list[tuple[int, int]] = []
+        self.scanned: dict[int, int] = {}  # canal → cuántos mensajes se vieron al recorrerlo
+        self.indexed: list[ChunkInfo] | None = None        # con salvage: los bloques que decía el índice
         self._data_end = len(self._b)
         try:
             self._read_header()
-            if not self._read_summary():
-                self._scan()
-                if self.summary_damaged and self.truncated:
-                    self._warn_damaged("además hay una parte dañada en medio, y solo se lee hasta ahí")
+            if self._read_summary():
+                if salvage:                # los esquemas y canales del índice se quedan: pueden faltar en lo dañado
+                    self.indexed, self.chunks, self.metadata, self.attachments = self.chunks, [], [], []
+                    self._scan(salvage)
+            else:
+                self._scan(salvage)
+                if self.summary_damaged and self.truncated and not salvage:
+                    self._warn_damaged("además hay una parte dañada en medio, y solo se lee hasta ahí. Qué hacer: agmen info "
+                                       "--reparar rescata lo que sigue en otro archivo, sin tocar este")
         except BaseException as e:
             self._close_on_error(e)
             raise
@@ -647,9 +677,11 @@ class Reader:
         # El CRC cubre el resumen y el pie, hasta antes de él mismo. 0 = quien lo escribió no lo calculó.
         if crc and not (inside and zlib.crc32(b[summary_start:foot + 25]) == crc):
             self.summary_damaged = True
+            if self._salvage:
+                return False                   # se está reparando: ya se sabe
             self._warn_damaged("el índice del final está dañado (su CRC no coincide) y no lo uso: leo el archivo de principio "
                                "a fin, que tarda más. Qué hacer: cópialo otra vez de donde lo grabaste, o vuelve a escribir "
-                               "su índice con agmen info --reparar")
+                               "su índice con agmen info --reparar (si algo no se puede leer, no toca este archivo)")
             return False
         if not inside:
             raise McapError("el pie del MCAP apunta fuera del archivo")
@@ -736,52 +768,155 @@ class Reader:
         return Attachment(name, media, log_time, create_time, data)
 
     # --- sin resumen: de principio a fin ---
-    def _scan(self) -> None:
+    def _scan(self, salvage: bool = False) -> None:
         """Recorre la sección de datos: esquemas, canales, chunks, metadatos y
-        adjuntos. Se detiene en el último registro completo."""
+        adjuntos. Se detiene en el último registro completo. Con `salvage` se
+        salta lo dañado y sigue, y no pasa por alto nada: lo que no entiende,
+        que al reescribir el archivo se perdería, cuenta como dañado."""
         pos = self._first
         b = self._b
         while True:
             rec = self._record_at(pos)
-            if rec is None:
-                self.truncated = pos < len(b) and not (len(b) - pos == len(MAGIC) and b[pos:] == MAGIC)
+            if rec is None and (pos == len(b) or b[pos:] == MAGIC):
                 break
-            op, s, e = rec
-            if op in (OP_DATA_END, OP_FOOTER):
+            if rec is not None and (rec[0], rec[2] - rec[1]) in ((OP_DATA_END, 4), (OP_FOOTER, 20)):
                 break
             try:
-                if op == OP_SCHEMA:
-                    sc = self._schema(_Cursor(b, s, e))
-                    self.schemas[sc.id] = sc
-                elif op == OP_CHANNEL:
-                    ch = self._channel(_Cursor(b, s, e))
-                    self.channels[ch.id] = ch
-                elif op == OP_MESSAGE:
-                    self._loose.append(pos)
-                elif op == OP_CHUNK:
-                    info = self._chunk_info(pos, s, e)
-                    for r in self._chunk_records(info):
-                        if r[0] == OP_SCHEMA:
-                            self.schemas[r[1].id] = r[1]
-                        elif r[0] == OP_CHANNEL:
-                            self.channels[r[1].id] = r[1]
-                        elif r[0] == OP_MESSAGE:
-                            info.channels.add(r[1])
-                    self.chunks.append(info)
-                elif op == OP_METADATA:
-                    c = _Cursor(b, s, e)
-                    self.metadata.append((c.string(), c.strmap()))
-                elif op == OP_ATTACHMENT:
-                    self.attachments.append(self._attachment(_Cursor(b, s, e)))
+                if rec is None:
+                    raise McapError("registro cortado o dañado")
+                self._scan_record(pos, *rec, salvage)
+                pos = rec[2]
+                continue
+            except MissingPackage:
+                raise                      # no está dañado: con el paquete se lee entero
             except McapError:
                 self.truncated = True
+            if self._is_unfinished(pos, rec):
                 break
-            pos = e
+            self.damaged = True
+            if not salvage:
+                break
+            ends = [rec[2]] if rec is not None and rec[0] else []
+            if len(b) - pos >= 9 and b[pos] == OP_CHUNK:
+                ends.append(self._chunk_end(pos))      # el largo de sus datos también dice dónde termina
+            for skip in ends:
+                after = self._record_at(skip) if skip is not None else None
+                if skip == len(b) or after is not None and OP_HEADER <= after[0] <= OP_DATA_END:
+                    break                  # es creíble: lo que sigue es un registro
+            else:
+                skip = self._next_chunk(pos + 1)
+            self.gaps.append((pos, len(b) if skip is None else skip))
+            if skip is None:
+                break
+            pos = skip
         self._data_end = pos
 
+    def _scan_record(self, pos: int, op: int, s: int, e: int, salvage: bool) -> None:
+        b = self._b
+        c = _Cursor(b, s, e)
+        if op in (0, OP_DATA_END, OP_FOOTER):      # 0 no existe (ceros: se fue la luz); los otros, con otro tamaño
+            raise McapError("registro dañado")
+        if op == OP_CHUNK:
+            info = self._chunk_info(pos, s, e)
+            schemas, channels, seen = {}, {}, {}
+            for r in self._chunk_records(info):
+                if r[0] == OP_SCHEMA:
+                    schemas[r[1].id] = r[1]
+                elif r[0] == OP_CHANNEL:
+                    channels[r[1].id] = r[1]
+                elif r[0] == OP_MESSAGE:
+                    seen[r[1]] = seen.get(r[1], 0) + 1
+            self.schemas.update(schemas)           # hasta aquí, por si el bloque está dañado
+            self.channels.update(channels)
+            info.channels.update(seen)
+            for cid, n in seen.items():
+                self.scanned[cid] = self.scanned.get(cid, 0) + n
+            self.chunks.append(info)
+            return
+        if op == OP_MESSAGE:
+            if e - s < 22:
+                raise McapError("mensaje demasiado corto")
+            if salvage and self.chunks:            # nadie los mezcla: es el índice de un bloque, con el opcode cambiado
+                raise McapError("un mensaje fuera de los bloques")
+            cid = c.u16()
+            self.scanned[cid] = self.scanned.get(cid, 0) + 1
+            self._loose.append(pos)
+            return
+        keep = None
+        if op == OP_SCHEMA:
+            sc = self._schema(c)
+            keep = (self.schemas.__setitem__, sc.id, sc)
+        elif op == OP_CHANNEL:
+            ch = self._channel(c)
+            keep = (self.channels.__setitem__, ch.id, ch)
+        elif op == OP_METADATA:
+            keep = (self.metadata.append, (c.string(), c.strmap()))
+        elif op == OP_ATTACHMENT:
+            keep = (self.attachments.append, self._attachment(c))
+            if salvage:
+                body, crc = c.p, c.u32()
+                if crc and zlib.crc32(b[s:body]) != crc:
+                    raise McapError("el adjunto está dañado (CRC)")
+        elif salvage:
+            if op != OP_MESSAGE_INDEX:
+                raise McapError("un registro que no va aquí")
+            c.u16()
+            if c.u32() % 16:
+                raise McapError("el índice de un bloque está dañado")
+            c.take(e - s - 6)
+            if _U32.unpack_from(b, s + 2)[0] != e - s - 6:
+                raise McapError("el índice de un bloque está dañado")
+        if salvage and c.p != e:                   # un bloque con el opcode cambiado puede parecer un canal
+            raise McapError("al registro le sobran bytes")
+        if keep is not None:
+            keep[0](*keep[1:])
+
+    def _is_unfinished(self, pos: int, rec) -> bool:
+        """¿Lo que hay desde `pos` es solo un final sin terminar (se cayó el
+        grabador, o se fue la luz y quedaron ceros)? False = hay algo dañado."""
+        b = self._b
+        if b[-len(MAGIC):] == MAGIC or self._next_chunk(pos + 1) is not None:
+            return False                           # el grabador sí lo cerró, o después hay bloques buenos
+        if rec is not None:                        # cabe entero, y no se puede leer
+            return rec[0] == 0 and not any(bytes(b[k:k + (1 << 20)]).strip(b"\0") for k in range(pos, len(b), 1 << 20))
+        if len(b) - pos < 9:
+            return True
+        op, n = _REC.unpack_from(b, pos)
+        if op != OP_CHUNK or len(b) - pos < 9 + 28 + 4 + 4 + 8:
+            return OP_HEADER <= op <= OP_DATA_END
+        return self._chunk_end(pos) == pos + 9 + n     # dice dos veces cuánto mide: si no coinciden, está dañado
+
+    def _chunk_end(self, pos: int) -> int | None:
+        """Dónde termina el bloque que empieza en `pos`, según el largo de sus datos."""
+        c = _Cursor(self._b, pos + 9 + 28)
+        try:
+            c.string()
+            n = c.u64()
+        except McapError:
+            return None
+        return c.p + n
+
+    def _next_chunk(self, pos: int) -> int | None:
+        """Dónde empieza el siguiente bloque que se puede leer, buscándolo byte por byte."""
+        for m in _CHUNK_HEAD.finditer(self._b, pos):
+            start = m.start()
+            rec = self._record_at(start)
+            if rec is None or self._chunk_end(start) != rec[2]:
+                continue
+            try:
+                for _ in self._chunk_records(self._chunk_info(start, *rec[1:])):
+                    pass
+                return start
+            except MissingPackage:
+                raise
+            except McapError:
+                continue
+        return None
+
     def _chunk_info(self, pos: int, s: int, e: int) -> ChunkInfo:
-        t0, t1 = struct.unpack_from("<QQ", self._b, s)
-        c = _Cursor(self._b, s + 28, e)
+        c = _Cursor(self._b, s, e)
+        t0, t1 = c.u64(), c.u64()
+        c.take(12)
         comp = c.string()
         return ChunkInfo(pos, e - pos, t0, t1, set(), comp)
 
@@ -795,8 +930,10 @@ class Reader:
         size, crc = c.u64(), c.u32()
         comp = c.string()
         data = c.take(c.u64())
+        decompress = _need(comp)[1] if comp else None
+        if c.p != c.end:           # p. ej. ceros desde medio encabezado: parecería un bloque vacío y sano
+            raise McapError("el chunk está dañado: sus datos no miden lo que mide el registro")
         if comp:
-            decompress = _need(comp)[1]
             if size > 1 << 34:
                 raise McapError("el chunk dice medir más de 16 GiB")
             try:
@@ -955,8 +1092,9 @@ def indexed_messages(r: Reader, topic: str):
 
 
 def repair(source, output) -> dict:
-    """Reescribe un MCAP cortado: todo lo que se pueda leer (hasta el último
-    chunk completo), con su resumen e índices. Devuelve cuántos mensajes salvó."""
+    """Reescribe un MCAP cortado en otro archivo: todo lo que se pueda leer (hasta
+    el último chunk completo), con su resumen e índices. Devuelve cuántos mensajes
+    salvó. Para dejarlo en su lugar, repair_in_place()."""
     if isinstance(source, (str, os.PathLike)) and isinstance(output, (str, os.PathLike)):
         try:
             same = os.path.exists(output) and os.path.samefile(source, output)
@@ -975,6 +1113,106 @@ def repair(source, output) -> dict:
     return out
 
 
+def repair_in_place(path) -> dict:
+    """`agmen info --reparar`: le vuelve a escribir el índice a una grabación, sin
+    poder perder nada de ella.
+
+    Solo la reemplaza si lo único que le falta es el índice o el final que no se
+    terminó de escribir. Si hay una parte dañada no la toca: lo que se puede leer
+    va a otro archivo al lado (vuelta1-rescatada.mcap). En los dos casos escribe
+    en un temporal, lo relee entero, y solo entonces le pone su nombre: un error,
+    un disco lleno o un Ctrl+C dejan la grabación como estaba, y nada más.
+
+    Devuelve {"messages", "output": dónde quedó (None = no le faltaba nada),
+    "replaced", "unread": bytes sin leer, "orphans": mensajes que no se sabe de
+    qué topic son, "missing": [(log_time antes, log_time después)] de cada hueco
+    (None = no se sabe) y "start": log_time del primer mensaje}."""
+    path = os.path.realpath(path)
+    tmp = None
+    r = Reader(path, salvage=True)
+    try:
+        before = os.fstat(r._file.fileno())
+        orphans = sum(n for cid, n in r.scanned.items() if cid not in r.channels)
+        total = sum(r.scanned.values()) - orphans
+        st = r.statistics or {"message_count": total, "message_start_time": None}
+        whole = not r.gaps and not orphans and total >= st["message_count"]
+        starts = sorted(r.chunks, key=lambda c: c.start)
+        missing = []
+        for a, b in r.gaps:
+            last = [c.message_end_time for c in starts if c.start < a][-1:]
+            after = [c.message_start_time for c in starts if c.start >= b][:1]
+            missing.append((last[0] if last else None, after[0] if after else None))
+        out = {"messages": total, "output": None, "replaced": False, "unread": sum(b - a for a, b in r.gaps),
+               "orphans": orphans, "missing": missing,
+               "start": min((c.message_start_time for c in starts), default=None)}
+
+        def seen(chunks):
+            return sorted((c.start, c.length, c.message_start_time, c.message_end_time) for c in chunks)
+
+        if whole and r.complete and total == st["message_count"] and seen(r.chunks) == seen(r.indexed):
+            r.close()
+            return out
+        if not total:
+            why = (f"hay {orphans} mensajes completos, pero lo que dice de qué topic son está en la parte dañada" if orphans
+                   else "no pude leer ningún mensaje completo")
+            raise McapError(f"{why}; no toqué el archivo")
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".reparando", dir=os.path.dirname(path))
+        os.close(fd)
+        shutil.copymode(path, tmp)
+        _rewrite(r, tmp)
+        with open(tmp, "r+b") as f:        # al disco antes de reemplazar: si se va la luz, queda una de las dos entera
+            os.fsync(f.fileno())
+        _check_copy(tmp, total, len(r.metadata), len(r.attachments))
+        r.close()                          # en Windows no se puede reemplazar un archivo abierto
+        now = os.stat(path)
+        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise McapError("el archivo cambió mientras lo leía (¿se sigue grabando?); no lo toqué. Espera a que termine "
+                            "la grabación y repítelo")
+        target = path
+        if not whole:
+            base, ext = os.path.splitext(path)
+            k, target = 1, f"{base}-rescatada{ext}"
+            while os.path.lexists(target):
+                k, target = k + 1, f"{base}-rescatada-{k + 1}{ext}"
+        os.replace(tmp, target)
+        tmp = None
+        out.update(output=target, replaced=whole)
+        return out
+    except BaseException as e:
+        r._close_on_error(e)
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass                       # ya lo borró _rewrite
+            except OSError as why:
+                e.add_note(f"{tmp} quedó a medias (no se pudo borrar: {why}); bórralo, no sirve")
+        raise
+
+
+def _check_copy(path: str, messages: int, metadata: int, attachments: int) -> None:
+    """Relee entero lo que se escribió (con el CRC de cada bloque)."""
+    with Reader(path) as r:
+        got = (sum(1 for _ in r.messages()), len(r.metadata), len(r.attachments))
+        if not r.complete or got != (messages, metadata, attachments):
+            raise McapError(f"la copia no salió igual ({got[0]} mensajes de {messages}); no toqué el archivo. ¿El disco falla?")
+
+
+def _in_file_order(r: Reader):
+    """(bloque o None, Message) en el orden del archivo, no por log_time: si la simulación se reinició, esa hora
+    volvió a empezar, y al reescribir se revolverían los dos tramos."""
+    for start, info in sorted([(c.start, c) for c in r.chunks] + [(pos, None) for pos in r._loose], key=lambda x: x[0]):
+        if info is None:
+            rec = r._record_at(start)
+            cid, seq, lt, pt = struct.unpack_from("<HIQQ", r._b, rec[1])
+            found = [(OP_MESSAGE, cid, seq, lt, pt, r._b[rec[1] + 22:rec[2]])]
+        else:
+            found = r._chunk_records(info)
+        for m in found:
+            if m[0] == OP_MESSAGE and m[1] in r.channels:
+                yield info, Message(r.channels[m[1]], *m[2:])
+
+
 def _rewrite(r: Reader, output) -> dict:
     w = Writer(output, profile=r.profile, library=r.library or "agmen")
     try:
@@ -985,8 +1223,12 @@ def _rewrite(r: Reader, output) -> dict:
         for c in r.channels.values():
             new_channel[c.id] = w.add_channel(c.topic, c.message_encoding, new_schema.get(c.schema_id, 0),
                                               c.metadata)
-        n = 0
-        for m in r.messages():
+        n, chunk = 0, None
+        for info, m in _in_file_order(r):
+            if info is not chunk:             # los mismos bloques, cada uno con la compresión que traía
+                w.flush_chunk()
+                chunk, w.compression = info, info.compression if info else ""
+                w._compress = _need(w.compression)[0] if w.compression else None
             w.add_message(new_channel[m.channel.id], m.log_time, m.publish_time, m.sequence, m.data)
             n += 1
         for name, values in r.metadata:

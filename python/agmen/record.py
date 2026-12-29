@@ -4,7 +4,8 @@
     agmen record -o vuelta1.mcap /camara /imu    solo esos dos
     agmen record --split 1GiB                    un archivo nuevo cada 1 GiB (o --split 10min)
     agmen info vuelta1.mcap                      duración, topics, cuántos mensajes y cuántos se perdieron
-    agmen info --reparar vuelta1.mcap            le devuelve el índice a una grabación cortada
+    agmen info --reparar vuelta1.mcap            le devuelve el índice a una grabación cortada (si hay una parte
+                                                 dañada, no la toca y rescata lo demás en otro archivo)
 
 El grabador es un **suscriptor más**: el hub lo trata como a cualquier otro
 (como al panel) y ningún nodo se entera. Recibe por memoria compartida cuando
@@ -690,11 +691,52 @@ def describe(path: str) -> dict:
             topics.append({"topic": c.topic, "type": s.name if s else "?", "messages": counts.get(c.id, 0),
                            "encoding": c.message_encoding, "schema": s.data.decode(errors="replace") if s else ""})
         return {"path": path, "size": os.path.getsize(path), "profile": r.profile, "library": r.library,
-                "complete": r.complete, "truncated": r.truncated, "summary_damaged": r.summary_damaged, "start": t0, "end": t1,
+                "complete": r.complete, "truncated": r.truncated, "damaged": r.damaged,
+                "summary_damaged": r.summary_damaged, "start": t0, "end": t1,
                 "seconds": (t1 - t0) / 1e9 if t0 is not None else 0.0, "topics": topics,
                 "recording": meta.get("agmen.grabacion", {}), "lost": meta.get("agmen.perdidos", {}),
                 "clocks": meta.get("agmen.relojes", {}),
                 "attachments": [a.name for a in r.attachments]}
+
+
+def _repair(path: str) -> int:
+    """agmen info --reparar: 0 = la grabación quedó (o ya estaba) completa."""
+    try:
+        got = _mcap.repair_in_place(path)
+    except KeyboardInterrupt:
+        print(f"\n[agmen] cancelado (Ctrl+C): {path} quedó como estaba", file=sys.stderr)
+        return 130
+    except (_mcap.McapError, OSError) as e:
+        notes = "".join(f"\n  {n}" for n in getattr(e, "__notes__", []))
+        print(f"[agmen] ✗ {path}: {e}\n  La grabación quedó como estaba{notes}", file=sys.stderr)
+        return 1
+    if got["output"] is None:
+        print(f"[agmen] ✓ {path}: su índice está bien y se lee completa; no la toqué")
+        return 0
+    if got["replaced"]:
+        print(f"[agmen] ✓ {path}: índice reescrito; {got['messages']} mensajes")
+        return 0
+
+    def when(t: int) -> str:
+        text = f"{(t - got['start']) / 1e9:.1f} s"                         # del principio de la grabación
+        if t > 10**18:                                                     # reloj real: también la hora
+            text += datetime.datetime.fromtimestamp(t / 1e9).strftime(" (%H:%M:%S)")
+        return text
+
+    holes = [("desde " + (when(a) if a is not None else "el principio")) + (f" hasta {when(b)}" if b is not None else " hasta el final")
+             for a, b in got["missing"]]
+    print(f"[agmen] ⚠ {path} tiene una parte dañada, y no la toqué. Rescaté {got['messages']} mensajes en {got['output']}",
+          file=sys.stderr)
+    if holes:
+        more = f", y {len(holes) - 5} partes más" if len(holes) > 5 else ""
+        print(f"  falta {'; '.join(holes[:5])}{more}. Sin leer: {size_text(got['unread'])}", file=sys.stderr)
+    if got["orphans"]:
+        print(f"  {got['orphans']} mensajes no se pudieron rescatar: lo que dice de qué topic son está en la parte dañada",
+              file=sys.stderr)
+    if not holes and not got["orphans"]:
+        print("  su índice dice que había más mensajes, y no los encontré", file=sys.stderr)
+    print("  Si tienes otra copia de la grabación, úsala: ahí puede estar lo que falta", file=sys.stderr)
+    return 1
 
 
 def cmd_info(args) -> int:
@@ -705,14 +747,9 @@ def cmd_info(args) -> int:
         print(f"[agmen] ✗ no existe {path}", file=sys.stderr)
         return 1
     if args.reparar:
-        tmp = path + ".reparando"
-        try:
-            got = _mcap.repair(path, tmp)
-        except _mcap.McapError as e:
-            print(f"[agmen] ✗ {path}: {e}", file=sys.stderr)
-            return 1
-        os.replace(tmp, path)
-        print(f"[agmen] ✓ {path}: índice reescrito; {got['messages']} mensajes")
+        code = _repair(path)
+        if code:
+            return code
     try:
         d = describe(path)
     except _mcap.McapError as e:
@@ -749,7 +786,10 @@ def cmd_info(args) -> int:
         print("  sin pérdidas")
     if d["attachments"]:
         print(f"  adjuntos: {', '.join(d['attachments'])}")
-    if not d["complete"] and not d["summary_damaged"]:          # dañado ya lo dijo el lector
+    if d["damaged"] and not d["summary_damaged"]:               # el índice dañado ya lo dijo el lector
+        print(f"  ⚠ hay una parte dañada, y esto es solo lo que se lee antes. Para rescatar también lo que sigue, en otro "
+              f"archivo: {shell_command('agmen', 'info', '--reparar', path)}")
+    elif not d["complete"] and not d["summary_damaged"]:
         print(f"  ⚠ le falta el índice (el grabador no cerró el archivo). Se lee igual; para "
               f"arreglarlo: {shell_command('agmen', 'info', '--reparar', path)}")
     return 0
@@ -808,5 +848,6 @@ def add_parsers(sub) -> None:
     p = sub.add_parser("info", help="qué tiene una grabación .mcap: duración, topics, mensajes y pérdidas")
     p.add_argument("archivo")
     p.add_argument("--reparar", action="store_true",
-                   help="le vuelve a escribir el índice a una grabación que quedó cortada")
+                   help="le vuelve a escribir el índice a una grabación que quedó cortada; si hay una parte dañada no la toca, y "
+                        "rescata lo demás en otro archivo")
     p.set_defaults(func=cmd_info)

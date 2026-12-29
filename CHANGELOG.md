@@ -359,6 +359,21 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   que nadie lo dijera. Ahora Agmen comprueba ese índice. Si está dañado, no lo usa: lee el archivo
   de principio a fin y lo avisa una vez, también en el panel ("⚠ índice dañado"). En ese caso,
   `Recording.complete` es `False`.
+- **`agmen info --reparar` ya no puede borrar mensajes buenos.** Antes escribía encima de la
+  grabación aunque no la hubiera podido leer entera, y terminaba con "✓ índice reescrito": a una
+  comprimida con zstd, sin el paquete `zstandard`, le quitaba todos los mensajes, y a una cortada
+  con un bloque dañado en medio, todo lo que iba después. Ahora:
+  - Solo la reemplaza si lo único que le falta es el índice o el final sin terminar, y después de
+    releer entera la copia. Con un error, un disco lleno o Ctrl+C, queda como estaba.
+  - Si tiene una parte dañada no la toca: rescata lo demás, también lo que va después, en otro
+    archivo (`vuelta1-rescatada.mcap`), dice qué parte falta y termina con código 1.
+  - Si falta el paquete de compresión, lo dice y no la toca.
+  - La grabación conserva su compresión y el orden en que llegaron los mensajes.
+- **Abrir una grabación comprimida sin su paquete ya da siempre el error que dice cuál
+  instalar.** Antes, si además estaba cortada, parecía que no traía mensajes.
+- **Un hueco de ceros en una grabación (se fue la luz) ya no se lee como un bloque vacío.** Si
+  empezaba en el encabezado de un bloque, sus mensajes faltaban sin que nadie lo dijera; ahora
+  ese bloque está dañado, también en el panel.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía

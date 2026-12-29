@@ -506,6 +506,24 @@ class TestMcapJs(unittest.TestCase):
             with self.subTest(p.name):
                 self.assertEqual(g, {**sana, "damaged": True, "complete": False})
 
+    def test_ceros_desde_medio_encabezado(self):
+        """Parecía un bloque vacío y sano. Con el índice es un error; sin él, se lee hasta ahí, como en Python."""
+        from agmen import _mcap
+
+        data = bytearray(MCAP_VECTOR.read_bytes())
+        with _mcap.Reader(bytes(data)) as r:
+            segundo = sorted(c.start for c in r.chunks)[1]
+        data[segundo + 25:segundo + 120] = bytes(95)
+        with tempfile.TemporaryDirectory() as d:
+            con, sin = Path(d) / "con.mcap", Path(d) / "sin.mcap"
+            con.write_bytes(data)
+            sin.write_bytes(data[:-10])
+            got = self._run([con, sin])
+            exp = self._python(sin)
+        self.assertIn("sus datos no miden lo que mide el registro", got[0]["error"])
+        self.assertTrue(exp["truncated"])
+        self.assertEqual((got[1]["msgs"], got[1]["truncated"], got[1]["complete"]), (exp["msgs"], True, False))
+
     def test_danado_solo_da_mcaperror(self):
         import random
 
@@ -542,8 +560,12 @@ class TestMcapJs(unittest.TestCase):
             c = w.add_channel("/imu", "agmen", w.add_schema("ImuSample", "agmen", wire.ImuSample.SCHEMA_TEXT.encode()))
             w.add_message(c, 1, 1, 0, wire.encode(wire.ImuSample((1, 2, 3), (4, 5, 6)), 0, topic="/imu"))
             w.close()
-            got = self._run([p])[0]
-        self.assertIn("agmen web", got["error"])
+            data = p.read_bytes()
+            sin_indice = Path(d) / "s.mcap"          # no es "se cortó": falta quien la descomprima
+            sin_indice.write_bytes(data[:-10])
+            got = self._run([p, sin_indice])
+        for g in got:
+            self.assertIn("agmen web", g["error"])
 
 
 # Corre los pasos de marcos_consulta.json (su formato está en generar_marcos.py) y devuelve lo que contestó cada uno. No

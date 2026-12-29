@@ -684,6 +684,8 @@ class _RecordedFrames(Frames):
                     pass
             except _mcap.McapError as e:
                 why = str(e)
+        if r.damaged and why.startswith("se cortó"):
+            why = "tiene una parte dañada"
         until = self._until(r.chunks)
         self._say_once("cortada", f"⚠ no se puede leer {os.path.basename(self._rec.path)} completa ({why}). " +
                        (f"{until}, y contesto solo con eso" if until else "Hasta ahí no trae ningún mensaje"))
