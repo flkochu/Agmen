@@ -152,7 +152,7 @@ def _run(args) -> int:
         return cancelled(when, what) if ctrl_c.pressed else code
 
     from .panel import Panel, Teleop
-    from .run import ConfigError, Launcher, joint_names_table, load_config, prepare_hub
+    from .run import ConfigError, Launcher, error_in, joint_names_table, load_config, prepare_hub
 
     # El perfil (RFC 0011 §3.2): --profile X, --sim (= --profile sim) o, con --play, "replay".
     if args.sim and args.profile not in (None, "sim"):
@@ -174,7 +174,7 @@ def _run(args) -> int:
     except KeyboardInterrupt:
         return cancelled(f"mientras leía {args.archivo}", "no arrancó nada")
     except ConfigError as e:
-        print(f"error en {args.archivo}: {e}", file=sys.stderr)
+        print(error_in(args.archivo, e), file=sys.stderr)
         return 2
     if args.forget_key is not None:
         return _forget_key(config, args.forget_key, args.archivo)
@@ -187,7 +187,7 @@ def _run(args) -> int:
             raise ConfigError("hay un nodo llamado 'hub': ese nombre lo usa Agmen para el directorio de topics")
         config, hub_note = prepare_hub(config)
     except ConfigError as e:
-        print(f"error en {args.archivo}: {e}", file=sys.stderr)
+        print(error_in(args.archivo, e), file=sys.stderr)
         return 2
     names = [n.name for n in config.nodes]
     skipped = dict(config.skipped)
@@ -204,7 +204,7 @@ def _run(args) -> int:
         return 2
     for n in config.nodes:
         if n.name in args.skip:
-            n.autostart = False             # se puede arrancar desde el panel
+            n.autostart, n.by_skip = False, True   # se puede arrancar desde el panel
         if args.play:                       # RFC 0010: todos con el tiempo de la grabación
             n.env.update({"AGMEN_CLOCK": "replay", "AGMEN_CLOCK_SOURCE": "agmen"})
     player, tree, play_lines = None, None, []
@@ -764,7 +764,7 @@ def cmd_agent(args) -> int:
     agmen run y corre los nodos de SU robot.toml que dicen machine = esta computadora."""
     from .agent import AgentError, AgentServer, agent_key_path, load_agent_key, pick_machine
     from .machines import _address
-    from .run import ConfigError, Printer, load_config
+    from .run import ConfigError, Printer, error_in, load_config
 
     if args.show_key:
         return _show_agent_key(args)
@@ -772,12 +772,12 @@ def cmd_agent(args) -> int:
     try:
         config = load_config(archivo)
     except ConfigError as e:
-        print(f"error en {archivo}: {e}", file=sys.stderr)
+        print(error_in(archivo, e), file=sys.stderr)
         return 2
     try:
         me = pick_machine(config, args.machine)
     except AgentError as e:
-        print(f"error en {archivo}: {e}", file=sys.stderr)
+        print(error_in(archivo, e), file=sys.stderr)
         return 2
     if args.port is not None and not 1 <= args.port <= 65535:
         print(f"error: --port {args.port}: el puerto es un número entre 1 y 65535", file=sys.stderr)

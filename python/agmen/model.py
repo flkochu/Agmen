@@ -212,7 +212,7 @@ def _read(path) -> bytes:
 # Textos
 
 def _donde(file: str, line: int) -> str:
-    file = "".join(c if c.isprintable() else "?" for c in file)
+    file = "".join(c if c.isprintable() else "?" for c in frames_config.short_path(file))
     return f"{file}:{line}" if line else file
 
 

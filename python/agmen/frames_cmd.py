@@ -33,6 +33,7 @@ PATH_SAY_S = 1.0           # y si cambia el camino que muestra, lo dice como muc
 HUB_WAIT_S = 3.0           # cuánto se insiste con un hub que no contesta
 NO_DATA_S = 1.5            # cuánto se espera el primer dato de un topic antes de decir que no llega
 REPEAT_S = 1.0             # si no llega nada nuevo, echo repite la línea cada tanto, para que se vea crecer la edad
+COUNT_WAIT_S = 10.0        # con --count: cuánto se espera sin que salga ni una pose
 INDENT_MAX = 40            # niveles que se dibujan con sangría; los más hondos quedan en esa
 _CLOCK_NAMES = {wire.CLOCK_REAL: "real", wire.CLOCK_SIM: "de simulación", wire.CLOCK_REPLAY: "de reproducción"}
 _MODES = {wire.CLOCK_REAL: clock.REAL, wire.CLOCK_SIM: clock.SIM, wire.CLOCK_REPLAY: clock.REPLAY}
@@ -354,12 +355,12 @@ def _head(message, version: int, origin: str) -> str:
 def _load(args, full: bool = False):
     """(config, árbol) de un robot.toml, o (None, código de salida). `full`: con los avisos que agmen run recorta."""
     from .frames_tree import BadTree, checked_tree, frame_tree
-    from .run import ConfigError, load_config
+    from .run import ConfigError, error_in, load_config
 
     try:
-        config = load_config(args.archivo, args.profile)
+        config = load_config(args.archivo, args.profile, need_nodes=False)
     except ConfigError as e:
-        _warn(f"error en {args.archivo}: {e}")
+        _warn(error_in(args.archivo, e))
         return None, 2
     warnings, detail = config.warnings, config.frame_detail
     if full and detail is not None:
@@ -373,7 +374,9 @@ def _load(args, full: bool = False):
     try:
         checked_tree(tree)
     except BadTree as e:
-        return None, _error(f"error: el árbol de {args.archivo} {e}: nadie lo usaría")
+        return None, _error(f"error: el árbol de {args.archivo} {e}. Con más, /frames no se publica: "
+                            f"nadie podría preguntar por un marco, ni verlos en Foxglove. Quita los que nadie usa, de "
+                            f"robot.toml o del modelo")
     return config, tree
 
 
@@ -543,6 +546,12 @@ class FrameEcho:
                        f"NO_DATA: hay quien publique {topic}, de donde sale {who}, pero no ha llegado nada"
                        if topic in pubs else f"NO_DATA: nadie publica {topic}, de donde sale {who}")
 
+    def _gave_up(self, missing: list[str], count: int) -> str:
+        why = [f"de {t} no ha llegado nada que sirva, y de ahí sale {', '.join(_shown(f.name) for f in self._moved_by(t))}"
+               for t in missing[:3]] + ([f"y faltan {len(missing) - 3} topics más"] if len(missing) > 3 else [])
+        return (f"NO_DATA: en {COUNT_WAIT_S:g} s no salió ninguna pose (llevo {self.lines} de {count}): "
+                f"{'; '.join(why) or 'el camino no deja de cambiar'}. Sin --count, espero hasta Ctrl+C")
+
     def _age(self) -> str:
         if not self.last:
             return "todo el camino es fijo: no cambia"
@@ -617,6 +626,7 @@ class FrameEcho:
 
     def _loop(self, stop: threading.Event, count: int) -> int:
         fresh, shown = False, float("-inf")
+        quiet = time.monotonic()                         # desde cuándo no sale una pose
         clock_by = time.monotonic() + NO_DATA_S          # hasta cuándo se espera el primer /clock
         while not stop.is_set():
             if self.feed.poll():
@@ -643,10 +653,12 @@ class FrameEcho:
                 self._missing()
             elif now >= due and not hold:
                 self.show()
-                fresh, shown = False, now
+                fresh, shown, quiet = False, now, now
                 due = now + self.period
                 if count and self.lines >= count:
                     return 0
+            if count and now - quiet > COUNT_WAIT_S:
+                return _error(self._gave_up(missing, count))
             if missing or not fresh:         # hasta que llegue algo que sirva: lo demás, cada 0.1 s
                 fds = [f for rx in (self.feed.rx, *(self.rx[t] for t in missing or self.rx)) for f in rx.filenos()]
                 try:
@@ -759,7 +771,7 @@ def add_parser(sub) -> None:
     q.add_argument("origen", help="el marco del que se pregunta, ej. camara")
     q.add_argument("destino", help="desde cuál se ve, ej. odom")
     q.add_argument("--max-hz", type=float, default=5.0, help="máximo a mostrar por segundo (0 = todos; default 5)")
-    q.add_argument("--count", type=int, default=0, help="salir después de N líneas")
+    q.add_argument("--count", type=int, default=0, help="salir después de N líneas (o con error, si en 10 s no sale ninguna)")
     q.set_defaults(func=quiet(cmd_echo))
     q = fsub.add_parser("publish", help="publica /frames sin agmen run, hasta Ctrl+C")
     q.add_argument("archivo", nargs="?", default="robot.toml", help="archivo del robot (default: robot.toml)")
