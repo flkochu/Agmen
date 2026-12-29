@@ -26,6 +26,7 @@ import sys
 import threading
 
 from . import _backend
+from ._shell import shell_command
 from ._signals import SLICE_S, StopEvent
 from ._version import __version__
 
@@ -183,8 +184,8 @@ def _run(args) -> int:
     if args.forget_key is not None:
         return _forget_key(config, args.forget_key, args.archivo)
     if config.profile == "replay" and not args.play:
-        print(f"error: el perfil replay es el de --play: agmen run {args.archivo} --play ARCHIVO.mcap",
-              file=sys.stderr)
+        print(f"error: el perfil replay es el de --play: "
+              f"{shell_command('agmen', 'run', args.archivo, '--play', 'ARCHIVO.mcap')}", file=sys.stderr)
         return 2
     try:
         if config.hub and any(name == "hub" for name, _ in config.skipped):   # igual en todos los perfiles
@@ -775,7 +776,8 @@ def _net_checks(launcher, links: list, stop, lost: list) -> str:
         if not link.waiting:
             parts.append(f"(en '{link.name}' sí corrió su preparación, porque su agmen agent no esperó a la prueba de "
                          f"red: es un Agmen anterior, o no pasa topics con esta computadora. Al despedirme se detiene)")
-    parts.append(f"Si sabes que la red está bien, puedes saltártela: agmen run {links[0].toml_hint} --no-net-check "
+    parts.append(f"Si sabes que la red está bien, puedes saltártela: "
+                 f"{shell_command('agmen', 'run', links[0].toml_hint, '--no-net-check')} "
                  f"(pero entonces, si un firewall bloquea los topics, Agmen no te lo va a decir)")
     return "\n".join(parts)
 

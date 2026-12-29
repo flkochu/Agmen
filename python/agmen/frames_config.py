@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from ._shell import shell_command
 from .run import (ConfigError, JointsConfig, TopicConfig, _check_keys, _clip, _fmt_profiles, _parse_profiles,
                   _runs_in, _show, tomllib)
 
@@ -1313,7 +1314,8 @@ class _Tree:
     @property
     def command(self) -> str:
         file = self.places.file if self.places is not None else "robot.toml"
-        return f"agmen frame list {file}" + (f" --profile {self.profile}" if self.profile != "real" else "")
+        profile = ("--profile", self.profile) if self.profile != "real" else ()
+        return shell_command("agmen", "frame", "list", file, *profile)
 
     def warnings(self) -> tuple[list[str], FrameDetail]:
         """Lo que falta y no impide arrancar: los marcos cuya articulación no tiene quien diga dónde está (el grupo no

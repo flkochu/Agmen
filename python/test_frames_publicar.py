@@ -1275,6 +1275,7 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         """Sin el --skip, el nodo y la grabación publicarían lo mismo a la vez."""
         import shlex
 
+        from agmen._shell import shell_command
         from agmen.cli import main
 
         grabacion(self.path, self.con("rodilla", "cadera"))
@@ -1287,7 +1288,10 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
                 self.assertEqual(main(["run", toml, *puestas, "--play", self.path, "--play-topic", "/imu",
                                        "--play-topic", "/patas/cmd"]), 2)
             orden = err.getvalue().split("con los marcos de robot.toml: ")[1].splitlines()[0]
-            self.assertEqual(shlex.split(orden), ["agmen", "run", toml, *puestas, "--play", self.path, "--play-topic", "/imu"])
+            partes = ["agmen", "run", toml, *puestas, "--play", self.path, "--play-topic", "/imu"]
+            self.assertEqual(orden, shell_command(*partes))
+            if os.name != "nt":      # shlex lee como bash: en Windows se comería las \ de las rutas (test_comillas.py)
+                self.assertEqual(shlex.split(orden), partes)
 
     def test_solo_en_el_arbol(self):
         """La grabación no trae los topics de las articulaciones, pero sí /frames con otra lista (consejo, §5.2)."""
