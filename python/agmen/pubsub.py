@@ -62,6 +62,12 @@ def _net_ip() -> str | None:
     return net_ip_from_env()
 
 
+def _bind_sender(sock: socket.socket, dest: tuple[str, int]) -> socket.socket:
+    """Un socket que solo manda a `dest`: su puerto se elige ya (con el primer envío lo elegiría el sistema, y
+    podría ser el del hub)."""
+    return _tcp.bind_libre(sock, hp.LOCALHOST if dest[0] == hp.LOCALHOST else "0.0.0.0")
+
+
 def _hub_from(addr: tuple[str, int]) -> tuple[str, int]:
     """La dirección del hub como la ve quien recibe sus respuestas: la IP resuelta (AGMEN_HUB puede ser un
     nombre, como localhost). Un hub en 0.0.0.0 contesta desde 127.0.0.1."""
@@ -433,7 +439,7 @@ class _NetSend:
             return
         s = _tcp.propio(wire.udp_socket())
         try:
-            s.bind((self._net_ip or "0.0.0.0", 0))   # AGMEN_NET_IP: los envíos salen desde esa IP
+            s = _tcp.bind_libre(s, self._net_ip or "0.0.0.0")   # AGMEN_NET_IP: los envíos salen desde esa IP
             s.setblocking(False)
         except OSError as e:
             s.close()
@@ -499,7 +505,8 @@ class _PurePublisher(_NetSend):
                                  net_ip=self._net_ip) if self.arrow else None)
         if hp.is_topic(to):
             self.dests: list[tuple[str, int]] = []
-            self._sock.bind(("127.0.0.1", 0))   # local (nivel 2): Windows no pregunta por el firewall
+            # Local (nivel 2): Windows no pregunta por el firewall.
+            self._sock = _tcp.bind_libre(self._sock, hp.LOCALHOST)
             self._sock.setblocking(False)
             self._lock = threading.Lock()
             self._link = None
@@ -516,6 +523,7 @@ class _PurePublisher(_NetSend):
                 self._drain()
         else:
             self.dests = [_addr(to)]
+            self._sock = _bind_sender(self._sock, self.dests[0])
             self._link = None
             if self._tcp is not None:
                 # Dirección fija: a otra computadora espera hasta 1 s, una sola vez (§13 C).
@@ -797,7 +805,7 @@ class _Receiver:
         if by_topic:
             hp.check_topic(where, allow_wildcard=True)
             self.topic = where
-            self._sock.bind(("127.0.0.1", 0))
+            self._sock = _tcp.bind_libre(self._sock, hp.LOCALHOST)
             port = self._sock.getsockname()[1]
             self.listen = f"127.0.0.1:{port}"
             if tcp:
@@ -813,7 +821,11 @@ class _Receiver:
             self.topic = ""
             self.listen = where
             try:
-                self._sock.bind(_addr(where))
+                ip, port = _addr(where)
+                if port == 0:
+                    self._sock = _tcp.bind_libre(self._sock, ip)
+                else:
+                    self._sock.bind((ip, port))
             except OSError:           # puerto ocupado (otro robot, otro agmen web): sin dejar el socket abierto
                 self._sock.close()
                 raise
@@ -848,6 +860,9 @@ class _Receiver:
         last: OSError | None = None
         for _ in range(_SAME_PORT_TRIES):
             listener = _tcp.Listener((host, 0), shm=shm)
+            if listener.port == _tcp.hub_port():   # ese número, en UDP, es del hub
+                listener.close()
+                continue
             udp = _tcp.propio(wire.udp_socket())
             try:
                 udp.bind((host, listener.port))
@@ -1042,7 +1057,7 @@ class _Receiver:
         ip = self._net_ip or "0.0.0.0"
         udp = _tcp.propio(wire.udp_socket())
         try:
-            udp.bind((ip, 0))
+            udp = _tcp.bind_libre(udp, ip)
             if self._tcp is not None:
                 self._tcp.rebind((ip, 0))   # si falla, el Listener queda como estaba
         except OSError as e:
@@ -1381,7 +1396,7 @@ class RawPublisher(_NetSend):
         self._init_net(_net_ip())   # antes de abrir nada: si AGMEN_NET_IP no sirve, error claro
         self.source_id = wire.new_source_id()
         self._sock = _tcp.propio(wire.udp_socket())
-        self._sock.bind(("127.0.0.1", 0))
+        self._sock = _tcp.bind_libre(self._sock, hp.LOCALHOST)
         self._sock.setblocking(False)
         self.dests: list[tuple[str, int]] = []
         self.schema_text: str | None = None

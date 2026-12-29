@@ -30,6 +30,7 @@ Cuando alguien los anuncia, el hub avisa si su tipo no trae una pose. Ver Hub._c
 from __future__ import annotations
 
 import difflib
+import errno
 import os
 import re
 import socket
@@ -279,6 +280,39 @@ def _names_hint(names: tuple[str, ...]) -> str:
     return f"{', '.join(names[:NAMES_SHOWN])}{more} ({len(names)} nombre{'' if len(names) == 1 else 's'})"
 
 
+def ephemeral_range() -> tuple[int, int]:
+    """Los puertos que el sistema reparte a quien no pide uno: en Linux los dice /proc (de fábrica, 32768 a 60999); en
+    Windows y macOS, los de fábrica."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii") as f:
+            low, high = f.read().split()
+            return int(low), int(high)
+    except (OSError, ValueError):
+        return 49152, 65535
+
+
+def _udp_owner(port: int) -> str:
+    """Quién tiene abierto el puerto UDP `port`, si el sistema lo dice (Linux, y solo de tus propios procesos)."""
+    try:
+        inodes = set()
+        for table in ("/proc/net/udp", "/proc/net/udp6"):
+            if os.path.exists(table):
+                with open(table, encoding="ascii") as f:
+                    inodes |= {x[9] for x in map(str.split, f.readlines()[1:]) if int(x[1].rsplit(":", 1)[1], 16) == port}
+        links = {f"socket:[{i}]" for i in inodes}
+        for pid in filter(str.isdigit, os.listdir("/proc") if links else []):
+            try:
+                if any(os.readlink(f"/proc/{pid}/fd/{fd}") in links for fd in os.listdir(f"/proc/{pid}/fd")):
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+                    return f"el proceso {pid} ({_cut(_clean(cmd), 120)})"
+            except OSError:
+                continue                       # terminó, o es de otro usuario
+    except (OSError, ValueError, IndexError):
+        pass
+    return "otro programa"
+
+
 class Hub:
     def __init__(self, listen: str = hp.DEFAULT_HUB, expected: list[Expected] | None = None,
                  log=print, grace_s: float = 5.0, robot: str = "", joints: list[JointNames] | None = None,
@@ -292,8 +326,7 @@ class Hub:
         try:
             self.sock.bind((host, int(port)))
         except OSError as e:
-            raise OSError(f"no se pudo abrir el hub en {listen}: {e}. ¿Ya hay un agmen hub corriendo? "
-                          f"(compruébalo con 'agmen topic list')") from None
+            raise OSError(f"no se pudo abrir el hub en {listen}: {e}. {self._why_not(listen, int(port), e)}") from None
         try:   # con cientos de endpoints de otra computadora, el puente le late muchas líneas de golpe (§9.1)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, QUERY_RCVBUF)
         except OSError:
@@ -338,6 +371,24 @@ class Hub:
         self._state_size = 0      # lo que midió en partes la última lista (para el tope, antes de armar otra)
 
     # --- modo red ---
+    def _why_not(self, listen: str, port: int, e: OSError) -> str:
+        """Quién tiene el puerto y qué hacer."""
+        self.sock.close()
+        if e.errno == errno.EACCES:
+            return ("El sistema no deja usar ese puerto (en Windows puede estar apartado: revísalo con 'netsh int ipv4 "
+                    "show excludedportrange protocol=udp'). Usa otro con AGMEN_HUB=127.0.0.1:<puerto>")
+        if e.errno != errno.EADDRINUSE:
+            return "¿La dirección es de esta computadora?"
+        version = ping(listen)
+        if version is not None:
+            return f"Ahí ya corre un agmen hub (Agmen {_cut(_clean(version), 32)}): usa ese, o ciérralo"
+        text = f"No es un agmen hub: lo tiene {_udp_owner(port)}"
+        low, high = ephemeral_range()
+        if low <= port <= high:
+            return (f"{text}. El {port} está entre los que el sistema reparte a cualquier programa ({low} a {high}), así "
+                    f"que puede pasar otra vez: pon en AGMEN_HUB uno fuera de ahí (el de siempre es {hp.DEFAULT_HUB})")
+        return f"{text}. Ciérralo, o usa otro puerto con AGMEN_HUB=127.0.0.1:<puerto>"
+
     @property
     def net_mode(self) -> bool:
         return bool(self.peers)

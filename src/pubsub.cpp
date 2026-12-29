@@ -1822,6 +1822,7 @@ struct SubscriberCore::State {
         for (int attempt = 1;; ++attempt) {
             auto tcp_first = std::make_unique<Listener>(host_of(w) + ":0", shm::enabled());
             try {
+                if (tcp_first->listener.local_port() == hub::hub_port()) throw net::NetError(0, "es el del hub");
                 socket = net::UdpSocket::bind(host_of(w) + ":" + std::to_string(tcp_first->listener.local_port()));
                 return tcp_first;
             } catch (const net::NetError& e) {

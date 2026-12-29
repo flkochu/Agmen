@@ -593,8 +593,7 @@ class _PureNode:
             return
         try:
             if self._stats_sock is None:
-                self._stats_sock = _tcp.propio(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-                self._stats_sock.bind(("127.0.0.1", 0))
+                self._stats_sock = _tcp.bind_libre(_tcp.propio(wire.udp_socket()), hp.LOCALHOST)
                 self._stats_sock.setblocking(False)
             host, port = hub_address().rsplit(":", 1)
             self._stats_sock.sendto("\n".join(lines).encode(), (host, int(port)))
