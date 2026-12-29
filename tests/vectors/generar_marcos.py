@@ -159,17 +159,20 @@ class Oraculo:
         for _, m, _ in mueven:
             if at < min(m) or (self.keep is not None and at < max(m) - self.keep):
                 return "TOO_OLD"
-        for _, m, hold in mueven:
+        sostenidos = set()                                   # en un hueco, la anterior vale hasta su hold_ms
+        for f, m, hold in mueven:
             if min(m) < at < max(m) and at not in m:
                 a, b = max(t for t in m if t < at), min(t for t in m if t > at)
                 if b - a > max(HUECO, hold) or m[a][1] != m[b][1]:
-                    return "NO_DATA"
+                    if at > a + hold:
+                        return "NO_DATA"
+                    sostenidos.add(f["name"])
         if any(at > max(m) + hold for _, m, hold in mueven):
             return "NOT_YET"
         usados, valores = [at], {}
         for f, m, _ in mueven:
             antes = max(t for t in m if t <= at)
-            if at > max(m):
+            if at > max(m) or f["name"] in sostenidos:
                 usados.append(antes)
                 valores[f["name"]] = m[antes][0], m[antes][0], 0.0
             else:
@@ -518,7 +521,9 @@ def huecos():
            "despacio, ponle hold_ms = 1001 o más en su [[frame]]")
     # hold_ms = 1500: hasta 1.5 s sí se interpola
     c.muestra("/localizacion", s(3), pose(0)).muestra("/localizacion", s(4.5), pose(3)).muestra("/localizacion", s(6.1), pose(9))
-    c.pide("odom", "map", s(3.5)).pide("odom", "map", s(5), reason="NO_DATA")
+    c.pide("odom", "map", s(3.5)).pide("odom", "map", s(6.0) + 1, reason="NO_DATA", text="entre t = 4.500 s y t = 6.100 s no "
+           "llegó nada que sirva de /localizacion (1.6 s), y su hold_ms, 1500, ya pasó: no se sabe dónde estuvo odom en t = "
+           "6.000 s. Si cambia despacio, ponle hold_ms = 1600 o más en su [[frame]]")
     c.pide("base_link", "map", s(3.5), reason="NO_DATA", text=hueco + "3.500 s" + lento)
     c.pide("base_link", "map", s(6.05), reason="NO_DATA", starts="entre t = 4.500 s y t = 6.100 s no llegó nada que sirva de "
                                                                  "/localizacion (1.6 s)")
@@ -530,6 +535,16 @@ def huecos():
     c.muestra("/patas/estado", s(5), [1.5, 0.5]).pide("FR_calf", "FR_hip", s(3.2))
     yield c.pide("FR_hip", "base_link", s(3.2), reason="NO_DATA", text="entre t = 2.000 s y t = 5.000 s no llegó nada que sirva "
                  "de /patas/estado (3.0 s): no se sabe dónde estuvo FR_hip en t = 3.200 s")
+
+    # La misma pregunta, en vivo, después de llegar la muestra siguiente, y en una grabación: hold_ms vale igual
+    for grabada in (False, True):
+        c = Caso("hold_ms dentro de un hueco" + (", en una grabación" if grabada else ""), ROBOT, grabacion=grabada)
+        c.escucha("odom", "map").muestra("/localizacion", s(1), pose(0)).muestra("/localizacion", s(2), pose(3, yaw=1))
+        for _ in range(2):
+            c.pide("odom", "map", s(3)).pide("odom", "map", s(3.5))
+            c.pide("odom", "map", s(3.5) + 1, reason="NO_DATA" if _ else "NOT_YET")
+            c.muestra("/localizacion", s(6), pose(9))
+        yield c
 
     c = Caso("una grabación donde cambia quien publica: se guarda todo, y no se unen", ROBOT, grabacion=True)
     c.escucha("base_link", "odom").muestra("/odom", s(1), pose(7)).muestra("/odom", s(2), pose(8))

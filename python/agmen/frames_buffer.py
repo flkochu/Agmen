@@ -18,7 +18,8 @@ Reglas del historial, por topic (todo con el t_data de los mensajes, en ns):
   eso: quien publica se reinició, se vacía el historial del topic y entra.
 - Un número que no vale (NaN, un cuaternión que no mide 1) no entra; en un JointState, solo en el marco de esa articulación.
 - Se interpola entre dos muestras seguidas del mismo dueño, si no hay entre ellas un hueco mayor que `GAP_NS` (o que el
-  hold_ms del marco, si es mayor). En una muestra exacta siempre se contesta.
+  hold_ms del marco, si es mayor). Donde no se interpola, la muestra anterior vale hasta su hold_ms, igual que cuando era la
+  última: la misma pregunta contesta lo mismo en vivo, más tarde y en una grabación. En una muestra exacta siempre se contesta.
 - Con una grabación (`keep` = None) no se tira lo anterior cuando cambia el dueño: queda una marca que no se interpola.
 
 Un hilo mete muestras (add, set_tree) y cualquiera consulta. Consultar no toma ningún candado, salvo la primera vez que se
@@ -120,7 +121,7 @@ class FrameResult:
         apply_pose(p)    una Pose medida en source, vista desde target
         age              segundos entre el instante pedido (con LATEST, ahora) y el dato más viejo que se usó. 0 si se
                          interpoló o todo el camino es fijo; nan si no se pudo contestar
-        held             True si un marco con hold_ms usó su última muestra, ya pasada
+        held             True si un marco con hold_ms usó una muestra anterior al instante, sin interpolar
         reason           "" o el motivo: NOT_YET, TOO_OLD, NO_DATA, NO_PATH, UNKNOWN_FRAME, NO_TREE, OTHER_CLOCK
         text             el motivo en palabras, y qué hacer
     """
@@ -611,8 +612,11 @@ class Buffer:
                 after = times[i + 1]
                 if after - before > GAP_NS and after - before > track.hold or \
                         breaks and bisect_right(breaks, before) < bisect_right(breaks, after):
-                    raise self._gap(track, at, before, after, breaks)
-                value = fm.interpolate(value, values[i + 1], (at - before) / (after - before))
+                    if at - before > track.hold:
+                        raise self._gap(track, at, before, after, breaks)
+                    oldest, held = min(oldest, before), True
+                else:
+                    value = fm.interpolate(value, values[i + 1], (at - before) / (after - before))
             moved[track.frame.name] = value
         if at > newest[late] + views[late][0].hold:      # después de los huecos: esos no se arreglan esperando
             raise self._not_yet(views[late], at, now)
@@ -661,7 +665,8 @@ class Buffer:
         if breaks and bisect_right(breaks, before) < bisect_right(breaks, after):
             return _Gap(f"{where} cambió quien publica {topic}, y no se une lo de uno con lo del otro: no se sabe dónde estuvo "
                         f"{name} en t = {seconds(at, d)}")
-        text = (f"{where} no llegó nada que sirva de {topic} ({seconds(after - before, 1)}): no se sabe dónde estuvo {name} "
+        ended = f", y su hold_ms, {track.frame.hold_ms}, ya pasó" if track.hold else ""
+        text = (f"{where} no llegó nada que sirva de {topic} ({seconds(after - before, 1)}){ended}: no se sabe dónde estuvo {name} "
                 f"en t = {seconds(at, d)}")
         if track.frame.kind == fm.TOPIC and after - before <= HISTORY_NS:
             text += f". Si cambia despacio, ponle hold_ms = {-(-(after - before) // 1_000_000)} o más en su [[frame]]"
