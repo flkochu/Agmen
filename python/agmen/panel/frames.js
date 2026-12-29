@@ -2,12 +2,15 @@
 //
 // Es la tercera implementación de esas cuentas, junto a agmen.frames (Python) y <agmen/frames.hpp> (C++): contesta lo
 // mismo, con los mismos motivos y los mismos textos, y pasa los mismos vectores (tests/vectors/marcos_consulta.json, ver
-// python/test_panel_js.py). Las reglas del historial están explicadas en agmen/frames_buffer.py; aquí solo se repiten.
-// Los nombres son los de Python, tal cual (apply_vector, hold_ms, source_time).
+// python/test_panel_js.py). Las reglas del historial están explicadas en agmen/frames_buffer.py; las de un /frames que
+// llegó, en agmen/frames_tree.py (y tests/vectors/marcos_arbol.json); aquí solo se repiten. Los nombres son los de Python,
+// tal cual (apply_vector, hold_ms, source_time).
 //
-//   const b = new AgmenFrames.Buffer();
-//   b.set_tree(filas_de_/frames[0]);                               // el mensaje, como lo decodifica agmen.js
-//   let r = b.lookup({ source: "laser", target: "odom", at: AgmenFrames.LATEST });
+//   const F = AgmenFrames, b = new F.Buffer(), quien = new F.Owner();
+//   // Cada /frames que llega (`fila`: el mensaje, como lo decodifica agmen.js; `env`: su sobre):
+//   if (quien.takes(env.sourceId, now, real, false, F.SOURCE_GONE_NS) !== false) { b.clock = env.clock; b.set_tree(fila); }
+//
+//   let r = b.lookup({ source: "laser", target: "odom", at: F.LATEST });
 //   // La primera vez es NO_DATA. Desde aquí b.topics() dice qué hay que escuchar: ["/odom"]
 //   b.add("/odom", env.tData, env.clock, env.sourceId, fila, now, real);
 //   r = b.lookup({ source: "laser", target: "odom", at: t, now, real });
@@ -16,8 +19,17 @@
 // - Un resultado de JavaScript siempre es "verdadero" en un if: aquí se pregunta r.ok (en Python, `if r:`).
 // - Las horas van en ns y en BigInt, como las da agmen.js. Un número también vale si es entero y cabe exacto (hasta 2^53);
 //   si no, es un error: la hora de hoy en ns no cabe, y redondeada caería hasta 128 ns al lado.
-// - No tiene reloj ni red: `now` (la hora de Agmen) y `real` (una que no se detiene) las da quien lo usa.
-// - /frames llega ya revisado por quien lo publica. Uno mal armado da su motivo, nunca un bucle.
+// - set_tree revisa lo que llegó: se queda con lo que sirve y dice el resto (checked_tree). Si es el mismo de antes, que es lo
+//   normal cada segundo, no hace nada.
+//
+// Lo que le toca a quien lo usa, porque aquí no hay reloj ni red:
+// - `now` (la hora de Agmen) y `real` (una que no se detiene, ej. el tiempo desde que se abrió la página), en ns, en add y en
+//   lookup.
+// - El reloj: b.clock es 0 (real), 1 (de simulación) o 2 (de reproducción), y al empezar 0. Un dato con otro reloj no se usa
+//   (OTHER_CLOCK), así que va el del sobre de /frames.
+// - Quién publica /frames, si son dos: Owner se queda con el primero mientras siga hablando. Pasarle a set_tree los dos lo
+//   cambia todo una y otra vez. (Los datos traen su dueño: de esos se encarga add.)
+// - Decir por qué no hay árbol o datos, si lo sabe: b.tree_note = "nobody" y b.feed(topic).note = "nobody", "silent"…
 //
 // El panel no lo carga al abrir: lo carga quien lo necesite. Sin dependencias. Funciona en el navegador (global
 // `AgmenFrames`) y en Node (require).
@@ -33,10 +45,13 @@
   const RESTART_NS = SEC, GAP_NS = SEC, STOPPED_NS = SEC;
   const MAX_SAMPLES = 20000;
   const SILENCE_NS = SEC, SILENCE_MAX_NS = 3n * SEC, DOUBT_NS = 100n * MS, SETTLE_NS = 5n * SEC;
+  const SOURCE_GONE_NS = 3n * SEC;        // /frames sale cada segundo: con cuánto silencio se pierde a su dueño (hub.py)
   const PERIODS = 8, RATE_SAMPLES = 50, SLOW_HZ = 5;
   const MAX_BYTES = 512 * 1024 * 1024;    // solo aquí: lo más que guarda una grabación entera (keep: null)
   const FIXED = 0, TOPIC = 1, JOINT = 2, PRISMATIC = 1;
   const QUAT_TOLERANCE = 1e-3;
+  const LIST_MAX = 2000, PROBLEMS_MAX = 12, NAME_MAX = 200;              // de un /frames: como en frames_tree.py y frames_config.py
+  const JOINT_NAME_MAX = 64, JOINT_NAMES_MAX = 8192;                     // como en hubproto.py
 
   const NO_TREE = "NO_TREE", UNKNOWN_FRAME = "UNKNOWN_FRAME", NO_PATH = "NO_PATH", NO_DATA = "NO_DATA",
     OTHER_CLOCK = "OTHER_CLOCK", TOO_OLD = "TOO_OLD", NOT_YET = "NOT_YET", QUEUE_FULL = "QUEUE_FULL";
@@ -59,6 +74,8 @@
   }
   /** Una pose, una articulación o un marco con números que no valen. */
   class BadSample extends Error {}
+  /** Un /frames del que no se puede usar nada: pasa de LIST_MAX. */
+  class BadTree extends Error {}
 
   const waits = (e) => WAITING.includes(e.reason) && !e._gap;
   const min = (a, b) => (b < a ? b : a), max = (a, b) => (b > a ? b : a), abs = (a) => (a < 0n ? -a : a);
@@ -76,6 +93,10 @@
   const ns = (x, what) => int64(x, `${what} (una hora en ns)`);
   const nsOrNull = (x, what) => (x === undefined || x === null ? null : ns(x, what));
   const sourceId = (x) => int64(x, "source_id", true);
+  function clockNumber(x, what) {         // 0n no es 0: se compararía mal y todo llegaría "con otro reloj"
+    if (Number.isInteger(x)) return x;
+    throw new TypeError(`${what} es un número: 0 real, 1 de simulación o 2 de reproducción (env.clock); llegó ${tell(x)}`);
+  }
 
   // ---------------- números en un texto, escritos como Python ----------------
   /** Las cifras de `int`.`frac` redondeadas a `digits` decimales; la mitad exacta va al par. */
@@ -122,10 +143,12 @@
   }
   const some = (names, limit = 8) => names.slice(0, limit).map((n) => show(n)).join(", ")
     + (names.length > limit ? ` y ${names.length - limit} más` : "");
-  const codes = (name) => show([...name].map((c) => {
+  /** Una letra, como la escribe Python cuando no se ve: \\x1b, \\u0301, \\U0001f916. */
+  function escaped(c) {
     const n = c.codePointAt(0), hex = n.toString(16);
-    return n < 128 ? c : n < 256 ? "\\x" + hex : n < 65536 ? "\\u" + hex.padStart(4, "0") : "\\U" + hex.padStart(8, "0");
-  }).join(""), 80);
+    return n < 256 ? "\\x" + hex.padStart(2, "0") : n < 65536 ? "\\u" + hex.padStart(4, "0") : "\\U" + hex.padStart(8, "0");
+  }
+  const codes = (name) => show([...name].map((c) => (c.codePointAt(0) < 128 ? c : escaped(c))).join(""), 80);
 
   /** Cuánto se parecen dos textos: SequenceMatcher(None, a, b).ratio() de Python. */
   function likeness(a, b) {
@@ -282,14 +305,283 @@
     };
   }
 
+  // ---------------- un /frames que llegó (frames_tree.py) ----------------
+  /** TypeError si no es un FrameTree, y BadTree si es demasiado grande. Lo que dicen sus números y sus textos no se ve aquí. */
+  function check_shape(who, message) {
+    const bad = (text) => { throw new TypeError(`${who}: va un FrameTree (el mensaje de /frames, como lo decodifica agmen.js) y ${text}`); };
+    const object = (x) => x !== null && typeof x === "object";
+    const numeric = (x) => (Array.isArray(x) && x.every((v) => typeof v === "number")) || x instanceof Float32Array || x instanceof Float64Array;
+    if (Array.isArray(message)) bad("llegó una lista: si son las filas de decodeRows, pásale la primera");
+    if (!object(message)) bad(`llegó ${message === null ? "null" : typeof message}`);
+    for (const key of ["frames", "joints", "topics"]) if (!Array.isArray(message[key])) bad(`${key} no es una lista`);
+    for (const [key, what] of [["frames", "marcos"], ["joints", "grupos de articulaciones"], ["topics", "topics"]])
+      if (message[key].length > LIST_MAX) throw new BadTree(`trae ${message[key].length} ${what} y el máximo es ${LIST_MAX}`);
+    const each = (key, texts, more) => message[key].forEach((x, i) => {
+      const at = `${key}[${i}]`;
+      if (!object(x)) bad(`${at} no es un objeto`);
+      for (const k of texts) if (typeof x[k] !== "string") bad(`${at}.${k} no es un texto`);
+      more(x, at);
+    });
+    each("frames", ["name", "parent", "topic", "joint"], (f, at) => {
+      for (const k of ["kind", "joint_type", "hold_ms"])
+        if (!Number.isInteger(f[k]) || f[k] < 0 || f[k] > 0xffffffff) bad(`${at}.${k} no es un entero de 32 bits`);
+      for (const [k, read] of [["translation", xyz], ["rotation", xyzw], ["axis", xyz]])
+        try { read(f[k]); } catch (e) { bad(`en ${at}.${k} ${e.message}`); }
+    });
+    each("joints", ["name", "state", "command"], (g, at) => {
+      if (!Array.isArray(g.names) || !g.names.every((n) => typeof n === "string")) bad(`${at}.names no es una lista de textos`);
+      for (const k of ["kp", "kd"]) if (!numeric(g[k])) bad(`${at}.${k} no es una lista de números`);
+    });
+    each("topics", ["topic", "frame"], () => {});
+  }
+
+  /** Revisa un /frames que llegó. Lo pudo publicar cualquiera: un marco que no cumple las reglas de robot.toml queda fuera
+   *  con lo que cuelga de él; un grupo de articulaciones o el frame de un topic, solo. Devuelve { tree, problems }: lo que
+   *  sirve, y por qué no lo demás. BadTree si no sirve nada; TypeError si no es un FrameTree.
+   *
+   *  tree.version es la que llegó, sin comprobar: Python la calcula otra vez. */
+  function checked_tree(message) {
+    check_shape("checked_tree", message);
+    return only_good(message);
+  }
+
+  function only_good(message) {
+    const problems = [], joints = good_groups(message, problems), frames = good_frames(message, joints, problems);
+    const topics = good_topics(message, frames, problems);
+    if (problems.length > PROBLEMS_MAX) problems.splice(PROBLEMS_MAX, Infinity, `y ${problems.length - PROBLEMS_MAX} problemas más`);
+    return { tree: { ...message, frames, joints, topics }, problems };
+  }
+
+  const clip = (text) => show(text, 40), quoted = (text) => `'${show(text, 80)}'`;
+  const few = (names) => names.slice(0, 6).map(clip).join(", ") + (names.length > 6 ? ` y ${names.length - 6} más` : "");
+  const letters = (text) => [...text].length;
+  const visible = (c) => c === " " || !/[\p{C}\p{Z}]/u.test(c);
+  function counter(items) {
+    const out = new Map();
+    for (const x of items) out.set(x, (out.get(x) || 0) + 1);
+    return out;
+  }
+
+  /** repr(text) de Python. */
+  function repr(text) {
+    const quote = text.includes("'") && !text.includes('"') ? '"' : "'";
+    const named = { "\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\", [quote]: "\\" + quote };
+    return quote + [...text].map((c) => named[c] || (visible(c) ? c : escaped(c))).join("") + quote;
+  }
+
+  /** Por qué un texto no es un topic tuyo; null si lo es. */
+  function topic_problem(topic) {
+    if (!/^(?:\/[A-Za-z0-9_]+)+$/.test(topic))
+      return show(`nombre de topic inválido '${topic}': empieza con '/' y usa letras, dígitos y '_' separados por '/', ej. /imu o `
+        + "/arca9/articulaciones", 300);
+    return ["/clock", "/frames", "/tf"].includes(topic) || topic.startsWith("/mux/") ? `'${topic}' es un topic de Agmen` : null;
+  }
+
+  /** Por qué no vale el nombre de un marco (frames_config._check_name); null si vale. */
+  function name_problem(name) {
+    if (/^(?:[^\S\ufeff]|[\x1c-\x1f\x85])*$/.test(name)) return 'name está vacío. Ponle un nombre al marco, ej. name = "base_link"';
+    const long = letters(name), shown = () => show(repr(name), 60), nfc = name.normalize("NFC");
+    if (long > NAME_MAX) return `el nombre ${quoted(name)} mide ${long} caracteres y el máximo es ${NAME_MAX}. Acórtalo`;
+    if (![...name].every(visible))
+      return `el nombre ${shown()} tiene un carácter que no se ve (un control, un salto de línea o un espacio raro): nadie podría escribirlo `
+        + "igual. Bórralo";
+    if (name.startsWith(" ") || name.endsWith(" "))
+      return `el nombre ${shown()} empieza o termina con un espacio: casi no se nota, y nadie lo escribiría igual. Bórralo`;
+    if (name.includes("/"))
+      return `el nombre ${quoted(name)} lleva '/', que está reservado (para varios robots, RFC 0013 §4). Usa otro signo, ej. `
+        + show(repr(name.replace(/^\/+|\/+$/g, "").replaceAll("/", "_") || "base_link"), 60);
+    if (nfc !== name)
+      return `el nombre ${quoted(name)} trae una tilde (u otro signo) en un carácter aparte: es '${codes(name)}', y se ve igual que `
+        + `'${codes(nfc)}', que es otro nombre. Pasa al copiar un texto de macOS o de un PDF. Vuelve a escribirlo con el teclado`;
+    return null;
+  }
+
+  /** Por qué no vale el nombre de una articulación (hubproto.joint_name_problem); null si vale. */
+  function joint_problem(name) {
+    if (/^[A-Za-z0-9_][A-Za-z0-9_./:-]*$/.test(name))
+      return name.length > JOINT_NAME_MAX ? `mide ${name.length} caracteres y el máximo es ${JOINT_NAME_MAX}` : null;
+    if (!name) return "está vacío";
+    const c = [...name].find((x) => !/^[A-Za-z0-9_./:-]$/.test(x));
+    if (c === undefined) return `empieza con '${name[0]}'; el primer carácter es una letra, un dígito o '_'`;
+    const code = c.codePointAt(0), hex = (n) => code.toString(16).padStart(n, "0"), known = { " ": "un espacio", ",": "una coma", "=": "un '='" };
+    if (known[c]) return `tiene ${known[c]}`;
+    if (code < 32 || code === 127) return `tiene un carácter de control (0x${hex(2)})`;
+    return visible(c) ? `tiene '${c}'` : `tiene un carácter que no se ve (U+${hex(4).toUpperCase()})`;
+  }
+
+  /** Por qué no vale la lista de nombres de un grupo (hubproto.check_joint_names); null si vale. */
+  function joints_problem(names) {
+    if (!names.length) return 'names está vacía: pon los nombres de las articulaciones en orden, ej. ["cadera", "rodilla"] (o no la pases)';
+    const seen = new Map();
+    let size = names.length - 1;
+    for (const [k, n] of names.entries()) {
+      const why = joint_problem(n);
+      if (why !== null) {
+        const start = [...n].slice(0, JOINT_NAME_MAX).map((c) => (visible(c) ? c : "?")).join("");
+        return `names[${k}] = ${repr(start + (letters(n) > JOINT_NAME_MAX ? "…" : ""))} no es un nombre de articulación válido (${why}). Usa letras `
+          + "(sin acentos), dígitos, '_', '-', '.', '/' o ':', y empieza con letra, dígito o '_', como en el modelo (MuJoCo o URDF), "
+          + 'ej. "FR_hip" o "brazo/codo.1"';
+      }
+      if (seen.has(n))
+        return `'${n}' está dos veces en names (names[${seen.get(n)}] y names[${k}]). Cada articulación va una sola vez: quita una o corrige el nombre`;
+      seen.set(n, k);
+      size += n.length;
+    }
+    return size <= JOINT_NAMES_MAX ? null : `names ocupa ${size} caracteres (los ${names.length} nombres separados por comas) y el máximo es `
+      + `${JOINT_NAMES_MAX}: usa nombres más cortos o reparte las articulaciones en varios grupos (un topic por grupo)`;
+  }
+
+  function good_groups(message, problems) {
+    const names = counter(message.joints.map((g) => g.name)), topics = counter(message.joints.flatMap((g) => [...new Set([g.state, g.command])]));
+    const why = (g) => {
+      if (!/^[A-Za-z0-9_-]+$/.test(g.name)) return "ese nombre no vale: letras sin acentos, dígitos, '_' o '-'";
+      if (names.get(g.name) > 1) return `está ${names.get(g.name)} veces`;
+      const problem = joints_problem(g.names);
+      if (problem) return show(problem, 300);
+      if (!g.state && !g.command) return "no tiene state ni command";
+      if (g.state === g.command) return "state y command son el mismo topic";
+      for (const topic of [g.state, g.command]) {
+        if (!topic) continue;
+        const bad = topic_problem(topic);
+        if (bad) return bad;
+        if (topics.get(topic) > 1) return `otro grupo también usa '${clip(topic)}'`;
+      }                                   // (Python mira además que quepan en su mensaje: con JOINT_NAMES_MAX siempre caben)
+      return null;
+    };
+    const good = [];
+    for (let g of message.joints) {
+      const problem = why(g);
+      if (problem) { problems.push(`no uso el [[joints]] '${clip(g.name)}': ${problem}`); continue; }
+      for (const key of ["kp", "kd"]) {
+        if ((!g[key].length || g[key].length === g.names.length) && g[key].every(Number.isFinite)) continue;
+        problems.push(`no uso el ${key} del [[joints]] '${g.name}': no es un número por articulación`);
+        g = { ...g, [key]: [] };
+      }
+      good.push(g);
+    }
+    return good;
+  }
+
+  function good_frames(message, joints, problems) {
+    const names = counter(message.frames.map((f) => f.name)), owners = counter(joints.flatMap((g) => g.names)), carried = new Map();
+    for (const g of message.joints) for (const t of [g.state, g.command]) if (t) carried.set(t, g.name);
+    const still = ({ translation: t, rotation: q }) => t.every((x) => x === 0) && q.every((x, i) => x === IDENTITY.rotation[i]);
+    const why = (f) => {
+      const problem = name_problem(f.name);
+      if (problem) return problem;
+      if (names.get(f.name) > 1) return `está ${names.get(f.name)} veces`;
+      if (![FIXED, TOPIC, JOINT].includes(f.kind)) return `kind = ${f.kind} no existe en esta versión de Agmen`;
+      let fixed;
+      try {
+        fixed = rigid(xyz(f.translation), xyzw(f.rotation));
+        if (f.kind === JOINT) unit(xyz(f.axis));
+      } catch (e) {
+        if (!(e instanceof BadSample)) throw e;
+        return `su parte fija o su eje no sirve: ${e.message}`;
+      }
+      if (!f.parent && (f.kind !== FIXED || !still(fixed))) return "no tiene padre y dice dónde está: no hay respecto a qué ponerlo";
+      if (f.parent && !names.has(f.parent)) return `cuelga de '${clip(f.parent)}', que no está`;
+      if (f.kind === TOPIC) {
+        if (!still(fixed)) return "lo mueve un topic y además trae una parte fija";
+        return topic_problem(f.topic) || (carried.has(f.topic)
+          ? `su topic, '${clip(f.topic)}', es de las articulaciones de '${clip(carried.get(f.topic))}'` : null);
+      }
+      if (f.kind === JOINT) {
+        if (f.joint_type > PRISMATIC) return `joint_type = ${f.joint_type} no existe en esta versión de Agmen`;
+        const bad = joint_problem(f.joint);
+        if (bad) return `el nombre de su articulación ${bad}`;
+        if (owners.get(f.joint) > 1) return `su articulación, '${f.joint}', está en ${owners.get(f.joint)} [[joints]]`;
+      }
+      return null;
+    };
+    const below = new Map(), bad = new Map();
+    for (const f of message.frames) {
+      if (f.parent) { if (below.has(f.parent)) below.get(f.parent).push(f.name); else below.set(f.parent, [f.name]); }
+      if (bad.has(f.name)) continue;
+      const problem = why(f);
+      if (problem) bad.set(f.name, problem);
+    }
+    /** Los que cuelgan de `start`, a cualquier profundidad, sin pasar por uno malo. */
+    const fall = (start) => {
+      const out = [], stack = [...start], seen = new Set(start);
+      while (stack.length)
+        for (const name of below.get(stack.pop()) || [])
+          if (!seen.has(name) && !bad.has(name)) { seen.add(name); out.push(name); stack.push(name); }
+      return out;
+    };
+    const roots = message.frames.filter((f) => !f.parent && !bad.has(f.name)).map((f) => f.name), good = new Set([...roots, ...fall(roots)]);
+    const lost = new Set([...names.keys()].filter((n) => !good.has(n) && !bad.has(n)));
+    for (const [name, problem] of bad) {
+      const with_it = fall([name]).filter((n) => lost.has(n));
+      for (const n of with_it) lost.delete(n);
+      problems.push(`no uso el marco '${clip(name)}': ${problem}${with_it.length ? `. Tampoco lo que cuelga de él: ${few(with_it)}` : ""}`);
+    }
+    if (lost.size) problems.push(`no uso los marcos ${few([...lost])}: cuelgan unos de otros en un ciclo, sin raíz`);
+    return message.frames.filter((f) => good.has(f.name));
+  }
+
+  function good_topics(message, frames, problems) {
+    const count = counter(message.topics.map((t) => t.topic)), there = new Set(frames.map((f) => f.name)), told = new Set();
+    const moves = new Map(frames.filter((f) => f.kind === TOPIC).map((f) => [f.topic, f.name]));
+    return message.topics.filter(({ topic, frame }) => {
+      const problem = topic_problem(topic) || (count.get(topic) > 1 ? `está ${count.get(topic)} veces`
+        : !there.has(frame) ? `'${clip(frame)}' no está en el árbol`
+        : moves.has(topic) ? `ese topic mueve al marco '${clip(moves.get(topic))}'` : null);
+      if (problem && !told.has(topic)) problems.push(`no uso el frame del topic '${clip(topic)}': ${problem}`);
+      if (problem) told.add(topic);
+      return !problem;
+    });
+  }
+
   // ---------------- el árbol ----------------
-  /** Un FrameTree (el mensaje de /frames), listo para consultarlo. */
+  /** Cómo unir dos raíces en robot.toml. De las dos, cuelga la que no es la de afuera (map, luego odom, luego world). */
+  function join(a, b) {
+    const outer = ["map", "odom", "world"], place = (n) => (outer.indexOf(n) + 1 || 9);
+    const [parent, child] = place(b) < place(a) ? [b, a] : [a, b];
+    return `Para unirlas, dile a robot.toml de dónde cuelga una: [[frame]] con name = "${child}", parent = "${parent}" y topic = "/…" si se `
+      + "mueve, o xyz si no";
+  }
+
+  /** Un FrameTree (el mensaje de /frames), listo para consultarlo. El que llega de la red pasa antes por checked_tree. Uno
+   *  mal armado da un FrameError, nunca un bucle. */
   class Tree {
     constructor(message) {
       this.message = message;
       this.frames = new Map(message.frames.map((f) => [f.name, f]));
       this.joints = new Map();            // articulación → [su grupo, en qué lugar de names está]
       for (const g of message.joints) g.names.forEach((n, i) => this.joints.set(n, [g, i]));
+      this._steps = new Map();            // marco → su parentFrom
+      this._moved = null;                 // topic → los marcos que mueve
+    }
+
+    /** La función que da ese marco visto desde su padre (parentFrom), que se hace una sola vez. */
+    step(frame) {
+      let from = this._steps.get(frame.name);
+      if (from === undefined) {
+        try { from = parentFrom(frame); } catch (e) {
+          if (!(e instanceof BadSample)) throw e;
+          throw new FrameError(NO_PATH, `el árbol de /frames está mal armado: la parte fija de '${frame.name}' no sirve (${e.message}). `
+            + "Revisa a quien lo publica");
+        }
+        this._steps.set(frame.name, from);
+      }
+      return from;
+    }
+
+    /** Los marcos que mueve un topic: [el marco, con qué se reconoce su historial, en qué lugar del mensaje va, cuántos trae]. */
+    moved_by(topic) {
+      if (this._moved === null) {
+        this._moved = new Map();
+        const put = (key, entry) => { if (this._moved.has(key)) this._moved.get(key).push(entry); else this._moved.set(key, [entry]); };
+        for (const f of this.frames.values()) {
+          if (f.kind === TOPIC) put(f.topic, [f, JSON.stringify([f.name, f.parent]), 0, 0]);
+          else if (f.kind === JOINT && this.joints.has(f.joint)) {
+            const [group, index] = this.joints.get(f.joint), n = group.names.length;
+            put(group.state, [f, JSON.stringify([f.name, f.joint, index, n]), index, n]);
+          }
+        }
+      }
+      return this._moved.get(topic);
     }
 
     find(name) {
@@ -317,13 +609,15 @@
 
     path(source, target) {
       const up = this.ancestry(source), down = this.ancestry(target), last = (l, n = 1) => l[l.length - n].name;
-      if (last(up) !== last(down))
-        throw new FrameError(NO_PATH, `'${show(source)}' y '${show(target)}' no están en el mismo árbol: uno llega a la raíz `
-          + `'${show(last(up))}' y el otro a '${show(last(down))}'`);
+      if (last(up) !== last(down)) {
+        const a = show(last(up)), b = show(last(down));
+        throw new FrameError(NO_PATH, `'${show(source)}' y '${show(target)}' no están en el mismo árbol: uno llega a la raíz '${a}' y el otro a `
+          + `'${b}'. ${join(a, b)}`);
+      }
       while (up.length > 1 && down.length > 1 && last(up, 2) === last(down, 2)) { up.pop(); down.pop(); }
       const top = up.pop().name;
       down.pop();
-      return new Path(this, source, target, top, up, down);
+      return new Path(this, top, up, down);
     }
 
     topic_of(frame) {
@@ -337,8 +631,8 @@
 
   /** El camino entre dos marcos: los que hay que subir desde el origen (`up`) y desde el destino (`down`) hasta `top`. */
   class Path {
-    constructor(tree, source, target, top, up, down) {
-      this.source = source; this.target = target; this.top = top; this.up = up; this.down = down;
+    constructor(tree, top, up, down) {
+      this.tree = tree; this.top = top; this.up = up; this.down = down;
       this.moving = [...up, ...down].filter((f) => f.kind !== FIXED);
       this.topics = [...new Set(this.moving.map((f) => tree.topic_of(f)))];
     }
@@ -347,13 +641,7 @@
 
     /** Revisa la parte fija de cada marco, una vez: resolve ya no puede fallar. */
     prepare() {
-      const step = (f) => {
-        try { return [f.name, parentFrom(f)]; } catch (e) {
-          if (!(e instanceof BadSample)) throw e;
-          throw new FrameError(NO_PATH, `el árbol de /frames está mal armado: la parte fija de '${f.name}' no sirve (${e.message}). `
-            + "Revisa a quien lo publica");
-        }
-      };
+      const step = (f) => [f.name, this.tree.step(f)];
       this._up = this.up.map(step); this._down = this.down.map(step);
       return this;
     }
@@ -391,8 +679,8 @@
     }
 
     /** PUNTOS de source, vistos desde target: los gira y los mueve. Va un punto [x, y, z] o { x, y, z }, una lista de
-     *  puntos, un TypedArray con x, y, z seguidos, o un tensor N×3 de agmen.js. Devuelve lo mismo que recibe; los
-     *  arreglos, en Float64Array. FrameError si la consulta no se pudo contestar. */
+     *  puntos (de los dos), un TypedArray con x, y, z seguidos, o un tensor N×3 de agmen.js. Devuelve lo mismo que recibe;
+     *  los arreglos, en Float64Array. FrameError si la consulta no se pudo contestar. */
     apply(points) { return each("apply", points, this._solved()); }
 
     /** VECTORES medidos en los ejes de source (velocidades, fuerzas, normales): solo los gira. */
@@ -403,7 +691,9 @@
       const mine = this._solved();
       let values;
       try { values = poseNumbers(pose); } catch (e) { throw new TypeError(`apply_pose: ${e.message}`); }
-      const t = compose(mine, rigid(...values));
+      let theirs;
+      try { theirs = rigid(...values); } catch (e) { throw new BadSample(`apply_pose: esa pose no sirve (${e.message})`); }
+      const t = compose(mine, theirs);
       return { position: vector(t.translation), orientation: quaternion(unit(t.rotation)) };
     }
 
@@ -413,39 +703,57 @@
     }
   }
 
+  /** Un valor cualquiera, para un error: acotado. */
+  function tell(x) {
+    if (typeof x === "string") return show(JSON.stringify(x), 40);
+    if (typeof x === "bigint") return `${x}n`;
+    if (Array.isArray(x) || (ArrayBuffer.isView(x) && !(x instanceof DataView)))
+      return x.length > 6 ? `una lista de ${x.length}` : `[${Array.from(x, (v) => (Array.isArray(v) ? "[…]" : tell(v))).join(", ")}]`;
+    if (x === null || typeof x !== "object") return String(x);
+    return show(`{ ${Object.keys(x).slice(0, 6).join(", ")} }`, 60).replace("{  }", "{}");
+  }
+
+  const SHAPES = "un punto [x, y, z] o { x, y, z }, una lista de puntos, un TypedArray con x, y, z seguidos o un tensor N×3";
+
   function each(who, points, t) {
+    const fail = (text, Kind = RangeError) => { throw new Kind(`${who}: ${text}`); }, list = (x) => Array.isArray(x) || ArrayBuffer.isView(x);
     const flat = (data) => {
-      if (data instanceof DataView || typeof data[0] === "bigint")
-        throw new TypeError(`${who}: el arreglo va con números, no con enteros de 64 bits`);
+      if (data instanceof DataView) fail(`va ${SHAPES}; llegó un DataView`, TypeError);
+      if (data instanceof BigInt64Array || data instanceof BigUint64Array) fail("el arreglo va con números, no con enteros de 64 bits", TypeError);
+      if (data.length % 3) fail(`el arreglo trae ${data.length} números y van de 3 en 3 (x, y, z)`);
       const out = new Float64Array(data.length);
       for (let i = 0; i < data.length; i += 3) out.set(apply(t, [data[i], data[i + 1], data[i + 2]]), i);
       return out;
     };
-    const one = (p) => {
-      if (p.length !== 3 || !Array.prototype.every.call(p, (x) => typeof x === "number"))
-        throw new RangeError(`${who}: va con 3 números [x, y, z]; llegó [${Array.from(p).join(", ")}]${p.length === 2 ? ". Agrega z = 0" : ""}`);
-      return apply(t, p);
+    const one = (p, i) => {               // `i`: cuál de la lista; null si es uno solo
+      const which = i === null ? "un punto" : `el punto ${i} de la lista`, both = "va con 3 números, [x, y, z] o { x, y, z }";
+      if (list(p)) {
+        if (p.length === 3 && Array.prototype.every.call(p, (x) => typeof x === "number")) return apply(t, p);
+        fail(`${which} ${both}; llegó ${tell(p)}${p.length === 2 ? ". Agrega z = 0" : i === null && p.length > 3 && p.length % 3 === 0
+          ? ". Si son varios puntos seguidos, van en un Float64Array" : ""}`);
+      }
+      let values;
+      try { values = xyz(p); } catch (e) { fail(`${which} ${both}; llegó ${tell(p)}`, TypeError); }
+      return vector(apply(t, values));
     };
-    if (ArrayBuffer.isView(points)) {
-      if (points.length % 3) throw new RangeError(`${who}: el arreglo trae ${points.length} números y van de 3 en 3 (x, y, z)`);
-      return flat(points);
+    if (ArrayBuffer.isView(points)) return flat(points);
+    if (Array.isArray(points)) {
+      const many = points.length && points[0] !== null && typeof points[0] === "object";
+      return many ? points.map(one) : points.length ? one(points, null) : [];
     }
-    if (points && Array.isArray(points.shape) && ArrayBuffer.isView(points.data)) {
+    if (points === null || typeof points !== "object") fail(`va ${SHAPES}; llegó ${tell(points)}`, TypeError);
+    if (Array.isArray(points.shape) && ArrayBuffer.isView(points.data)) {
       const shape = points.shape.map(Number), last = shape[shape.length - 1];
-      if (last !== 3)
-        throw new RangeError(`${who}: el tensor mide ${shape.join("×")} y su última dimensión debe ser 3 (x, y, z)`
-          + `${last === 2 ? ". Agrega z = 0" : ""}`);
+      if (last !== 3) fail(`el tensor mide ${shape.join("×") || "0"} y su última dimensión debe ser 3 (x, y, z)${last === 2 ? ". Agrega z = 0" : ""}`);
+      if (shape.reduce((a, b) => a * b) !== points.data.length) fail(`el tensor dice que mide ${shape.join("×")} y trae ${points.data.length} números`);
       return { shape: points.shape, data: flat(points.data) };
     }
-    if (Array.isArray(points)) {
-      if (!points.length) return [];
-      return Array.isArray(points[0]) || ArrayBuffer.isView(points[0]) ? points.map(one) : one(points);
-    }
-    return vector(apply(t, xyz(points)));
+    return one(points, null);
   }
 
   // ---------------- un topic, un dueño ----------------
-  /** De quién es un topic: el primer source_id que llegó, mientras siga hablando (frames_buffer.Owner). */
+  /** De quién es un topic: el primer source_id que llegó, mientras siga hablando (frames_buffer.Owner). Buffer.add lo hace
+   *  solo; para /frames lo usa quien recibe: ver takes, y arriba el ejemplo. */
   class Owner {
     constructor() {
       this.source = null;
@@ -479,8 +787,11 @@
       return really <= (silence || this.silence(1)) || (!frozen && gap <= (silence || this.silence(0)));
     }
 
-    /** ¿Se usa lo que llegó de `source`? true, o false si el dueño es otro. null: se usa, y el dueño acaba de cambiar. */
+    /** ¿Se usa lo que llegó de `source` (env.sourceId)? true, o false si el dueño es otro. null: se usa, y el dueño acaba de
+     *  cambiar. `now` y `real`: como en Buffer.add. `silence`: cuánto puede callar su dueño antes de perderlo; null = según
+     *  cada cuánto manda, entre 1 y 3 s. `back` y `gone` son de Buffer y split_restarts. */
     takes(source, now, real, back = false, silence = null, gone = false) {
+      source = sourceId(source); now = ns(now, "now"); real = ns(real, "real");
       if (back && source !== this.source) {
         if (this.later) this.talked += min(real - this.later, this.patience());
         this.later = real;
@@ -633,26 +944,49 @@
     constructor({ keep = HISTORY_NS, say = sayOnce(), on_topics = () => {}, recorded = false, ...rest } = {}) {
       unknown("Buffer", rest);
       this.keep = nsOrNull(keep, "keep"); this.recorded = recorded;
-      this.clock = 0;                     // el reloj de este nodo (0 real, 1 de simulación, 2 de reproducción)
+      this._clock = 0;
       this.tree_note = "new";             // sin árbol: "new", "nobody", o el motivo en palabras
       this._say = say; this._on_topics = on_topics;
       this._pairs = new Map();            // los caminos que alguien consultó
       this._state = null;
+      this._received = null;              // el último árbol que se usó, como llegó (en un texto)
       this._order = 0;                    // cuántas muestras han llegado, de todos los topics
       this._room = (more) => this._check_room(more);
     }
 
     // --- el árbol ---
-    /** Aplica un /frames. El historial de lo que no cambió se conserva. */
+    /** Un /frames que llegó, de un solo publicador (ver arriba). Lo revisa (checked_tree), usa lo que sirve y avisa de lo demás.
+     *  El historial de lo que no cambió se conserva. Si es igual al anterior no hace nada. true si se usa; false si no sirve:
+     *  sigue valiendo el anterior. TypeError si no es un FrameTree. */
     set_tree(message) {
+      try { check_shape("set_tree", message); } catch (e) {
+        if (!(e instanceof BadTree)) throw e;
+        this._say(`árbol ${e.message}`, `⚠ no uso el /frames que llegó: ${e.message}`);
+        return false;
+      }
+      const received = JSON.stringify([message.frames, message.joints, message.topics]);       // (es más barato que revisarlo)
+      if (received === this._received) return true;
+      const { tree, problems } = only_good(message);
+      for (const problem of problems) this._say(`árbol ${tree.version} ${problem}`, `⚠ /frames: ${problem}`);
+      this._received = received;
+      this._use(tree);
+      return true;
+    }
+
+    /** Un árbol ya revisado. */
+    _use(message) {
       const old = this._state, tree = new Tree(message);
-      const state = { tree, plans: new Map(), feeds: new Map(), where: new Map(message.topics.map((t) => [t.topic, t.frame])) };
+      const state = { tree, plans: new Map(), feeds: new Map(), tracks: new Map(), where: new Map(message.topics.map((t) => [t.topic, t.frame])) };
       for (const [source, target] of this._pairs.values()) {
-        try { this._make_plan(state, old, source, target); } catch (e) { if (!(e instanceof FrameError)) throw e; }
+        try { this._listen(state, old, tree.path(source, target)); } catch (e) { if (!(e instanceof FrameError)) throw e; }
       }                                   // (si en este árbol no hay camino, la consulta dirá por qué)
       this._state = state;
       this._on_topics();
     }
+
+    /** El reloj con el que se comparan los datos: 0 real, 1 de simulación, 2 de reproducción. Al empezar, el real. */
+    get clock() { return this._clock; }
+    set clock(clock) { this._clock = clockNumber(clock, "clock"); }
 
     get has_tree() { return this._state !== null; }
     /** En qué marco se mide lo que llega por `topic`, según /frames; null si no lo dice. */
@@ -665,19 +999,17 @@
       if (!state) throw this.no_tree();
       const key = JSON.stringify([source, target]), known = state.feeds.size, plan = state.plans.get(key);
       if (plan) return plan;
-      const made = this._make_plan(state, null, source, target);
+      const made = this._make_plan(state, source, target);
       this._pairs.set(key, [source, target]);
       if (state.feeds.size > known) this._on_topics();
       return made;
     }
 
-    _make_plan(state, old, source, target) {
-      const path = state.tree.path(source, target).prepare();
-      for (const topic of path.topics)
-        if (!state.feeds.has(topic)) state.feeds.set(topic, this._feed(state.tree, topic, (old && old.feeds.get(topic)) || null));
-      const feeds = path.topics.map((t) => state.feeds.get(t));
+    _make_plan(state, source, target) {
+      const path = state.tree.path(source, target).prepare(), feeds = this._listen(state, null, path);
       const tracks = path.moving.map((f) => {
-        for (const feed of feeds) for (const t of feed.tracks) if (t.frame.name === f.name) return t;
+        const track = state.tracks.get(f.name);
+        if (track) return track;
         throw new FrameError(NO_PATH, `el árbol de /frames está mal armado: del mismo topic de donde sale '${f.name}' salen poses y `
           + "articulaciones. Revisa a quien lo publica");
       });
@@ -686,16 +1018,21 @@
       return plan;
     }
 
+    /** Los Feed de un camino; los que faltan se empiezan a escuchar. */
+    _listen(state, old, path) {
+      return path.topics.map((topic) => {
+        if (!state.feeds.has(topic)) {
+          const feed = this._feed(state.tree, topic, (old && old.feeds.get(topic)) || null);
+          state.feeds.set(topic, feed);
+          for (const track of feed.tracks) state.tracks.set(track.frame.name, track);
+        }
+        return state.feeds.get(topic);
+      });
+    }
+
     /** El topic con TODOS los marcos que mueve, no solo los del camino: el mensaje ya llega entero. */
     _feed(tree, topic, old) {
-      const moved = [];
-      for (const f of tree.frames.values()) {
-        if (f.kind === TOPIC && f.topic === topic) moved.push([f, JSON.stringify([f.name, f.parent]), 0, 0]);
-        else if (f.kind === JOINT && tree.joints.has(f.joint)) {
-          const [group, index] = tree.joints.get(f.joint), n = group.names.length;
-          if (group.state === topic) moved.push([f, JSON.stringify([f.name, f.joint, index, n]), index, n]);
-        }
-      }
+      const moved = tree.moved_by(topic);
       const count = moved[0][3], feed = new Feed(topic, count), same = old !== null && old.count === count;
       if (same) Object.assign(feed, old, { tracks: [] });    // sus cuentas siguen
       else if (old) feed.restarted = old.restarted;          // lo de los demás topics sigue siendo de antes de eso
@@ -726,11 +1063,11 @@
 
     /** Una muestra de `topic`: un Odometry, Pose, Transform o JointState, como lo decodifica agmen.js. `t`: su t_data;
      *  `now`: la hora de aquí a la que llegó (si no se da, `t`); `real`: lo mismo en tiempo real, que no se detiene (si no se
-     *  da, `now`). true si entró. Si el topic trae otro tipo, va por wrong_type. */
+     *  da, `now`). `clock` y `source`: env.clock y env.sourceId. true si entró. Si el topic trae otro tipo, va por wrong_type. */
     add(topic, t, clock, source, message, now = null, real = null) {
       const feed = this.feed(topic);
       if (!feed) return false;
-      t = ns(t, "t"); source = sourceId(source);
+      t = ns(t, "t"); source = sourceId(source); clock = clockNumber(clock, "add: clock");
       now = now === null ? t : ns(now, "now"); real = real === null ? now : ns(real, "real");
       const value = feed.count ? positions(feed, message) : poseNumbers(message);
       feed.received++; this._order++;
@@ -1162,7 +1499,7 @@
     return segments;
   }
 
-  return { Buffer, LATEST, FrameResult, FrameError, BadSample, Tree, Waiting, waits, split_restarts, similar, seconds,
+  return { Buffer, LATEST, FrameResult, FrameError, BadSample, BadTree, Tree, Owner, Waiting, checked_tree, waits, split_restarts, similar, seconds,
            NO_TREE, UNKNOWN_FRAME, NO_PATH, NO_DATA, OTHER_CLOCK, TOO_OLD, NOT_YET, QUEUE_FULL,
-           OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE, OTHER_SOURCE, HISTORY_NS, MAX_SAMPLES, MAX_BYTES };
+           OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE, OTHER_SOURCE, HISTORY_NS, SOURCE_GONE_NS, MAX_SAMPLES, MAX_BYTES, LIST_MAX };
 });
