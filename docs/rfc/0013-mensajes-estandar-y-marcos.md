@@ -555,8 +555,10 @@ model = "../sim/robot.xml"     # MJCF o URDF
   x. Se prueba con una imagen de verdad.
 - **Lo que no cabe en "un eje por marco" no se adivina**: una articulación
   libre (el cuerpo de un robot de patas) es un marco por topic, y hay que
-  decir cuál; una articulación de bola, o dos articulaciones en un mismo
-  cuerpo, son un error que pide un `[[frame]]` explícito.
+  decir cuál. Una articulación de bola, o dos articulaciones en un mismo
+  cuerpo, dejan ese marco y lo que cuelga de él fuera del árbol, con un aviso;
+  es un error solo si `robot.toml` lo nombra (§5.2). Un `[[frame]]` explícito
+  lo reemplaza.
 - En `robot.toml` queda solo lo que el modelo no sabe: qué topic mueve a
   `base_link`, los marcos `map` y `odom`, el marco de cada topic, y lo que no
   esté en el modelo.
@@ -970,6 +972,16 @@ crea otra raíz.
   respecto a qué ponerlo.
 - Puede haber más de una raíz. Entre dos árboles no hay camino, y una consulta lo dice
   (`NO_PATH`, §3.8).
+
+**Los marcos del modelo que no caben en "un eje por marco" son un error solo si se usan
+(lo decidió Adán el 2026-12-29).** Antes el RFC decía que siempre. Son comunes: la rueda
+loca del robot del tutorial es de bola, y 65 de 156 modelos públicos de MuJoCo traen al
+menos uno.
+
+- Ese marco y los que cuelgan de él quedan fuera de `/frames`, y `agmen run` lo avisa al
+  arrancar: cuáles y por qué.
+- Si `robot.toml` nombra uno (el `parent` de un `[[frame]]` o el `frame` de un `[[topic]]`),
+  `agmen run` no arranca, y el error dice qué `[[frame]]` escribir.
 
 ## 6. Las partes difíciles
 
