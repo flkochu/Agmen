@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import io
+import json
 import math
 import os
 import random
@@ -277,6 +278,151 @@ class TestDiferencias(unittest.TestCase):
             "en el marco 'base_link' cambia su topic",
             "en el marco 'imu' cambia dónde está",
             "el frame de '/imu': en la grabación, 'imu'; en robot.toml, 'base_link'"])
+
+
+class TestEntreDosComputadoras(unittest.TestCase):
+    """El árbol en la sesión de agmen agent: session_fields (la laptop), parse_session y session_diff (el agente)."""
+
+    @staticmethod
+    def viaja(tree):
+        return frames_tree.parse_session(json.loads(json.dumps(frames_tree.session_fields(tree))))
+
+    def diff(self, a, b, told=()):
+        for t in (a, b):
+            if t is not None:
+                t.version = frames_tree.tree_version(t)
+        return frames_tree.session_diff(self.viaja(a), b, told)
+
+    def test_iguales(self):
+        otro_nombre, desordenado = arbol(), arbol(TABLAS[::-1])
+        otro_nombre.robot = "otro"
+        for b in (arbol(), otro_nombre, desordenado):
+            self.assertEqual(self.diff(arbol(), b), [])
+        self.assertEqual(self.diff(None, None), [])
+
+    def test_viaja_entero(self):
+        """Lo que no va es lo que ya va en nombres y ganancias; todo lo demás llega igual."""
+        a = arbol()
+        _, robot, b = self.viaja(a)
+        self.assertEqual((robot, b.topics, b.frames[0].name), (a.robot, a.topics, a.frames[0].name))
+        for x, y in zip(a.frames, b.frames, strict=True):
+            self.assertEqual((x.name, frames_tree._frame(x)), (y.name, frames_tree._frame(y)))
+        self.assertEqual([(g.name, g.state, g.command, g.names, g.kp) for g in b.joints],
+                         [("patas", "/patas/estado", "/patas/cmd", [], []), ("brazo", "/brazo/estado", "", [], [])])
+
+    def test_el_ultimo_bit_no_cuenta(self):
+        """Cada número en el borde de un redondeo: version cambia y el árbol es el mismo."""
+        for campo, mover in (("translation", 1e-15), ("rotation", 1e-12), ("axis", 1e-12), ("translation", 9e-7)):
+            with self.subTest(campo=campo, mover=mover):
+                a, b = arbol(), arbol()
+                borde = 0.0123456785 if campo == "translation" else 0.1234565
+                getattr(a.frames[5], campo).y = borde - mover
+                getattr(b.frames[5], campo).y = borde + mover / 100
+                self.assertEqual(self.diff(a, b), [])
+                self.assertNotEqual(a.version, b.version, "la prueba no prueba nada: version es la misma")
+
+    def test_q_y_menos_q_son_el_mismo_giro(self):
+        a, b = arbol(), arbol()
+        q = b.frames[2].rotation
+        b.frames[2].rotation = msgs.Quaternion(-q.x, -q.y, -q.z, -q.w)
+        self.assertEqual(self.diff(a, b), [])
+
+    def test_un_cambio_chico_de_verdad_si_cuenta(self):
+        a, b = arbol(), arbol()
+        b.frames[2].translation.z += 2e-6
+        self.assertEqual(self.diff(a, b), ["en el marco 'imu' cambia dónde está ([0.01, 0, 0.05] en tu robot.toml, "
+                                           "[0.01, 0, 0.050002] en su robot.toml)"])
+        c = arbol()
+        c.frames[2].rotation.x += 3e-6
+        self.assertRegex(self.diff(a, c)[0], r"en el marco 'imu' cambia cómo está girado \((quat|rpy_deg) \[")
+
+    def test_dice_que_cambia(self):
+        a, b = arbol(), arbol()
+        b.frames[1].kind, b.frames[1].topic, b.frames[1].hold_ms = msgs.FrameKind.FIXED, "", 0
+        b.frames[3].rotation = a.frames[0].rotation
+        b.frames[5].joint = "rodilla"
+        b.frames[6].joint_type = msgs.JointType.REVOLUTE
+        b.joints[1].state = "/z"
+        b.topics[0].frame = "odom"
+        self.assertEqual(self.diff(a, b), [
+            "en [[joints]] 'brazo' cambia state ('/brazo/estado' en tu robot.toml, '/z' en su robot.toml)",
+            "en el marco 'base_link' cambia lo que lo mueve (un topic en tu robot.toml, nada en su robot.toml), su topic "
+            "('/odom' en tu robot.toml, ninguno en su robot.toml), hold_ms (100 en tu robot.toml, 0 en su robot.toml)",
+            "en el marco 'camara' cambia cómo está girado (rpy_deg [0, 12.5, 0] en tu robot.toml, rpy_deg [0, 0, 0] en su "
+            "robot.toml)",
+            "en el marco 'muslo' cambia su articulación ('cadera' en tu robot.toml, 'rodilla' en su robot.toml)",
+            "en el marco 'pie' cambia joint_type (prismatic en tu robot.toml, revolute en su robot.toml)",
+            "el frame de '/imu': en tu robot.toml, 'imu'; en su robot.toml, 'odom'"])
+
+    def test_solo_uno_tiene(self):
+        for a, b, quien in ((arbol(), None, "tu"), (None, arbol(), "su")):
+            self.assertEqual(self.diff(a, b), [
+                f"solo en {quien} robot.toml: [[joints]] patas, brazo",
+                f"solo en {quien} robot.toml: los marcos odom, base_link, imu, camara, camara_optical, muslo y 1 más",
+                f"solo en {quien} robot.toml: el frame de /imu, /camara"])
+
+    def test_kp_de_un_grupo_sin_command(self):
+        """Esas ganancias no van en `ganancias` (que son del command), pero sí en /frames."""
+        a, b = arbol(), arbol()
+        a.joints[1].kp, b.joints[1].kp = [1.5], [2.5]
+        self.assertEqual(self.diff(a, b), ["en [[joints]] 'brazo' cambia kp ([1.5] en tu robot.toml, [2.5] en su "
+                                           "robot.toml)"])
+
+    def test_lo_que_ya_se_dijo_no_se_repite(self):
+        a, b = arbol(), arbol()
+        b.joints = b.joints[1:]
+        self.assertEqual(self.diff(a, b, {"/patas/estado", "/patas/cmd"}), [])
+        self.assertEqual(self.diff(a, b), ["solo en tu robot.toml: [[joints]] patas"])
+
+    def test_dos_nombres_que_se_ven_iguales(self):
+        a, b = arbol(), arbol()
+        a.frames[3].name, b.frames[3].name = "c\u00e1mara", "ca\u0301mara"
+        self.assertEqual(self.diff(a, b), ["solo en tu robot.toml: los marcos c\\xe1mara",
+                                           "solo en su robot.toml: los marcos ca\\u0301mara"])
+
+    def test_sin_el_detalle(self):
+        a, b = arbol(), arbol()
+        corto = frames_tree.parse_session(frames_tree.session_summary(frames_tree.session_fields(a)))
+        self.assertEqual(frames_tree.session_diff(corto, b), [])
+        b.robot = "otro"
+        self.assertEqual(frames_tree.session_diff(corto, b), [], "el nombre del robot no cuenta, tampoco sin el detalle")
+        b.frames[2].topic = "/x"
+        self.assertIn("tiene otros marcos u otras articulaciones", frames_tree.session_diff(corto, b)[0])
+        self.assertEqual(frames_tree.session_diff(corto, b, {"/patas/cmd"}), [], "ya se dijo qué cambia")
+        self.assertIn("en su robot.toml no", frames_tree.session_diff(corto, None)[0])
+
+    def test_lo_mal_formado_se_rechaza(self):
+        def con(**k):
+            return {"version": 5, "robot": "r", "frames": {}, "joints": {}, "topics": {}, **k}
+
+        def marco(**k):
+            return con(frames={"f": k})
+        malos = [(x, "se esperaba un objeto") for x in (None, 7, True, "x", [], [1])]
+        malos += [(con(version=x), "version no es") for x in (None, 0, -1, 1.0, True, "1", 1 << 53)]
+        malos += [(con(robot=7), "robot no es un texto"), (con(otra=1), "'otra', que esta versión no conoce")]
+        malos += [({k: v for k, v in con().items() if k != falta}, f"{falta} no es un objeto")
+                  for falta in ("frames", "joints", "topics")]
+        malos += [(con(**{k: x}), f"{k} no es un objeto") for k in ("frames", "joints", "topics") for x in (None, 7, [])]
+        malos += [(con(**{k: {"": x}}), "nombre vacío") for k, x in (("frames", {}), ("joints", {}), ("topics", "f"))]
+        malos += [(con(frames={"f": x}), "se esperaba un objeto") for x in (None, 7, [])]
+        malos += [(marco(**{k: x}), f"{k} no es un texto") for k in ("parent", "topic", "joint") for x in (None, 7, [])]
+        malos += [(marco(**{k: x}), f"{k} no es un entero") for k in ("kind", "joint_type", "hold_ms")
+                  for x in (None, "1", 1.0, True, -1)]
+        malos += [(marco(**x), "no valen") for x in ({"kind": 3}, {"joint_type": 2}, {"hold_ms": 1 << 32}, {"kind": 10 ** 400})]
+        malos += [(marco(**{k: x}), f"{k} no es una lista de") for k in ("translation", "rotation", "axis")
+                  for n in (4 if k == "rotation" else 3,)
+                  for x in (None, 7, [], [0] * (n - 1), [0] * (n + 1), *([0] * (n - 1) + [y] for y in
+                                                                        ("0", None, True, math.nan, math.inf, 10 ** 400)))]
+        malos += [(marco(modo=1), "'modo', que esta versión no conoce")]
+        malos += [(con(joints={"j": {"kp": x}}), "kp no es una lista de números") for x in (None, 7, ["1"], [math.inf], [1e300])]
+        malos += [(con(topics={"/a": x}), "no es un texto") for x in (None, 7, {})]
+        for malo, dice in malos:
+            with self.subTest(malo=repr(malo)[:90]):
+                with self.assertRaises(ValueError) as ctx:
+                    frames_tree.parse_session(malo)
+                self.assertIn(dice, str(ctx.exception))
+        self.assertIsNone(frames_tree.parse_session({}))
+        self.assertEqual(frames_tree.parse_session(con())[2].frames, [])
 
 
 # --- Las cuentas ------------------------------------------------------------------------------------------------

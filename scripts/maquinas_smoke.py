@@ -113,6 +113,12 @@ def _requisitos_aislado() -> str | None:
         return f"unshare no corrió: {e}"
     if r.returncode != 0:
         return f"este entorno no deja crear espacios de nombres (unshare: {r.stderr.strip()})"
+    uid = uid_normal()[0] if os.geteuid() == 0 else os.geteuid()   # con quien corren los procesos (con sudo, este)
+    for que in (Path(sys.executable), Path(sys.executable).resolve(), ROOT / "python" / "agmen"):
+        if not recorrible_por(que.parent, uid):
+            return (f"los procesos corren como el usuario {uid}, que no puede entrar a {que.parent} (alguna carpeta del "
+                    f"camino no da permiso de paso). Usa un Python que todos puedan ejecutar, ej. "
+                    f"/usr/bin/python3 scripts/maquinas_smoke.py, y una copia de Agmen en una carpeta que todos puedan leer")
     return None
 
 
@@ -367,6 +373,23 @@ except KeyboardInterrupt:
 """
 
 
+# Los marcos del robot (RFC 0013 §3.7), iguales en las dos computadoras.
+MARCOS = """
+[[frame]]
+name = "base_link"
+
+[[frame]]
+name = "camara"
+parent = "base_link"
+xyz = [{}, 0.0, 0.08]
+
+[[frame]]
+name = "camara_optical"
+parent = "camara"
+optical = true
+"""
+
+
 def toml_del_robot(dest: Path, ip: str, puerto: int) -> Path:
     """El robot de dos computadoras del tutorial, con la IP de esta corrida y los nodos de apoyo: los dos de
     maquinas_nodo.py y los tres del [[mux]] (que corre en la laptop; el driver, en el robot).
@@ -400,6 +423,7 @@ def toml_del_robot(dest: Path, ip: str, puerto: int) -> Path:
               '\n[[mux.input]]\nname = "politica"\ntopic = "/cmd/politica"\npriority = 1\n')
     for nombre, donde in (("politica", ""), ("teleop", ""), ("driver", 'machine = "robot"\n')):
         texto += f'\n[[node]]\nname = "{nombre}"\ncmd = ["python", {nodo_mux}, "{nombre}", {marcas}]\n{donde}'
+    texto += MARCOS.format("0.10")
     dest.write_text(texto, encoding="utf-8")
     return dest
 
@@ -567,6 +591,22 @@ def main():
               "publica" in lista and "robot" in filas.get("/imu", "") and "robot" in filas.get("/grande", "")
               and "aquí" in filas.get("/ping", "") and "robot" not in filas.get("/ping", ""), lista)
 
+        # --- 4a. los marcos (RFC 0013 §3.7): /frames lo publica solo agmen run, en la laptop, y llega al robot por el
+        # puente. `agmen frame` corre en el robot, con el hub del robot, y dice de quién lo recibió.
+        arbol = cli("robot", ["frame", "list"], 60)
+        check("con los mismos marcos en las dos computadoras, /frames llega al robot por el puente",
+              arbol.returncode == 0 and "└─ camara_optical" in arbol.stdout and "/frames de 'agmen run'" in arbol.stdout,
+              f"código {arbol.returncode}\n{arbol.stdout}{arbol.stderr}")
+        eco = cli("robot", ["frame", "echo", "camara", "base_link", "--count", "1"], 60)
+        check("agmen frame echo da en el robot la transformación entre dos marcos",
+              eco.returncode == 0 and "0.1000,    0.0000,    0.0800" in eco.stdout,
+              f"código {eco.returncode}\n{eco.stdout}{eco.stderr}")
+        filas = {donde: next((ln.split() for ln in cli(donde, ["topic", "list"]).stdout.splitlines()
+                              if ln.startswith("/frames ")), ["", "", ""]) for donde in ("laptop", "robot")}
+        check("y nadie más lo publica: un solo emisor, en la laptop (no en el robot)",
+              filas["laptop"][2] == filas["robot"][2] == "1" and "aquí" in filas["laptop"] and "aquí" not in filas["robot"],
+              str(filas))
+
         # --- 4b. la diferencia de relojes (bloque 5, RFC 0011 §3.6): agmen node list la muestra. Las dos
         # "computadoras" comparten el reloj del kernel (en los dos modos): la diferencia medida tiene que ser chica.
         nodos, dif = "", None
@@ -679,6 +719,25 @@ def main():
               and otro_mux.dijo("la entrada 'ia' del [[mux]] 'brazo' escucha '/cmd/ia_del_robot' en su robot.toml y "
                                 "'/cmd/ia' en el tuyo"),
               f"código {code}\n{otro_mux.out}\n--- agmen agent ---\n{del_robot}")
+        toml.write_text(original, encoding="utf-8")
+
+        # --- un marco en otro lugar en cada computadora (RFC 0013 §3.7)
+        de_la_laptop.write_text(original, encoding="utf-8")
+        toml.write_text(original.replace(MARCOS.format("0.10"), MARCOS.format("0.12")), encoding="utf-8")
+        n0, b0, h0, l0 = arranques(), befores_del_robot(), hubs_del_robot(), len(agente.lines)
+        otros = lanzar("laptop", "run_marcos", ["run", str(de_la_laptop), "--no-browser", "--no-web"])
+        wait_for(lambda: not otros.vivo(), 60)
+        code = otros.p.poll()
+        if code is None:
+            code = otros.detener()
+        del_robot = "".join(agente.lines[l0:])
+        check("con un marco en otro lugar en cada computadora, agmen run no arranca ningún nodo en ninguna, sale con 2 y "
+              "dice cuál y dónde está en cada una",
+              code == 2 and not otros.dijo("▶ iniciado") and "▶ iniciado" not in del_robot and arranques() == n0
+              and befores_del_robot() == b0 and hubs_del_robot() == h0
+              and otros.dijo("en el marco 'camara' cambia dónde está ([0.1, 0, 0.08] en tu robot.toml, [0.12, 0, 0.08] en "
+                             "su robot.toml)"),
+              f"código {code}\n{otros.out}\n--- agmen agent ---\n{del_robot}")
         toml.write_text(original, encoding="utf-8")
 
         # --- 6. el firewall
