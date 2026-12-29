@@ -502,12 +502,14 @@ class _PurePublisher(_NetSend):
         self._topic_id = wire.topic_id(self.topic)
         # Modo red (RFC 0011 §3): los destinos que no son 127.0.0.1 salen por otro socket (_net_sock).
         self._init_net(_net_ip() if hp.is_topic(to) else None)
+        self.dests: list[tuple[str, int]] = [] if hp.is_topic(to) else [_addr(to)]
+        # El puerto, antes del Fanout (que abre sockets y un hilo): si no hay, no queda nada abierto. Por topic, local
+        # (nivel 2): Windows no pregunta por el firewall.
+        self._sock = (_tcp.bind_libre(self._sock, hp.LOCALHOST) if hp.is_topic(to)
+                      else _bind_sender(self._sock, self.dests[0]))
         self._tcp = (_tcp.Fanout(self.topic, self.source_id, self._topic_id, net=hp.is_topic(to),
                                  net_ip=self._net_ip) if self.arrow else None)
         if hp.is_topic(to):
-            self.dests: list[tuple[str, int]] = []
-            # Local (nivel 2): Windows no pregunta por el firewall.
-            self._sock = _tcp.bind_libre(self._sock, hp.LOCALHOST)
             self._sock.setblocking(False)
             self._lock = threading.Lock()
             self._link = None
@@ -523,8 +525,6 @@ class _PurePublisher(_NetSend):
                 time.sleep(0.005)
                 self._drain()
         else:
-            self.dests = [_addr(to)]
-            self._sock = _bind_sender(self._sock, self.dests[0])
             self._link = None
             if self._tcp is not None:
                 # Dirección fija: a otra computadora espera hasta 1 s, una sola vez (§13 C).
