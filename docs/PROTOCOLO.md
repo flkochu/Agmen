@@ -135,7 +135,7 @@ lo avisa, sin tratarlo como un error: es de quien tenía antes ese puerto, o de
 alguien que publica directo a la dirección sin decir el topic. Si venía por memoria
 compartida, también lo descarta, pero devuelve su bloque ("suelto el bloque") sin
 abrirlo. Quien escucha una dirección fija, o todos los topics, acepta cualquier
-`topic_id`. *(Regla por confirmar por Adán. No cambia ningún byte.)*
+`topic_id`. *(Regla confirmada por Adán el 2026-12-29. No cambia ningún byte.)*
 
 ## Memoria compartida (flags.SHM, desde Agmen 0.11)
 
@@ -296,7 +296,7 @@ agmen-hub/1 <operación> clave=valor clave=valor ...
   dirección (IP y puerto) y se lo dice a sus publicadores. Solo quita a los de otro
   `pid` que también se registraron desde el puerto que dicen. Un `port` distinto del
   de salida no quita a nadie ni se quita, y tampoco las entradas de otras
-  computadoras (`machine=`): caducan a los 3 s, como siempre. *(Regla por confirmar por Adán. No cambia ningún byte.)*
+  computadoras (`machine=`): caducan a los 3 s, como siempre. *(Regla confirmada por Adán el 2026-12-29. No cambia ningún byte.)*
 - Un valor que no es UTF-8 después de leer sus `%XX` es un error. Por ejemplo, `%FF`
   (el byte 0xFF nunca va en UTF-8). Antes de 0.15.0, un datagrama así dejaba sordo al hub.
 
