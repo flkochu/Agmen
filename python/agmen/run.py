@@ -201,7 +201,8 @@ class RobotConfig:
     joints: list[JointsConfig] = field(default_factory=list)   # [[joints]] del perfil activo (RFC 0013 §3.4)
     # Las entradas de [[mux]] (del perfil activo) que heredan la lista de un [[joints]] (RFC 0013 D6 = d).
     inherited: list[InheritedNames] = field(default_factory=list)
-    frames: list[FrameConfig] = field(default_factory=list)   # [[frame]] del perfil activo, ya revisados (RFC 0013 §3.6)
+    # Los marcos del perfil activo, ya revisados (RFC 0013 §3.6): los de [robot] model y los [[frame]].
+    frames: list[FrameConfig] = field(default_factory=list)
 
     def topics_used(self) -> set[str]:
         """Los topics que este robot.toml dice que usa: [[topic]], los de los [[mux]],
@@ -984,7 +985,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     _check_keys(data, {"robot", "node", "mux", "topic", "hub", "web", "clock", "record", "profile", "machine",
                        "joints", "frame"}, path.name)
     robot = data.get("robot", {})
-    _check_keys(robot, {"name", "before", "profile"}, "[robot]")
+    _check_keys(robot, {"name", "before", "profile", "model"}, "[robot]")
     if not isinstance(robot.get("name", ""), str):
         raise ConfigError(f"[robot] name es el nombre del robot, un texto, ej. name = \"mi_robot\"; llegó "
                           f"{_show(robot['name'])}")
@@ -1233,10 +1234,14 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     mux_configs = [m for m in mux_configs if _runs_in(m.profiles, profile)]
     frames: list[FrameConfig] = []
     frame_warnings: list[str] = []
-    if places is not None:   # hay [[frame]] o algún [[topic]] con frame: el árbol, antes de arrancar (regla 1)
-        from .frames_config import check_frames
+    if places is not None or "model" in robot:
+        # Hay [[frame]], algún [[topic]] con frame o un modelo del robot: el árbol, antes de arrancar (regla 1).
+        from .frames_config import Places, check_frames, read_model
 
-        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places)
+        places = places or Places(path.name, text, data)
+        model, model_joints, notes = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None, ())
+        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places, model, model_joints)
+        frame_warnings += notes
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
     joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
     # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al

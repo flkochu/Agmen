@@ -30,8 +30,9 @@ Las clases de marco (kind):
                     translation y rotation valen NaN para que nadie los use sin querer
 
 Un marco "unsupported" no impide leer los demás: si robot.toml lo declara con un
-[[frame]] explícito, ese lo reemplaza y todo sirve. Quien llama lo comprueba con
-Model.check(replaced=los nombres que robot.toml declara).
+[[frame]] explícito, ese lo reemplaza y todo sirve. `agmen run` lo hace así con
+[robot] model (agmen.frames_config); quien lea un modelo por su cuenta puede
+comprobarlo con Model.check(replaced=los nombres que ya tiene).
 
 Reglas de los nombres (nada se descarta callado: lo que no salió tal cual está en Model.notes):
 
@@ -70,6 +71,9 @@ import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from xml.parsers import expat
+
+from . import frames_config
+from .run import ConfigError
 
 FIXED, JOINT, FREE, UNSUPPORTED = "fixed", "joint", "free", "unsupported"
 REVOLUTE, PRISMATIC = "revolute", "prismatic"
@@ -197,8 +201,9 @@ def _suggest(name: str, valid) -> str:
     return f"¿Quisiste decir {_q(close[0])}?" if close else "Revisa el nombre"
 
 
-def _write_frame(name: str) -> str:
-    return f"Escribe en robot.toml un [[frame]] explícito con name = \"{_clean(name)}\""
+def _write_frame(name: str, parent: str) -> str:
+    return (f"Escribe en robot.toml un [[frame]] con name = \"{_clean(name)}\", parent = \"{_clean(parent)}\" y dónde está: "
+            f"xyz (si no se mueve), topic, o joint y axis")
 
 
 def _es_xacro(path, line: int) -> ModelError:
@@ -211,17 +216,11 @@ def _es_xacro(path, line: int) -> ModelError:
 
 def _check_name(name: str, file: str, line: int, what: str) -> None:
     """La misma regla que el name de un [[frame]] en robot.toml."""
-    if not name.strip():
-        raise ModelError(file, line, f"{what} tiene el nombre en blanco", "Ponle uno, ej. 'base_link'")
-    if not name.isprintable():
-        raise ModelError(file, line, f"{what} {_q(name)} tiene en el nombre un carácter que no se ve (un control, un salto "
-                         f"de línea o un espacio raro), y nadie podría escribirlo igual", "Bórralo")
-    if name != name.strip():
-        raise ModelError(file, line, f"{what} {_q(name)} tiene un espacio al principio o al final del nombre: casi no se "
-                         f"nota, y nadie lo escribiría igual", "Bórralo")
-    if "/" in name:
-        raise ModelError(file, line, f"{what} {_q(name)} lleva '/' en el nombre, que está reservado en los marcos",
-                         f"Usa otro signo, ej. {_q(name.strip('/').replace('/', '_') or 'base_link')}")
+    try:
+        frames_config._check_name(name, what)
+    except ConfigError as e:
+        problem, _, fix = str(e).partition(". ")
+        raise ModelError(file, line, problem, fix) from None
 
 
 def _check_finite(values, file: str, line: int, what: str) -> None:
@@ -440,7 +439,7 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, err,
     kind = attr(node, "type", what)
     if kind in _URDF_NO_CABE:
         return _unsupported(link, parent, f"{what} es {kind}, y un marco se mueve sobre un solo eje. "
-                            f"{_write_frame(link)}", path, node.line)
+                            f"{_write_frame(link, parent)}", path, node.line)
     if kind not in _URDF_TYPES:
         raise err(node, f"{what} dice type = {_q(kind)}, que no existe",
                   f"{_suggest(kind, _URDF_TYPES)} Los tipos son: {', '.join(_URDF_TYPES)}")
@@ -501,7 +500,7 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, err,
             why = (f"con multiplier = {multiplier:g}, y un marco solo puede moverse igual (1) o al revés (-1)"
                    if abs(multiplier) != 1 else
                    "que a su vez imita a otra" if leader.all("mimic") else "que no se mueve sobre un solo eje")
-            return _unsupported(link, parent, f"{what} imita (mimic) a {_q(joint)}, {why}. {_write_frame(link)}",
+            return _unsupported(link, parent, f"{what} imita (mimic) a {_q(joint)}, {why}. {_write_frame(link, parent)}",
                                 path, node.line)
         # q = ±líder + offset: el offset pasa a la parte fija, y el signo, al eje
         fixed = _compose(fixed, _shift(joint_type, axis, offset))
@@ -737,8 +736,9 @@ class _MjcfReader:
                 cameras.append((i, self.claim(self.name("camera", i), "camera", i, "la cámara")))
         for i, name in cameras:
             moving = int(m.cam_mode[i]) != self.mj.mjtCamLight.mjCAMLIGHT_FIXED
+            parent = self.anchor[int(m.cam_bodyid[i])][0]
             self.attached("camera", "cam", i, name, f"la cámara se mueve sola (mode = {self.camera_mode(i)}). "
-                          f"{_write_frame(name)}, o ponle mode=\"fixed\"" if moving else "")
+                          f"{_write_frame(name, parent)}, o ponle mode=\"fixed\"" if moving else "")
             file, line = self.where("camera", i)
             optical = self.claim(self.name("camera", i) + "_optical", "camera", i, "el marco óptico")
             self.frames.append(Frame(optical, name, FIXED, _CERO, _MEDIA_VUELTA_X, file=file, line=line))
@@ -766,7 +766,9 @@ class _MjcfReader:
         """El marco de algo que va fijo a un cuerpo (una cámara o un site)."""
         parent, at, lost = self.anchor[int(getattr(self.m, f"{kind}_bodyid")[i])]
         file, line = self.where(tag, i)
-        if problem := (lost and f"{lost}. Ponle name a ese cuerpo") or problem:
+        if lost:
+            problem = f"{lost}. {_write_frame(name, parent)}; o ponle name a ese cuerpo"
+        if problem:
             self.frames.append(_unsupported(name, parent, problem, file, line))
         else:
             pose = self.pose(kind, i, file, line, f"el marco {_q(name)}")
@@ -793,7 +795,8 @@ class _MjcfReader:
         self.claim(name, "body", i, "el cuerpo")
         self.anchor.append((name, (_CERO, _SIN_GIRO), ""))
         if lost:
-            frame = _unsupported(name, parent, f"{lost}. Ponle name a ese cuerpo", file, line)
+            frame = _unsupported(name, parent, f"{lost}. {_write_frame(name, parent)}; o ponle name a ese cuerpo",
+                                 file, line)
         elif mocap or (len(joints) == 1 and int(m.jnt_type[first]) == self.mj.mjtJoint.mjJNT_FREE):
             frame = Frame(name, parent, FREE, *fixed, file=file, line=line)
         elif not joints:
@@ -802,7 +805,7 @@ class _MjcfReader:
             which = ", ".join(_q(self.name("joint", j) or "sin nombre") for j in joints)
             frame = _unsupported(name, parent, f"el cuerpo tiene {len(joints)} articulaciones ({which}), y un marco se "
                                  f"mueve con una sola. "
-                                 f"{_write_frame(name)} (y otro por cada articulación de más), o usa un cuerpo por "
+                                 f"{_write_frame(name, parent)} (y otro por cada articulación de más), o usa un cuerpo por "
                                  f"articulación en el modelo", file, line)
         else:
             frame = self.jointed(name, parent, fixed, first, file, line)
@@ -813,10 +816,11 @@ class _MjcfReader:
         m, joint = self.m, self.name("joint", j)
         if int(m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL:
             return _unsupported(name, parent, f"la articulación {_q(joint)} es de bola, y un marco se mueve sobre un solo "
-                                f"eje. {_write_frame(name)}", file, line)
+                                f"eje. {_write_frame(name, parent)}", file, line)
         if not joint:
             return _unsupported(name, parent, "su articulación no tiene nombre, y el estado de las articulaciones se busca "
-                                "por nombre. Ponle name a ese <joint> en el modelo", file, line)
+                                f"por nombre. {_write_frame(name, parent)}; o ponle name a ese <joint> en el modelo",
+                                file, line)
         joint_type = REVOLUTE if int(m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_HINGE else PRISMATIC
         axis = tuple(float(v) + 0.0 for v in m.jnt_axis[j])
         # en MuJoCo, con q = ref el cuerpo está donde dice su pos: ese desfase va en la parte fija

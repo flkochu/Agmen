@@ -15,6 +15,9 @@ Perfiles (RFC 0011): cada tabla se lee y se revisa por sí sola, sea del perfil 
 perfil activo y, como los topics y los nombres de [[joints]], también para los demás perfiles, en lo que toca a las
 tablas que nombran ese perfil: un error de dedo en 'sim' no espera a que corras --sim. Lo que solo le falta a un
 perfil que ninguna de esas tablas nombra se dice al usarlo.
+
+El modelo del robot (D18): con [robot] model, los marcos de ese archivo (agmen.model) entran al árbol de todos los
+perfiles, y robot.toml agrega los suyos. from_model dice qué queda de él en un perfil.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .run import (ConfigError, JointsConfig, TopicConfig, _check_keys, _clip, _fmt_profiles, _parse_profiles,
                   _runs_in, _show, tomllib)
@@ -40,6 +44,8 @@ OPTICAL = (-0.5, 0.5, -0.5, 0.5)
 QUAT_TOLERANCE = 1e-3                            # cuánto puede apartarse de 1 la longitud de quat
 HOLD_MS_MAX = 2**32 - 1                          # hold_ms viaja en /frames como u32 (§3.7)
 _ROTATIONS = ("rpy_deg", "quat", "optical")
+FREE, UNSUPPORTED = "free", "unsupported"        # clases que solo vienen del modelo, y no llegan a /frames: from_model
+_OUT_SHOWN = 5                                   # marcos del modelo que no caben que se explican, como mucho
 _CYCLE_SHOWN = 12                                # marcos de un ciclo que se escriben, como mucho
 
 
@@ -60,6 +66,7 @@ class FrameConfig:
     override: bool = False                                          # reemplaza al del modelo del robot (D18)
     file: str = field(default="", compare=False)                    # dónde está escrito...
     line: int = field(default=0, compare=False)                     # ...y en qué línea (0 = no se sabe)
+    problem: str = field(default="", compare=False)                 # solo del modelo, "unsupported": por qué no cabe
 
     @property
     def place(self) -> str:
@@ -170,6 +177,18 @@ class Places:
 
     def at(self, key: str, index: int) -> str:
         return _place(self.file, self.line(key, index))
+
+    def at_key(self, key: str, value) -> str:
+        """Lo mismo para una línea `key = value` fuera de una lista de tablas (como model, de [robot])."""
+        found = []
+        for i, text in enumerate(self._text.split("\n"), start=1):
+            if key in text and "=" in text:
+                try:
+                    if tomllib.loads(text) == {key: value}:
+                        found.append(i)
+                except tomllib.TOMLDecodeError:
+                    pass
+        return _place(self.file, found[0] if len(found) == 1 else 0)
 
 
 # --- Leer cada tabla --------------------------------------------------------------------------------------------
@@ -417,25 +436,69 @@ def topic_frame(raw: dict, index: int, places: Places) -> str:
     return value
 
 
+# --- El modelo del robot (D18) ----------------------------------------------------------------------------------
+
+def read_model(value, base_dir: Path, places: Places) -> tuple[list[FrameConfig], tuple[str, ...], tuple[str, ...]]:
+    """Lee el modelo de [robot] model: (sus marcos, los nombres de sus articulaciones, lo que hay que decirle al
+    usuario). ConfigError si no se puede leer."""
+    from .model import ModelError, load_model
+
+    where = f"{places.at_key('model', value)}[robot] model"
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where} es la ruta del modelo del robot (un URDF o el XML de MuJoCo), vista desde la carpeta de "
+                          f"{places.file}, ej. model = \"robot.xml\"; llegó {_show(value)}")
+    try:
+        model = load_model(base_dir / value)
+    except ModelError as e:
+        raise ConfigError(f"{where}: {e}") from None
+    frames = [FrameConfig(f.name, f.parent, f.kind, f.translation, f.rotation, joint=f.joint, joint_type=f.joint_type,
+                          axis=f.axis, file=f.file, line=f.line, problem=f.problem) for f in model.frames]
+    return frames, model.joints, model.notes
+
+
+def from_model(model: Sequence[FrameConfig], here: Sequence[FrameConfig]) -> tuple[list[FrameConfig], dict, list]:
+    """Lo que un perfil toma del modelo, si sus [[frame]] son `here`: (los marcos que entran al árbol; los que no, nombre
+    → (él, por culpa de cuál); los que se mueven libres y nadie dice dónde están).
+
+    - Con override = true, un [[frame]] reemplaza al del modelo que se llama igual.
+    - Uno que no cabe en "un eje por marco" queda fuera, con lo que cuelga de él, salvo que un [[frame]] lo declare. No
+      pide override: el modelo no decía dónde está.
+    - Uno que se mueve libre lo mueve un topic, y cuál lo dice un [[frame]] (tampoco pide override). Si ninguno lo dice,
+      es una raíz: lo que cuelga de él sí se sabe, y dónde está él, no."""
+    declared = {f.name for f in here}
+    replaced = {f.name for f in here if f.override}
+    kept, out, free = [], {}, []
+    for f in model:                                  # el padre siempre va antes que el hijo
+        cause = f if f.kind == UNSUPPORTED else out[f.parent][1] if f.parent in out else None
+        if f.name in replaced or (f.name in declared and (cause is not None or f.kind == FREE)):
+            continue
+        if cause is not None:
+            out[f.name] = f, cause
+            continue
+        if f.kind == FREE:
+            free.append(f)
+            f = FrameConfig(f.name, file=f.file, line=f.line)
+        kept.append(f)
+    return kept, out, free
+
+
 # --- Revisar el árbol -------------------------------------------------------------------------------------------
 
-def frames_of(declared: Sequence[FrameConfig], profile: str, model: Sequence[FrameConfig] = ()) -> list[FrameConfig]:
-    """Los marcos de un perfil: los del modelo del robot (D18), menos los que un [[frame]] de ese perfil reemplaza con
-    override, y los de robot.toml que se usan en él."""
-    here = [f for f in declared if _runs_in(f.profiles, profile)]
-    replaced = {f.name for f in here if f.override}
-    return [f for f in model if f.name not in replaced] + here
+def frames_of(declared: Sequence[FrameConfig], profile: str) -> list[FrameConfig]:
+    """Los [[frame]] de un perfil."""
+    return [f for f in declared if _runs_in(f.profiles, profile)]
 
 
 def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[str], joints: Sequence[JointsConfig],
-                 topics: Sequence[TopicConfig], places: Places | None = None,
-                 model: Sequence[FrameConfig] = ()) -> tuple[list[FrameConfig], list[str]]:
+                 topics: Sequence[TopicConfig], places: Places | None = None, model: Sequence[FrameConfig] = (),
+                 model_joints: Sequence[str] | None = None) -> tuple[list[FrameConfig], list[str]]:
     """Revisa el árbol en cada perfil y devuelve (los marcos del perfil activo, los avisos). ConfigError con el archivo
     y la línea si algo está mal.
 
     `declared`, `joints` y `topics` son los de TODO el archivo (de todos los perfiles); `profile`, el activo, y
-    `known`, todos los conocidos. `model`: los marcos que vengan del modelo del robot (D18), con las mismas reglas: un
-    [[frame]] con el nombre de uno del modelo es un error, salvo que diga override = true, y entonces lo reemplaza."""
+    `known`, todos los conocidos. `model` y `model_joints`: los marcos y las articulaciones del modelo del robot (D18),
+    con las mismas reglas: un [[frame]] con el nombre de uno del modelo es un error, salvo que diga override = true, y
+    entonces lo reemplaza."""
     for f in model:
         _check_nfc(f.name, f"{f.place}modelo del robot")
     in_model = {f.name for f in model}
@@ -446,12 +509,31 @@ def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[
                    if model else "y este robot.toml no usa ningún modelo.")
             raise ConfigError(f"{f.place}el marco {_q(f.name)} dice override = true, que reemplaza a un marco del modelo "
                               f"del robot, {why} Quita override")
+    if model_joints is not None:
+        _check_joints_in_model(declared, joints, places, model_joints)
     for x in (profile, *(p for p in known if p != profile)):
         tree = _Tree(declared, model, joints, topics, places, x, profile)
         tree.check()
         if x == profile:
             active = tree
     return active.frames, active.warnings()
+
+
+def _check_joints_in_model(declared, joints, places, model_joints: Sequence[str]) -> None:
+    """Cada nombre de [[joints]] es una articulación del modelo, o de un [[frame]] que la declara (el modelo no la trae)."""
+    known = {*model_joints, *(f.joint for f in declared if f.joint)}
+    for i, j in enumerate(joints):
+        for n in j.names:
+            if n in known:
+                continue
+            near = _hint(n, model_joints)
+            raise ConfigError(
+                f"{places.at('joints', i) if places is not None else ''}[[joints]] '{j.name}' nombra {_q(n)}, y el modelo "
+                f"del robot no tiene una articulación de un solo eje con ese nombre. "
+                + (f"¿Quisiste decir {_q(near)}?" if near is not None and _nfc(near) != _nfc(n) else
+                   f"Hay una que se ve igual, escrita con otros caracteres: '{_codes(near)}'" if near is not None else
+                   f"Las del modelo: {_some(model_joints)}" if model_joints else "El modelo no tiene ninguna")
+                + f". Si no está en el modelo, declara el marco que mueve: [[frame]] con joint = \"{_clip(n, 80)}\" y axis")
 
 
 def check_sources(frames: Sequence[FrameConfig], uses: Iterable[tuple[str, str, str]], carries: dict, note: str) -> None:
@@ -481,8 +563,10 @@ class _Tree:
     def __init__(self, declared, model, joints, topics, places, profile: str, active: str) -> None:
         self.declared, self.all_joints, self.places = [*model, *declared], joints, places
         self.profile, self.active = profile, profile == active
-        self.frames = frames_of(declared, profile, model)
-        self.in_model = {id(f) for f in model}
+        here = frames_of(declared, profile)
+        kept, self.out, self.free = from_model(model, here)
+        self.frames = kept + here
+        self.in_model = {id(f) for f in kept}
         self.joints = [j for j in joints if _runs_in(j.profiles, profile)]
         self.topics = [(i, t) for i, t in enumerate(topics) if _runs_in(t.profiles, profile)]
         self.by_name: dict[str, FrameConfig] = {}
@@ -526,7 +610,7 @@ class _Tree:
                 continue
             what = f.topic if f.kind == "topic" else f.joint
             other = movers.setdefault((f.kind, what), f)
-            if other is f or not self.mine(f, other):
+            if other is f or not self.mine(f, other) or id(f) in self.in_model:     # (en el modelo, un <mimic>)
                 continue
             if f.kind == "topic":
                 raise ConfigError(f"{f.place}el topic {_q(what)} mueve a dos marcos, {_q(other.name)} y {_q(f.name)}"
@@ -544,8 +628,9 @@ class _Tree:
                 f"marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = true, y este "
                 f"reemplaza al del modelo")
 
-    @staticmethod
-    def _other(f: FrameConfig) -> str:
+    def _other(self, f: FrameConfig) -> str:
+        if id(f) in self.in_model:
+            return f"El otro viene del modelo del robot{f' ({_place(f.file, f.line)[:-2]})' if f.file else ''}. "
         return f"El otro está en la línea {f.line}. " if f.line else ""
 
     def _elsewhere(self, items) -> str:
@@ -553,6 +638,8 @@ class _Tree:
         return _fmt_profiles(tuple(dict.fromkeys(p for i in items for p in i.profiles)))
 
     def _no_parent(self, f: FrameConfig) -> str:
+        if f.parent in self.out:
+            return self._left_out(f"{f.place}el marco {_q(f.name)} cuelga de", f.parent)
         text = f"{f.place}el marco {_q(f.name)} cuelga de {_q(f.parent)}, que no existe"
         others = [o for o in self.declared if o.name == f.parent]
         if others:
@@ -565,6 +652,13 @@ class _Tree:
         return (f"{text}{self.note}. " + (f"Marcos declarados: {_some(rest)}. " if rest else "")
                 + f"Si {_q(f.parent)} es la raíz del árbol, declárala, sin parent:\n\n"
                   f"  [[frame]]\n  name = \"{_clip(f.parent, 80)}\"")
+
+    def _left_out(self, text: str, name: str) -> str:
+        """robot.toml nombra un marco del modelo que quedó fuera del árbol: por qué, y qué [[frame]] escribir (§5.2)."""
+        f, cause = self.out[name]
+        why = "" if cause is f else f"cuelga de {_q(cause.name)}, y "
+        return (f"{text} {_q(name)}{self.note}, que está en el modelo del robot ({f.place.removesuffix(': ')}) y no cabe en "
+                f"el árbol: {why}{cause.problem}")
 
     def _cycles(self) -> None:
         done: set[str] = set()
@@ -624,7 +718,7 @@ class _Tree:
                 raise ConfigError(f"{f.place}el marco {_q(f.name)} dice joint = \"{_clip(f.joint)}\", que está en dos "
                                   f"grupos, [[joints]] '{a.name}' y '{b.name}'{self.when(f, a, b)}: no se sabe cuál lo "
                                   f"mueve. Quítala de uno")
-            if f.joint not in self.groups and self.mine(f):
+            if f.joint not in self.groups and self.mine(f) and id(f) not in self.in_model:   # (esas, en warnings)
                 raise ConfigError(self._no_joint(f))
 
     def _no_joint(self, f: FrameConfig) -> str:
@@ -656,6 +750,8 @@ class _Tree:
                                   f"la línea frame = \"{_clip(t.frame, 80)}\" de este [[topic]]")
             if not t.frame or t.frame in self.by_name or not self.mine(t):
                 continue
+            if t.frame in self.out:
+                raise ConfigError(self._left_out(f"{place}el topic '{t.name}' dice frame =", t.frame))
             text = f"{place}el topic '{t.name}' dice frame = \"{_clip(t.frame, 80)}\", que no está en [[frame]]"
             others = [o for o in self.declared if o.name == t.frame]
             if others:
@@ -668,14 +764,44 @@ class _Tree:
                 f"Declara el marco, ej.\n\n  [[frame]]\n  name = \"{_clip(t.frame, 80)}\""))
 
     def warnings(self) -> list[str]:
-        """Los marcos cuya articulación no tiene quien diga dónde está: el grupo no declara su state."""
+        """Lo que falta y no impide arrancar: los marcos cuya articulación no tiene quien diga dónde está (el grupo no
+        declara su state, o la articulación del modelo no está en ninguno), y los del modelo que quedan fuera o sueltos."""
         blind: dict[str, list[str]] = {}
+        lost: dict[str, list[str]] = {}              # articulación del modelo → sus marcos
         for f in self.frames:
-            if f.kind == "joint" and not self.groups[f.joint].state:
+            if f.kind != "joint":
+                continue
+            if f.joint not in self.groups:
+                lost.setdefault(f.joint, []).append(f.name)
+            elif not self.groups[f.joint].state:
                 blind.setdefault(self.groups[f.joint].name, []).append(f.name)
-        return [f"[[joints]] '{group}' no tiene state, y sus articulaciones mueven marcos ({_some(names)}): nadie va a "
-                f"saber dónde están. Agrega state = \"/{group}/estado\", el topic de su JointState"
-                for group, names in blind.items()]
+        out = [f"[[joints]] '{group}' no tiene state, y sus articulaciones mueven marcos ({_some(names)}): nadie va a "
+               f"saber dónde están. Agrega state = \"/{group}/estado\", el topic de su JointState"
+               for group, names in blind.items()]
+        if lost:
+            out.append(f"estas articulaciones del modelo no están en ningún [[joints]] del perfil '{self.profile}': "
+                       f"{_some(lost)}. Nadie va a saber dónde están los marcos que mueven "
+                       f"({_some(n for names in lost.values() for n in names)}) ni lo que cuelga de ellos. Agrégalas a "
+                       f"names de un [[joints]] con state, el topic de su JointState")
+        if self.free:
+            first = self.free[0]
+            out.append(f"del modelo, se {'mueve libre' if len(self.free) == 1 else 'mueven libres'} "
+                       f"{_some(f.name for f in self.free)}, y ningún [[frame]] dice con qué topic: "
+                       f"{'queda como otra raíz' if len(self.free) == 1 else 'quedan como otras raíces'}, sin camino hasta "
+                       f"{_q(first.parent)}. Para decirlo: [[frame]] con name = \"{_clip(first.name, 80)}\", parent (ej. "
+                       f"\"{_clip(first.parent, 80)}\") y topic (ej. \"/odom\")")
+        causes: dict[str, list[str]] = {}
+        for name, (_, cause) in self.out.items():
+            causes.setdefault(cause.name, []).extend([name] if name != cause.name else [])
+        for name in list(causes)[:_OUT_SHOWN]:
+            also = f", con lo que cuelga de él ({_some(causes[name])})" if causes[name] else ""
+            f = self.out[name][0]
+            out.append(f"{f.place}el marco {_q(name)} del modelo queda fuera de /frames{also}: {f.problem}")
+        if len(causes) > _OUT_SHOWN:
+            rest = [n for n, (_, cause) in self.out.items() if cause.name in list(causes)[_OUT_SHOWN:]]
+            out.append(f"y otros {len(rest)} marcos del modelo quedan fuera de /frames, porque no caben en \"una parte fija "
+                       f"y un eje\" o cuelgan de uno que no cabe: {_some(rest, 20)}")
+        return out
 
 
 # --- El arranque ------------------------------------------------------------------------------------------------

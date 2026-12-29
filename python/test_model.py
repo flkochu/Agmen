@@ -456,7 +456,7 @@ class TestURDF(Base):
                                                        "k", "b", "c"), "abc"), "'c'", "no es finito", linea=3)
 
     def test_nombres_como_en_robot_toml(self):
-        for nombre, parte in (("  ", "en blanco"), ("a ", "un espacio al principio o al final"), (" a", "un espacio al principio"),
+        for nombre, parte in (("  ", "está vacío"), ("a ", "empieza o termina con un espacio"), (" a", "empieza o termina con un espacio"),
                               ("a&#10;b", "que no se ve"), ("a&#x200b;", "que no se ve"), ("/", "'base_link'")):
             with self.subTest(nombre):
                 e = self.falla(f'<robot>\n<link name="{nombre}"/></robot>', parte, linea=2)
@@ -685,7 +685,7 @@ class TestMJCF(Base):
         self.leer(("<!-- muñeca -->" + self.cuerpo("")).encode("cp1252"))       # en un comentario no estorba
 
     def test_nombres_como_en_robot_toml(self):
-        for dentro, parte in (('<body name=" "/>', "en blanco"), ('<site name="a "/>', "al principio o al final"),
+        for dentro, parte in (('<body name=" "/>', "está vacío"), ('<site name="a "/>', "termina con un espacio"),
                               ('<camera name="a&#x9;b"/>', "que no se ve")):
             with self.subTest(dentro):
                 self.falla(self.cuerpo(dentro), parte, nombre="robot.xml")
@@ -786,7 +786,7 @@ class TestMJCF(Base):
                                   "", '<body><geom size="0.1"/><freejoint/></body>'))
         self.assertEqual([f.name for f in m.frames], ["world", "c", "k", "k_optical", "s"])
         for nombre in ("c", "k", "s"):
-            f = self.problema(m, nombre, "cuelga de un cuerpo sin nombre que se mueve", "Ponle name")
+            f = self.problema(m, nombre, "cuelga de un cuerpo sin nombre que se mueve", "ponle name")
             self.assertEqual(f.parent, "world")
         self.assertEqual(marcos(m)["k_optical"].kind, "fixed")          # sigue fijo a su cámara, esté donde esté
         self.assertEqual(m.joints, ("x",))
