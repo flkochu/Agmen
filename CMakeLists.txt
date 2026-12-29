@@ -426,6 +426,20 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_frames_vivo)
     add_test(NAME frames_vivo COMMAND test_frames_vivo)
 
+    # Los ejemplos del encabezado y del RFC 0013 §5.4, tal cual: solo se compilan.
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(ejemplos_de ${CMAKE_CURRENT_SOURCE_DIR}/include/agmen/frames.hpp
+                    ${CMAKE_CURRENT_SOURCE_DIR}/docs/rfc/0013-mensajes-estandar-y-marcos.md)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/ejemplos_marcos.cpp
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ejemplos_marcos.py ${ejemplos_de}
+                ${CMAKE_CURRENT_BINARY_DIR}/generated/ejemplos_marcos.cpp
+        DEPENDS tests/ejemplos_marcos.py ${ejemplos_de}
+        VERBATIM)
+    add_executable(ejemplos_marcos ${CMAKE_CURRENT_BINARY_DIR}/generated/ejemplos_marcos.cpp)
+    target_link_libraries(ejemplos_marcos PRIVATE agmen::frames)
+    agmen_set_warnings(ejemplos_marcos)
+
     # El compañero de C++ de scripts/marcos_interop.py (no es una prueba por sí solo).
     add_executable(marcos_peer tests/marcos_peer.cpp)
     target_link_libraries(marcos_peer PRIVATE agmen::frames)
