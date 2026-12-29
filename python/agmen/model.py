@@ -822,10 +822,9 @@ class _MjcfReader:
                 cameras.append((i, self.claim(self.name("camera", i), "camera", i, "la cámara")))
         for i, name in cameras:
             moving = int(m.cam_mode[i]) != self.mj.mjtCamLight.mjCAMLIGHT_FIXED
-            parent = self.anchor[int(m.cam_bodyid[i])][0]
             self.attached("camera", "cam", i, name, _CAMARA, Move("", "camera") if moving else None,
-                          f"la cámara se mueve sola (mode = {self.camera_mode(i)}). "
-                          f"{_write_frame(name, parent)}, o ponle mode=\"fixed\"" if moving else "")
+                          f"la cámara se mueve sola (mode = {self.camera_mode(i)}). Ponle mode=\"fixed\" en el "
+                          f"modelo, o un [[frame]] con topic en robot.toml" if moving else "")
             file, line = self.where("camera", i)
             optical = self.claim(self.name("camera", i) + "_optical", "camera", i, "el marco óptico")
             self.frames.append(Frame(optical, name, FIXED, _CERO, _OPTICO, file=file, line=line))

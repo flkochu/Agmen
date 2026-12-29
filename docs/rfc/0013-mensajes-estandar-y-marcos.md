@@ -1044,7 +1044,9 @@ revisión halló marcos falsos sin aviso).**
   o mueva a otro marco: dice cuál falta, qué `[[frame]]` la dejó fuera y que ese marco no se
   entera si se mueve. No sale si el marco se reemplazó con `topic` (3 de 3): se sigue
   moviendo. `agmen run` compara el árbol final con el modelo, marco por marco: si uno queda
-  en otro lado es un error con las tablas exactas, o un aviso con `override`.
+  en otro lado es un error con las tablas exactas, o un aviso con `override`. Un cuerpo libre,
+  o con una articulación de bola o plana, no avisa si su `[[frame]]` escribe `xyz`, `rpy_deg` y
+  `override = true`: ya dijo que no se mueve, y `[[joints]]` no la podría seguir.
 - **Con `override`, el `xyz` o el `rpy_deg` que no se escriba se toma del modelo** (2 de 3; el
   tercero pedía un error con los valores para copiar), y `agmen run` dice una vez qué se tomó.
   Antes, corregir solo la posición de una cámara inclinada le quitaba el giro sin avisar. Para

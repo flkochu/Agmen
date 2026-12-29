@@ -90,6 +90,17 @@ class Robot:
                 "pos": [0, 0, 0] if self.urdf or r.random() < 0.6 else [round(r.uniform(-0.3, 0.3), 3) for _ in range(3)],
                 "ref": 0 if self.urdf or r.random() < 0.8 else round(r.uniform(-1, 1), 3)}
 
+    def gira_libre(self, n: str) -> bool:
+        """¿Se mueve solo, él o el cuerpo sin nombre del que cuelga, sobre más de un eje? Y con nada más."""
+        suyas: list[bool] = []
+        c = next((c for c in self.cuerpos if c["n"] == n), None)
+        while c is not None and c["padre"] is not None:
+            suyas += [True] * c["libre"] + [j["t"] == "ball" for j in c["j"]]
+            c = self.cuerpos[c["padre"]]
+            if c["n"]:
+                break
+        return bool(suyas) and all(suyas)
+
     def mjcf(self) -> str:
         def nombre(n: str) -> str:
             return f'name="{n}" ' if n else ""
@@ -209,6 +220,8 @@ class Caso:
         dichos = {m[1]: a for a in cfg.frame_detail.full if (m := re.match(
             r"robot\.toml:\d+: el marco '([^']+)' (?:ya no se mueve|no queda donde|dice joint)", a))}
         a_mano = {f.name for f in cfg.frames if "de tu robot.toml" in f.taken}
+        quietos = {f.name for f in cfg.frames if f.kind == "fixed" and f.override and len(f.written) == 2 and
+                   self.robot.gira_libre(f.name)}    # de bola o libre, y robot.toml dijo completo que no se mueve
         en_cero = {(a, b): e for a, b, e, _ in self.medir(cfg, self.robot.posiciones(float))}
         falsos, vistos = set(), set()
         for _ in range(3):
@@ -218,7 +231,7 @@ class Caso:
                 if e > EXACTO:
                     falsos.update(camino)
                 escrito = en_cero[a, b] > EXACTO and not a_mano.isdisjoint(camino)       # otro xyz u otro giro, a propósito
-                if e > tol and not escrito and dichos.keys().isdisjoint(camino):
+                if e > tol and not escrito and dichos.keys().isdisjoint(camino) and quietos.isdisjoint(camino):
                     self.prueba.fail(f"falso y callado: {a} visto desde {b}, a {e:.3g} de MuJoCo; pasa por {camino}\n" +
                                      self.toml.read_text(encoding="utf-8"))
         for n in dichos.keys() & vistos:

@@ -291,9 +291,11 @@ class TestTutorial(Caso):
         loca = '\n[[frame]]\nname = "rueda_loca"\nparent = "robot"\n'
         cfg = self.tutorial(RUEDAS + ODOM + loca + 'topic = "/loca"\n')
         self.assertEqual((cfg.warnings, cfg.frames[-1].name), ([], "rueda_loca"))
-        # Fija a propósito: se dice, porque en el modelo gira
-        cfg = self.tutorial(RUEDAS + ODOM + loca + "xyz = [-0.07, 0, -0.02]\noverride = true\n")
-        aviso, = cfg.warnings
+        # Fija a propósito, y dicho completo: [[joints]] no la podría seguir, así que no avisa. Con menos, dice qué escribir
+        fija = loca + "xyz = [-0.07, 0, -0.02]\noverride = true\n"
+        self.assertEqual(self.tutorial(RUEDAS + ODOM + fija + "rpy_deg = [0, 0, 0]\n").warnings, [])
+        aviso, = self.tutorial(RUEDAS + ODOM + fija).warnings
+        self.assertIn("si de verdad no se mueve, escribe xyz, rpy_deg y override = true", aviso)
         self.assertIn("'rueda_loca' ya no se mueve con la articulación de bola 'rueda_loca'", aviso)
         self.assertIn("queda fijo en 'robot'", aviso)
 
@@ -320,6 +322,11 @@ class TestTutorial(Caso):
         # Con override se puede, y se dice. Como una raíz no: ahí nadie cree saber dónde está
         fijo, _ = self.tutorial(RUEDAS + ODOM.replace("topic = \"/odom\"", "override = true")).warnings
         self.assertIn("'robot' ya no se mueve con su movimiento libre", fijo)
+        completo = RUEDAS + tabla("robot", "world", xyz=[0, 0, 1], rpy_deg=[0, 0, 0], override=True)
+        self.assertEqual(len(self.tutorial(completo).warnings), 1)               # (el de la rueda loca)
+        # Pero lo que se arranca del robot y se cuelga de otro lado no ha dicho que el robot no se mueva
+        camara = tabla("camara", "world", xyz=[0, 0, 1], rpy_deg=[0, 0, 0], override=True)
+        self.assertIn("'camara' ya no se mueve con su movimiento libre", self.tutorial(RUEDAS + ODOM + camara).warnings[0])
         self.assertEqual(len(self.tutorial(RUEDAS + '\n[[frame]]\nname = "robot"\noverride = true\n').warnings), 1)
         # Lo mismo con uno que no cabe
         self.error('\n[[frame]]\nname = "rueda_loca"\nparent = "robot"\nxyz = [0, 0, 1]\n', "'rueda_loca' está en el modelo",
@@ -656,7 +663,7 @@ class TestCorregirElModelo(Caso):
                               ('<joint name="j" axis="0 0 1" pos="0 0 .5"/>', True)):
             suyo = grupo_de("j") + tabla("b", "world", joint="j", override=True)
             avisos = self.cargar(cuerpo.format(dentro), suyo, "m.xml").warnings
-            self.assertEqual(["ya no se mueve con 'k', y en" in a and "solo se mueve con j" in a for a in avisos], [] if sigue else [True])
+            self.assertEqual(["ya no se mueve con 'k', y en" in a and "solo se mueve con 'j'" in a for a in avisos], [] if sigue else [True])
             TestContraMuJoCo.comparar(self, cuerpo.format(dentro), suyo, "m.xml", "world", veces=5)
         # Con una sin nombre no hay tablas que dar
         e = self.error(grupo_de("j") + tabla("b", "world", joint="j"), "no queda donde dice", "se toma del modelo", nombre="m.xml",
@@ -704,7 +711,7 @@ class TestCorregirElModelo(Caso):
                        "declara primero ese", modelo=TestUnion.BOLA, linea=linea(otro, '"dedo"'))
         aviso = self.cargar(TestUnion.BOLA, otro + "override = true\n").warnings[0]
         self.assertIn("'dedo' ya no se mueve con la articulación plana 'codo'", aviso)
-        self.assertIn("solo se mueve con pinza", aviso)
+        self.assertIn("solo se mueve con 'pinza'", aviso)
         self.error(grupo + dedo, "cuelga de 'antebrazo', que está en el modelo", modelo=TestUnion.BOLA)
         for profile in ({}, {"profile": "sim"}):
             suyo = tabla("antebrazo", "brazo", topic="/a", **profile)
@@ -820,7 +827,7 @@ class TestCorregirElModelo(Caso):
 
     def test_articulacion_que_ya_no_mueve_nada(self):
         for campos, partes in (({"xyz": [0, 0, 0.4]}, ("queda fijo en 'brazo'", 'escribe joint = "codo"')),
-                               ({"joint": "hombro2", "axis": [1, 0, 0]}, ("solo se mueve con hombro2", "ponle topic"))):
+                               ({"joint": "hombro2", "axis": [1, 0, 0]}, ("solo se mueve con 'hombro2'", "ponle topic"))):
             with self.subTest(campos):
                 resto = BRAZO.replace('"pinza"', '"pinza", "hombro2"') + tabla("antebrazo", "brazo", override=True, **campos)
                 if "joint" not in campos:
@@ -842,6 +849,52 @@ class TestCorregirElModelo(Caso):
         aviso, = self.cargar(MIMIC, BRAZO + tabla("dedo2", "antebrazo", override=True)).warnings
         self.assertIn("'dedo2' ya no se mueve con 'pinza'", aviso)
         self.assertIn('Para que lo mueva, escribe joint = "pinza"', aviso)
+
+    @con_mujoco
+    def test_hasta_donde_se_perdona_un_redondeo(self):
+        """Los números a mano se redondean, y eso no se dice; unos milímetros o unos grados de más, sí. Da igual qué tan lejos
+        de world esté el robot, o cuántas veces vaya y venga el camino."""
+        def avisos(x: float, vienen: float = 0, eje=(0, 1, 0), pivote: float = 0.05, fuera: float = 0) -> list[str]:
+            texto = (f'<mujoco><worldbody><body name="p" pos="{x} 0 1"><joint name="h" axis="0 1 0" pos="0 0 0.05"/>'
+                     f'<geom size=".1"/></body></worldbody></mujoco>')
+            suyo = (grupo_de("h") + tabla("va", "world", xyz=[x + vienen, 0, 1 + pivote]) +
+                    tabla("eje", "va", xyz=[-vienen, 0, 0], joint="h", axis=list(eje)) +
+                    tabla("p", "eje", xyz=[0, 0, fuera - pivote], rpy_deg=[0, 0, 0], override=True))
+            return self.cargar(texto, suyo, "m.xml").warnings
+        for x in (0, 5, 20):
+            for vienen in (0, 30):
+                with self.subTest(x=x, vienen=vienen):
+                    self.assertEqual(avisos(x, vienen), [])
+                    self.assertEqual(avisos(x, vienen, eje=(0.004, 1, 0), pivote=0.0496), [])        # redondeos
+                    for mal in ({"pivote": 0}, {"pivote": 0.044}, {"fuera": 0.006}, {"eje": (0.06, 1, 0)}):
+                        aviso, = avisos(x, vienen, **mal)
+                        self.assertIn("'p' no queda donde dice el modelo del robot", aviso, mal)
+        # Con el giro a un metro, 3 mm son un redondeo, y 2 cm no. Y 20 m fijos después de un giro no cuentan para la bisagra
+        texto = ('<mujoco><worldbody><body name="p" pos="20 0 1"><joint name="h" axis="0 1 0" pos="0 0 {}"/><geom size=".1"/>'
+                 '</body></worldbody></mujoco>')
+        for alto, puesto, avisa in ((1, 1, False), (1, 1.003, False), (1, 1.02, True), (0.05, 0.05, False), (0.05, 0, True)):
+            with self.subTest(alto=alto, puesto=puesto):
+                suyo = (grupo_de("h") + tabla("va", "world", rpy_deg=[0, 0, 90]) +
+                        tabla("eje", "va", xyz=[0, -20, 1 + puesto], rpy_deg=[0, 0, -90], joint="h", axis=[0, 1, 0]) +
+                        tabla("p", "eje", xyz=[0, 0, -puesto], rpy_deg=[0, 0, 0], override=True))
+                self.assertEqual(len(self.cargar(texto.format(alto), suyo, "m.xml").warnings), avisa)
+
+    def test_mimic_al_doble(self):
+        """Seguir a la articulación que imita, sin su multiplier, lo mueve a otra velocidad."""
+        def link(i: int, mas: str = "") -> str:
+            return (f'<link name="l{i}"/><joint name="j{i}" type="continuous"><parent link="l0"/><child link="l{i}"/>'
+                    f'<origin xyz="0 {i} 0"/><axis xyz="0 0 1"/>{mas}</joint>')
+        texto = '<robot name="r"><link name="l0"/>' + link(1) + link(2, '<mimic joint="j1" multiplier="2"/>') + "</robot>"
+        grupo = grupo_de("j1", "j2") + tabla("l1", "l0", topic="/l1", override=True)
+        self.assertEqual(self.cargar(texto, grupo + tabla("l2", "l0", joint="j2")).warnings, [])
+        mal = grupo + tabla("l2", "l0", joint="j1", axis=[0, 0, 1])
+        self.error(mal, "'l2' no queda donde dice el modelo del robot", "con 'j1' en 1.42", "gira [0, 0, 81.36]", modelo=texto,
+                   linea=linea(mal, '"l2"'))
+        aviso, = self.cargar(texto, mal + "override = true\n").warnings
+        self.assertIn("'l2' no queda donde dice", aviso)
+        # También en un perfil que no está activo: el error sale desde ahora, y dice en cuál
+        sim = mal.replace("\n[[frame]]\n", '\n[[frame]]\nprofile = "sim"\n')
+        self.error(sim, "'l2' no queda donde dice", "(en el perfil 'sim', que se revisa aunque ahora uses 'real')", modelo=texto)
 
     def test_lo_que_se_cuelga_de_otro_lado(self):
         """Un marco del modelo colgado de otro sitio deja de moverse con lo que lo movía: se dice, por donde sea que pase."""
@@ -898,7 +951,7 @@ class TestCorregirElModelo(Caso):
             toml = self.poner(base, grupo_de(*grupo) + tabla("base", "world", joint="giro", axis=[0, 0, 1]), "b.xml")
             aviso, = load_config(toml).warnings
             self.assertIn("'base' ya no se mueve con 'x' y 'y', y en el modelo del robot (", aviso)
-            self.assertIn("solo se mueve con giro. Si se mueven, ni 'base' ni lo que cuelga de él se enteran", aviso)
+            self.assertIn("solo se mueve con 'giro'. Si se mueven, ni 'base' ni lo que cuelga de él se enteran", aviso)
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.assertEqual(main(["frame", "list", str(toml)]), 0)

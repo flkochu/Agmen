@@ -51,8 +51,8 @@ _ROTATIONS = ("rpy_deg", "quat", "optical")
 FREE, UNSUPPORTED = "free", "unsupported"        # clases que solo vienen del modelo, y no llegan a /frames: from_model
 _SHOWN = 5                                       # avisos de una misma clase que salen en agmen run, como mucho
 _AXIS_TOLERANCE = 0.01                           # cuánto se aparta un eje escrito a mano del del modelo (0.6°)
-# Cuándo un marco no queda donde dice el modelo. Con números escritos a mano (que se redondean): 1 mm, más 5 mm por cada
-# metro del camino, o 0.6°. Con los del modelo, solo el redondeo de las cuentas
+# Cuándo un marco no queda donde dice el modelo. Con números escritos a mano (que se redondean): 1 mm por [[frame]], más
+# 5 mm por cada metro que lo separa de donde gira, o 0.6°. Con los del modelo, solo el redondeo de las cuentas
 _WRITTEN_M, _WRITTEN_REACH, _WRITTEN_RAD, _EXACT = 0.001, 0.005, 0.01, 1e-6
 _TRIES = 8                                       # en cuántas posiciones de sus articulaciones se compara
 _REST_SHOWN = 50                                 # ...y de los que faltan, cuántos nombres
@@ -700,22 +700,25 @@ def _steps(path: Sequence[FrameConfig]) -> list:
 
 
 def _pose(steps: Iterable, q: dict[str, float], leader):
-    """(la pose de unos `steps` con cada articulación en q, y 0 si no está; cuánto mide el camino)."""
+    """(la pose de unos `steps` con cada articulación en q, y 0 si no está; los puntos en que gira o se mueve: (dónde, si
+    ya pasó una articulación)). Un giro mal escrito en uno de esos puntos aparta más a lo que está más lejos de él."""
     from .frames_math import IDENTITY, PRISMATIC, REVOLUTE, Rigid, compose, joint_motion
 
-    out, reach = IDENTITY, 0.0
+    out, points, moved = IDENTITY, [], False
     for s in steps:
         if isinstance(s, Move):
             if s.kind not in JOINT_TYPES:
                 continue                             # una de bola o libre, sin moverse
             name, times, plus = leader(s.name)
             value = times * q.get(name, 0.0) + plus
-            s = joint_motion(PRISMATIC if s.kind == "prismatic" else REVOLUTE, s.axis, value)
+            moved = True
+            points.append((out.translation, moved))
+            out = compose(out, joint_motion(PRISMATIC if s.kind == "prismatic" else REVOLUTE, s.axis, value))
         else:
-            s = Rigid(*s)
-        reach += math.hypot(*s.translation)
-        out = compose(out, s)
-    return out, reach
+            out = compose(out, Rigid(*s))
+            if out.rotation != IDENTITY.rotation:
+                points.append((out.translation, moved))
+    return out, points
 
 
 def _try(i: int, n: int) -> float:
@@ -988,11 +991,21 @@ class _Tree:
             top = self.by_name.get(up[-1].name)
             if top is not None and top.kind == "topic" and top not in path:       # dónde está el robot, por un topic
                 before[top.name] = Move(top.topic, "topic")
-        lacks = [_what_moves(k, m) for k, m in before.items() if k not in now]
+        lost = {k: m for k, m in before.items() if k not in now}
+        if self._said_still(f, lost.values()):
+            lost = {}
+        lacks = [_what_moves(k, m) for k, m in lost.items()]
         if lacks and self.active:
             text += (". Además, " if text else f"{f.place}el marco {_q(f.name)} ") + self._lacks(f, lacks, before, now)
         if text and self.active:
             self.changed.append((f, text))
+
+    def _said_still(self, f: FrameConfig, lost: Iterable[Move]) -> bool:
+        """Lo suyo se mueve sobre más de un eje, y [[joints]] no lo puede seguir: si alguien escribió xyz, giro y
+        override = true, ya dijo que no se mueve. Lo que mueve a otro marco de más arriba no cuenta: de eso no dijo nada."""
+        own = self.model[f.name].steps
+        return f.kind == "fixed" and f.override and len(f.written) == 2 and all(
+            m.kind in _MORE_AXES and m in own for m in lost)
 
     def _moved_by(self, *sides) -> dict:
         """Las articulaciones que mueven a un marco visto desde otro, con <mimic> resuelto. Lo que está en los dos lados se
@@ -1003,7 +1016,7 @@ class _Tree:
     def _lacks(self, f: FrameConfig, lacks: list[str], before: dict, now: dict) -> str:
         model = self.model[f.name]
         at = f" ({model.place.removesuffix(': ')})" if model.place else ""
-        how = f"solo se mueve con {_some(m.name for m in now.values())}" if now else f"queda fijo en {_q(f.parent)}"
+        how = f"solo se mueve con {_some(_q(m.name) for m in now.values())}" if now else f"queda fijo en {_q(f.parent)}"
         many = len(lacks) > 1
         numbers = [m for k, m in before.items() if k not in now and m.kind in JOINT_TYPES and m.name]
         if not self._same_parent(f):
@@ -1014,6 +1027,8 @@ class _Tree:
             fix = f"Para que lo mueva, escribe joint = \"{_clip(numbers[0].name)}\""
         else:
             fix = "Para que se entere, ponle topic"
+            if not now and all(m.kind in _MORE_AXES for k, m in before.items() if k not in now):
+                fix += "; si de verdad no se mueve, escribe xyz, rpy_deg y override = true"
         return (f"ya no se mueve con {_join(lacks)}, y en el modelo del robot{at} sí: {how}. Si se mueve{'n' * many}, ni "
                 f"{_q(f.name)} ni lo que cuelga de él se enteran. {fix}")
 
@@ -1034,24 +1049,27 @@ class _Tree:
         alone = len(path) == 1 and len(back) < 2         # sin marcos nuevos en el camino
 
         def seen(sides, i: int):
+            """(la pose, qué tan lejos está del punto más lejano en que gira; si se mueve, desde la primera articulación)"""
             q = {k: _try(i, n) for n, k in enumerate(shared)}
-            (a, far), (b, far2) = [_pose(side, q, self._leader) for side in sides]
-            return compose(inverse(b), a), far + far2
+            (a, points), (b, more) = [_pose(side, q, self._leader) for side in sides]
+            return compose(inverse(b), a), max((math.dist(a.translation, p) for p, moved in points + more if moved or not i),
+                                               default=0.0)
 
         starts = [seen(sides, 0)[0] for sides in (ours, theirs)]
         turn = compose(inverse(starts[0]), starts[1]).rotation               # de los ejes del modelo a los del [[frame]]
         for i in range(_TRIES if shared else 1):
             (mine, reach), (right, _) = seen(ours, i), seen(theirs, i)
             exact = (_EXACT * (1 + reach),) * 2
-            if i and alone:                              # dónde empieza ya se vio: ahora, cómo se mueve desde ahí
+            slack = (_WRITTEN_M * len(used) + _WRITTEN_REACH * reach, _WRITTEN_RAD) if by_hand and not alone else exact
+            if i:                                        # dónde empieza ya se vio: ahora, cómo se mueve desde ahí
                 a, b = (compose(inverse(s), t) for s, t in zip(starts, (mine, right)))
-                same = _near(a, b, *exact) or _near(a, _turned(turn, b), *exact)
+                same = _near(a, b, *slack) or _near(a, _turned(turn, b), *slack)
             elif alone and f.override:                   # corregido: agmen run lo dice, y no como aviso
                 if len(f.written) == 2 and not _near(mine, right, *exact):
                     f.taken = f"{_clip(f.name, 80)}: xyz y giro de tu robot.toml"
                 same = _near(mine, right, *(math.inf if w in f.written else e for w, e in zip(("xyz", "giro"), exact)))
             else:
-                same = _near(mine, right, *((_WRITTEN_M + _WRITTEN_REACH * reach, _WRITTEN_RAD) if by_hand else exact))
+                same = _near(mine, right, *slack)
             if not same:
                 return self._elsewhere_text(f, other, mine, right, {k: now[k] for k in shared} if i else {}, i)
         return ""
@@ -1118,7 +1136,7 @@ class _Tree:
             place = f" ({model.place.removesuffix(': ')})" if model.place else ""
             stays = f"lo movería la articulación {_q(f.joint)}" if f.kind == "joint" else stays
             return (f"{text}se mueve libre en el modelo del robot{place}, y este [[frame]] no dice con qué topic: {stays}. "
-                    f"Agrega parent y {topic}. Si de verdad es así, agrega override = true")
+                    f"Agrega parent y {topic}. Si de verdad no se mueve, agrega xyz, rpy_deg y override = true")
         cause = self.out[f.name][1]
         if f.kind == "joint":
             return (f"{text}cuelga de {_q(f.parent)}, y en el modelo del robot ({model.place.removesuffix(': ')}) cuelga de "
@@ -1128,7 +1146,7 @@ class _Tree:
         why = f", porque cuelga de {_q(cause.name)}" if cause is not model else ""
         return (f"{text}está en el modelo del robot, donde no cabe en \"una parte fija y un eje\"{why} "
                 f"({cause.place.removesuffix(': ')}), y este [[frame]] no dice qué lo mueve: {stays}. Agrega "
-                f"{topic}, o joint. Si de verdad no se mueve, agrega override = true")
+                f"{topic}, o joint. Si de verdad no se mueve, agrega xyz, rpy_deg y override = true")
 
     def _other(self, f: FrameConfig) -> str:
         if id(f) in self.in_model:
