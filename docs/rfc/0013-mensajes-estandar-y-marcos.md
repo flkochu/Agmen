@@ -1077,6 +1077,18 @@ puede revertirlas. Las dos, 3 votos de 3.
   `positions` lanzaba una excepción. No cambia los bytes ni el `schema_id`. Se descartó que
   el núcleo aceptara un tensor sin forma: escondería uno que perdió sus datos por error. Hay
   que volver a generar los `.hpp` que usen `tensor`.
+- **Las ayudas de Python** (`as_array()`, `from_array()`): un láser da solo sus distancias, y
+  los ángulos aparte; una `Grid` de un campo da números, y de varios, campos con nombre; una
+  nube pide al menos dos de x, y, z; un arreglo big-endian se convierte al armar. El láser se
+  copia al leer, salvo con `msgs.types(numpy=True)`.
+- **`nan`** pasa en puntos, celdas y distancias, porque es normal en un sensor; en el tamaño
+  de una celda o en los ángulos de un láser es un error.
+- **`JointTrajectory` trae `check()`**, igual en C++ y en Python: rechaza formas que no
+  cuadran, tiempos negativos o desordenados, posiciones `nan` o infinitas, y una trayectoria
+  sin grupo de articulaciones. No se llama al decodificar, para que `agmen topic echo` y las
+  grabaciones puedan mostrar un mensaje malo: **quien mueve el robot tiene que llamarlo**.
+- **`Grid.from_occupancy()` acepta solo enteros de -1 a 100.** Un mapa cuyo máximo es 1 es un
+  error: casi siempre es 0 libre y 1 ocupado, y se leería como "1 % ocupado", o sea, libre.
 
 ## 6. Las partes difíciles
 
