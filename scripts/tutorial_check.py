@@ -5,6 +5,7 @@ Corre en el CI: si un cambio rompe el tutorial, el CI falla.
     python scripts/tutorial_check.py
 """
 
+import importlib.util
 import os
 import re
 import shutil
@@ -206,7 +207,6 @@ def run_dataset() -> bool:
 
 CAP19 = ROOT / "docs" / "tutorial" / "19-articulaciones.md"
 CAP20 = ROOT / "docs" / "tutorial" / "20-marcos.md"
-CAP19_REL = CAP19.relative_to(ROOT).as_posix()
 _MARCA = re.compile(r"^(\s*)<!-- tutorial_check: (\S+) -->\s*$")
 
 
@@ -459,6 +459,50 @@ class Capitulo:
         detalle = "\n".join(f"  {self.rel}:{n} {que}:\n    {t.strip()}" for n, t, que in malas)
         return self.reporta(nombre, not malas, detalle, salida)
 
+    def python(self, que: str, codigo: str) -> subprocess.CompletedProcess | None:
+        """Corre un fragmento. None si se colgó (más de 60 s): ya se reportó FALLA y no quedó ningún proceso."""
+        archivo = self.work / "fragmento.py"
+        archivo.write_text(codigo, encoding="utf-8")
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
+        r, parcial = correr([sys.executable, str(archivo)], 60, cwd=self.work, env=env)
+        if r is None:
+            self.reporta(f"{que}: el fragmento se colgó (más de 60 s); lo maté a él y a sus hijos", False,
+                         salida=parcial)
+        return r
+
+    def error(self, que: str, codigo: str, esperado: str, ajuste=None) -> None:
+        """El fragmento truena y la última línea (la que lee el usuario) es la del capítulo. `ajuste(texto)`, si
+        se da, se aplica a las dos (lo esperado y lo real) antes de comparar: para un número que cambia."""
+        r = self.python(que, codigo)
+        if r is None:
+            return
+        ultima = (r.stderr.strip().splitlines() or [""])[-1]
+        real = ultima if r.returncode != 0 else f"(no tronó)\n{r.stdout}"
+        bloque = self.b[esperado]
+        if ajuste is not None:
+            bloque = Bloque(bloque.nombre, bloque.linea, [ajuste(t) for t in bloque.lineas])
+            real = ajuste(real)
+        self.compara(f"{que}: el error del capítulo", bloque, real)
+
+    def impresos(self, que: str, bloque: Bloque) -> None:
+        """Un fragmento con `print(...)  # lo que sale`: cada línea que imprime es el comentario."""
+        esperados, lineas = [], bloque.numeradas()
+        for k, (n, t) in enumerate(lineas):
+            if t.startswith("print("):
+                comentario = t.split("#", 1)[1].strip() if "#" in t else None
+                if comentario is None and k + 1 < len(lineas) and lineas[k + 1][1].startswith("#"):
+                    n, comentario = lineas[k + 1][0], lineas[k + 1][1][1:].strip()
+                esperados.append((n, comentario or ""))
+        r = self.python(que, bloque.texto)
+        if r is None:
+            return
+        reales = r.stdout.splitlines()
+        malas = [f"  {self.rel}:{n} dice '{c}' y salió '{reales[i] if i < len(reales) else '(nada)'}'"
+                 for i, (n, c) in enumerate(esperados) if i >= len(reales) or not impreso_igual(reales[i], c)]
+        ok = r.returncode == 0 and len(reales) == len(esperados) and not malas
+        self.reporta(f"{que}: imprime lo que dicen sus comentarios", ok,
+                     "\n".join(malas) or f"  esperaba {len(esperados)} líneas", r.stdout + r.stderr)
+
     def agmen_run(self, carpeta: Path, listo, tope: float, mientras=None, archivo: str = "robot.toml",
                   args: tuple = ()) -> str:
         """Corre `agmen run ARCHIVO ARGS` en la carpeta hasta que `listo(salida)` (o el tope), y lo
@@ -629,50 +673,6 @@ class Cap19(Capitulo):
         self.reporta("... y sale con código 2", r.returncode == 2, f"  salió con {r.returncode}")
 
     # -- los fragmentos cortos de Python ------------------------------------------------------
-
-    def python(self, que: str, codigo: str) -> subprocess.CompletedProcess | None:
-        """Corre un fragmento. None si se colgó (más de 60 s): ya se reportó FALLA y no quedó ningún proceso."""
-        archivo = self.work / "fragmento.py"
-        archivo.write_text(codigo, encoding="utf-8")
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
-        r, parcial = correr([sys.executable, str(archivo)], 60, cwd=self.work, env=env)
-        if r is None:
-            self.reporta(f"{que}: el fragmento se colgó (más de 60 s); lo maté a él y a sus hijos", False,
-                         salida=parcial)
-        return r
-
-    def error(self, que: str, codigo: str, esperado: str, ajuste=None) -> None:
-        """El fragmento truena y la última línea (la que lee el usuario) es la del capítulo. `ajuste(texto)`, si
-        se da, se aplica a las dos (lo esperado y lo real) antes de comparar: para un número que cambia."""
-        r = self.python(que, codigo)
-        if r is None:
-            return
-        ultima = (r.stderr.strip().splitlines() or [""])[-1]
-        real = ultima if r.returncode != 0 else f"(no tronó)\n{r.stdout}"
-        bloque = self.b[esperado]
-        if ajuste is not None:
-            bloque = Bloque(bloque.nombre, bloque.linea, [ajuste(t) for t in bloque.lineas])
-            real = ajuste(real)
-        self.compara(f"{que}: el error del capítulo", bloque, real)
-
-    def impresos(self, que: str, bloque: Bloque) -> None:
-        """Un fragmento con `print(...)  # lo que sale`: cada línea que imprime es el comentario."""
-        esperados, lineas = [], bloque.numeradas()
-        for k, (n, t) in enumerate(lineas):
-            if t.startswith("print("):
-                comentario = t.split("#", 1)[1].strip() if "#" in t else None
-                if comentario is None and k + 1 < len(lineas) and lineas[k + 1][1].startswith("#"):
-                    n, comentario = lineas[k + 1][0], lineas[k + 1][1][1:].strip()
-                esperados.append((n, comentario or ""))
-        r = self.python(que, bloque.texto)
-        if r is None:
-            return
-        reales = r.stdout.splitlines()
-        malas = [f"  {CAP19_REL}:{n} dice '{c}' y salió '{reales[i] if i < len(reales) else '(nada)'}'"
-                 for i, (n, c) in enumerate(esperados) if i >= len(reales) or not impreso_igual(reales[i], c)]
-        ok = r.returncode == 0 and len(reales) == len(esperados) and not malas
-        self.reporta(f"{que}: imprime lo que dicen sus comentarios", ok,
-                     "\n".join(malas) or f"  esperaba {len(esperados)} líneas", r.stdout + r.stderr)
 
     def fragmentos(self) -> None:
         self.impresos("JointState[4]() (sección 2)", self.b["nan-por-defecto"])
@@ -936,6 +936,99 @@ def run_marcos() -> bool:
         shutil.rmtree(work, ignore_errors=True)
 
 
+CAP21 = ROOT / "docs" / "tutorial" / "21-mensajes-grandes.md"
+
+
+class Cap21(Capitulo):
+    """Mensajes grandes (RFC 0013 §3.5 y §5.3). Los fragmentos corren con el Python de esta prueba (con NumPy, como
+    dice el capítulo); el inspector y el aviso de red lenta salen de las mismas funciones que usa el panel; el
+    `agmen topic echo` corre contra un hub propio, con examples/tutorial/sensores_grandes.py."""
+
+    def __init__(self, work: Path) -> None:
+        super().__init__(21, CAP21, work)
+
+    def fragmentos(self) -> None:
+        self.impresos("el láser con NumPy (sección 1)", self.b["laser-numpy"])
+        self.impresos("el láser sin NumPy (sección 1)", self.b["laser-sin-numpy"])
+        self.impresos("las comparaciones con -inf y nan (sección 1)", self.b["comparar-inf"])
+        self.impresos("la nube (sección 2)", self.b["nube"])
+        self.impresos("el mapa de ocupación (sección 3)", self.b["mapa"])
+        self.impresos("la trayectoria y check() (sección 4)", self.b["trayectoria"])
+        for nombre in ("error-ma", "error-timestamp", "error-tamano", "error-forma", "error-joints"):
+            self.error(f"{nombre} (sección 5)", self.b[nombre].texto, f"{nombre}-texto")
+        r = self.python("el inspector del láser (sección 7)", self.b["resumen-laser-codigo"].texto)
+        if r is not None:
+            self.compara("el inspector del láser (sección 7)", self.b["resumen-laser"], r.stdout + r.stderr)
+        r = self.python("el aviso de red lenta (sección 9)", self.b["aviso-lento-codigo"].texto)
+        if r is not None:
+            self.compara("el aviso de red lenta (sección 9)", self.b["aviso-lento"], r.stdout + r.stderr)
+
+    def echo(self) -> None:
+        """Un hub propio, el sensor de mentira del capítulo y `agmen topic echo /laser --count 1`."""
+        puerto = puerto_libre()
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto}"}
+        hub = subprocess.Popen([sys.executable, "-m", "agmen", "hub", "--listen", f"127.0.0.1:{puerto}"],
+                               cwd=self.work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            time.sleep(1.5)     # el hub tarda un instante en escuchar
+            eco = subprocess.Popen([sys.executable, "-m", "agmen", "topic", "echo", "/laser", "--count", "1",
+                                    "--max-hz", "0"], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                   errors="replace", start_new_session=True)
+            time.sleep(1.0)     # el eco se suscribe antes de que empiece a publicar el sensor
+            pub, parcial = correr([sys.executable, str(ROOT / "examples" / "tutorial" / "sensores_grandes.py")], 60,
+                                  cwd=self.work, env=env)
+            if pub is None or pub.returncode != 0:
+                self.reporta("sensores_grandes.py publica sus cuatro mensajes", False,
+                             salida=parcial if pub is None else pub.stdout + pub.stderr)
+                matar_arbol(eco)
+                return
+            salida, termino = esperar(eco, 30)
+            self.reporta("agmen topic echo /laser termina con el primer mensaje", termino, salida=salida)
+            if termino:
+                self.compara("agmen topic echo /laser (sección 10)", self.b["echo-laser"], salida)
+        finally:
+            matar_arbol(hub)
+
+    def python_sin_numpy_listo(self) -> bool:
+        """El capítulo necesita NumPy en el Python que corre la prueba (lo dice al principio y en la sección 1)."""
+        return importlib.util.find_spec("numpy") is not None
+
+
+def run_grandes() -> bool:
+    """Capítulo 21 (RFC 0013 §3.5 y §5.3): mensajes grandes, sus errores, el inspector y el aviso de red lenta."""
+    import shutil
+    import tempfile
+
+    work = Path(tempfile.mkdtemp(prefix="agmen-cap21-"))
+    t0 = time.monotonic()
+    try:
+        try:
+            cap = Cap21(work)
+        except (OSError, ValueError) as e:
+            print(f"FALLA capítulo 21: no pude leer los bloques del capítulo: {e}")
+            return False
+        faltantes = [n for n in ("laser-numpy", "laser-sin-numpy", "comparar-inf", "nube", "mapa", "trayectoria", "error-ma",
+                                 "error-ma-texto", "error-timestamp", "error-timestamp-texto", "error-tamano",
+                                 "error-tamano-texto", "error-forma", "error-forma-texto", "error-joints",
+                                 "error-joints-texto", "resumen-laser-codigo", "resumen-laser",
+                                 "aviso-lento-codigo", "aviso-lento", "echo-laser") if n not in cap.b]
+        if faltantes:
+            print(f"FALLA capítulo 21: faltan las marcas <!-- tutorial_check: ... --> de: {', '.join(faltantes)}")
+            return False
+        if not cap.python_sin_numpy_listo():
+            print("FALLA capítulo 21: los fragmentos usan NumPy y el Python de esta prueba no lo tiene. Instálalo "
+                  "con 'pip install numpy' y vuelve a correr")
+            return False
+        cap.fragmentos()
+        cap.echo()
+        print(f"     capítulo 21: {time.monotonic() - t0:.1f} s en total")
+        return cap.ok
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _cap3():
     destino = f"127.0.0.1:{puerto_libre()}"
     return ([sys.executable, str(ROOT / "examples" / "tutorial" / "cerebro.py"), "40", "--destino", destino], 40,
@@ -954,6 +1047,7 @@ def main():
         run_dataset(),
         run_articulaciones(),
         run_marcos(),
+        run_grandes(),
     ]
     sys.exit(0 if all(results) else 1)
 

@@ -82,6 +82,34 @@ cumple se rechaza, también en un anuncio):
 El texto de un esquema llega de la red en los anuncios: estos límites hacen
 que leerlo cueste lo mismo que su largo, sin importar qué mande el emisor.
 
+### Mensajes grandes (desde 0.15.0, bloque 5)
+
+> [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §3.5 y §5.3. El formato no cambia: son mensajes
+> `arrow` como `Imagen`, con el sobre y el anuncio de siempre. Esto es lo que necesita quien escribe
+> un lector en otro lenguaje o un puente.
+
+Los `schema_id` de `agmen/msgs.agmen` (en hexadecimal, los que comprueban C++ y Python):
+
+| Mensaje | `schema_id` |
+|---|---|
+| `LaserScan` | `0xde0034a32f1e5e0c` |
+| `PointCloud` | `0x09ac145efc4b2b42` |
+| `Grid` | `0xbb40b4446256d96f` |
+| `PosesInFrame` | `0x1828de147188788b` |
+| `FrameTransforms` | `0x288813c49b0df461` |
+| `JointTrajectory` | `0x5138fada51a98b70` |
+
+- `NumericType` es un `u8` con el valor de cada tipo de número en `data`: `UNKNOWN = 0`,
+  `UINT8 = 1`, `INT8 = 2`, `UINT16 = 3`, `INT16 = 4`, `UINT32 = 5`, `INT32 = 6`, `FLOAT32 = 7`,
+  `FLOAT64 = 8` y `FLOAT16 = 9` (IEEE 754 de media precisión, en little-endian). `FLOAT16` está
+  desde 0.15.0: un lector anterior rechaza la nube completa.
+- Un puente con otro sistema traduce **por nombre**, nunca por número. En `sensor_msgs/PointField`
+  el 9 es `INT64`.
+- Un `tensor<f32,2>` (como `positions` de `JointTrajectory`) va como `[forma, datos]` en orden de
+  renglones. Una forma con 0 es un tensor vacío, y no es un error del formato.
+- Un `nan` o un infinito viajan tal cual. Quien los lee decide qué significan: un rayo con infinito
+  es "no tocó nada", y un `nan` en una posición es "sin objetivo".
+
 ## Payload `compact` (encoding = 1)
 
 El layout de un `struct` de C:

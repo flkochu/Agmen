@@ -59,7 +59,7 @@ como paquetes opcionales.
 | Grabar, reproducir y exportar a Parquet | [RFC 0010](docs/rfc/0010-grabar-y-reproducir.md) (aceptado, implementado en 0.12.0) · [el perfil `agmen` de MCAP](docs/PROTOCOLO.md#grabaciones-mcap-desde-agmen-012) |
 | Simulación y real; nodos en varias computadoras (nivel 10) | [RFC 0011](docs/rfc/0011-sim-real-y-varias-computadoras.md) (aceptado el 2026-11-13; implementado en 0.14.0: perfiles, el mundo de MuJoCo, `[[machine]]`, `agmen agent` con clave, la reconexión, el panel con varias computadoras, los topics entre computadoras, la prueba de red, los relojes medidos y el banco `bench/dos_computadoras.py`) |
 | Mandos del panel para cualquier tipo y quién manda en el mux | [RFC 0012](docs/rfc/0012-mandos-del-panel-y-quien-manda.md) (aceptado, implementado en 0.13.0) |
-| Mensajes estándar (pose, velocidad, odometría, IMU) y marcos de referencia | [RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md) (aceptado el 2026-11-14; el bloque 1 salió en 0.14.0, sin el puente de Foxglove de ese bloque, que pasa al bloque 3 por decisión del consejo, por delegación de Adán, que puede revertirla; en curso para 0.15.0: el bloque 2, con las plantillas `JointState[N]` y `JointCommand[N]`, `[[joints]]`, los nombres declarados al hub, la herencia de la lista por el `[[mux]]` y el aviso de hub anterior, en el capítulo 19 del tutorial; el bloque 3 (marcos en `robot.toml`, `/frames`, `/tf` en Foxglove, capítulo 20) está en desarrollo, sin publicar; faltan los bloques 4 a 7) |
+| Mensajes estándar (pose, velocidad, odometría, IMU) y marcos de referencia | [RFC 0013](docs/rfc/0013-mensajes-estandar-y-marcos.md) (aceptado el 2026-11-14; el bloque 1 salió en 0.14.0, sin el puente de Foxglove de ese bloque, que pasa al bloque 3 por decisión del consejo, por delegación de Adán, que puede revertirla; en curso para 0.15.0: el bloque 2, con las plantillas `JointState[N]` y `JointCommand[N]`, `[[joints]]`, los nombres declarados al hub, la herencia de la lista por el `[[mux]]` y el aviso de hub anterior, en el capítulo 19 del tutorial; el bloque 3 (marcos en `robot.toml`, `/frames`, `/tf` en Foxglove, capítulo 20) está en desarrollo, sin publicar; el bloque 5 (mensajes grandes: láser, nube, mapa, camino y trayectoria, su resumen en el panel y su camino a Foxglove, capítulo 21) está en desarrollo, sin publicar; faltan los bloques 4, 6 y 7) |
 | Publicar versiones | [`docs/PUBLICAR.md`](docs/PUBLICAR.md) |
 
 ## Estado
@@ -98,6 +98,7 @@ agmen/
 ├── tests/                   pruebas (ctest)
 ├── examples/tutorial/robot.toml  el robot del tutorial completo, para `agmen run`
 ├── examples/tutorial/robot_marcos.toml  el mismo robot con su modelo de MuJoCo y sus marcos (capítulo 20)
+├── examples/tutorial/sensores_grandes.py  un sensor de mentira: láser, nube, mapa y trayectoria, sin hardware (capítulo 21)
 ├── python/agmen/            paquete de Python: import agmen + el comando `agmen`; msgs.agmen (Imagen)
 ├── python/src/core.cpp      agmen._core: el núcleo de C++ para Python (nanobind)
 │   ├── run.py               agmen run: lanzador y supervisor de nodos

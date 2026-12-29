@@ -36,13 +36,17 @@ python scripts/paralelo_check.py
 ```
 
 ```
-Agmen · prueba de paralelismo · 2 núcleos · Python 3.13.18 · linux
+Agmen · prueba de paralelismo · 4 núcleos · Python 3.12.3 · linux
 
-OK    2 nodos de cálculo al 100 %: en serie 2.34 s, medido 1.27 s — ×1.8 más rápido que en serie (2 nodos, 2 núcleos)
+OK    4 nodos de cálculo al 100 %: en serie 5.08 s, medido 2.35 s — ×2.2 más rápido que en serie (4 nodos, 4 núcleos)
 OK    control a 50 Hz junto a un nodo atorado y otro al 100 % de CPU: en serie no avanza (espera al atorado), medido 150/150 ciclos, peor atraso 0.0 ms, 0 ciclos tarde (> 20 ms) — referencia, el mismo nodo solo en esta máquina: peor atraso 0.0 ms, 0/150 tarde
-OK    control a 50 Hz junto a un nodo que imprime sin parar (terminal lenta): en serie se atrasa al ritmo de la terminal, medido 200/200 ciclos, peor atraso 0.0 ms, 0 ciclos tarde (> 20 ms) — referencia, el mismo nodo solo en esta máquina: peor atraso 0.0 ms, 0/150 tarde; la terminal mostró 235 líneas; el panel guardó 2222
+OK    control a 50 Hz junto a un nodo que imprime sin parar (terminal lenta): en serie se atrasa al ritmo de la terminal, medido 200/200 ciclos, peor atraso 0.0 ms, 0 ciclos tarde (> 20 ms) — referencia, el mismo nodo solo en esta máquina: peor atraso 0.0 ms, 0/150 tarde; la terminal mostró 233 líneas; el panel guardó 2217
 OK    Ctrl+C con 4 nodos que tardan 1 s en cerrar: en serie 4.0 s, medido 1.02 s
-OK    panel con 3 navegadores conectados + consultas: en serie las consultas esperan a que cierre un navegador, medido peor respuesta 1 ms
+OK    panel con 3 navegadores conectados + consultas: en serie las consultas esperan a que cierre un navegador, medido peor respuesta 9 ms
+OK    dentro de un nodo: control 1 kHz + IA de 80 ms en OTRO grupo: en serie el control pierde ~2400 de 3000 ciclos (mismo grupo: medido 2262, peor atraso 79 ms), medido 2999 ciclos, 0 saltados (0.0 %), peor atraso 0.6 ms — referencia, el control solo (sin IA) en esta máquina: 0 saltados, peor atraso 0.3 ms (vueltas: solo 0, 3; otro grupo 0, 5)
+OK    cámara 640×480 a 30 fps (27 MB/s) al panel y 2 navegadores, uno que no lee: en serie el navegador que no lee frena a la cámara y al otro, medido el navegador rápido recibió 27 imágenes/s — le llegó el 98 % de lo publicado (referencia, solo el navegador rápido: 97 %, 27 imágenes/s); la cámara publicó 119 (referencia: 119); el navegador que no lee perdió 121 imágenes; control a 1 kHz: 6 ciclos saltados (con la cámara y solo el navegador rápido: 5; sin cámara: 0), peor atraso 4.3 ms
+OK    12 articulaciones a 500 Hz y un Foxglove que mira sus marcos: en serie 500 cuentas por segundo, medido 23 por segundo — cada mensaje, con los 12 marcos; el nodo publicó 1998 estados (sin Foxglove: 1998); el panel usó 12.4 % de un núcleo (sin Foxglove: 9.0 %); control a 1 kHz: 26 ciclos saltados (sin Foxglove: 14)
+OK    nube de 100 000 puntos a 10 Hz (12 MB/s), un Foxglove y el inspector: en serie el alto espera a cada conversión, medido alto a los 371 ms — a Foxglove le llegó el 100 % de lo publicado, y al inspector 5 resúmenes por segundo; el nodo publicó 39 (sin nadie mirando: 39); el alto de la teleoperación tardó 371 ms, el peor (sin nadie mirando: 371); el panel usó 11.9 % de un núcleo (sin nadie mirando: 7.0 %); control a 1 kHz: 19 ciclos saltados (sin nadie mirando: 7)
 ```
 
 💡 **¿Y si salen ciclos tarde?** En máquinas virtuales compartidas (como
@@ -54,9 +58,9 @@ nodo se queda esperando y pierde ciclos (en Agmen 0.2.0: 132/200 ciclos y
 sus ciclos y ningún atraso llega a 500 ms. Para que compares, también mide
 el mismo nodo **solo**, en tu misma máquina (la "referencia").
 
-(Esto es en una máquina de 2 núcleos. Tus números cambian según tu
-procesador: con 4 núcleos, la primera prueba usa 4 nodos y la aceleración
-se acerca a ×4.)
+(Esto es en una máquina de 4 núcleos. Tus números cambian según tu
+procesador: con 2 núcleos, la primera prueba usa 2 nodos y la aceleración
+se acerca a ×2.)
 
 | Prueba | Qué demuestra |
 |---|---|
@@ -65,6 +69,10 @@ se acerca a ×4.)
 | Terminal lenta | Un nodo que imprime mucho no frena a los demás (ver abajo) |
 | Apagado | Ctrl+C detiene a todos **a la vez**, no uno por uno |
 | Panel | Varios navegadores conectados no se hacen esperar entre sí |
+| Dentro de un nodo | Un control a 1 kHz y una IA lenta en **otro grupo** del mismo nodo no se frenan (ver la sección 4) |
+| Cámara | Una cámara de 27 MB/s al panel no frena al control a 1 kHz, aunque un navegador no lea |
+| Articulaciones y Foxglove | 12 articulaciones a 500 Hz, con un Foxglove que mira sus marcos, no pierden ciclos por eso |
+| Nube | Una nube de 100 000 puntos a 10 Hz, con Foxglove y el inspector, no frena al control (capítulo 21) |
 
 ## 3. El cuello de botella que encontramos (y corregimos)
 
