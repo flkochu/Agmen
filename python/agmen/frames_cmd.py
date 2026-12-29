@@ -376,7 +376,7 @@ class FrameEcho:
 
         feed = self.buffer.feed(topic)
         used = feed.used
-        _take(self.buffer, feed, data, self.names, clock.mono_ns())
+        _take(self.buffer, feed, data, self.names, clock.mono_ns(), time.monotonic_ns())
         return feed.used > used
 
     def _missing(self) -> None:
@@ -415,7 +415,7 @@ class FrameEcho:
         from .frames_math import rpy_deg
 
         known = clock.mode() == clock.REAL or clock.state().received
-        r = self.buffer.lookup(self.source, self.target, LATEST, clock.now_ns() if known else None)
+        r = self.buffer.lookup(self.source, self.target, LATEST, clock.now_ns() if known else None, time.monotonic_ns())
         if not r:
             self._once(r.reason, f"{r.reason}: {r.text}")
             return False

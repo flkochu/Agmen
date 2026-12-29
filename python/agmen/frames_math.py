@@ -19,6 +19,7 @@ import math
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import NamedTuple
 
 FIXED, TOPIC, JOINT = 0, 1, 2                    # FrameKind (agmen/msgs.agmen)
@@ -54,6 +55,9 @@ class BadSample(ValueError):
 
 def unit(v: Sequence[float]) -> tuple:
     """El mismo vector (o cuaternión), con longitud 1. BadSample si es cero o no es finito."""
+    length = math.hypot(*v)
+    if 1e-100 < length < 1e100:                              # lo de siempre
+        return tuple([x / length for x in v])
     top = max(abs(x) for x in v)
     if not (0.0 < top < math.inf) or any(x != x for x in v):      # (max() con un NaN puede callarlo)
         raise BadSample(f"{tuple(v)} no se puede llevar a longitud 1")
@@ -179,21 +183,39 @@ def joint_motion(joint_type: int, axis: Sequence[float], position: float) -> Rig
     """Lo que mueve una articulación: un giro de `position` rad sobre `axis`, o un deslizamiento de `position` m."""
     if not math.isfinite(position):
         raise BadSample(f"su posición es {position}")
+    return _motion(joint_type, unit(axis), position)
+
+
+def _motion(joint_type: int, axis: Vector, position: float) -> Rigid:
+    """joint_motion, con un eje que ya mide 1."""
+    x, y, z = axis
     if joint_type == PRISMATIC:
-        x, y, z = unit(axis)
         return Rigid((x * position, y * position, z * position))
-    return Rigid(rotation=about(axis, position))
+    s = math.sin(position / 2)
+    return Rigid(rotation=(x * s, y * s, z * s, math.cos(position / 2)))
 
 
 def parent_from_frame(frame, moved: Rigid | float | None = None) -> Rigid:
     """Un marco (`Frame` de /frames) visto desde su padre. `moved`: la pose que llegó por su topic, o la posición de su
     articulación. Primero la parte fija y después el movimiento de la articulación (§3.6)."""
+    return _parent_from(frame)(moved)
+
+
+def _parent_from(frame):
+    """La función moved → parent_from_frame(frame, moved), con lo fijo ya revisado y calculado: se usa en cada consulta."""
     if frame.kind == TOPIC:
-        return moved
+        return lambda moved: moved
     fixed = rigid(frame.translation, frame.rotation)
-    if frame.kind == JOINT:
-        return compose(fixed, joint_motion(frame.joint_type, (frame.axis.x, frame.axis.y, frame.axis.z), moved))
-    return fixed
+    if frame.kind != JOINT:
+        return lambda moved: fixed
+    joint_type, axis = frame.joint_type, unit((frame.axis.x, frame.axis.y, frame.axis.z))
+
+    def joint(position):
+        if not math.isfinite(position):
+            raise BadSample(f"su posición es {position}")
+        return compose(fixed, _motion(joint_type, axis, position))
+
+    return joint
 
 
 # --- El árbol ---------------------------------------------------------------------------------------------------
@@ -239,6 +261,11 @@ class Path:
     def frames(self) -> tuple:
         return self.up + self.down
 
+    @cached_property
+    def _steps(self) -> tuple:
+        """`up` y `down`, como (nombre, su función _parent_from)."""
+        return tuple([(f.name, _parent_from(f)) for f in frames] for frames in (self.up, self.down))
+
     @property
     def moving(self) -> tuple:
         """Los marcos del camino que se mueven: por un topic o por una articulación."""
@@ -257,13 +284,14 @@ class Path:
     def resolve(self, moved: Mapping[str, Rigid | float]) -> Rigid:
         """destino ← origen: el origen visto desde el destino, y lo que lleva los puntos del origen al destino.
         `moved`: por cada marco de `moving`, su nombre → la pose de su topic o la posición de su articulación."""
-        def climb(frames) -> Rigid:
+        def climb(steps) -> Rigid:
             total = IDENTITY
-            for f in frames:
-                total = compose(parent_from_frame(f, moved.get(f.name)), total)
+            for name, parent_from in steps:
+                total = compose(parent_from(moved.get(name)), total)
             return total
 
-        t = compose(inverse(climb(self.down)), climb(self.up))
+        up, down = self._steps
+        t = compose(inverse(climb(down)), climb(up)) if down else climb(up)
         return Rigid(t.translation, unit(t.rotation))        # miles de productos: que siga midiendo 1
 
 

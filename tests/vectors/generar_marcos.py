@@ -15,9 +15,11 @@ texto, porque un número de JavaScript no guarda completos los de hoy. Cada paso
     {"note": "silent", "topic": "/odom"}     lo que se sabe de un topic del que no hay datos (Feed.note)
     {"sample": "/odom", "t": "…", "clock": 0, "source": 1, "pose": [x, y, z, qx, qy, qz, qw]}       una muestra
     {"sample": "/patas/estado", "t": "…", "clock": 0, "source": 1, "position": [0.1, null]}         (null = NaN;
-        "inf" = infinito) y "now", la hora a la que llegó, si no es la misma que t
-    {"wrong_type": "Imu", "topic": "/odom"}  llega un mensaje de otro tipo; a veces con "source" y "now"
-    {"lookup": {"source", "target", "at", "now"}, …respuesta}       "at": un instante o "LATEST"; "now": null si no se sabe
+        "inf" = infinito); "now", la hora de Agmen a la que llegó, si no es la misma que t; "real", lo mismo en tiempo
+        real, si no es la misma que now; y "repeat" y "every": son varias, y cada una suma every a esas horas
+    {"wrong_type": "Imu", "topic": "/odom"}  llega un mensaje de otro tipo; a veces con "source", "now" y "real"
+    {"lookup": {"source", "target", "at", "now"}, …respuesta}       "at": un instante o "LATEST"; "now": null si no se sabe; y
+        a veces "real", como en una muestra
     {"lookup": {"source", "source_time", "target", "target_time", "fixed", "now"}, …respuesta}
         respuesta: "translation", "rotation" (x, y, z, w; o los cuatro con el signo contrario), "age" (s; null = nan), "held"
         o: "reason", y a veces "text" (es igual) o "starts" (así empieza)
@@ -94,59 +96,73 @@ class Oraculo:
     def __init__(self, tree, grabacion=False):
         self.frames = {f["name"]: f for f in tree["frames"]}
         self.lugar = {n: (g["state"], i) for g in tree.get("joints", []) for i, n in enumerate(g["names"])}
-        self.log = {}                                        # topic → [(t, pose o posiciones, fuente, cuándo llegó, en qué lugar)]
+        self.log = {}                                        # topic → [(t, pose o posiciones, fuente, cuándo llegó, en tiempo real, en qué lugar)]
         self.keep = None if grabacion else KEEP
 
-    def add(self, topic, t, valor, fuente=1, llego=None):
-        self.log.setdefault(topic, []).append((t, valor, fuente, t if llego is None else llego,
+    def add(self, topic, t, valor, fuente=1, llego=None, real=None):
+        llego = t if llego is None else llego
+        self.log.setdefault(topic, []).append((t, valor, fuente, llego, llego if real is None else real,
                                                1 + sum(map(len, self.log.values()))))
 
     def topic(self, f):
         return f["topic"] if f["kind"] == TOPIC else self.lugar[f["joint"]][0]
 
-    def del_duenio(self, topic):
-        """Lo que se usa de un topic, en trozos: uno por cada vez que cambió de dueño."""
-        trozos, duenio, oidos = [[]], None, []
-        for t, valor, fuente, llego, lugar in self.log.get(topic, []):
+    @staticmethod
+    def plazo(oidos):
+        """Cuánto puede callar quien habló en esas horas: 3 periodos, entre 1 s y 3 s."""
+        return min(3 * SEC, max(SEC, 3 * Oraculo.periodo(oidos))) if len(oidos) > 1 else 3 * SEC
+
+    @staticmethod
+    def periodo(oidos):
+        """La mediana de los 8 últimos (de dos en medio, la mayor)."""
+        ultimos = [oidos[i + 1] - oidos[i] for i in range(len(oidos) - 1)][-8:]
+        return next((x for x in ultimos if sum(y < x for y in ultimos) <= len(ultimos) // 2 < sum(y <= x for y in ultimos)), 0)
+
+    def vida(self, topic, hasta=math.inf):
+        """Lo que pasó con un topic antes de ese lugar: (en trozos, uno por dueño, lo que se usa; si se duda del dueño; la última
+        hora que entró; dónde volvió a empezar; la hora y el lugar de la primera)."""
+        trozos, duenio, oidos, duda, ultima, reinicio, primera, otras = [[]], None, [], False, None, 0, None, []
+        for t, valor, fuente, llego, real, lugar in self.log.get(topic, []):
+            if lugar >= hasta:
+                break
+            antes = ultima is not None and t < ultima - RESTART
             if duenio not in (None, fuente):
-                ultimos = oidos[-9:]                         # 8 periodos; con menos de uno, se esperan 3 s
-                medio = (ultimos[-1] - ultimos[0]) / (len(ultimos) - 1) if len(ultimos) > 1 else math.inf
-                if abs(llego - oidos[-1]) <= min(3 * SEC, max(SEC, math.floor(3 * medio) if medio < 1e18 else 3 * SEC)):
+                calla, de_verdad = abs(llego - oidos[-1][0]), abs(real - oidos[-1][1])
+                reales = [y for _, y in oidos]
+                normal = max(SEC // 10, 3 * self.periodo(reales) // 2)
+                if antes:
+                    otras.append(real)
+                insiste = sum(min(normal, y - x) for x, y in zip(otras, otras[1:])) > 2 * normal
+                if de_verdad <= self.plazo(reales) or (not insiste and calla <= self.plazo([x for x, _ in oidos])):
+                    duda = duda or (antes and de_verdad > normal)
                     continue
                 trozos.append([])
                 oidos = []
-            if oidos and llego < oidos[-1]:                  # la hora de llegada volvió a empezar
+                antes = antes or (bool(otras) and self.keep is not None)
+                ultima = None if self.keep is not None or ultima is None else ultima + 1
+            if oidos and llego < oidos[-1][0]:               # la hora de llegada volvió a empezar
                 oidos = []
-            duenio = fuente
-            oidos.append(llego)
-            trozos[-1].append((t, valor, lugar))
-        return trozos
-
-    def reinicio(self, topic):
-        """El lugar de la última muestra con la que el topic volvió a empezar (0: nunca)."""
-        cuando, piso = 0, None
-        for trozo in self.del_duenio(topic) if self.keep is not None else []:
-            for i, (t, _, lugar) in enumerate(trozo):
-                if piso is not None and t < piso - RESTART:
-                    cuando = lugar
-                elif i and piso is not None and t < piso:
-                    continue
-                piso = t
-        return cuando
+            duenio, duda, otras = fuente, False, []
+            oidos.append((llego, real))
+            if antes:
+                reinicio = lugar
+            if primera is None:
+                primera = t, lugar
+            if ultima is None or t >= ultima or t < ultima - RESTART:
+                trozos[-1].append((t, valor, lugar, antes))
+                ultima = t
+        return trozos, duda, ultima, reinicio, primera
 
     def muestras(self, f, desde=0):
         """Las muestras buenas de un marco, con las reglas del historial: {t: (valor, de qué dueño)}. `desde`: solo las que
         llegaron en ese lugar o después."""
-        out, piso = {}, None
-        for n, trozo in enumerate(self.del_duenio(self.topic(f))):
-            if n:
-                out, piso = ({}, None) if self.keep is not None else (out, None if piso is None else piso + 1)
-            for t, valor, lugar in trozo:
-                if piso is not None and t < piso:
-                    if piso - t <= RESTART:
-                        continue
+        out = {}
+        for n, trozo in enumerate(self.vida(self.topic(f))[0]):
+            if n and self.keep is not None:
+                out = {}
+            for t, valor, lugar, antes in trozo:
+                if antes:
                     out = {}
-                piso = t
                 v = valor if f["kind"] == TOPIC else [valor[self.lugar[f["joint"]][1]]]
                 if all(x is not None and math.isfinite(x) for x in v) and (
                         f["kind"] == JOINT or abs(math.hypot(*v[3:]) - 1) <= 1e-3):
@@ -166,13 +182,28 @@ class Oraculo:
         return [f for f in a if f["name"] not in de_b] + [f for f in b if f["name"] not in de_a]
 
     def desde(self, *caminos):
-        """Donde volvió a empezar el último de los topics de estos caminos: lo de antes no se usa."""
-        return max((self.reinicio(self.topic(f)) for c in caminos for f in c if f["kind"] != FIXED), default=0)
+        """Donde volvió a empezar el último de los topics de estos caminos: lo de antes no se usa. None: se duda de alguno."""
+        usados = {self.topic(f) for c in caminos for f in c if f["kind"] != FIXED}
+        if self.keep is None:
+            return 0
+        lugares = [0]
+        for topic in usados:
+            _, duda, _, reinicio, primera = self.vida(topic)
+            if duda:
+                return None
+            lugares.append(reinicio)
+            if primera is not None:                          # se empezó a escuchar, y otro ya iba por una hora de después
+                ultimas = [self.vida(otro, primera[1])[2] for otro in usados - {topic}]
+                if any(u is not None and u > primera[0] + RESTART for u in ultimas):
+                    lugares.append(primera[1])
+        return max(lugares)
 
     def consulta(self, source, target, at, now=None, desde=None):
         """(matriz, edad, sostenido) o el motivo."""
         camino = self.camino(source, target)
         desde = self.desde(camino) if desde is None else desde
+        if desde is None:
+            return "NO_DATA"
         mueven = [(f, self.muestras(f, desde), f.get("hold_ms", 0) * 1_000_000) for f in camino if f["kind"] != FIXED]
         if not all(m for _, m, _ in mueven):
             return "NO_DATA"
@@ -231,6 +262,8 @@ class Oraculo:
     def dos(self, source, t1, target, t2, fixed, now=None):
         caminos = self.camino(source, fixed), self.camino(fixed, target)
         desde = self.desde(*caminos)
+        if desde is None:
+            return "NO_DATA"
         for c in caminos:                                    # si de un topic no hay nada, eso va primero
             if any(f["kind"] != FIXED and not self.muestras(f, desde) for f in c):
                 return "NO_DATA"
@@ -315,18 +348,21 @@ class Caso:
     def escucha(self, source, target):
         return self.paso(lookup={"source": source, "target": target, "at": "0", "now": None})
 
-    def muestra(self, topic, t, valor, clock=0, source=1, now=None):
+    def muestra(self, topic, t, valor, clock=0, source=1, now=None, real=None, repeat=1, every=0):
         clave = "position" if topic in {g[0] for g in self.o.lugar.values()} else "pose"
         self.pasos.append({"sample": topic, "t": str(t), "clock": clock, "source": source,
                            clave: [None if x is None or x != x else "inf" if x == math.inf else x for x in valor]}
-                          | ({} if now in (None, t) else {"now": str(now)}))
-        if clock == 0:
-            self.o.add(topic, t, valor, source, now)
+                          | ({} if now in (None, t) else {"now": str(now)}) | ({} if real is None else {"real": str(real)})
+                          | ({} if repeat == 1 else {"repeat": repeat, "every": str(every)}))
+        for i in range(repeat if clock == 0 else 0):
+            mas = [None if x is None else x + i * every for x in (t, now, real)]
+            self.o.add(topic, mas[0], valor, source, *mas[1:])
         return self
 
-    def pide(self, source, target, at, now=None, **dice):
+    def pide(self, source, target, at, now=None, real=None, **dice):
         """`dice`: reason y text o starts, escritos a mano. Sin eso, la respuesta es la del oráculo."""
-        return self.paso(lookup={"source": source, "target": target, "at": str(at), "now": None if now is None else str(now)},
+        return self.paso(lookup={"source": source, "target": target, "at": str(at), "now": None if now is None else str(now)}
+                         | ({} if real is None else {"real": str(real)}),
                          **(dice or respuesta(self.o.consulta(source, target, at, now))))
 
     def dos(self, source, t1, target, t2, fixed, now=None):
@@ -451,10 +487,11 @@ def tilde():
 
 def sostener():
     c = Caso("hold_ms, LATEST y dos instantes", ROBOT).escucha("laser", "map")
-    for i in range(4):
-        c.muestra("/localizacion", s(i), pose(0.1 * i, 0.2, 0.05 * i))
-    for i in range(41):
-        c.muestra("/odom", s(1 + i * 0.1), pose(i * 0.02, yaw=-0.1 * i))
+    for i in range(51):
+        if i % 10 == 0 and i <= 30:
+            c.muestra("/localizacion", s(i / 10), pose(0.01 * i, 0.2, 0.005 * i))
+        if i >= 10:
+            c.muestra("/odom", s(i * 0.1), pose(i * 0.02, yaw=-0.1 * i))
     now = s(5.02)
     c.pide("odom", "map", s(2.5)).pide("odom", "map", s(3)).pide("odom", "map", s(4.25), now).pide("odom", "map", s(4.5), now)
     c.pide("odom", "map", s(4.5) + 1, s(4.6), reason="NOT_YET", text="map → odom: pediste t = 4.500 s y lo último de "
@@ -513,7 +550,7 @@ def reinicios():
         c.caso["nombre"] = nombre
         return c
 
-    falta = ("/odom volvió a empezar y de /localizacion, de donde sale odom, no ha llegado nada desde entonces: lo de antes no se "
+    falta = ("/odom volvió a empezar, y de /localizacion, de donde sale odom, no ha llegado nada desde entonces: lo de antes no se "
              "junta con lo nuevo. Si /localizacion se publica una sola vez, declara odom como marco fijo, o repítelo, por ejemplo "
              "una vez por segundo")
     c = como(corrida(), "un topic vuelve a empezar: lo viejo de los otros no se junta con lo nuevo")
@@ -531,8 +568,8 @@ def reinicios():
         "/localizacion", "/odom").replace("/x", "/localizacion").replace("sale odom", "sale base_link").replace(
         "declara odom", "declara base_link"))
     c.muestra("/odom", s(3.5), pose(6), now=s(12)).pide("base_link", "map", s(3.5), s(12)).pide("base_link", "map", "LATEST", s(12))
-    c.pide("base_link", "map", s(2.75), s(12), reason="TOO_OLD", text="pediste t = 2.750 s y lo primero que tengo de /odom es de "
-           "3.500 s: lo de antes ya no sirve, porque /localizacion volvió a empezar")
+    c.pide("base_link", "map", s(2.75), s(12), reason="TOO_OLD", text="pediste t = 2.750 s y de /odom solo sirve lo que hay "
+           "desde t = 3.500 s: lo de antes ya no, porque /localizacion volvió a empezar. Pregunta otra vez en un momento")
     c.paso(said=[f"⚠ /odom retrocedió 6.500 s: se reinició quien lo publica. Vacié el historial de base_link{REINICIO}",
                  f"⚠ /localizacion retrocedió 5.500 s: se reinició quien lo publica. Vacié el historial de odom{REINICIO}"])
     yield c
@@ -563,6 +600,20 @@ def reinicios():
     c.muestra("/localizacion", s(25), pose(3), now=s(35)).muestra("/odom", s(25.5), pose(8), now=s(35))
     yield c.pide("base_link", "map", s(25.5), s(35))
 
+    c = como(corrida(), "vuelve a empezar con una muestra que no sirve")
+    c.muestra("/odom", s(1), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0], now=s(9))
+    c.pide("base_link", "map", s(1), reason="NO_DATA", text="lo que llega por /odom, de donde sale base_link, no sirve: su "
+           "cuaternión mide 2 y una rotación mide 1").pide("odom", "map", s(1))
+    c.muestra("/odom", s(1.1), pose(4), now=s(9.1)).muestra("/localizacion", s(1.1), pose(5), now=s(9.1))
+    yield c.muestra("/odom", s(1.2), pose(6), now=s(9.2)).pide("base_link", "map", s(1.2)).pide("base_link", "odom", s(1.15))
+
+    c = Caso("con el historial ya recortado, un reinicio todavía separa lo viejo de lo nuevo", ROBOT).escucha("base_link", "map")
+    for topic in ("/odom", "/localizacion"):
+        c.muestra(topic, s(50), pose(1), repeat=2600, every=s(0.01))               # 26 s a 100 Hz: caben 10
+    c.muestra("/odom", s(70), pose(2), now=s(76), repeat=10, every=s(0.01))
+    c.pide("base_link", "map", s(70.05), reason="NO_DATA", text=falta)
+    yield c.muestra("/localizacion", s(76), pose(3)).muestra("/odom", s(76), pose(4)).pide("base_link", "map", s(76))
+
     c = como(corrida(), "un árbol nuevo no olvida que un topic volvió a empezar")
     c.muestra("/patas/estado", s(2), [0.5, 0.5], now=s(9)).muestra("/odom", s(2), pose(1), now=s(9))
     c.arbol(ROBOT).pide("base_link", "map", s(2), reason="NO_DATA", text=falta)
@@ -571,7 +622,7 @@ def reinicios():
     otro["joints"][0]["names"].append("FL_hip")              # ni aunque su mensaje cambie de forma
     c.arbol(otro).o.log["/patas/estado"] = []
     c.muestra("/patas/estado", s(2), [0.5, 0.5, 0.0], now=s(9.3))
-    c.pide("FR_hip", "odom", s(2), reason="NO_DATA", starts="/patas/estado volvió a empezar y de /odom, de donde sale base_link, ")
+    c.pide("FR_hip", "odom", s(2), reason="NO_DATA", starts="/patas/estado volvió a empezar, y de /odom, de donde sale base_link, ")
     yield c.pide("base_link", "odom", s(2))
 
     c = Caso("en una grabación cada topic se lee aparte: el orden entre ellos no dice nada", ROBOT, grabacion=True)
@@ -587,7 +638,7 @@ DOS = ("⚠ dos nodos publican {}, de donde sale {}: uso el primero que llegó y
        "declara un [[mux]] en ese topic. Los que sigan se cuentan sin repetirlo (frames.topics())")
 
 
-CALLADO = ("⚠ quien publica {} lleva {} s callado y ya lo publica otro nodo. Si no vuelve, uso al otro a los {} s y vacío el "
+CALLADO = ("⚠ quien publica {} lleva {} s callado y ya lo publica otro nodo. Si no vuelve, en un momento uso al otro y vacío el "
            "historial de {}")
 
 
@@ -617,7 +668,11 @@ def dos_fuentes():
     c.pide("base_link", "odom", s(8.4), s(9), reason="NOT_YET", text="odom → base_link: pediste t = 8.400 s y lo último de /odom "
            "es de 8.000 s (llega a 4 Hz); quien publica /odom lleva 1.0 s callado y ya lo publica otro nodo. Si el primero no "
            "vuelve, uso al otro")
-    c.pide("base_link", "odom", s(7.5)).paso(said=[CALLADO.format("/odom", "1.0", "1.0", "base_link")])
+    c.pide("base_link", "odom", s(7.5)).paso(said=[CALLADO.format("/odom", "1.0", "base_link")])
+    c.muestra("/odom", s(9), pose(0), source=2, now=s(8.6))  # (el aviso dice lo de la última vez, no lo de la primera)
+    c.pide("base_link", "odom", s(8.4), s(9), reason="NOT_YET", text="odom → base_link: pediste t = 8.400 s y lo último de /odom "
+           "es de 8.000 s (llega a 4 Hz); quien publica /odom lleva 0.6 s callado y ya lo publica otro nodo. Si el primero no "
+           "vuelve, uso al otro")
     c.muestra("/odom", s(8.25), pose(8.25), now=s(9))        # y vuelve
     c.pide("base_link", "odom", s(8.4), s(9), reason="NOT_YET", text="odom → base_link: pediste t = 8.400 s y lo último de /odom "
            "es de 8.250 s (llega a 4 Hz). Usa @frames.on, que espera; o si cambia despacio, ponle hold_ms en su [[frame]]")
@@ -628,9 +683,13 @@ def dos_fuentes():
     c.muestra("/odom", s(12), pose(8), source=1)             # el de antes ya no manda, y el plazo del nuevo empieza de cero
     c.pide("base_link", "odom", "LATEST").muestra("/odom", s(10.5), pose(1), source=2)
     c.pide("base_link", "odom", s(10.25)).pide("base_link", "odom", "LATEST")
-    c.paso(counts="/odom", received=12, used=9, discarded={"OTHER_SOURCE": 3})
-    yield c.paso(said=[CALLADO.format("/odom", "1.0", "1.0", "base_link"), DOS.format("/odom", "base_link"),
+    c.paso(counts="/odom", received=13, used=9, discarded={"OTHER_SOURCE": 4})
+    yield c.paso(said=[CALLADO.format("/odom", "1.0", "base_link"), DOS.format("/odom", "base_link"),
                        "⚠ quien publicaba /odom calló 1.0 s y ahora lo publica otro: vacié el historial de base_link"])
+
+    c = Caso("lo primero que llega trae otro reloj: no se queda con el lugar", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", s(1), pose(9), clock=1, source=2).muestra("/odom", s(1.1), pose(1)).pide("base_link", "odom", s(1.1))
+    yield c.paso(counts="/odom", received=2, used=1, discarded={"OTHER_CLOCK": 1})
 
     # Con un hold_ms enorme el plazo es el mismo
     for hold in (1500, 30_000):
@@ -644,21 +703,21 @@ def dos_fuentes():
         c.muestra("/localizacion", s(7) + 1, pose(60), source=2)
         c.pide("odom", "map", "LATEST", s(7.1)).pide("odom", "map", s(5.5), reason="TOO_OLD")
         yield c.paso(counts="/localizacion", received=11, used=5, discarded={"OTHER_SOURCE": 6}).paso(said=[
-            DOS.format("/localizacion", "odom"), CALLADO.format("/localizacion", "3.0", "3.0", "odom"),
+            DOS.format("/localizacion", "odom"), CALLADO.format("/localizacion", "3.0", "odom"),
             "⚠ quien publicaba /localizacion calló 3.0 s y ahora lo publica otro: vacié el historial de odom"])
 
     c = Caso("mientras no se conoce su periodo, el dueño puede callar 3 s", ROBOT).escucha("base_link", "odom")
     c.muestra("/odom", s(1), pose(0)).muestra("/odom", s(4), pose(9), source=2).pide("base_link", "odom", "LATEST", s(4))
     c.muestra("/odom", s(4) + 1, pose(9), source=2).pide("base_link", "odom", "LATEST", s(4)).muestra("/odom", s(5), pose(9),
                                                                                                    source=2)
-    yield c.paso(said=[CALLADO.format("/odom", "3.0", "3.0", "base_link"),          # y no "dos nodos publican"
+    yield c.paso(said=[CALLADO.format("/odom", "3.0", "base_link"),          # y no "dos nodos publican"
                        "⚠ quien publicaba /odom calló 3.0 s y ahora lo publica otro: vacié el historial de base_link"])
 
     c = Caso("el periodo sale de los 8 últimos", ROBOT).escucha("base_link", "odom")
-    for t in (1, 3, 5, *(5 + i * 0.6 for i in range(1, 8))):                       # 8 periodos: uno de 2 s y siete de 0.6
-        c.muestra("/odom", s(t), pose(t))
-    c.muestra("/odom", s(9.2 + 2.325), pose(0), source=2).pide("base_link", "odom", "LATEST", s(12))
-    yield c.muestra("/odom", s(9.2 + 2.325) + 1, pose(0), source=2).pide("base_link", "odom", "LATEST", s(12))
+    for t in (0.1, 0.2, 0.3, 0.4, 0.5, 1, 1.5, 2, 2.6, 3.2, 3.8, 64):              # los 8 últimos: 3 de 0.5, 3 de 0.6, …
+        c.muestra("/odom", s(t), pose(t))                    # …0.1 y una pausa de un minuto. La mediana es 0.6
+    c.muestra("/odom", s(65.8), pose(0), source=2).pide("base_link", "odom", "LATEST", s(66))
+    yield c.muestra("/odom", s(65.8) + 1, pose(0), source=2).pide("base_link", "odom", "LATEST", s(66))
 
     c = Caso("la hora de llegada vuelve a empezar: su periodo se mide otra vez", ROBOT, grabacion=True)
     c.escucha("base_link", "odom")
@@ -689,10 +748,141 @@ def dos_fuentes():
     yield c.paso(said=[intruso, tipo, "⚠ " + reloj + SIGUE])
 
 
+def dos_horas():
+    """La hora de Agmen puede ir más lento que la real, más rápido, o detenerse."""
+    def corrida(nombre):
+        c = Caso(nombre, ROBOT).escucha("base_link", "odom")
+        return c.muestra("/odom", s(0.1), pose(1), now=s(0.1), real=s(100.1), repeat=79, every=s(0.1))       # hasta 7.9 s
+
+    duda = ("quien publica /odom, de donde sale base_link, calló, y otro nodo lo publica con una hora de antes: parece que volvió a "
+            "empezar. Espero a ver cuál de los dos sigue")
+    c = corrida("el simulador vuelve a empezar y la hora de este nodo se detiene: nunca contesta la corrida vieja")
+    ahora = s(7.9)
+    c.muestra("/odom", s(0.1), pose(50), source=2, now=ahora, real=s(108))         # 0.1 s callado: todavía es normal
+    c.pide("base_link", "odom", s(2), ahora, s(108))
+    for i in range(2, 13):                                   # y desde aquí no se sabe cuál vale…
+        c.muestra("/odom", s(i * 0.1), pose(50 + i), source=2, now=ahora, real=s(107.9 + i * 0.1))
+        if i in (2, 9, 10):
+            c.pide("base_link", "odom", s(1), ahora, s(107.9 + i * 0.1), reason="NO_DATA", text=duda)
+            c.pide("base_link", "odom", "LATEST", ahora, s(107.9 + i * 0.1), reason="NO_DATA", text=duda)
+    c.pide("base_link", "odom", s(1.15), ahora, s(109.1)).pide("base_link", "odom", "LATEST", ahora, s(109.1))   # …hasta 1 s
+    c.pide("base_link", "odom", s(3), ahora, s(109.2), reason="NOT_YET", text="odom → base_link: pediste t = 3.000 s y lo último de "
+           "/odom es de 1.200 s (llega a 10 Hz). Sí llega, pero con una hora 6.7 s atrás de la de este nodo: quien lo publica "
+           "volvió a empezar, o los relojes no coinciden")
+    c.pide("base_link", "odom", s(3), ahora, s(119.1), reason="NOT_YET", text="odom → base_link: pediste t = 3.000 s y lo último de "
+           "/odom es de 1.200 s (llega a 10 Hz). Dejó de llegar hace 10.0 s: revisa a quien lo publica")
+    c.paso(counts="/odom", received=91, used=81, discarded={"OTHER_SOURCE": 10})
+    yield c.paso(said=[CALLADO.format("/odom", "0.6", "base_link"),
+                       "⚠ quien publicaba /odom calló 1.1 s y ahora lo publica otro: vacié el historial de base_link"])
+
+    c = corrida("vuelve el dueño: el otro era un intruso con la hora atrasada")
+    for i in range(1, 10):
+        c.muestra("/odom", s(2 + i * 0.1), pose(50), source=2, now=s(7.9 + i * 0.1), real=s(107.9 + i * 0.1))
+    c.pide("base_link", "odom", s(2), s(8.8), s(108.8), reason="NO_DATA", text=duda)
+    c.muestra("/odom", s(8.8), pose(2), now=s(8.8), real=s(108.8))
+    yield c.pide("base_link", "odom", s(2), s(8.8), s(108.8)).pide("base_link", "odom", "LATEST", s(8.8), s(108.8))
+
+    # Una pausa de un minuto. Al salir, el otro habla primero
+    for atras in (0, 5):
+        c = corrida(f"una pausa no es un silencio: el otro va {atras} s atrás")
+        for i in range(4):                                   # publicaban a la vez desde antes
+            c.muestra("/odom", s(8 + i * 0.1 - atras), pose(50), source=2, now=s(8.05 + i * 0.1), real=s(108.05 + i * 0.1))
+            c.muestra("/odom", s(8.1 + i * 0.1), pose(2), now=s(8.1 + i * 0.1), real=s(108.1 + i * 0.1))
+        c.muestra("/odom", s(8.41 - atras), pose(50), source=2, now=s(8.41), real=s(108.41))
+        c.muestra("/odom", s(8.45 - atras), pose(50), source=2, now=s(8.45), real=s(168.45))
+        c.muestra("/odom", s(8.5 - atras), pose(50), source=2, now=s(8.5), real=s(168.5))
+        c.pide("base_link", "odom", s(8.2), s(8.5), s(168.5))
+        yield c.muestra("/odom", s(8.51), pose(3), now=s(8.51), real=s(168.51)).pide("base_link", "odom", s(8.2), s(8.5), s(168.5))
+
+    c = Caso("cámara lenta, a la décima parte: uno de 1 Hz calla 10 s y no pierde su lugar", ROBOT).escucha("odom", "map")
+    for i in range(6):
+        c.muestra("/localizacion", s(20 + i), pose(i), real=s(100 + 10 * i))
+        c.muestra("/localizacion", s(20.5 + i), pose(50), source=2, real=s(105 + 10 * i))
+    c.pide("odom", "map", s(23.5), s(25.6), s(156)).paso(counts="/localizacion", received=12, used=6, discarded={"OTHER_SOURCE": 6})
+    yield c.pide("odom", "map", s(27), s(26), s(160), reason="NOT_YET", text="map → odom: pediste t = 27.000 s y lo último de "
+                 "/localizacion es de 25.000 s (llega a 1 Hz y su hold_ms, 1500, ya pasó)" + ESPERA)
+
+    c = Caso("cámara lenta: cuánto se espera y cuándo se duda salen del tiempo real", ROBOT).escucha("base_link", "odom")
+    for i in range(9):                                       # 10 Hz de Agmen, 1 Hz de verdad
+        c.muestra("/odom", s(8 + i * 0.1), pose(i), real=s(100 + i))
+    c.muestra("/odom", s(5), pose(50), source=2, now=s(8.9), real=s(109.4)).pide("base_link", "odom", s(8.35), s(8.9), s(109.4))
+    c.muestra("/odom", s(5.1), pose(50), source=2, now=s(8.9), real=s(109.5) + 1)
+    c.pide("base_link", "odom", s(8.35), s(8.9), s(109.6), reason="NO_DATA", text=duda)
+    c.muestra("/odom", s(8.9), pose(9), real=s(110)).pide("base_link", "odom", s(8.35), s(8.9), s(110))
+    c.pide("base_link", "odom", s(10.5), s(10.5), s(114), reason="NOT_YET", text="odom → base_link: pediste t = 10.500 s y lo último "
+           "de /odom es de 8.900 s (llega a 10 Hz). Sí llega, pero con una hora 1.6 s atrás de la de este nodo: quien lo publica "
+           "volvió a empezar, o los relojes no coinciden")
+    c.muestra("/odom", s(9.9), pose(60), source=2, real=s(120)).pide("base_link", "odom", s(8.35), s(9.9), s(120))
+    yield c.muestra("/odom", s(9.9) + 1, pose(61), source=2, real=s(121)).pide("base_link", "odom", "LATEST", s(9.9), s(121))
+
+    c = Caso("de 100 ms para abajo no se duda de nadie", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", s(8), pose(1), real=s(100), repeat=11, every=s(0.02)).muestra("/odom", s(5), pose(50), source=2, now=s(8.2),
+                                                                                  real=s(100.3))
+    c.pide("base_link", "odom", s(8.1)).muestra("/odom", s(5), pose(50), source=2, now=s(8.2), real=s(100.3) + 1)
+    yield c.pide("base_link", "odom", s(8.1), reason="NO_DATA", text=duda)
+
+    c = Caso("el simulador nuevo alcanza la hora vieja mientras se duda: también volvió a empezar", ROBOT)
+    c.escucha("base_link", "map").muestra("/localizacion", s(1.5), pose(9))
+    c.muestra("/odom", s(0.1), pose(1), real=s(100.1), repeat=17, every=s(0.1))    # una corrida de 1.7 s
+    for i in range(1, 10):
+        c.muestra("/odom", s(i * 0.1), pose(50 + i), source=2, now=s(1.7), real=s(101.8 + i * 0.1))
+    c.pide("base_link", "odom", s(0.8), s(1.7), s(102.7), reason="NO_DATA", text=duda)
+    c.muestra("/odom", s(1), pose(60), source=2, now=s(1.7), real=s(102.8))
+    yield c.pide("base_link", "odom", s(1), s(1.7), s(102.8)).pide("base_link", "map", s(1), s(1.7), s(102.8), reason="NO_DATA",
+                                                                   starts="/odom volvió a empezar, y de /localizacion")
+
+    c = Caso("otro tipo de otro nodo, con la hora detenida: vale el tiempo real", ROBOT).escucha("base_link", "odom")
+    malo = "lo que llega por /odom, de donde sale base_link, no sirve: su cuaternión mide 2 y una rotación mide 1"
+    c.muestra("/odom", s(1), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0], real=s(100))
+    c.paso(wrong_type="Imu", topic="/odom", source=2, now=str(s(4.5)), real=str(s(101)))
+    c.pide("base_link", "odom", s(1), s(4.5), s(101), reason="NO_DATA", text=malo)
+    c.muestra("/odom", s(2), pose(1), clock=1, source=2, now=s(4.5), real=s(101))      # ni borra lo del dueño otro reloj
+    yield c.pide("base_link", "odom", s(1), s(4.5), s(101), reason="NO_DATA", text=malo)
+
+    c = Caso("cámara rápida, por 10: el dueño se cuida con el tiempo real", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", s(1), pose(1), real=s(100), repeat=20, every=s(0.01))       # (los dos relojes suman lo mismo aquí)
+    c.muestra("/odom", s(10.19), pose(50), source=2, real=s(101.09))               # 9 s de Agmen, 0.9 s de verdad
+    c.pide("base_link", "odom", s(1.1), s(10.2), s(101.1)).muestra("/odom", s(11.3), pose(60), source=2, real=s(101.2))
+    yield c.pide("base_link", "odom", "LATEST", s(11.3), s(101.2))
+
+    c = Caso("se empieza a escuchar un topic que va por otra corrida", ROBOT).escucha("odom", "map")
+    for i in range(9):
+        c.muestra("/localizacion", s(i), pose(i))
+    c.escucha("base_link", "map").muestra("/odom", s(0.4), pose(1), now=s(8)).muestra("/odom", s(0.5), pose(2), now=s(8))
+    tarde = ("/odom, que se empezó a escuchar después, trae una hora de antes que la de /localizacion, y de /localizacion, de donde "
+             "sale odom, no ha llegado nada desde entonces: lo de antes no se junta con lo nuevo. Si /localizacion se publica una "
+             "sola vez, declara odom como marco fijo, o repítelo, por ejemplo una vez por segundo")
+    c.pide("base_link", "map", s(0.5), s(8), reason="NO_DATA", text=tarde).pide("base_link", "odom", s(0.45), s(8))
+    c.pide("odom", "map", s(5), s(8)).muestra("/localizacion", s(0.5), pose(50), now=s(8)).muestra("/odom", s(0.6), pose(3), now=s(8))
+    yield c.pide("base_link", "map", s(0.6), s(8)).pide("base_link", "map", "LATEST", s(8))
+
+    c = Caso("un sensor con la hora loca no estorba a los caminos que no pasan por él, ni con un árbol nuevo", ROBOT)
+    c.escucha("FR_hip", "base_link").escucha("odom", "map").muestra("/patas/estado", s(500), [0.1, 0.2], now=s(8))
+    c.muestra("/localizacion", s(8), pose(1)).escucha("base_link", "map").muestra("/odom", s(8.2), pose(2)).pide("base_link", "map",
+                                                                                                              s(8.2))
+    c.muestra("/patas/estado", s(500.1), [0.3, 0.2], now=s(8.2)).muestra("/odom", s(8.3), pose(2))
+    c.pide("FR_hip", "map", s(8.2), reason="NO_DATA")
+    yield c.arbol(ROBOT).pide("FR_hip", "odom", s(8.2), reason="TOO_OLD", text="pediste t = 8.200 s y de /patas/estado solo sirve lo "
+                              "que hay desde t = 500.100 s: lo de antes ya no, porque /odom, que se empezó a escuchar después, trae "
+                              "una hora de antes que la de /patas/estado. Pregunta otra vez en un momento")
+
+    c = Caso("en una grabación no se duda: los tramos ya separan las corridas", ROBOT, grabacion=True).escucha("base_link", "odom")
+    c.muestra("/odom", s(1), pose(1)).muestra("/odom", s(2), pose(2)).muestra("/odom", s(0.5), pose(9), source=2, now=s(4))
+    yield c.pide("base_link", "odom", s(1.5)).pide("base_link", "odom", "LATEST")
+
+    c = Caso("se empieza a escuchar un topic que llega 1 s tarde: es normal", ROBOT).escucha("odom", "map").escucha("base_link", "map")
+    c.muestra("/localizacion", s(8), pose(1)).muestra("/odom", s(7), pose(2), now=s(8)).muestra("/odom", s(8), pose(3), now=s(9))
+    yield c.pide("base_link", "map", s(8), s(9))
+
+
 def huecos():
     c = Caso("no se interpola sobre un hueco", ROBOT).escucha("base_link", "odom").escucha("odom", "map")
     c.escucha("FR_hip", "base_link")
-    c.muestra("/odom", s(1), pose(0)).muestra("/odom", s(6), pose(10)).muestra("/odom", s(7), pose(20))
+    c.muestra("/odom", s(1), pose(0))
+    c.muestra("/patas/estado", s(2), [0.5, 0.5])
+    # hold_ms = 1500: hasta 1.5 s sí se interpola
+    c.muestra("/localizacion", s(3), pose(0)).muestra("/localizacion", s(4.5), pose(3)).muestra("/odom", s(6), pose(10))
+    c.muestra("/localizacion", s(6.1), pose(9)).muestra("/odom", s(7), pose(20))
     hueco = "entre t = 1.000 s y t = 6.000 s no llegó nada que sirva de /odom (5.0 s): no se sabe dónde estuvo base_link en t = "
     lento = ". Si cambia despacio, ponle hold_ms = 5000 o más en su [[frame]]"
     c.pide("base_link", "odom", s(3), reason="NO_DATA", text=hueco + "3.000 s" + lento)
@@ -702,8 +892,6 @@ def huecos():
     c.muestra("/odom", s(8) + 1, pose(30)).pide("base_link", "odom", s(7.5), reason="NO_DATA", text="entre t = 7.000 s y t = "
            "8.000 s no llegó nada que sirva de /odom (1.0 s): no se sabe dónde estuvo base_link en t = 7.500 s. Si cambia "
            "despacio, ponle hold_ms = 1001 o más en su [[frame]]")
-    # hold_ms = 1500: hasta 1.5 s sí se interpola
-    c.muestra("/localizacion", s(3), pose(0)).muestra("/localizacion", s(4.5), pose(3)).muestra("/localizacion", s(6.1), pose(9))
     c.pide("odom", "map", s(3.5)).pide("odom", "map", s(6.0) + 1, reason="NO_DATA", text="entre t = 4.500 s y t = 6.100 s no "
            "llegó nada que sirva de /localizacion (1.6 s), y su hold_ms, 1500, ya pasó: no se sabe dónde estuvo odom en t = "
            "6.000 s. Si cambia despacio, ponle hold_ms = 1600 o más en su [[frame]]")
@@ -711,7 +899,7 @@ def huecos():
     c.pide("base_link", "map", s(6.05), reason="NO_DATA", starts="entre t = 4.500 s y t = 6.100 s no llegó nada que sirva de "
                                                                  "/localizacion (1.6 s)")
     # Un hueco gana sobre NOT_YET: esperar no lo arregla
-    c.muestra("/patas/estado", s(2), [0.5, 0.5]).pide("FR_hip", "odom", s(3), reason="NO_DATA", text=hueco + "3.000 s" + lento)
+    c.pide("FR_hip", "odom", s(3), reason="NO_DATA", text=hueco + "3.000 s" + lento)
     # Una articulación que mandó nan un buen rato también deja un hueco; en ella hold_ms no existe
     for t in (3, 3.5, 4):
         c.muestra("/patas/estado", s(t), [None, 0.5])
@@ -822,6 +1010,12 @@ def interpolar():
         for i in range(8):
             c.pide("b", "a", t0 + i)
         yield c
+    # A media vuelta exacta hay dos caminos igual de cortos: va por el de los signos que traen
+    for signo in (1.0, -1.0):
+        c = Caso(f"interpolar: media vuelta exacta, w = {signo:g}", media).escucha("b", "a")
+        c.muestra("/b", s(1), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, signo]).muestra("/b", s(1.5), [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        yield c.paso(lookup={"source": "b", "target": "a", "at": str(s(1.25)), "now": None}, translation=CEROS,
+                     rotation=[0.0, 0.0, math.sqrt(0.5), signo * math.sqrt(0.5)], age=0.0, held=False)
 
 
 def sostenidos():
@@ -922,6 +1116,7 @@ def casos():
     yield from (motivos(), no_sirve(), tilde(), sostener(), lento(), desorden(), otro_arbol(), grabacion(), usos(), espera())
     yield from reinicios()
     yield from dos_fuentes()
+    yield from dos_horas()
     yield from huecos()
     yield from interpolar()
     yield from sostenidos()
@@ -970,8 +1165,18 @@ def tramos():
     # /frames puede callar 2.5 s, y no los 3 que saldrían de su periodo
     yield caso("a /frames no se le mide el periodo", [(f, 10), (f, 11), (f, 12), (f, 5, 2, 14.6)],
                (10, 12, None, None, [0, 3]), (5, 5, None, None, [3, 4]), frames=2_500_000_000)
-    yield caso("lo mismo sin decirlo: todavía es del primero", [(f, 10), (f, 11), (f, 12), (f, 5, 2, 14.6)],
-               (10, 12, None, None, [0, 4]))
+    yield caso("lo mismo sin decirlo: todavía es del primero", [(f, 10), (f, 11), (f, 12), (f, 5, 2, 14.6), (f, 13, 1, 14.7)],
+               (10, 13, None, None, [0, 5]))
+    # La hora en que llegan también se detiene si el simulador vuelve a empezar mientras se graba. El primero no vuelve
+    yield caso("el simulador se reinicia mientras se graba: la hora de llegada está detenida",
+               [(o, 0), (o, 4), (o, 8), (o, 0, 2, 8), (o, 1, 2, 8), (o, 9, 2)], (0, 8, [0, 3]), (0, 9, [3, 6]))
+    yield caso("de /frames no se mide el periodo: aunque salga seguido, su dueño puede callar 3 s",
+               [("/frames", x) for x in (0, 0.1, 0.2)] + [("/frames", 1.5, 2, 1.5), ("/frames", -5, 2, 1.6), ("/frames", 3)],
+               (0, 3, None, None, [0, 6]), frames=s(3))
+    yield caso("otro nodo que sigue la hora no toma el lugar antes de tiempo, aunque el primero no vuelva",
+               [(o, 0), (o, 1), (o, 2), (o, 2.1, 2), (o, 2.2, 2)], (0, 2, [0, 5]))
+    yield caso("lo mismo, pero el primero vuelve: es un intruso",
+               [(o, 0), (o, 4), (o, 8), (o, 0, 2, 8), (o, 1, 2, 8), (o, 9)], (0, 9, [0, 6]))
 
 
 def main() -> None:

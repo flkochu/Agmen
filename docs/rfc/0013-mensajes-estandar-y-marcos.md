@@ -1020,7 +1020,7 @@ Python, C++ y JavaScript contesten lo mismo.
 
 | Qué | Votos | Por qué |
 |---|---|---|
-| **Un topic que mueve marcos tiene un dueño**: vale el primero que lo publica mientras siga hablando. Lo del otro se tira, se cuenta (`OTHER_SOURCE`) y se avisa. Si el dueño calla más de 3 de sus periodos (al menos 1 s, a lo más 3 s), pasa al otro y se vacía el historial. Nunca se interpola entre dos `source_id` | 3 de 3 | Con uno en x = 0 y otro en x = 100 contestaba x = 50, válida y con `age` 0. Y un `/odom` reiniciado que pasa de x = 8 a x = 0 contestaba x = 4 |
+| **Un topic que mueve marcos tiene un dueño**: vale el primero que lo publica mientras siga hablando. Lo del otro se tira, se cuenta (`OTHER_SOURCE`) y se avisa. Si el dueño calla más de 3 de sus periodos (al menos 1 s, a lo más 3 s; abajo, con qué reloj), pasa al otro y se vacía el historial. Nunca se interpola entre dos `source_id` | 3 de 3 | Con uno en x = 0 y otro en x = 100 contestaba x = 50, válida y con `age` 0. Y un `/odom` reiniciado que pasa de x = 8 a x = 0 contestaba x = 4 |
 | **No se interpola sobre un hueco** mayor que 1 s, o que el `hold_ms` del marco si es mayor: `NO_DATA`, con el hueco en el texto. `@frames.on` no lo espera. La muestra anterior sí vale hasta su `hold_ms` (`r.held`): la misma pregunta contesta lo mismo en vivo, más tarde y en una grabación | lo propuso un votante; lo aceptó el orquestador | Si `/odom` callaba 5 s y pasaba de x = 0 a x = 10, contestaba x = 5 |
 | **Una grabación donde el tiempo vuelve a empezar** es un error que dice los tramos y pide `segment=`. Cada tramo va con su árbol | 2 de 3 | Un mismo instante pasa dos veces, y contestaba con el tramo equivocado sin decirlo |
 | Lo que `@frames.on` tira por cola llena lleva su propio motivo, `QUEUE_FULL`. `queue=8` se queda | lo propuso un votante; lo aceptó el orquestador | Se arregla subiendo `queue`, no esperando más |
@@ -1042,7 +1042,43 @@ daba una pose falsa con `age` 0. Ahora:
 - Si todos vuelven a empezar, vale lo que llegó desde el último que lo hizo: se tarda, a lo más, un
   periodo del más lento. Dos topics que se publican una sola vez tienen que repetirse los dos.
 - También cuenta si `/odom` vuelve con otro `source_id` y una hora de más de 1 s antes.
+- Y si `/odom` se consulta por primera vez justo después: no se le vio retroceder, pero lo primero
+  que trae es de más de 1 s antes que lo último de `/loc`. Cuesta que, si `/odom` llega siempre con
+  más de 1 s de retraso, la primera consulta espere a que `/loc` mande algo nuevo.
 - En una grabación no se usa: los tramos ya separan las corridas.
+- **Límite de las corridas cortas, también en vivo.** Un topic se nota que volvió a empezar solo si
+  retrocede más de 1 s. Si la corrida anterior duró menos, parece desorden: lo nuevo se tira
+  (`OUT_OF_ORDER`, con aviso) hasta que alcanza la hora vieja. Mientras tanto lo viejo sigue
+  valiendo, y puede mezclarse con lo nuevo de otro topic. Simulado: pasa en el 6 % de las consultas
+  con corridas de 0.5 s, en el 11 % con las de 0.9 s y en ninguna de 307 000 con las de 1.1 s o más.
+  Bajar ese segundo confundiría un paquete atrasado con un reinicio.
+
+**Reiniciar el simulador con los nodos vivos.** También lo eligió quien lo escribió, por encargo del
+orquestador; Adán puede revertirlo. Al reiniciarlo, el reloj de Agmen se detiene hasta que el
+simulador alcanza la hora anterior (RFC 0006). Con ese reloj, el `/odom` de la corrida vieja
+"seguía hablando" todo ese tiempo: se tiraba el nuevo y se contestaba el viejo con `age` 0. Ahora
+el silencio del dueño se mide con dos relojes, el de Agmen y el real (`time.monotonic`):
+
+| Quién más publica | Cuándo toma el lugar | Mientras tanto |
+|---|---|---|
+| Uno que sigue la hora | Cuando el dueño pasó su plazo **en los dos relojes**. Por eso una pausa o la cámara lenta no son un silencio | Vale lo del dueño |
+| Uno con una hora de más de 1 s antes: puede ser el simulador reiniciado, o un intruso con la hora mal | Cuando el dueño pasó su plazo en tiempo real y el otro lleva hablando más de 3 periodos del dueño (al menos 0.2 s) | Vale lo del dueño hasta que calla 1.5 periodos (al menos 0.1 s). Desde ahí, `NO_DATA`: no se sabe cuál de los dos sigue |
+
+- *Descartado: que el que viene con una hora de antes tome el lugar sin esperar.* Un intruso se lo
+  robaría a un dueño vivo con un solo mensaje. *Y esperar sin decir nada* contestaría la pose vieja
+  hasta 3 s. Dudar cuesta no contestar cerca de 1 s después de reiniciar un simulador de 10 Hz o
+  más, y hasta unos 5 s con uno de 1 Hz.
+- Lo de "3 periodos hablando" es por las pausas: al salir de una, el dueño parece callado y el otro
+  puede hablar primero. Probado con pausas de 1 a 60 s, a ×0.1, ×1 y ×10, con topics de 1 y 50 Hz y
+  un segundo nodo con la misma hora o con 5 s menos: ningún cambio de dueño.
+- *Lo que queda:* si el simulador vuelve antes de que se note (1.5 periodos, o 0.1 s), en ese rato
+  todavía vale lo viejo. Y si lo nuevo se publica una sola vez, se queda en `NO_DATA`: hay que
+  repetirlo.
+- Al grabar pasa lo mismo: el `log_time` se detiene. Como en una grabación sí se ve lo que sigue,
+  si el dueño no vuelve a aparecer y el otro trae una hora de más de 1 s antes, ahí empieza otro
+  tramo.
+- "Dejó de llegar" se dice solo si de verdad no llega, en tiempo real. Si llega, pero con una hora
+  de antes que la del nodo, el texto dice eso.
 
 *Un caso se queda sin contestar.* Un localizador que publica una sola vez, o solo cuando el robot
 se mueve, con `hold_ms` grande: si `/odom` retrocede, `map → base_link` contesta `NO_DATA` hasta
@@ -1073,12 +1109,13 @@ si lo viejo sigue siendo cierto. Es mejor no contestar.
 
 **Detalles que eligió quien lo escribió y aceptó el orquestador; no se votaron.**
 
-- El dueño puede callar 3 veces su periodo (el promedio de sus últimos 8), entre 1 s y 3 s; 3 s
-  mientras no se conoce. No depende de `hold_ms`: con `hold_ms = 30000`, un nodo reiniciado se
-  ignoraba 30 s. Se mide con la hora en que llegan los mensajes, no con su `t_data`: dos relojes
-  desfasados no parecen un silencio. Medido con dos nodos a la vez, 20 horas simuladas por caso:
-  un `map → odom` de 1 Hz no cambia de dueño con 10 % de temblor y 1 % de pérdida; con 5 % de
-  pérdida, 0.85 veces por hora. Uno de 0.5 Hz sí cambia si pierde un mensaje: 5 veces por hora.
+- El dueño puede callar 3 veces su periodo (la mediana de los 8 últimos: una pausa no la cambia),
+  entre 1 s y 3 s; 3 s mientras no se conoce. No depende de `hold_ms`: con `hold_ms = 30000`, un
+  nodo reiniciado se ignoraba 30 s. Se mide con la hora en que llegan los mensajes (la de Agmen y la
+  real, arriba), no con su `t_data`: dos relojes desfasados no parecen un silencio. Medido con dos
+  nodos a la vez, 20 horas simuladas por caso: un `map → odom` de 1 Hz no cambia de dueño con 10 %
+  de temblor y 1 % de pérdida; con 5 % de pérdida, 0.8 veces por hora. Uno de 0.5 Hz sí cambia si
+  pierde un mensaje: 5 veces por hora.
 - Un nodo que se reinicia antes de ese plazo todavía no es el dueño, y se tira lo suyo hasta que
   se cumple. Desde la mitad del plazo se avisa una vez, y el motivo de la consulta lo dice.
 - Lo que manda otro nodo no cambia lo que se sabe del dueño, aunque llegue con otro reloj o con

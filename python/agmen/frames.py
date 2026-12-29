@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 
 from . import _mcap, _tcp, clock, msgs, schema, wire
 from . import hubproto as hp
-from .frames_buffer import (LATEST, OTHER_CLOCK, PUBLISH_TREE, SEC, TOO_OLD, TREE_SILENCE_NS, UNKNOWN_FRAME,
+from .frames_buffer import (LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, TOO_OLD, TREE_SILENCE_NS, UNKNOWN_FRAME,
                             Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts, waits,
                             without_wait)
 from .frames_math import FrameError
@@ -137,9 +137,9 @@ def _pose_types() -> dict[int, type]:
     return {t.SCHEMA_ID: t for t in (msgs.Odometry, msgs.Pose, msgs.Transform)}
 
 
-def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int) -> None:
+def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int, real: int | None = None) -> None:
     """Un paquete de un topic que mueve marcos → el historial. `names`: schema_id → el nombre del tipo, de los
-    anuncios. `now`: cuándo llegó."""
+    anuncios. `now` y `real`: cuándo llegó, como en Buffer.add."""
     try:
         env, payload = wire.parse(data)
         if env.encoding == wire.ENC_SCHEMA:
@@ -156,14 +156,15 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int) -> 
             from .frames_cmd import _shown
 
             name = _shown(names.get(env.schema_id, "")) or f"un tipo que no conozco ({env.schema_id:016x})"
-            buffer.wrong_type(feed.topic, name + (" con otra forma" if name in feed.needs else ""), env.source_id, now)
+            buffer.wrong_type(feed.topic, name + (" con otra forma" if name in feed.needs else ""), env.source_id, now,
+                              real)
             return
         size = kind.LAYOUT.size                    # un paquete con varias filas: vale la última (todas, el mismo t_data)
         message = kind.decode_payload(payload if len(payload) <= size or len(payload) % size else payload[-size:])
     except (wire.WireError, schema.SchemaError, UnicodeDecodeError) as e:
         buffer.unreadable(feed.topic, str(e).splitlines()[0])
         return
-    buffer.add(feed.topic, env.t_data, env.clock, env.source_id, message, now)
+    buffer.add(feed.topic, env.t_data, env.clock, env.source_id, message, now, real)
 
 
 def _frame_id(s: Sample) -> str:
@@ -266,8 +267,8 @@ class Frames:
         if self._closed:
             raise RuntimeError("estos Frames ya se cerraron")
         if fixed is None:
-            return self._buffer.lookup(source, target, at, self._now())
-        return self._buffer.lookup_two(source, at, target, target_at, fixed, self._now())
+            return self._buffer.lookup(source, target, at, self._now(), time.monotonic_ns())
+        return self._buffer.lookup_two(source, at, target, target_at, fixed, self._now(), time.monotonic_ns())
 
     @staticmethod
     def _now() -> int | None:
@@ -538,7 +539,7 @@ class Frames:
                     break
                 if got is None:
                     break
-                _take(self._buffer, feed, got[0], self._names, clock.mono_ns())
+                _take(self._buffer, feed, got[0], self._names, clock.mono_ns(), time.monotonic_ns())
         return None if changed else more
 
     def _listen(self, topic: str) -> RawSubscriber | None:
@@ -658,8 +659,15 @@ class _RecordedFrames(Frames):
 
     def _read_trees(self) -> tuple[list, str]:
         """[(qué mensaje de /frames es, su árbol, su reloj)], uno por cada cambio; y por qué no se pudo leer alguno."""
-        trees, problem, owner, last = [], "", Owner(), b""
-        for i, (_, now, data) in enumerate(self._in_order({TREE_TOPIC})):
+        trees, problem, owner, last, newest = [], "", Owner(), b"", 0
+        rows = [(now, data) for _, now, data in self._in_order({TREE_TOPIC})]
+        final = {}                                             # source_id → el último mensaje suyo (ver split_restarts)
+        for i, (_, data) in enumerate(rows):
+            try:
+                final[wire.parse(data)[0].source_id] = i
+            except wire.WireError:
+                pass
+        for i, (now, data) in enumerate(rows):
             try:
                 env, payload = wire.parse(data)
                 if env.encoding == wire.ENC_SCHEMA:
@@ -667,8 +675,11 @@ class _RecordedFrames(Frames):
                 if env.schema_id != msgs.FrameTree.SCHEMA_ID:
                     problem = "no es el FrameTree de esta versión de Agmen"
                     continue
-                if owner.takes(env.source_id, now, TREE_SILENCE_NS) is False:
+                back = env.t_data < newest - RESTART_NS
+                if owner.takes(env.source_id, now, back=back, silence=TREE_SILENCE_NS,
+                               gone=back and final.get(owner.source, -1) < i) is False:
                     continue                                   # otro que publica a la vez: vale el primero (§5.2)
+                newest = env.t_data
                 payload = bytes(payload)
                 if payload != last or env.clock != trees[-1][2]:
                     trees.append((i, msgs.FrameTree.decode_payload(payload), env.clock))

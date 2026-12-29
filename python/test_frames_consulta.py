@@ -136,11 +136,15 @@ class TestVectores(Comparar):
             elif "note" in p:
                 b.feed(p["topic"]).note = p["note"]
             elif "wrong_type" in p:
-                b.wrong_type(p["topic"], p["wrong_type"], p.get("source"), int(p.get("now", 0)))
+                b.wrong_type(p["topic"], p["wrong_type"], p.get("source"), int(p.get("now", 0)),
+                             int(p["real"]) if "real" in p else None)
             elif "sample" in p:
                 valor = [math.nan if x is None else float(x) for x in p.get("pose", p.get("position"))]
-                b.add(p["sample"], int(p["t"]), p["clock"], p["source"], pose(valor) if "pose" in p else estado(valor),
-                      int(p.get("now", p["t"])))
+                now = int(p.get("now", p["t"]))
+                for k in range(p.get("repeat", 1)):
+                    mas = k * int(p.get("every", 0))
+                    b.add(p["sample"], int(p["t"]) + mas, p["clock"], p["source"],
+                          pose(valor) if "pose" in p else estado(valor), now + mas, int(p.get("real", now)) + mas)
             elif "on" in p:
                 on = p["on"]
                 lista = fb.Waiting(int(on["max_wait"]), on["queue"],
@@ -193,12 +197,12 @@ class TestVectores(Comparar):
                                   for x in fb.split_restarts(entran, caso["silence"])], caso["tramos"])
 
     @staticmethod
-    def preguntar(b, source, target, now, at=None, source_time=None, target_time=None, fixed=None):
+    def preguntar(b, source, target, now, real=None, at=None, source_time=None, target_time=None, fixed=None):
         def ns(x):
             return LATEST if x == "LATEST" else None if x is None else int(x)
 
         if fixed is None:
-            return b.lookup(source, target, ns(at), ns(now))
+            return b.lookup(source, target, ns(at), ns(now), ns(real))
         return b.lookup_two(source, ns(source_time), target, ns(target_time), fixed, ns(now))
 
     @unittest.skipIf(np is None, "necesita NumPy")
@@ -234,7 +238,7 @@ class TestContraElOraculo(Comparar):
             o, b = g.Oraculo(tree, grabacion), fb.Buffer(keep=None if grabacion else fb.HISTORY_NS, recorded=grabacion)
             b.set_tree(arbol(tree))
             nombres, relojes = [f["name"] for f in tree["frames"]], {t: 0 for t in g.topics(tree)}
-            fuentes = {t: 1 for t in relojes}
+            fuentes, real = {t: 1 for t in relojes}, 0
             for n in nombres:
                 b.lookup(n, "m0", 0)
             for vuelta in range(300):
@@ -253,9 +257,11 @@ class TestContraElOraculo(Comparar):
                         relojes[topic] = t
                     valor = g.valor_al_azar(rng, tree, topic, 0.03)
                     fuente, ahora = 1000 if otra else fuentes[topic], relojes[topic]
-                    t += rng.choice((0, 100 * SEC, -100 * SEC)) if otra else 0
-                    o.add(topic, t, valor, fuente, ahora)
-                    b.add(topic, t, 0, fuente, pose(valor) if topic != "/estado" else estado(valor), ahora)
+                    t += rng.choice((0, 100 * SEC, -100 * SEC, -3 * SEC)) if otra else 0
+                    if semilla % 3 == 1:                     # la hora de Agmen va más lento, más rápido o se detiene
+                        real += rng.choice((1, 20, 90, 600, 1100)) * 1_000_000
+                    o.add(topic, t, valor, fuente, ahora, real or ahora)
+                    b.add(topic, t, 0, fuente, pose(valor) if topic != "/estado" else estado(valor), ahora, real or ahora)
                 if vuelta % 60 == 59:
                     for _ in range(12):
                         contestadas += self.comparar(rng, o, b, nombres, max(relojes.values(), default=SEC), motivos)
@@ -445,7 +451,7 @@ class TestHistorial(unittest.TestCase):
             b.add("/odom", 85 * SEC + i * paso, 0, 1, pose([1, 0, 0, 0, 0, 0, 1]), 90 * SEC + i * paso)
         r = b.lookup("base", "map", 85 * SEC + 5 * paso)
         self.assertEqual(r.reason, "NO_DATA", r)
-        self.assertRegex(r.text, "^/odom volvió a empezar y de /loc, de donde sale odom, no ha llegado nada desde entonces")
+        self.assertRegex(r.text, "^/odom volvió a empezar, y de /loc, de donde sale odom, no ha llegado nada desde entonces")
         b.add("/loc", 90 * SEC, 0, 2, pose([0, 0, 0, 0, 0, 0, 1]))
         b.add("/odom", 90 * SEC, 0, 1, pose([1, 0, 0, 0, 0, 0, 1]))
         self.assertTrue(b.lookup("base", "map", 90 * SEC))
@@ -844,6 +850,79 @@ class TestEnVivo(EnVivo):
         self.assertRegex(out.stdout, r"este Frames es del proceso padre.*\nNO_TREE", out.stderr)
 
 
+# Un simulador que publica /clock y /odom con x = x0 + t, a 100 Hz
+SIMULADOR = """
+import sys, time, agmen
+from agmen import clock, msgs
+x0, dura = float(sys.argv[1]), float(sys.argv[2])
+clock.configure('sim', stepped=True, listen=False)
+reloj, odom = agmen.Publisher(clock.Clock, '/clock'), agmen.Publisher(msgs.Odometry, '/odom')
+fin = time.monotonic() + 10
+while not (reloj.subscribers and odom.subscribers) and time.monotonic() < fin:
+    time.sleep(0.01)
+inicio = time.monotonic()
+while (s := time.monotonic() - inicio) < dura:
+    t = int(s * 1e9) + 1
+    clock.update(clock.Clock(t=t))
+    reloj.publish(clock.Clock(t=t), t_data=t)
+    pose = msgs.Pose(msgs.Vector3(x0 + s, 0.0, 0.0), msgs.Quaternion(0.0, 0.0, 0.0, 1.0))
+    odom.publish(msgs.Odometry(pose=pose), t_data=t)
+    time.sleep(0.01)
+"""
+# Un nodo que sigue vivo mientras el simulador se reinicia. Imprime [hora de Agmen, ¿ya llegó algo de la corrida 2?, x en t = 1 s,
+# x en LATEST] (None: no se pudo contestar)
+NODO = """
+import json, os, subprocess, sys, time, agmen
+from agmen import clock, frames_pub, msgs
+from agmen.frames import Frames, LATEST
+simulador = sys.argv[1]
+def corre(*args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('AGMEN_CLOCK')}
+    return subprocess.Popen([sys.executable, '-c', simulador, *args], env=env)
+V, Q, K = msgs.Vector3, msgs.Quaternion, msgs.FrameKind
+arbol = msgs.FrameTree('r', 'p', 1, [msgs.Frame('odom'), msgs.Frame('base', 'odom', K.TOPIC, topic='/odom')], [], [])
+publica = frames_pub.FramesPublisher(arbol, say=lambda t: None).start()
+node = agmen.Node('n')
+f = Frames(node)
+def x(at):
+    r = f.lookup(source='base', target='odom', at=at)
+    return r.transform.translation.x if r else None
+while not f.topics():                 # hasta que llegue el árbol
+    x(LATEST)
+    time.sleep(0.01)
+corre('0', '3').wait()
+time.sleep(0.05)
+antes, vistos = f.topics()[0].received, [[clock.now_ns() / 1e9, False, x(10**9), x(LATEST)]]
+p = corre('1000', '4')
+while p.poll() is None:
+    ya = f.topics()[0].received > antes
+    time.sleep(0.01)
+    vistos.append([clock.now_ns() / 1e9, ya, x(10**9), x(LATEST)])
+print(json.dumps(vistos))
+f.close(); node.close(); publica.close()
+"""
+
+
+class TestReinicioDelSimulador(EnVivo):
+    def test_el_nodo_sigue_vivo(self):
+        """El simulador (otro proceso) vuelve a empezar, y la hora del nodo se detiene hasta que la alcanza. Desde lo primero que
+        llega de la corrida nueva, nunca se contesta la vieja."""
+        env = os.environ | {"AGMEN_CLOCK": "sim", "AGMEN_CLOCK_SOURCE": "simulador"}
+        out = subprocess.run([sys.executable, "-c", NODO, SIMULADOR], cwd=HERE, env=env, capture_output=True, text=True, timeout=90)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        vistos = json.loads(out.stdout)
+        hora, _, x, ultimo = vistos[0]
+        self.assertAlmostEqual(x, 1.0, delta=0.02)           # la corrida 1
+        self.assertAlmostEqual(ultimo, hora, delta=0.05)
+        nuevos = [v for v in vistos if v[1]]
+        self.assertGreater(len(nuevos), 50)
+        self.assertEqual([v for v in nuevos if (v[2] or 1000) < 1000 or (v[3] or 1000) < 1000], [])
+        detenida = [v for v in nuevos if v[0] == hora and v[2] is not None]
+        self.assertGreater(len(detenida), 10, out.stderr)    # y contesta la nueva sin esperar a que la hora vuelva a andar
+        self.assertAlmostEqual(detenida[0][2], 1001.0, delta=0.02)
+        self.assertRegex(out.stderr, "quien publicaba /odom calló .* y ahora lo publica otro")
+
+
 class TestEsperar(EnVivo):
     """@frames.on"""
 
@@ -980,7 +1059,7 @@ class TestEsperar(EnVivo):
             self.escanear(t - 5 * SEC)
             self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 1))
             r = frames.lookup(source="laser", target="map", at=t - 5 * SEC)
-            self.assertRegex(f"{r.reason}: {r.text}", "^NO_DATA: /odom volvió a empezar y de /localizacion, ")
+            self.assertRegex(f"{r.reason}: {r.text}", "^NO_DATA: /odom volvió a empezar, y de /localizacion, ")
             loc.publish(pose([7, 0, 0, 0, 0, 0, 1]), t_data=t - 5 * SEC)
             self.assertTrue(usados("/localizacion", 2))      # también retrocedió: ahora falta algo nuevo de /odom
             self.assertEqual(len(vistos), 1)
@@ -1233,6 +1312,27 @@ class TestGrabacion(EnVivo):
         self.assertTrue(g.lookup(source="base_link", target="odom", at=0))
         with self.assertRaisesRegex(ValueError, "trae un solo tramo: 1"):
             self.abrir_grabacion(eventos[:10], segment=2)
+
+    def test_el_simulador_se_reinicia_mientras_se_graba(self):
+        """El log_time se detuvo hasta que el simulador alcanzó la hora anterior (RFC 0006). Son dos tramos, no uno sin lo nuevo."""
+        otro = json.loads(json.dumps(ROBOT))
+        otro["frames"][3]["translation"], otro["version"] = [7.0, 0.0, 0.0], 2
+        eventos, horas, reloj = [], [], 0
+        for d, x, fuente in ((ROBOT, 0, 7), (otro, 50, 8)):
+            for k in range(20 if fuente == 7 else 30):
+                t = k * SEC // 5
+                reloj = max(reloj, t)
+                for topic, m in (("/frames", arbol(d)), ("/odom", msgs.Odometry(pose=pose([x + k, 0, 0, 0, 0, 0, 1])))):
+                    if topic == "/odom" or k % 5 == 0:
+                        eventos.append((topic, t, m, 1, fuente))
+                        horas.append(reloj)
+        rec = self.abrir(agmen.Recording(self.grabar(eventos, horas)))
+        with self.assertRaisesRegex(ValueError, r"trae 2 tramos: 1, de t = 0.000 s a t = 3.800 s; 2, de t = 0.000 s a t = 5.800 s"):
+            Frames.from_recording(rec)
+        for i, x in ((1, 0.5 + 0.1), (2, 50.5 + 7.0)):
+            g = Frames.from_recording(rec, segment=i)
+            self.assertAlmostEqual(g.lookup(source="laser", target="odom", at=SEC // 10).transform.translation.x, x)
+            self.assertEqual(g.topics()[0].discarded, {})
 
     def test_un_tramo_sin_arbol(self):
         g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/odom", 9 * SEC, msgs.Odometry()),
