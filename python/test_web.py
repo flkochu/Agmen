@@ -21,11 +21,13 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agmen import wire, ws  # noqa: E402
 from agmen.panel import MotorCommand, Panel, Teleop  # noqa: E402
+from agmen.panel.bridge import client_json  # noqa: E402
 from agmen.pubsub import Publisher  # noqa: E402
 
 
@@ -459,7 +461,9 @@ class TestManejoConValoresMalos(MotorCase):
                 self._nada()
                 self._manejar(c, 0.4, -0.4)                             # lo bueno sigue
                 self._manejar(c, 0, 0)
-        self.assertEqual(self.panel.teleop.last_cmd, (0.0, 0.0))
+        # Teleop.send publica y luego anota last_cmd, con su candado tomado: el motor puede recibir el comando antes.
+        with self.panel.teleop.lock:
+            self.assertEqual(self.panel.teleop.last_cmd, (0.0, 0.0))
 
     def test_post_rechaza_y_lo_bueno_sigue(self):
         for nombre, raw, msg in MANEJO_MALO:
@@ -656,8 +660,8 @@ class TestJsonDelCliente(PanelCase):
         self.assertLess(len(err), 200)
 
     def test_cuerpo_demasiado_grande(self):
-        """Más de 1 MiB declarado: 413 sin leer nada (antes se intentaba reservar todo ese cuerpo)."""
-        for cl in (ws.MAX_MESSAGE + 1, 10**12, 2**63, 10**30, int("9" * 40)):
+        """Más de 128 KiB declarados: 413 sin leer nada (antes se intentaba reservar todo ese cuerpo)."""
+        for cl in (ws.MAX_CLIENT_MESSAGE + 1, 1 << 20, 10**12, 2**63, 10**30, int("9" * 40)):
             with self.subTest(cl=cl):
                 s = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
                 with s:
@@ -666,7 +670,20 @@ class TestJsonDelCliente(PanelCase):
                     resp = recv_all(s)                   # el panel cierra después de contestar
                 head, _, body = resp.partition("\r\n\r\n")
                 self.assertIn(" 413 ", head.split("\r\n")[0])
-                self.assertIn("el máximo es 1048576 bytes", json.loads(body)["error"])
+                self.assertIn("el máximo es 131072 bytes (128 KiB)", json.loads(body)["error"])
+
+    def test_cuerpo_justo_del_maximo(self):
+        """128 KiB sí se leen, y un cuerpo que no cabe se rechaza aunque venga completo, con un error que sí llega."""
+        for sobra, status, dice in ((0, 400, "teleoperación no configurada"), (1, 413, "cuerpo demasiado grande")):
+            with self.subTest(sobra=sobra), \
+                    mock.patch("agmen.panel.server.client_json", wraps=client_json) as leer:
+                req = urllib.request.Request(f"http://{self.base}/api/teleop", method="POST", headers={"X-Agmen": "1"},
+                                             data=b'{"left": 0, "right": 0}'.ljust(ws.MAX_CLIENT_MESSAGE + sobra))
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(cm.exception.code, status)
+                self.assertIn(dice, json.load(cm.exception)["error"])
+                self.assertEqual(leer.call_count, 1 - sobra)
 
     def test_mensaje_de_json_invalido_en_espanol(self):
         c = self.connect()
@@ -679,16 +696,62 @@ class TestJsonDelCliente(PanelCase):
         self.assertIn("JSON inválido cerca del carácter", err)
 
     def test_lo_del_cliente_no_se_devuelve_entero(self):
-        """Un op (o un mando, o un topic) de casi 1 MiB: el error lo cita acotado, no lo devuelve entero."""
+        """Un op (o un mando, o un topic) de casi el máximo: el error lo cita acotado, no lo devuelve entero."""
         c = self.connect()
-        grande = "x" * 1_000_000
+        grande = "x" * (ws.MAX_CLIENT_MESSAGE - 100)
         for m in ({"op": grande}, {"op": "command", "id": grande, "button": 0},
                   {"op": "subscribe", "topic": "/" + grande}, {"op": "clock", "action": grande},
-                  {"op": "record", "action": grande}, {"op": ["y"] * 200_000}):
+                  {"op": "record", "action": grande}, {"op": ["y"] * 25_000}):
             with self.subTest(m=str(m)[:30]):
                 c.send_text(json.dumps(m))
                 msg = self.recv_until(c, lambda t: isinstance(t, str) and json.loads(t)["op"] == "error")
                 self.assertLess(len(msg), 600, msg[:200])
+
+    def _cierre(self, c) -> tuple[int, str]:
+        """El código y el motivo con que el panel cierra la conexión."""
+        while True:
+            _, op, payload = ws.read_frame(c.rfile, require_mask=False)
+            if op == ws.OP_CLOSE:
+                return struct.unpack("!H", payload[:2])[0], payload[2:].decode()
+
+    def test_mensaje_demasiado_grande_cierra_con_su_motivo(self):
+        """Más de 128 KiB: la conexión se cierra con 1009 sin leer el JSON, el cliente sabe por qué y queda en los
+        logs. Igual en fragmentos, y con un tamaño que solo se declara."""
+        n = ws.MAX_CLIENT_MESSAGE
+        texto = b'{"op": "teleop", "left": 0.5, "right": 0.5' + b" " * n + b"}"
+        trozo = lambda fin, op, p: bytes([ws.encode_frame(op, p, mask=True)[0] & (0xFF if fin else 0x7F)]) \
+            + ws.encode_frame(op, p, mask=True)[1:]                    # noqa: E731
+        casos = [("entero", ws.encode_frame(ws.OP_TEXT, texto, mask=True), len(texto)),
+                 ("1 MiB", ws.encode_frame(ws.OP_TEXT, b"[" * (1 << 20), mask=True), 1 << 20),
+                 ("en dos", trozo(False, ws.OP_TEXT, texto[:n]) + trozo(True, ws.OP_CONT, texto[n:]), len(texto))]
+        for protocolo in ("agmen.ws.v1", "foxglove.websocket.v1"):
+            for nombre, crudo, mide in casos:
+                with self.subTest(protocolo=protocolo, nombre=nombre), \
+                        mock.patch("agmen.panel.bridge.client_json", side_effect=AssertionError("se leyó")):
+                    c = self.connect(protocol=protocolo)
+                    c.sock.sendall(crudo)
+                    self.assertEqual(self._cierre(c), (1009, f"mensaje de {mide} bytes: el máximo es {n}"))
+        c = self.connect()                                             # declara 2^62 y no manda nada más
+        c.sock.sendall(b"\x81\xff" + struct.pack("!Q", 1 << 62) + b"\0\0\0\0")
+        c.sock.shutdown(socket.SHUT_WR)
+        self.assertEqual(self._cierre(c)[0], 1009)
+        end = time.monotonic() + 5
+        avisos = []
+        while len(avisos) < 7 and time.monotonic() < end:
+            time.sleep(0.02)
+            avisos = [x["text"] for x in self.panel.logs.since(0)[0] if "cerré la conexión de" in x["text"]]
+        self.assertEqual(len(avisos), 7)
+        self.assertIn(f"mensaje de {len(texto)} bytes: el máximo es {n} bytes (no se leyó)", avisos[0])
+
+    def test_caben_2000_suscripciones_de_foxglove(self):
+        """El mensaje legítimo más grande: pedir 2000 topics de una vez, con los números más largos."""
+        c = self.connect(protocol="foxglove.websocket.v1")
+        c.send_text(json.dumps({"op": "subscribe", "subscriptions": [
+            {"id": 4294960000 + i, "channelId": 4294960000 + i} for i in range(2000)]}))
+        estado = lambda m: '"status"' in m                             # noqa: E731
+        self.assertIn("canales desconocidos", json.loads(self.recv_until(c, estado))["message"])
+        c.sock.sendall(ws.encode_frame(ws.OP_TEXT, b'{"op":"x"}'.ljust(ws.MAX_CLIENT_MESSAGE), mask=True))
+        self.assertIn("todavía no soporta", json.loads(self.recv_until(c, estado))["message"], "justo el máximo cabe")
 
     def test_binario_contesta_error(self):
         c = self.connect()
@@ -714,8 +777,8 @@ class TestManejoAtaques(MotorCase):
         ("clave repetida: bueno y luego NaN", '{"op":"teleop","left":0.1,"left":NaN,"right":0}'),
         ("clave repetida: NaN y luego bueno", '{"op":"teleop","left":NaN,"left":0.1,"right":0}'),
         ("NaN en un campo que sobra", '{"op":"teleop","left":0.1,"right":0.1,"extra":NaN}'),
-        ("lista anidada sin fin", '{"op":"teleop","left":' + "[" * 100_000 + "]" * 100_000 + ',"right":0}'),
-        ("objetos anidados sin fin", '{"op":"teleop","left":' + '{"a":' * 100_000 + "1" + "}" * 100_000 + ',"right":0}'),
+        ("lista anidada sin fin", '{"op":"teleop","left":' + "[" * 60_000 + "]" * 60_000 + ',"right":0}'),
+        ("objetos anidados sin fin", '{"op":"teleop","left":' + '{"a":' * 20_000 + "1" + "}" * 20_000 + ',"right":0}'),
         ("entero de 5000 dígitos", '{"op":"teleop","left":1' + "0" * 5000 + ',"right":0}'),
         ("la raíz es una lista", '[{"op":"teleop","left":0.1,"right":0.1}]'),
         ("vacío", ""),
@@ -1456,6 +1519,129 @@ class TestFoxglove(PanelCase):
         self.assertEqual((op, sub), (1, 7))
         self.assertGreater(stamp, 1_600_000_000 * 10**9)
         self.assertEqual(json.loads(m[13:]), {"q": [0.5, -1.0, 4.0], "modo": 2})
+
+    def test_marcos_con_el_arbol_que_llega_despues(self):
+        """RFC 0013 §3.10, por la red de verdad: Foxglove ya está conectado cuando llega /frames; /odom pasa a
+        foxglove.Odometry y aparece /tf, sin reconectar. Las cuentas, en test_foxglove_marcos.py."""
+        from agmen import msgs
+
+        odom, frames = self.pub(msgs.Odometry, "/odom"), self.pub(msgs.FrameTree, "/frames")
+        c = self.connect(protocol="foxglove.websocket.v1")
+        odom.publish(msgs.Odometry())
+        tipos, retirados, datos = {}, [], []
+
+        def leer(cond):
+            def ver(m):
+                if isinstance(m, bytes):
+                    sid = struct.unpack_from("<BIQ", m)[1]
+                    datos.append((sid, json.loads(m[13:])))
+                else:
+                    m = json.loads(m)
+                    retirados.extend(m.get("channelIds", ()))
+                    for ch in m.get("channels", ()):
+                        tipos[ch["topic"], ch["schemaName"]] = ch["id"]
+                        c.send_text(json.dumps({"op": "subscribe", "subscriptions": [
+                            {"id": ch["id"] + 100, "channelId": ch["id"]}]}))
+                return cond()
+            self.recv_until(c, ver)
+
+        leer(lambda: ("/odom", "Odometry") in tipos)
+        frames.publish(msgs.FrameTree(frames=[
+            msgs.Frame(name="odom"),
+            msgs.Frame(name="base_link", parent="odom", kind=msgs.FrameKind.TOPIC, topic="/odom"),
+            msgs.Frame(name="imu", parent="base_link", translation=msgs.Vector3(0.05, 0, 0.03))]))
+        leer(lambda: len({k for k in tipos if k[1] in ("foxglove.Odometry", "foxglove.FrameTransforms")}) == 2)
+        self.assertEqual(retirados, [tipos["/odom", "Odometry"]])
+        leer(lambda: datos and datos[-1][0] == tipos["/tf", "foxglove.FrameTransforms"] + 100)
+        self.assertEqual([x["child_frame_id"] for x in datos[-1][1]["transforms"]], ["imu"], "los fijos, al suscribirse")
+        time.sleep(0.2)
+        odom.publish(msgs.Odometry(msgs.Pose(msgs.Vector3(1, 2, 0))))
+        leer(lambda: datos[-1][0] == tipos["/odom", "foxglove.Odometry"] + 100)
+        self.assertEqual((datos[-1][1]["frame_id"], datos[-1][1]["body_frame_id"]), ("odom", "base_link"))
+        self.assertIn("base_link", [x["child_frame_id"] for _, m in datos for x in m.get("transforms", ())])
+
+    def test_un_foxglove_que_no_lee_no_frena_al_panel(self):
+        from agmen import msgs
+        from agmen.panel import foxglove_live
+
+        frames = [msgs.Frame(name="r")] + [msgs.Frame(name=f"marco_{i}", parent="r") for i in range(400)]
+        fp, qp = self.pub(msgs.FrameTree, "/frames"), self.pub(Articulaciones, "/arca9/q")
+        with mock.patch.object(foxglove_live, "FIXED_PERIOD_S", 0.005):       # 400 marcos, 200 veces por segundo
+            fp.publish(msgs.FrameTree(frames=frames))
+            time.sleep(0.3)
+            c = self.connect(protocol="foxglove.websocket.v1")
+            adv = json.loads([c.recv(), c.recv()][1])
+            c.send_text(json.dumps({"op": "subscribe", "subscriptions": [
+                {"id": 1, "channelId": next(x["id"] for x in adv["channels"] if x["topic"] == "/tf")}]}))
+            # …y no vuelve a leer.
+            nav = self.connect()
+            nav.send_text(json.dumps({"op": "subscribe", "topic": "/arca9/q", "max_hz": 0}))
+            end = time.monotonic() + 15
+            while not self.panel.bridge.info()["dropped"] and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertGreater(self.panel.bridge.info()["dropped"], 0, "la cola del que no lee se llenó")
+            t0 = time.monotonic()
+            for k in range(50):
+                qp.publish(Articulaciones([k, 0, 0], 1))
+                time.sleep(0.002)
+            llegan = []
+            self.recv_until(nav, lambda m: isinstance(m, bytes) and wire.parse(m)[0].encoding != wire.ENC_SCHEMA
+                            and (llegan.append(m) or len(llegan) >= 50))
+            self.assertLess(time.monotonic() - t0, 3.0)
+
+    def test_el_vigilante_no_espera_a_un_foxglove_hostil(self):
+        """RFC 0013, reto 11: con decenas de miles de suscripciones y canales inventados, sin parar, el alto por
+        falta de señal (300 ms) sale a tiempo. Antes, 30 000 hacia /tf congelaban el puente 6 s."""
+        from agmen import msgs
+
+        # Un mundo aparte: con teleoperación, que PanelCase arma en setUp.
+        self.panel.teleop = Teleop(f"127.0.0.1:{free_udp()}", 0.8)
+        frames = [msgs.Frame(name="r")] + [msgs.Frame(name=f"m{i}", parent="r") for i in range(50)]
+        self.pub(msgs.FrameTree, "/frames").publish(msgs.FrameTree(frames=frames))
+        time.sleep(0.3)
+        malos = [self.connect(protocol="foxglove.websocket.v1") for _ in range(2)]
+        c = malos[0]
+        c.recv()
+        tf = next(x["id"] for x in json.loads(c.recv())["channels"] if x["topic"] == "/tf")
+        # Cada mensaje, casi del máximo: 24 500 ids hacia /tf en 7 mensajes, uno de canales inventados y las bajas.
+        subs = [json.dumps({"op": "subscribe", "subscriptions": [{"id": i, "channelId": canal(i)}
+                                                                 for i in range(k * 3500, (k + 1) * 3500)]})
+                for k, canal in [*((k, lambda i: tf) for k in range(7)), (7, lambda i: 10_000 + i)]]
+        bajas = json.dumps({"op": "unsubscribe", "subscriptionIds": list(range(100_000, 115_000))})
+        self.assertLess(max(map(len, (*subs, bajas))), ws.MAX_CLIENT_MESSAGE)
+        parar = threading.Event()
+
+        def atacar(c):
+            while not parar.is_set():
+                for m in (*subs, bajas):
+                    c.send_text(m)
+                time.sleep(0.05)
+
+        nav = self.connect()
+        peor = 0.0
+        hilos = [threading.Thread(target=atacar, args=(c,), daemon=True) for c in malos]
+        try:
+            for h in hilos:
+                h.start()
+            time.sleep(0.3)
+            for _ in range(3):
+                # Como el navegador, cada 50 ms: el mando ignora lo que llega a menos de 15 ms del anterior.
+                end = time.monotonic() + 10
+                while self.panel.teleop.last_cmd == (0.0, 0.0) and time.monotonic() < end:
+                    nav.send_text(json.dumps({"op": "teleop", "left": 0.5, "right": 0.5}))
+                    time.sleep(0.05)
+                self.assertEqual(self.panel.teleop.last_cmd, (0.5, 0.5), "el comando nunca salió")
+                t0 = time.monotonic()
+                while self.panel.teleop.last_cmd != (0.0, 0.0) and time.monotonic() < end:
+                    time.sleep(0.002)
+                self.assertEqual(self.panel.teleop.last_cmd, (0.0, 0.0), "el alto nunca salió")
+                peor = max(peor, time.monotonic() - t0)
+        finally:
+            parar.set()
+            for h in hilos:
+                h.join(5)
+        # 300 ms, más los 100 del reloj del vigilante, más lo que tarde una máquina ocupada.
+        self.assertLess(peor, 2.0)
 
     def test_foxglove_desde_pagina_ajena_no(self):
         with self.assertRaises(ws.WebSocketError):

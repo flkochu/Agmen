@@ -474,6 +474,8 @@ class TestHistorial(unittest.TestCase):
             while not fin.is_set():
                 at = max(0, ahora[0] - rng.randrange(9 * SEC))
                 r = b.lookup("b", "a", at)
+                if r.reason == "TOO_OLD" and at < ahora[0] - 9 * SEC:
+                    continue                                 # a este hilo no le tocó correr en más de 1 s de datos
                 if not r or abs(r.transform.translation.x - at / SEC) > 1e-6:
                     errores.append((at, ahora[0], r))
                     return
@@ -745,7 +747,7 @@ class TestEnVivo(EnVivo):
         _, frames = self.nodo()
         abiertos = []
         espia = mock.patch.object(fr, "RawSubscriber", side_effect=lambda t: abiertos.append(t) or pubsub.RawSubscriber(t))
-        with espia, mock.patch.object(fc, "SOURCE_GONE_S", 0.3):
+        with espia, mock.patch("agmen.hub.SOURCE_GONE_S", 0.3):
             for i, malo in enumerate(("0.0.0.0:7999", "*", "127.0.0.1:0", "/con espacio", "sin_barra", "/frames")):
                 d = json.loads(json.dumps(ROBOT))
                 d["frames"][2]["topic"], d["version"] = malo, i + 2

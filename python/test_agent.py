@@ -2504,6 +2504,40 @@ class TestSesion(ServerCase):
         self.assertIn("robot.toml tiene un error", fin["texto"])
         self.sin_arrancar_nada()
 
+    def test_el_modelo_se_lee_una_vez_por_sesion(self):
+        """Un modelo grande tarda en leerse, y la laptop está esperando."""
+        from agmen import model
+
+        self.start_server()
+        (self.dir / "robot.urdf").write_text('<robot name="r">\n<link name="base_link"/>\n</robot>\n', encoding="utf-8")
+        self.toml.write_text(self.toml.read_text(encoding="utf-8").replace(
+            '[robot]\nname = "r"\n', '[robot]\nname = "r"\nmodel = "robot.urdf"\n'), encoding="utf-8")
+        msg = self.mensaje()
+        self.assertEqual(msg["marcos"]["frames"], {"base_link": {}})
+        real, leidos = model.load_model, []
+        with mock.patch.object(model, "load_model", lambda p: (leidos.append(p), real(p))[1]):
+            cli, ok = self.sesion(msg=msg)
+        self.assertEqual((ok["op"], ok.get("marcos")), ("sesion_ok", 1), ok)
+        self.assertEqual(len(leidos), 1)
+
+    def test_un_error_solo_en_el_perfil_que_pide_la_laptop(self):
+        """Dice en qué perfil; y con el archivo entero mal, no culpa al perfil."""
+        self.start_server()
+        texto = self.toml.read_text(encoding="utf-8")
+        msg = self.mensaje(perfil="sim", clock="sim")
+        # el mux junta dos grupos con otras articulaciones: solo es un error donde corre
+        choque = "".join(f'\n[[joints]]\nname = "{x}"\ncommand = "/{x}/cmd"\nnames = ["{x}"]\n' for x in "ab") + (
+            '\n[[mux]]\nname = "m"\noutput = "/a/cmd"\nprofile = "sim"\n[[mux.input]]\nname = "x"\ntopic = "/b/cmd"\n'
+            'priority = 1\n')
+        for mas, dice in ((choque, "robot.toml tiene un error en el perfil 'sim': "),
+                          (choque + "esto no es toml [", "robot.toml tiene un error: ")):
+            with self.subTest(dice):
+                self.toml.write_text(texto + mas, encoding="utf-8")
+                cli, fin = self.sesion(msg=msg)
+                self.assertEqual(fin.get("codigo"), "config", fin)
+                self.assertIn(dice, fin["texto"])
+        self.sin_arrancar_nada()
+
     def test_el_toml_del_agente_ya_no_declara_la_machine(self):
         self.start_server()
         self.toml.write_text(self.toml.read_text(encoding="utf-8").replace('name = "robot"', 'name = "otra"')

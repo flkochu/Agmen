@@ -245,6 +245,14 @@ def _some(names, limit: int = 8) -> str:
     return ", ".join(map(_show, names[:limit])) + (f" y {len(names) - limit} más" if len(names) > limit else "")
 
 
+def _join(a: str, b: str) -> str:
+    """Cómo unir dos raíces en robot.toml. De las dos, cuelga la que no es la de afuera (map, luego odom, luego world)."""
+    outer = ("map", "odom", "world")
+    parent, child = sorted((a, b), key=lambda n: outer.index(n) if n in outer else len(outer))
+    return (f"Para unirlas, dile a robot.toml de dónde cuelga una: [[frame]] con name = \"{child}\", parent = \"{parent}\" "
+            f"y topic = \"/…\" si se mueve, o xyz si no")
+
+
 @dataclass(frozen=True)
 class Path:
     """El camino entre dos marcos: los que hay que subir desde el origen (`up`) y desde el destino (`down`) hasta el
@@ -335,8 +343,9 @@ class Tree:
         sin quien diga dónde está."""
         ups, downs = self.ancestry(source), self.ancestry(target)
         if ups[-1].name != downs[-1].name:
+            a, b = _show(ups[-1].name), _show(downs[-1].name)
             raise FrameError("NO_PATH", f"'{_show(source)}' y '{_show(target)}' no están en el mismo árbol: uno llega a "
-                                        f"la raíz '{_show(ups[-1].name)}' y el otro a '{_show(downs[-1].name)}'")
+                                        f"la raíz '{a}' y el otro a '{b}'. {_join(a, b)}")
         while len(ups) > 1 and len(downs) > 1 and ups[-2].name == downs[-2].name:
             ups.pop()
             downs.pop()

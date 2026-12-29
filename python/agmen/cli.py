@@ -11,7 +11,7 @@
     agmen record [TOPIC...]    graba topics en un .mcap (RFC 0010)
     agmen info ARCHIVO.mcap    resume una grabación (--reparar si quedó cortada)
     agmen play ARCHIVO.mcap    la reproduce con su tiempo original
-    agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap
+    agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap (/tf pide /frames)
     agmen node list            los nodos registrados
     agmen version              muestra la versión
 """
@@ -353,7 +353,8 @@ def _run(args) -> int:
             launcher.say("⚠ --play usa el tiempo de la grabación: no aplica [clock] mode = \"sim\"")
         player.start()
         clock_server = player
-        launcher.say(f"reloj: reproducción de {args.play} ({', '.join(player.topics)}; {player.duration / 1e9:.1f} s), "
+        replayed = ", ".join(player.topics) or "ningún topic que sirva"
+        launcher.say(f"reloj: reproducción de {args.play} ({replayed}; {player.duration / 1e9:.1f} s), "
                      f"lo manda agmen run en /clock (pausa y velocidad en el panel)")
     else:
         tree = _frames_for(config, launcher)

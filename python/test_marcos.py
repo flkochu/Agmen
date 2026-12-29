@@ -254,6 +254,12 @@ class TestClaves(Caso):
             with self.subTest(bueno):
                 self.assertIn(bueno, self.marcos(BASE + marco(bueno)))
 
+    def test_nombre_demasiado_largo(self):
+        largo = "a" * fc.NAME_MAX
+        self.assertIn(largo, self.marcos(BASE + marco(largo)))
+        texto = self.error(BASE + marco(largo + "a"), "mide 201 caracteres y el máximo es 200. Acórtalo", linea=11)
+        self.assertLess(len(texto), 300)
+
     def test_parent_mal_escrito(self):
         for malo in ("", "  ", 3, ["base_link"], True):
             with self.subTest(malo):
@@ -377,7 +383,7 @@ class TestCombinaciones(Caso):
         if len(giros) > 1 or "hold_ms" in c:
             return None
         if "joint" in c:
-            return "joint" if "axis" in c and "optical" not in c else None
+            return "joint" if "optical" not in c else None      # sin axis: lo revisa check_frames
         return "fixed" if not c & {"axis", "joint_type"} else None
 
     def test_todas(self):
@@ -400,7 +406,7 @@ class TestCombinaciones(Caso):
                     self.assertIn("es una raíz, y una raíz no lleva", str(ctx.exception))
                 else:
                     self.assertEqual(fc._parse_frame(raiz, "x").parent, "")
-        self.assertEqual(valen, 2 + 8 + 12)     # topic (con o sin hold_ms); fijo: xyz × giro; joint: xyz × giro × tipo
+        self.assertEqual(valen, 2 + 8 + 24)     # topic (con o sin hold_ms); fijo: xyz × giro; joint: xyz × giro × tipo × eje
 
     def test_los_textos(self):
         self.error(BASE + marco(topic="/odom", joint="a"), "lleva topic y joint", linea=11)
@@ -562,11 +568,13 @@ class TestArbol(Caso):
                          "robot.toml:9: el marco 'mano' ya viene del modelo del robot (brazo.xml:7), donde cuelga de "
                          "'brazo': un marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = "
                          "true, y este reemplaza al del modelo")
-        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz"):
+        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz.*ponle parent"):
+            check([F("base")])
+        with self.assertRaisesRegex(ConfigError, "'mano' cuelga de 'base', que es la raíz.*override = true"):
             check([F("base", "mano")])
         with self.assertRaisesRegex(ConfigError, r"^brazo.xml:3: modelo del robot: el nombre .*u0301"):
             fc.check_frames([], "real", ("real",), [], [], model=[F("ca\u0301mara", file="brazo.xml", line=3)])
-        otra = F("mano", "base", override=True, profiles=("sim",))
+        otra = F("mano", "base", override=True, profiles=("sim",), written=("xyz", "giro"))
         self.assertEqual({f.name: f.parent for f in check([otra], "sim")}, {"base": "", "brazo": "base", "mano": "base"})
         self.assertEqual({f.name: f.parent for f in check([otra])}["mano"], "brazo")
         with self.assertRaisesRegex(ConfigError, "el modelo no tiene ninguno llamado 'mno'. ¿Quisiste decir 'mano'"):
@@ -838,7 +846,7 @@ class TestAlAzar(Caso):
             rng.shuffle(nombres)
             marcos = [fc.FrameConfig(x, padre[x], line=i + 1, file="r.toml") for i, x in enumerate(nombres)]
             with self.subTest(vuelta):
-                got, _ = fc.check_frames(marcos, "real", ("real",), [], [])
+                got, *_ = fc.check_frames(marcos, "real", ("real",), [], [])
                 self.assertEqual(got, marcos)
                 x = rng.choice(nombres)
                 abajo = {x}                      # x y lo que cuelga de él: colgarlo de ahí hace un ciclo
@@ -930,6 +938,15 @@ class TestSinMarcos(Caso):
             out = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True,
                                  env={**os.environ, "PYTHONPATH": str(HERE)})
             self.assertEqual((out.returncode, out.stderr), (0, ""))
+
+    def test_el_panel_tampoco_los_carga(self):
+        """agmen run abre el panel siempre: sin marcos, ni los módulos de marcos ni los mensajes se cargan al arrancar."""
+        code = ("import sys, agmen.panel.server\n"
+                "print([m for m in ('frames_config', 'frames_math', 'frames_tree', 'frames_pub', 'model', 'msgs')\n"
+                "       if 'agmen.' + m in sys.modules])")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             env={**os.environ, "PYTHONPATH": str(HERE)})
+        self.assertEqual((out.stdout, out.stderr), ("[]\n", ""))
 
 
 if __name__ == "__main__":

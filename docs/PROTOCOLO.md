@@ -336,8 +336,9 @@ agmen-hub/1 sub id=d4e5f6 node=panel pid=4243 topic=/patas/estado schema=b93ac67
 
 - Una lista de nombres separados por comas, en orden: `names=FR_hip,FR_thigh,FR_calf`.
   Sin espacios.
-- Cada nombre cumple `[A-Za-z0-9_][A-Za-z0-9_./-]*`: letras ASCII, dígitos, `_`, `.`, `/`
-  y `-`, y empieza con letra, dígito o `_`. Ejemplos válidos: `FR_hip`, `brazo/codo.1`.
+- Cada nombre cumple `[A-Za-z0-9_][A-Za-z0-9_./:-]*`: letras ASCII, dígitos, `_`, `.`, `/`,
+  `:` y `-`, y empieza con letra, dígito o `_`. Ejemplos válidos: `FR_hip`, `brazo/codo.1`,
+  `robot0:slide0`.
   No puede llevar espacios, comas, `=`, controles ni acentos.
 - Un nombre no se repite dentro de la lista.
 - **Topes provisionales** (por decidir): **64 caracteres por nombre** (`JOINT_NAME_MAX`) y
@@ -835,6 +836,11 @@ JSON sea un objeto con `"op"`. Si algo falla, cierra la conexión.
 
     El orden de los `[[mux]]` y el de sus entradas no importa. Los `[[mux]]` que no son del
     perfil activo no van. Ver [Los `[[mux]]` en `muxes`](#los-mux-en-muxes-desde-0150).
+  - `marcos` (objeto, desde 0.15.0; siempre va, y es `{}` si el perfil activo no tiene marcos
+    ni articulaciones): el árbol de marcos del perfil activo, el mismo que `agmen run` publica
+    en `/frames`, para que el agente lo compare con el suyo. Lleva `version` y, si cabe,
+    `frames`, `joints` y `topics` (los tres o ninguno), y ninguna clave más. Ver
+    [Los marcos en `marcos`](#los-marcos-en-marcos-desde-0150).
   - `nodos`: objeto de nombre → lo escrito de ese nodo, con las claves `cmd`,
     `env`, `cwd`, `restart`, `autostart` y `profile`. Una clave que no está
     escrita no aparece. Un nombre no está vacío, tiene como mucho 1 024 caracteres y no lleva U+0000; si no,
@@ -892,6 +898,13 @@ defecto):
 "muxes":[{"name":"mando","output":"/patas/cmd","hold_ms":300.0,"machine":"","input":[{"name":"politica","listen":"/cmd/politica","priority":1},{"name":"teleop","listen":"/cmd/teleop","priority":10}]}]
 ```
 
+y los marcos (aquí, `odom` → `base_link` → `camara`, un grupo de articulaciones y un topic que se
+mide en `camara`):
+
+```
+"marcos":{"version":5642690634886927,"frames":{"odom":{},"base_link":{"parent":"odom","kind":1,"topic":"/odom"},"camara":{"parent":"base_link","translation":[0.1,0.0,0.08],"rotation":[0.0,0.707106781,0.0,0.707106781]}},"joints":{"brazo":{"state":"/brazo/estado","command":"/brazo/cmd"}},"topics":{"/camara":"camara"}}
+```
+
 ### Mensajes del agente a la laptop
 
 - `sesion_ok`: `maquina`, `agmen` (la versión del agente), `nodos` (la lista de
@@ -917,6 +930,9 @@ defecto):
   - Desde 0.15.0, además: `muxes: 1` si el agente comparó los `muxes` de la laptop y son
     iguales. Si no lo dice, es un agente anterior y nadie los comparó (ver
     [Los `[[mux]]` en `muxes`](#los-mux-en-muxes-desde-0150)).
+  - Desde 0.15.0, además: `marcos: 1` si el agente comparó los `marcos` de la laptop y son
+    iguales, también cuando no hay en ninguna de las dos. Si no lo dice, es un agente anterior
+    y nadie los comparó (ver [Los marcos en `marcos`](#los-marcos-en-marcos-desde-0150)).
 - `sesion_error`: `codigo` y `texto`. El agente cierra después de mandarlo.
   - `ocupado`: ya hay otra laptop conectada (el texto dice desde qué IP). Si esa
     laptop se cortó y el agente la tiene en gracia, el texto dice cuántos segundos
@@ -925,11 +941,11 @@ defecto):
     sesión en gracia. El texto dice que la sesión ya terminó y que sus nodos están
     detenidos: la laptop abre una sesión nueva.
   - `maquina`: el nombre de `maquina` no es el de este agente.
-  - `distinto`: un nodo, el reloj o (desde 0.15.0) los nombres, los `[[mux]]` o las
-    ganancias de `[[joints]]` no coinciden con el robot.toml del agente. El texto trae juntas
+  - `distinto`: un nodo, el reloj o (desde 0.15.0) los nombres, los `[[mux]]`, las
+    ganancias de `[[joints]]` o los marcos no coinciden con el robot.toml del agente. El texto trae juntas
     las diferencias, en este orden: primero los nombres (y `require_names`), luego los
-    `[[mux]]`, luego las ganancias (hasta 6 de cada cosa y cuántas más), luego el reloj y
-    luego los nodos. Si no caben
+    `[[mux]]`, luego las ganancias, luego los marcos (hasta 6 de cada cosa y cuántas más),
+    luego el reloj y luego los nodos. Si no caben
     en el tope del texto (ver [Límites](#límites)), trae las que quepan y `y N diferencias
     más`. El nombre de la computadora y qué hacer van siempre.
   - `perfil`: el agente no tiene ese perfil, o el perfil dice `local = true`.
@@ -940,8 +956,8 @@ defecto):
   - `sonda`: la laptop dejó de contestar mientras el agente esperaba su `sigue` (la
     prueba de red). No se preparó nada, y el agente queda libre. Desde la 4c.
   - `protocolo`: campos inválidos (también `ganancias`, `nombres` o `nombres_exigidos` mal
-    escritos, o uno de los dos últimos sin el otro; y `muxes` con una clave que el agente no
-    conoce, o con un valor que no vale), lo primero no fue `sesion`, `no_arrancar` nombra
+    escritos, o uno de los dos últimos sin el otro; y `muxes` o `marcos` con una clave que el
+    agente no conoce, o con un valor que no vale), lo primero no fue `sesion`, `no_arrancar` nombra
     nodos que no son del agente, o un nombre de `nodos` está vacío, mide más de 1 024
     caracteres o trae U+0000. El texto dice cuál es y el nombre de la computadora.
   - `interno`: falló algo inesperado en el agente.
@@ -1426,7 +1442,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
   detendría a un nodo de la laptop que publica sin `names`.
 - Si algo difiere, `sesion_error` `distinto`: `agmen run` no arranca ningún nodo, en ninguna
   computadora.
-- `reanudar` no lleva `nombres`, `ganancias` ni `muxes`: la sesión es la misma. Si al volver la laptop
+- `reanudar` no lleva `nombres`, `ganancias`, `muxes` ni `marcos`: la sesión es la misma. Si al volver la laptop
   tiene que abrir una sesión nueva, sí se comparan otra vez.
 
 **Límites.**
@@ -1439,9 +1455,9 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 
 **Compatibilidad.** Estos campos son opcionales en los dos sentidos: con una versión
 anterior la sesión abre como antes, y el lado nuevo avisa una vez, si su robot.toml declara
-algún `[[joints]]` o `[[mux]]`, qué no se comparó y en qué computadora hay que actualizar Agmen. Es un
-solo aviso para los tres (nombres, ganancias y `[[mux]]`, ver [más abajo](#los-mux-en-muxes-desde-0150)),
-y dice solo lo que hay en el robot.toml de ese lado.
+algún `[[joints]]`, `[[mux]]` o marco, qué no se comparó y en qué computadora hay que actualizar
+Agmen. Es un solo aviso para todo (nombres, ganancias, [`[[mux]]`](#los-mux-en-muxes-desde-0150) y
+[marcos](#los-marcos-en-marcos-desde-0150)), y dice solo lo que hay en el robot.toml de ese lado.
 
 | Laptop | Agente | Qué pasa |
 |---|---|---|
@@ -1491,6 +1507,68 @@ tiene, nadie avisa, porque el lado nuevo no tiene nada que comparar.
 (`protocolo`, `trae 'clave', que esta versión no conoce`). Por eso, en un cambio futuro, la clave
 nueva solo se manda cuando está escrita en robot.toml; si no, no va, y una 0.15.0 sigue abriendo
 la sesión. Si hace falta mandarla siempre, va en otro campo.
+
+### Los marcos en `marcos` (desde 0.15.0)
+
+> [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §3.7. `/frames` lo publica `agmen run`, en la
+> laptop, con su robot.toml. Si el del robot tiene otros marcos, las dos computadoras ubicarían
+> distinto la misma cosa: `agmen run` no arranca.
+
+Es el árbol del perfil activo ya resuelto: con lo que venga del modelo del robot (`[robot] model`), y
+con cada `rpy_deg` hecho cuaternión. El archivo del modelo no viaja. Es un objeto con estas claves:
+
+- `version` (entero de 1 a 2^53 - 1): el campo `version` del `FrameTree` de `/frames`, que resume todo
+  el árbol. No cuentan el nombre del robot, el perfil ni el orden de las tablas.
+- `frames` (objeto): de nombre de marco a un objeto con los campos de `Frame` en `/frames` (`parent`,
+  `kind`, `translation`, `rotation`, `topic`, `hold_ms`, `joint`, `joint_type` y `axis`). `kind` y
+  `joint_type` van como su número; `translation` y `axis` son listas de 3 números y `rotation` de 4
+  (`x, y, z, w`), con 9 decimales como mucho.
+- `joints` (objeto): de nombre de `[[joints]]` a un objeto con `state` y `command`, y con `kp` y `kd`
+  (listas) solo si el grupo no tiene `command`. Los nombres de las articulaciones no van aquí, ni las
+  ganancias de un grupo con `command`: ya van en `nombres` y `ganancias`.
+- `topics` (objeto): de topic a su `frame` (texto).
+
+Un campo de `frames` o de `joints` con su valor por defecto **no se manda**, y quien lo recibe lo
+completa: textos vacíos, 0, listas de ceros, `rotation` = `[0, 0, 0, 1]`, y `kp` y `kd` = `[]`. Un
+marco raíz es `{}`. Una clave que el agente no conoce, un tipo que no es, o un número que no es
+finito se rechazan con `protocolo`.
+
+**Cómo se compara.** El agente lo hace al abrir la sesión, antes de preparar nada, con el árbol de
+su robot.toml en el mismo perfil:
+
+- Si las dos `version` son iguales, el árbol es el mismo y no se mira más.
+- Si no, se compara campo por campo, y los números con una tolerancia de 1e-6: el último bit de
+  un seno puede cambiar de una computadora a otra, y eso no es una diferencia. `q` y `-q` son el
+  mismo giro.
+- Un `[[joints]]` que ya salió como distinto en `nombres` no se repite aquí.
+- Si algo difiere, `sesion_error` `distinto`, con una frase por diferencia (hasta 6, y cuántas más),
+  después de las ganancias y antes del reloj. Ejemplo:
+
+  ```
+  error: robot: en el marco 'camara' cambia dónde está ([0.1, 0, 0.08] en tu robot.toml, [0.1, 0, 0.09] en su robot.toml). Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
+  ```
+
+**Si el detalle no cabe.** La línea de `sesion` no pasa de 64 KiB (con unos 600 marcos se puede llenar). Si con
+`frames`, `joints` y `topics` no cabe, `marcos` lleva solo `version`: alcanza para saber si el árbol
+es el mismo, no para decir qué cambia, y sin la tolerancia. El texto de `distinto` pide entonces
+comparar lo que da `agmen frame list robot.toml` en las dos computadoras. Los marcos nunca son lo que
+impide abrir la sesión.
+
+**Compatibilidad.** El campo es opcional, con la misma regla que los demás. `{}` y no mandarlo no son
+lo mismo: `{}` dice que la laptop no tiene marcos (y si el robot sí, es una diferencia); sin el
+campo, la laptop es anterior y no se compara.
+
+| Laptop | Agente | Qué pasa |
+|---|---|---|
+| Lo manda (desde 0.15.0) | Desde 0.15.0 | Se compara: `marcos: 1` en `sesion_ok`, o `distinto` |
+| Lo manda | Anterior (0.14.0) | El agente ignora el campo y la sesión abre. Avisa la laptop, una vez, solo si su robot.toml tiene marcos |
+| Anterior | Desde 0.15.0 | La sesión abre. Avisa el agente, una vez, solo si su robot.toml tiene marcos |
+
+Un robot.toml que solo tiene `[[joints]]` también manda su árbol, pero de él ya avisan `nombres` y
+`ganancias`: el aviso no dice «los marcos».
+
+**Versiones futuras.** La misma regla que en `muxes`: una clave nueva se manda solo cuando no tiene
+su valor por defecto, y así una 0.15.0 sigue abriendo la sesión con quien no la usa.
 
 ### La diferencia de relojes (`relojes`, desde 0.14.0)
 

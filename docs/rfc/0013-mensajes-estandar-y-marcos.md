@@ -551,8 +551,9 @@ model = "../sim/robot.xml"     # MJCF o URDF
   y sensores que el modelo declare. No se copia nada a `robot.toml`.
 - **Las cámaras de MuJoCo miran hacia −z, con y hacia arriba**, y la imagen se
   mide con z al frente y y hacia abajo (§3.2). Cada cámara del modelo da dos
-  marcos: el suyo, tal cual, y `<nombre>_optical`, girado media vuelta sobre
-  x. Se prueba con una imagen de verdad.
+  marcos: el suyo, con x al frente como los de `robot.toml`, y
+  `<nombre>_optical`, el de la imagen (§5.2; antes el suyo salía tal cual). Se
+  prueba con una imagen de verdad.
 - **Lo que no cabe en "un eje por marco" no se adivina**: una articulación
   libre (el cuerpo de un robot de patas) es un marco por topic, y hay que
   decir cuál. Una articulación de bola, o dos articulaciones en un mismo
@@ -1008,6 +1009,76 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
 - Una grabación sin `/frames` se reproduce con un aviso: no hay con qué comparar. Un topic que
   ya no está en `[[joints]]` se reproduce declarando la lista de la grabación. Si solo cambian
   los marcos, es un aviso.
+- Tampoco arranca si la grabación trae `/frames` con otra lista pero no los topics de
+  articulaciones (3 votos de 3): los publicarían los nodos de hoy, y quien lea `/frames` los
+  nombraría con la lista vieja. La salida es `--play-topic` sin `/frames`: así vale el árbol
+  de `robot.toml`.
+
+**Conectar el modelo con `robot.toml`: lo votó el mismo consejo, 3 votos de 3 en todo.**
+
+- Una articulación del modelo que no está en ningún `[[joints]]` se queda en el árbol, con un
+  aviso al arrancar; una consulta que pase por ella responde `NO_DATA`.
+- Un cuerpo libre sin `[[frame]]` queda como otra raíz, con un aviso que dice qué escribir.
+  Para declararlo no hace falta `override`, pero sí `topic`: sin él quedaría fijo en un lugar
+  falso. Dejarlo fijo a propósito pide `override = true`.
+- Darle `parent` a la raíz de un modelo (`odom → base_link`) tampoco pide `override`: el
+  modelo no dice dónde está su raíz, así que no lo contradice. Un marco que ya tiene padre en
+  el modelo sí lo pide.
+- `world` no se une solo con `map` ni con `odom`: sería adivinar. Si una consulta cruza dos
+  raíces, `NO_PATH` nombra las dos y dice qué `[[frame]]` las une.
+- **Los nombres de articulación aceptan `:`** (`robot0:slide0`: lo usan 12 de 165 modelos
+  públicos que se probaron). Amplía qué nombres acepta el campo `names` de `agmen-hub/1`, que
+  todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Después de la
+  0.15.0, un hub anterior los rechazaría.
+
+**Corregir desde `robot.toml` lo que trae el modelo (el mismo consejo, después de que una
+revisión halló marcos falsos sin aviso).**
+
+- **Una cámara del modelo sale con x al frente** (3 votos de 3), como las de `robot.toml`; su
+  `<nombre>_optical`, con z al frente, queda donde estaba. MuJoCo la mira hacia -z, así que
+  recalibrarla o colgarle otro óptico dejaba un marco mirando al piso. `camara` ya no lleva los
+  ejes de `cam_xmat`; `camara_optical` es `cam_xmat · diag(1, -1, -1)`.
+- **La raíz de un URDF con `parent` y sin `topic` queda fija, con un aviso** (3 de 3) que da
+  las dos salidas: agregar `topic`, o escribir `xyz = [0, 0, 0]` si está atornillada.
+- **Un `[[frame]]` con `joint` toma del modelo el `joint_type` que no escriba** (3 de 3), y el
+  `axis` si reemplaza al mismo marco que esa articulación mueve (2 de 3; el tercero lo pedía
+  siempre escrito). Con otro nombre se pide `axis`, porque se mide en los ejes del marco. Si
+  los escribe y contradicen al modelo es un error, salvo `override = true`, que avisa.
+- **Un `[[frame]]` que deja de moverse con algo que en el modelo lo mueve es un aviso** (2 de
+  3; el tercero pedía error sin `override`), aunque esa articulación no esté en `[[joints]]`
+  o mueva a otro marco: dice cuál falta, qué `[[frame]]` la dejó fuera y que ese marco no se
+  entera si se mueve. No sale si el marco se reemplazó con `topic` (3 de 3): se sigue
+  moviendo. `agmen run` compara el árbol final con el modelo, marco por marco: si uno queda
+  en otro lado es un error con las tablas exactas, o un aviso con `override`. Un cuerpo libre,
+  o con una articulación de bola o plana, no avisa si su `[[frame]]` escribe `xyz`, `rpy_deg` y
+  `override = true`: ya dijo que no se mueve, y `[[joints]]` no la podría seguir.
+- **Con `override`, el `xyz` o el `rpy_deg` que no se escriba se toma del modelo** (2 de 3; el
+  tercero pedía un error con los valores para copiar), y `agmen run` dice una vez qué se tomó.
+  Antes, corregir solo la posición de una cámara inclinada le quitaba el giro sin avisar. Para
+  dejarlo en cero se escribe `[0, 0, 0]`. Si cambia `parent` no se toma nada: el modelo lo
+  midió desde otro marco, y es un error que pide los dos. Igual para un cuerpo que no cabe
+  y se declara con `joint`.
+- **Un solo `[[frame]]` con `joint` para un cuerpo cuya articulación no gira en su origen**
+  (o seguida de una deslizante con `ref`) contradice al modelo: es un error que trae los
+  `[[frame]]` exactos para copiar, salvo `override = true`, que avisa.
+
+**Foxglove (§3.10): detalles que votó el mismo consejo, 3 votos de 3 en todos.**
+
+- Los avisos salen una vez, en los logs del panel y en la lista de problemas de Foxglove;
+  quien se conecta después también los recibe.
+- Cuando llega el árbol, un topic que cambia de tipo retira su canal y anuncia otro.
+- Una `Odometry` que no mueve ningún marco va como hoy, sin tipo de Foxglove: el aviso
+  sugiere declararle un `[[frame]]` propio. Así no se pierden sus velocidades.
+- Con `nan` o infinito, una pose no se manda y se avisa; una velocidad o un dato de una
+  articulación se omite.
+- Un marco malo queda fuera con lo que cuelga de él. Un árbol ilegible o de más de 2000
+  marcos se rechaza entero y sigue valiendo el anterior.
+- Con dos publicadores de `/frames` vale el primero mientras siga hablando (3 s), en vivo y
+  al exportar. Se avisa si se alternan, no cuando `agmen run` se reinicia.
+- Las articulaciones salen 30 veces por segundo en total, no por grupo. El tiempo de los
+  marcos fijos es el del último `/frames`.
+- Hasta el bloque 5, un topic `/tf` propio no se ofrece aparte ni se mezcla, y el aviso lo
+  dice. `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
 
 ### 5.4 Lo que quedó por decidir al consultar los marcos (bloque 4)
 
