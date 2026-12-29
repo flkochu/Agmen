@@ -221,6 +221,16 @@ class TestArchivoRaro(unittest.TestCase):
             with self.subTest(dice):
                 self.error(texto, dice)
 
+    def test_comillas_sin_cerrar_y_caracter_nulo(self):
+        """Lo que da traceback en shlex o en el sistema, no en TOML: un apóstrofo en cmd o before, y un \\0 en una ruta."""
+        panel = '[[web.command]]\nname = "c"\ntarget = "/c"\ntype = "Imu"\nmessages = "\\u0000"\n'
+        for texto, dice in (('[[node]]\nname = "n"\ncmd = "python n.py --texto it\'s"\n', "[[node]] 'n'"),
+                            (MINIMO.replace('"r"', '"r"\nbefore = ["echo it\'s"]'), "[robot] before")):
+            with self.subTest(dice):
+                self.error(texto, dice, "sin cerrar", "Escríbelo como lista")
+        self.error('[[node]]\nname = "n"\ncmd = "x"\ncwd = "\\u0000"\n', "cwd es la carpeta")
+        self.error(MINIMO + panel, "no se puede leer messages")
+
     def test_cualquier_valor_en_cualquier_clave(self):
         """Ningún valor, en ninguna clave de ninguna tabla, da otra cosa que una configuración o un ConfigError."""
         nodo = '[[node]]\nname = "n"\ncmd = "x"\n'

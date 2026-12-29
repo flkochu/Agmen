@@ -241,7 +241,12 @@ def _parse_cmd(value, where: str) -> list[str]:
     if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
         args = list(value)
     elif isinstance(value, str) and value.strip():
-        args = shlex.split(value, posix=(os.name != "nt"))
+        try:
+            args = shlex.split(value, posix=(os.name != "nt"))
+        except ValueError:      # comillas o un \ final sin cerrar
+            raise ConfigError(f"{where}: no se entiende el comando {_show(value)}: hay una comilla (' o \") sin cerrar, o "
+                              "termina en \\. Escríbelo como lista, una parte por texto: "
+                              "[\"python\", \"nodo.py\", \"it's\"]") from None
     else:
         raise ConfigError(f"{where}: 'cmd' debe ser un texto (\"./build/bin/motor\") o una lista de textos")
     # "python" / "python3" → el mismo Python que corre agmen. Así robot.toml
@@ -1000,7 +1005,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         env = raw.get("env", {})
         if not isinstance(env, dict):
             raise ConfigError(f"{where}: 'env' debe ser una tabla, ej. env = {{ NIVEL = \"3\" }}")
-        if not isinstance(raw.get("cwd", ""), str):
+        if not isinstance(raw.get("cwd", ""), str) or "\0" in raw.get("cwd", ""):
             raise ConfigError(f"{where}: cwd es la carpeta donde corre, un texto relativo a {path.name}, ej. cwd = "
                               f"\"nodos\"; llegó {_show(raw['cwd'])}")
         nodes.append(NodeConfig(
@@ -1333,8 +1338,9 @@ def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
             commands.append(parse_command(raw, k, base_dir))
         except CommandError as e:
             raise ConfigError(str(e) if where == "[web]" else f"{where}: {e}") from None
-        except OSError as e:                 # messages con una ruta que el sistema no admite
-            raise ConfigError(f"[{sub}.command]] #{k + 1}: no se puede leer messages: {e.strerror or e}. Es la ruta de un "
+        except (OSError, ValueError) as e:   # messages con una ruta que el sistema no admite (ValueError: con \0)
+            why = getattr(e, "strerror", None) or e
+            raise ConfigError(f"[{sub}.command]] #{k + 1}: no se puede leer messages: {why}. Es la ruta de un "
                               f".agmen, relativa a robot.toml") from None
     names_seen = [c.name for c in commands]
     dup = next((n for n in names_seen if names_seen.count(n) > 1), None)
