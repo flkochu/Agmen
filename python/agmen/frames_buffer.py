@@ -470,6 +470,15 @@ class Buffer:
             self._state = new
         self._on_topics()
 
+    def keep_only(self, topics: set[str]) -> None:
+        """Olvida los demás topics y los caminos que los usan: la consulta que los necesite los pide otra vez, desde cero."""
+        with self._lock:
+            if (state := self._state) is None:
+                return
+            state.feeds = {topic: f for topic, f in state.feeds.items() if topic in topics}
+            state.plans = {pair: p for pair, p in state.plans.items() if all(f.topic in topics for f in p.feeds)}
+            self._pairs &= state.plans.keys()
+
     @property
     def has_tree(self) -> bool:
         return self._state is not None

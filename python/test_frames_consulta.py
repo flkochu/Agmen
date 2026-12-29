@@ -19,6 +19,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ sys.path.insert(0, str(HERE))
 
 import agmen  # noqa: E402
 from agmen import clock, frames as fr, frames_buffer as fb, frames_cmd as fc, frames_math as fm  # noqa: E402
-from agmen import frames_pub, msgs, pubsub, wire  # noqa: E402
+from agmen import _mcap, frames_pub, msgs, pubsub, wire  # noqa: E402
 from agmen import hub as hubmod  # noqa: E402
 from agmen.clock import Clock  # noqa: E402
 from agmen.frames import LATEST, FrameError, Frames  # noqa: E402
@@ -1290,8 +1291,6 @@ class TestGrabacion(EnVivo):
     def grabar(self, eventos, horas=None, **writer) -> str:
         """Un .mcap con `eventos` [(topic, t, mensaje, reloj, fuente)], en ese orden. `horas`: el log_time de cada uno (si no,
         un segundo entre cada uno)."""
-        from agmen import _mcap
-
         d = tempfile.TemporaryDirectory()
         path = os.path.join(d.name, "r.mcap")
         self.addCleanup(d.cleanup)
@@ -1345,13 +1344,139 @@ class TestGrabacion(EnVivo):
         with self.assertRaisesRegex(ValueError, "trae un solo tramo: 1"):
             self.abrir_grabacion(eventos[:10], segment=2)
 
+    @staticmethod
+    def corrida(n=20, x0=0):
+        return [e for k in range(n) for e in (
+            ("/frames", k * SEC // 5, arbol(ROBOT), 1), ("/localizacion", k * SEC // 5, msgs.Pose(orientation=msgs.Quaternion(w=1.0)), 1),
+            ("/odom", k * SEC // 5, msgs.Odometry(pose=pose([x0 + k, 0, 0, 0, 0, 0, 1])), 1))]
+
+    @staticmethod
+    def danar(path):
+        """Cambia un byte a la mitad."""
+        with open(path, "r+b") as f:
+            f.seek(os.path.getsize(path) // 2)
+            b = f.read(1)
+            f.seek(-1, os.SEEK_CUR)
+            f.write(bytes([b[0] ^ 0xFF]))
+
+    def test_una_lectura_a_medias_no_cuenta(self):
+        """Ctrl+C, o un error, a mitad de la primera consulta: la siguiente lee otra vez, y contesta como si nada."""
+        uno = dict(source="base_link", target="odom", at=LATEST)
+        dos = dict(source="base_link", target="map", at=LATEST)             # /odom y /localizacion
+        ida = dict(source="laser", source_time=0, target="laser", target_time=3 * SEC, fixed="map")
+
+        def todo(g):
+            return [(r.reason, r.transform, r.age) for r in (g.lookup(**q) for q in (uno, dos, ida))], g.topics()
+
+        for segment, eventos in ((None, self.corrida()), (2, self.corrida() + self.corrida(15, 50))):
+            rec = self.abrir(agmen.Recording(self.grabar(eventos, chunk_size=2000)))
+            bien = todo(Frames.from_recording(rec, segment))
+            self.assertEqual(bien[0][0][1].translation.x, 64.0 if segment else 19.0)
+            for clase, donde in ((fb.Buffer, "add"), (fr._RecordedFrames, "_load"), (fr._RecordedFrames, "_range"), (fr.wire, "parse")):
+                for error in (KeyboardInterrupt, RuntimeError):
+                    for cuando in (1, 6, 22, 38):
+                        for q in (uno, dos, ida):
+                            for antes in (False, True):                     # ¿ya había uno leído entero?
+                                g = Frames.from_recording(rec, segment)
+                                if antes:
+                                    g.lookup(**uno)
+                                quedan, fn = [cuando], getattr(clase, donde)
+
+                                def corta(*a, **k):
+                                    quedan[0] -= 1
+                                    if quedan[0] == 0:
+                                        raise error
+                                    return fn(*a, **k)
+
+                                with self.subTest(segment=segment, donde=donde, error=error, cuando=cuando, q=q, antes=antes), \
+                                        mock.patch.object(clase, donde, corta):
+                                    with contextlib.suppress(error):
+                                        g.lookup(**q)
+                                    self.assertTrue(quedan[0] > 0 or all(t.received in (15, 20) for t in g.topics()))
+                                    quedan[0] = 10**9
+                                    a, b = todo(g)
+                                    self.assertEqual((a, sorted(b, key=str)), (bien[0], sorted(bien[1], key=str)))
+
+    def test_from_recording_a_medias(self):
+        """Lo mismo mientras lee /frames o busca los tramos: no queda nada, y la siguiente vez lee todo."""
+        rec = self.abrir(agmen.Recording(self.grabar(self.corrida() + self.corrida(15, 50))))
+        for clase, donde in ((msgs.FrameTree, "decode_payload"), (fr._RecordedFrames, "_pick"), (fr, "split_restarts")):
+            with mock.patch.object(clase, donde, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                Frames.from_recording(rec, 2)
+            self.assertEqual(Frames.from_recording(rec, 2).lookup(source="base_link", target="odom", at=LATEST).transform.translation.x, 64.0)
+
+    def test_grabacion_danada(self):
+        """Nunca contesta como si estuviera completa: dice hasta dónde se lee."""
+        path = self.grabar(self.corrida(), chunk_size=2000)
+        rec = self.abrir(agmen.Recording(path))
+        g, sano = Frames.from_recording(rec), rec._r._chunk_data
+        q, rotos = dict(source="base_link", target="odom", at=LATEST), sorted(c.start for c in rec._r.chunks)[3:]
+
+        def leer(info):                                      # se daña con todo ya abierto: la consulta repite el error
+            if info.start in rotos:
+                raise _mcap.McapError("el chunk está dañado (CRC)")
+            return sano(info)
+
+        dice = (r"r.mcap está dañada: el chunk está dañado \(CRC\)\. Se lee bien hasta t = \d\.\d00 s, y no contesto con una parte\. "
+                "Cópiala otra vez")
+        with mock.patch.object(rec._r, "_chunk_data", leer):
+            for _ in range(3):
+                with self.assertRaisesRegex(ValueError, dice):
+                    g.lookup(**q)
+                self.assertEqual(g.topics(), [])
+        self.assertEqual(g.lookup(**q).transform.translation.x, 19.0)
+        rec.close()
+        self.danar(path)
+        rec = self.abrir(agmen.Recording(path))
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, dice):
+                Frames.from_recording(rec)
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_grabacion_cortada(self):
+        """Sin el final (se fue la luz) contesta con lo que hay, y avisa hasta dónde llega. Entera, no avisa."""
+        path = self.grabar(self.corrida(), chunk_size=2000)
+        with agmen.Recording(path) as rec:
+            bloques = sorted((c.start, c.length) for c in rec._r.chunks)
+        with open(path, "rb") as f:
+            entera = f.read()
+        q = dict(source="base_link", target="odom", at=LATEST)
+        fin, medio = sum(bloques[8]), bloques[9][0] + 500
+        for nombre, datos, por in (("a medio bloque", entera[:fin + 100], "se cortó al grabar, o se sigue grabando"),
+                                   ("justo entre dos", entera[:fin], "se cortó al grabar, o se sigue grabando"),
+                                   ("dañada y cortada", entera[:medio] + b"\xff" + entera[medio + 1:sum(bloques[10])],
+                                    "el chunk está dañado (CRC)")):
+            with self.subTest(nombre):
+                with open(path, "wb") as f:
+                    f.write(datos)
+                self.err.truncate(0)
+                with agmen.Recording(path) as rec:
+                    g = Frames.from_recording(rec)
+                    r = g.lookup(**q)
+                    x = r.transform.translation.x
+                    self.assertTrue(3 < x < 19, x)
+                    dice = self.err.getvalue().strip("\0")
+                    self.assertEqual(dice.count("\n"), 1, dice)
+                    self.assertRegex(dice, re.escape(f"⚠ no se puede leer r.mcap completa ({por}). Se lee bien hasta t = ") +
+                                     r"\d\.\d00 s, y contesto solo con eso")
+                    hasta = float(dice.split("t = ")[1].split(" s")[0])
+                    self.assertAlmostEqual(hasta, x / 5, delta=0.21)      # /odom es el último de cada vuelta
+                    del g, r
+        with open(path, "wb") as f:
+            f.write(entera[:bloques[0][0]])
+        self.err.truncate(0)
+        Frames.from_recording(self.abrir(agmen.Recording(path)))
+        self.assertIn("Hasta ahí no trae ningún mensaje", self.err.getvalue())
+
+    def test_un_frames_que_no_se_lee(self):
+        """Un /frames malo entre los buenos se dice."""
+        g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/frames", SEC, msgs.Odometry())])
+        self.assertTrue(g.lookup(source="laser", target="base_link", at=0))
+        self.assertIn("⚠ un /frames de la grabación no es el FrameTree de esta versión de Agmen: uso los demás", self.err.getvalue())
+
     def test_al_cerrar_se_suelta_el_archivo(self):
         """Con los Frames, lo que contestaron o el error todavía guardados, close() suelta el archivo: en Windows, si no, no se
         puede borrar ni mover."""
-        def corrida(n=20):
-            return [e for k in range(n) for e in (("/frames", k * SEC // 5, arbol(ROBOT), 1),
-                                                  ("/odom", k * SEC // 5, msgs.Odometry(pose=pose([k, 0, 0, 0, 0, 0, 1])), 1))]
-
         def consulta(rec, segment=None):
             g = Frames.from_recording(rec, segment)
             return (g, g.topics(), g.lookup(source="laser", source_time=0, target="laser", target_time=SEC, fixed="odom"),
@@ -1365,23 +1490,16 @@ class TestGrabacion(EnVivo):
             with mock.patch.object(fb.Buffer, "add", corta):     # y no un Mock, que guarda lo que le pasan
                 g.lookup(source="laser", target="odom", at=0)
 
-        def danar(path):
-            with open(path, "r+b") as f:
-                f.seek(os.path.getsize(path) // 2)
-                b = f.read(1)
-                f.seek(-1, os.SEEK_CUR)
-                f.write(bytes([b[0] ^ 0xFF]))
-
         malo = [("/frames", 0, arbol(ROBOT), 1), ("/odom", 0, msgs.Odometry(pose=pose([0] * 7)), 1)]
         for nombre, eventos, usar, error in (
-                ("contesta", corrida(), consulta, None), ("un tramo de dos", corrida() * 2, lambda r: consulta(r, 2), None),
-                ("no se dijo el tramo", corrida() * 2, consulta, "trae 2 tramos"),
+                ("contesta", self.corrida(), consulta, None), ("un tramo de dos", self.corrida() * 2, lambda r: consulta(r, 2), None),
+                ("no se dijo el tramo", self.corrida() * 2, consulta, "trae 2 tramos"),
                 ("un dato que no sirve", malo, consulta, None), ("sin /frames", malo[1:], consulta, None),
-                ("dañada", corrida(), consulta, "está dañado"), ("Ctrl+C al consultar", corrida(), ctrl_c, "")):
+                ("dañada", self.corrida(), consulta, "está dañado"), ("Ctrl+C al consultar", self.corrida(), ctrl_c, "")):
             with self.subTest(nombre):
                 path = self.grabar(eventos, chunk_size=2000)     # varios bloques: el dañado no es el primero
                 if nombre == "dañada":
-                    danar(path)
+                    self.danar(path)
                 rec = self.abrir(agmen.Recording(path))
                 try:
                     guardado, dice = usar(rec), None
