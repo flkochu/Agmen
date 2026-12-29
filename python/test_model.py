@@ -272,7 +272,8 @@ class Base(unittest.TestCase):
                 real[m.site(i).name] = d.site_xpos[i].tolist(), d.site_xmat[i].reshape(3, 3).tolist()
             for i in range(m.ncam):
                 r = d.cam_xmat[i].reshape(3, 3).tolist()
-                real[m.cam(i).name] = d.cam_xpos[i].tolist(), r
+                # la cámara de MuJoCo mira hacia −z, con x a la derecha e y arriba; la nuestra, x al frente e y a la izquierda
+                real[m.cam(i).name] = d.cam_xpos[i].tolist(), [[-f[2], -f[0], f[1]] for f in r]
                 # x igual, y y z al revés: la imagen va hacia donde mira la cámara
                 real[m.cam(i).name + "_optical"] = d.cam_xpos[i].tolist(), [[f[0], -f[1], -f[2]] for f in r]
             for i in range(m.nbody):
@@ -637,28 +638,38 @@ class TestMJCF(Base):
         self.assertEqual(ver([adelante[0], t[1], t[2] - 0.3]), [0, 0.3, 2])
 
     def test_optical_con_una_imagen(self):
-        """Una bola roja, dibujada por MuJoCo, sale en el pixel que dice camara_optical."""
+        """Una bola roja, dibujada por MuJoCo, sale en el pixel que dicen camara_optical (z al frente, x a la derecha, y
+        abajo) y camara (x al frente, y a la izquierda, z arriba), también con la cámara inclinada y de lado."""
         ancho, alto, bola = 320, 240, (2.0, -0.6, 0.35)
-        ruta = self.archivo(f"""<mujoco><worldbody><light pos="0 0 3"/>
-          <body name="cabeza" pos="0.1 0.2 0.5" euler="3 -4 5">
-            <camera name="ojo" pos="0.05 0 0.1" xyaxes="0 -1 0 0 0 1" fovy="60"/></body>
-          <geom type="sphere" size="0.05" pos="{bola[0]} {bola[1]} {bola[2]}" rgba="1 0 0 1"/>
-          </worldbody></mujoco>""")
-        r = subprocess.run([sys.executable, "-c", DIBUJAR, str(RAIZ / "examples" / "sim" / "fisica.py"), str(ruta)],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, cwd=self.dir)
-        salida = r.stdout.split()
-        if "abrio" not in salida:
-            motivo = (r.stderr.strip().splitlines() or [f"salió con {r.returncode}"])[-1]
-            self.skipTest(f"no hay OpenGL sin ventana aquí: {motivo[:200]}")
-        self.assertEqual(len(salida), 4, r.stderr)
-        pixeles, columna, fila = map(float, salida[1:])
-        self.assertGreater(pixeles, 20, "la bola no salió en la imagen")
-        t, r = componer(load_model(ruta), {})["ojo_optical"]
-        x, y, z = (sum(r[i][k] * (bola[i] - t[i]) for i in range(3)) for k in range(3))
-        f = alto / 2 / math.tan(math.radians(60) / 2)
-        self.assertGreater(z, 0)
-        self.assertAlmostEqual(ancho / 2 + f * x / z, columna, delta=1.0)
-        self.assertAlmostEqual(alto / 2 + f * y / z, fila, delta=1.0)
+        for euler in ("3 -4 5", "20 8 -12", "-35 5 -20"):
+            with self.subTest(euler=euler):
+                ruta = self.archivo(f"""<mujoco><worldbody><light pos="0 0 3"/>
+                  <body name="cabeza" pos="0.1 0.2 0.5" euler="{euler}">
+                    <camera name="ojo" pos="0.05 0 0.1" xyaxes="0 -1 0 0 0 1" fovy="60"/></body>
+                  <geom type="sphere" size="0.05" pos="{bola[0]} {bola[1]} {bola[2]}" rgba="1 0 0 1"/>
+                  </worldbody></mujoco>""")
+                r = subprocess.run([sys.executable, "-c", DIBUJAR, str(RAIZ / "examples" / "sim" / "fisica.py"), str(ruta)],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, cwd=self.dir)
+                salida = r.stdout.split()
+                if "abrio" not in salida:
+                    motivo = (r.stderr.strip().splitlines() or [f"salió con {r.returncode}"])[-1]
+                    self.skipTest(f"no hay OpenGL sin ventana aquí: {motivo[:200]}")
+                self.assertEqual(len(salida), 4, r.stderr)
+                pixeles, columna, fila = map(float, salida[1:])
+                self.assertGreater(pixeles, 20, "la bola no salió en la imagen")
+                poses = componer(load_model(ruta), {})
+
+                def ver(marco, poses=poses):
+                    t, r = poses[marco]
+                    return (sum(r[i][k] * (bola[i] - t[i]) for i in range(3)) for k in range(3))
+
+                f = alto / 2 / math.tan(math.radians(60) / 2)
+                derecha, abajo, frente = ver("ojo_optical")
+                x, y, z = ver("ojo")
+                for d, a, z_ in ((derecha, abajo, frente), (-y, -z, x)):
+                    self.assertGreater(z_, 0)
+                    self.assertAlmostEqual(ancho / 2 + f * d / z_, columna, delta=1.0)
+                    self.assertAlmostEqual(alto / 2 + f * a / z_, fila, delta=1.0)
 
     def test_numeros_que_no_son_finitos(self):
         """MuJoCo deja pasar nan e inf: aquí son un error, nunca un marco."""
@@ -759,7 +770,7 @@ class TestMJCF(Base):
         """No cabe en un marco, y los dos [[frame]] que propone el error dan exactamente lo mismo que MuJoCo."""
         import mujoco
         m = self.leer(self.cuerpo('<joint name="x" axis="1 2 2" pos="0.3 0 0.1" ref="35"/>', 'name="b" pos="1 2 3" euler="10 20 30"'))
-        f = self.problema(m, "b", "no gira en el origen del cuerpo", "[0.3, 0, 0.1]", "dos [[frame]]")
+        f = self.problema(m, "b", "no gira en el origen del cuerpo", "[0.3, 0, 0.1]", "[[frame]]")
         xyz, quat, axis, xyz2 = ([float(v) for v in x.split(",")] for x in re.findall(r"(?:xyz|quat|axis) = \[([^\]]*)\]", f.problem))
         mjm = mujoco.MjModel.from_xml_path(str(self.dir / "robot.xml"))
         d = mujoco.MjData(mjm)
@@ -772,8 +783,21 @@ class TestMJCF(Base):
 
     def test_el_marco_sugerido_no_choca(self):
         m = self.leer(self.cuerpo('<joint name="x" pos="1 0 0"/><site name="b_eje"/><camera name="b_eje2"/>'))
-        self.assertIn('[[frame]]: "b_eje3" (parent', marcos(m)["b"].problem)
-        self.assertIn('(parent = "b_eje3"', marcos(m)["b"].problem)
+        self.assertIn('name = "b_eje3"\n  parent = "world"', marcos(m)["b"].problem)
+        self.assertIn('name = "b"\n  parent = "b_eje3"', marcos(m)["b"].problem)
+
+    def test_joint_info(self):
+        """El tipo, el eje y el marco de cada articulación de un número, también en un cuerpo que no cabe; con <mimic>, lo
+        suyo y no lo de su líder."""
+        m = self.leer(self.cuerpo('<joint name="x" type="slide" axis="2 0 0"/><joint name="g" axis="0 0 -1"/><joint/>'))
+        self.assertEqual([(j.name, j.joint_type, j.axis, j.frame) for j in m.joint_info],
+                         [("x", "prismatic", (1, 0, 0), "b"), ("g", "revolute", (0, 0, -1), "b")])
+        self.assertEqual([j.name for j in m.joint_info], list(m.joints))
+        u = self.leer('<robot><link name="a"/><link name="b"/><link name="c"/><joint name="j" type="continuous"><parent link="a"/>'
+                      '<child link="b"/></joint>\n<joint name="k" type="prismatic"><parent link="a"/><child link="c"/>'
+                      '<axis xyz="0 0 2"/><mimic joint="j" multiplier="-1"/></joint></robot>', "r.urdf")
+        self.assertEqual([(j.name, j.joint_type, j.axis, j.frame, j.line) for j in u.joint_info],
+                         [("j", "revolute", (1, 0, 0), "b", 1), ("k", "prismatic", (0, 0, 1), "c", 2)])
 
     def test_sin_nombre_dentro_de_otro(self):
         """Dos cuerpos sin nombre que se mueven, uno dentro del otro: se dice el de más afuera."""
@@ -805,7 +829,7 @@ class TestMJCF(Base):
                                                       "o_optical_site", "world_site"])
         self.assertEqual((f["b_camera"].translation, f["b_optical"].parent, f["b_site"].translation),
                          ((1, 0, 0), "b_camera", (0, 1, 0)))
-        self.assertEqual(f["o_optical"].rotation, (1, 0, 0, 0))
+        self.assertEqual(f["o_optical"].rotation, (-0.5, 0.5, -0.5, 0.5))     # el de optical = true
         self.assertEqual(len(m.notes), 4)
         self.assertIn("robot.xml:3: la cámara 'b' se llama igual que el cuerpo de robot.xml:2: su marco es 'b_camera'",
                       m.notes[0].replace(str(self.dir) + os.sep, ""))

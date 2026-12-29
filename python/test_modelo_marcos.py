@@ -14,10 +14,10 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import math
 import os
 import random
-import re
 import subprocess
 import sys
 import tempfile
@@ -90,6 +90,10 @@ MJCF = '''<mujoco><compiler angle="radian"/><worldbody>
 '''
 
 
+def grupo_de(*names: str) -> str:
+    return f'\n[[joints]]\nname = "g"\nstate = "/g/estado"\nnames = {json.dumps(names)}\n'
+
+
 class Caso(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -125,8 +129,9 @@ def linea(texto: str, trozo: str, nombre: str = "brazo.urdf") -> int:
 
 @con_mujoco
 class TestContraMuJoCo(Caso):
-    def comparar(self, modelo: str, resto: str, nombre: str, raiz: str, veces: int = 30) -> list[str]:
-        """Cada marco del árbol publicado que MuJoCo conoce, visto desde `raiz`, con el robot en posturas al azar."""
+    def comparar(self, modelo: str, resto: str, nombre: str, raiz: str, veces: int = 30, ajenos=()) -> list[str]:
+        """Cada marco del árbol publicado que MuJoCo conoce, visto desde `raiz`, con el robot en posturas al azar.
+        `ajenos`: los que solo están en robot.toml."""
         import mujoco
         import numpy as np
 
@@ -143,10 +148,12 @@ class TestContraMuJoCo(Caso):
                                      (mujoco.mjtObj.mjOBJ_SITE, d.site_xpos, d.site_xmat)):
                 i = mujoco.mj_name2id(m, kind, name.removesuffix("_optical"))
                 if i >= 0:
-                    return where[i], rot[i].reshape(3, 3) @ (np.diag([1, -1, -1]) if optical else np.eye(3))
+                    turn = (np.diag([1, -1, -1]) if optical else         # la imagen: z al frente, x a la derecha
+                            np.array([[0, -1, 0], [0, 0, 1], [-1, 0, 0]]) if where is d.cam_xpos else np.eye(3))
+                    return where[i], rot[i].reshape(3, 3) @ turn         # la cámara: x al frente, z arriba
             raise AssertionError(f"MuJoCo no conoce '{name}'")
 
-        conocidos = [n for n in tree.frames if not n.endswith("_eje")]
+        conocidos = [n for n in tree.frames if "_eje" not in n and n not in ajenos]
         for _ in range(veces):
             moved = {}
             for f in tree.frames.values():
@@ -183,17 +190,27 @@ class TestContraMuJoCo(Caso):
                          {"world", "base", "brazo", "antebrazo", "dedo", "ojo", "ojo_optical", "punta"})
 
     def test_lo_que_dice_el_aviso_sirve(self):
-        """Una articulación que no gira en el origen de su cuerpo queda fuera, y el aviso trae los dos [[frame]] que la
-        ponen de vuelta: escritos tal cual, coinciden con MuJoCo."""
-        texto = MJCF.replace('pos="0.1 0 0"', 'pos="0.1 0.05 -0.02"')
-        avisos = self.cargar(texto, BRAZO, "brazo.xml").warnings
-        self.assertEqual(len(avisos), 1)
-        eje, suyo = re.findall(r'"(\w+)" \(parent = (.*?)\)', avisos[0])
-        resto = "".join(f'\n[[frame]]\nname = "{n}"\nparent = ' + re.sub(r", (?=[a-z]+ = )", "\n", campos) + "\n"
-                        for n, campos in (suyo, eje))
-        cfg = self.cargar(texto, BRAZO + resto, "brazo.xml")
-        self.assertEqual((cfg.warnings, len(cfg.frames)), ([], 9))
-        self.assertIn("antebrazo", self.comparar(texto, BRAZO + resto, "brazo.xml", "world"))
+        """Un cuerpo que un solo marco no puede seguir queda fuera, y el aviso trae los [[frame]] exactos: copiados tal
+        cual, no queda ningún aviso y todo coincide con MuJoCo."""
+        base = ('<mujoco><worldbody><body name="base" pos="1 2 3" euler="10 20 30">{}<geom size=".1"/><body name="torre" '
+                'pos="0 0 .3" euler="0 40 0"><geom size=".1"/></body></body></worldbody></mujoco>')
+        plana = ('<joint name="x" type="slide" axis="1 0 0"/><joint name="y" type="slide" axis="0 1 0"/>'
+                 '<joint name="giro" axis="0 0 1"/>')
+        for titulo, texto, grupo, marcos in (
+                ("codo descentrado", MJCF.replace('pos="0.1 0 0"', 'pos="0.1 0.05 -0.02"'), BRAZO, 9),
+                ("base plana", base.format(plana), grupo_de("x", "y", "giro"), 5),
+                ("base plana, el giro primero", base.format('<joint name="giro" axis="0 0 1"/>' + plana.replace(
+                    '<joint name="giro" axis="0 0 1"/>', "")), grupo_de("x", "y", "giro"), 5),
+                ("todo junto", base.format('<joint name="a" axis="1 2 0" pos="0 0 .5" ref="25"/><joint name="b" type="slide" '
+                                           'axis="0 1 1" pos="1 1 1" ref=".3"/><joint name="c" axis="0 1 0" pos=".1 0 0"/>'),
+                 grupo_de("a", "b", "c"), 6)):
+            with self.subTest(titulo):
+                avisos = self.cargar(texto, grupo, "brazo.xml").warnings
+                self.assertEqual(len(avisos), 1)
+                tablas = avisos[0][avisos[0].index("  [[frame]]"):]
+                cfg = self.cargar(texto, grupo + "\n" + tablas, "brazo.xml")
+                self.assertEqual((cfg.warnings, len(cfg.frames)), ([], marcos))
+                self.comparar(texto, grupo + "\n" + tablas, "brazo.xml", "world")
 
     def test_brazo_urdf(self):
         """El URDF, contra el mismo leído por MuJoCo (que necesita masas y no juntar las piezas fijas)."""

@@ -37,8 +37,11 @@ comprobarlo con Model.check(replaced=los nombres que ya tiene).
 Reglas de los nombres (nada se descarta callado: lo que no salió tal cual está en Model.notes):
 
   - En MuJoCo cada cuerpo es un marco ("world" incluido: es la raíz), cada <site> es un
-    marco fijo a su cuerpo, y cada cámara da dos: el suyo tal cual (mira hacia −z, con y
-    hacia arriba) y <nombre>_optical (z al frente, x a la derecha, y hacia abajo).
+    marco fijo a su cuerpo, y cada cámara da dos: <nombre>, con x al frente, y a la izquierda
+    y z hacia arriba, como los de robot.toml; y <nombre>_optical, el de la imagen (z al
+    frente, x a la derecha, y hacia abajo), girado como optical = true. En MuJoCo una cámara
+    mira hacia −z, con y hacia arriba: <nombre>_optical = cam_xmat · diag(1, −1, −1), y
+    <nombre> no lleva los ejes de cam_xmat (§5.2).
     Los sensores apuntan a un site o a un cuerpo que ya es un marco: no dan otro.
   - En URDF cada <link> es un marco; el de la articulación es el de su link hijo.
   - Sin nombre: una cámara o un site no da marco. Un cuerpo que no se mueve tampoco: lo que
@@ -63,6 +66,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import functools
+import json
 import math
 import os
 import re
@@ -80,7 +84,8 @@ REVOLUTE, PRISMATIC = "revolute", "prismatic"
 
 _CERO = (0.0, 0.0, 0.0)
 _SIN_GIRO = (0.0, 0.0, 0.0, 1.0)              # x, y, z, w
-_MEDIA_VUELTA_X = (1.0, 0.0, 0.0, 0.0)        # de "mira a −z, y arriba" a "mira a +z, y abajo"
+_OPTICO = frames_config.OPTICAL                # de "x al frente, z arriba" a "z al frente, y abajo": optical = true
+_CAMARA = (-0.5, 0.5, 0.5, 0.5)               # de "mira a −z, y arriba" (MuJoCo) a "x al frente, z arriba"
 _FUERA_DEL_EJE = 1e-10                        # m: más cerca que esto, el pos de una articulación está sobre su eje
 _ES_CERO = 1e-9                               # un número de un cuaternión más chico que esto no decide su signo
 _MAX_BYTES = 32 << 20                         # un modelo de verdad mide KB; las mallas van en otros archivos
@@ -117,12 +122,25 @@ class Frame:
 
 
 @dataclass(frozen=True)
+class Joint:
+    """Una articulación de un solo número, como la dice el modelo (de una con <mimic>, lo suyo y no lo de su líder)."""
+
+    name: str
+    joint_type: str                                   # "revolute" o "prismatic"
+    axis: tuple[float, float, float]                  # mide 1; en los ejes del marco que mueve
+    frame: str                                        # el marco que mueve ("" si su cuerpo no tiene nombre)
+    file: str = ""
+    line: int = 0
+
+
+@dataclass(frozen=True)
 class Model:
     path: str
     format: str                    # "urdf" o "mjcf"
     frames: tuple[Frame, ...]      # el padre siempre antes que el hijo
     joints: tuple[str, ...]        # las articulaciones de un solo número (las que caben en [[joints]]), en su orden
     notes: tuple[str, ...] = ()    # lo que no salió tal cual está escrito: hay que decírselo al usuario
+    joint_info: tuple[Joint, ...] = ()    # las de joints, con su tipo y su eje
 
     def check(self, replaced=()) -> None:
         """ModelError si algún marco "unsupported" no está en `replaced` (los nombres que robot.toml ya declara)."""
@@ -203,7 +221,22 @@ def _suggest(name: str, valid) -> str:
 
 def _write_frame(name: str, parent: str) -> str:
     return (f"Escribe en robot.toml un [[frame]] con name = \"{_clean(name)}\", parent = \"{_clean(parent)}\" y lo que lo "
-            f"mueve: topic, o joint y axis (o, si no se mueve, xyz y override = true)")
+            f"mueve: topic, o joint, joint_type y axis (o, si no se mueve, xyz y override = true)")
+
+
+def _frame_table(name: str, parent: str, fixed, joint=None) -> str:
+    """Un [[frame]] listo para copiar a robot.toml. `joint`: (nombre, tipo, eje); sin él, un marco fijo del modelo."""
+    rows = [f"name = {json.dumps(name, ensure_ascii=False)}", f"parent = {json.dumps(parent, ensure_ascii=False)}"]
+    if any(fixed[0]) or not joint:
+        rows.append(f"xyz = {_nums(fixed[0])}")
+    if fixed[1] != _SIN_GIRO:
+        rows.append(f"quat = {_nums(fixed[1])}")
+    if joint:
+        rows += [f"joint = {json.dumps(joint[0], ensure_ascii=False)}", f"joint_type = \"{joint[1]}\"",
+                 f"axis = {_nums(joint[2])}"]
+    else:
+        rows.append("override = true")
+    return "\n".join(f"  {row}" for row in ("[[frame]]", *rows))
 
 
 def _es_xacro(path, line: int) -> ModelError:
@@ -418,22 +451,22 @@ def _load_urdf(path: str, data: bytes) -> Model:
                   f"forman un ciclo (o cuelgan de uno)", "Un URDF es un árbol: quita la articulación que lo cierra")
 
     parent_of = {c: p for p, cs in children.items() for c in cs}
-    frames = []
+    frames, info = [], {}
     for link in order:
         if link not in moved_by:
             frames.append(Frame(link, "", FIXED, _CERO, _SIN_GIRO, file=path, line=links[link].line))
             continue
-        frames.append(_urdf_frame(path, link, parent_of[link], moved_by[link], joints, err, child, attr))
+        frames.append(_urdf_frame(path, link, parent_of[link], moved_by[link], joints, info, err, child, attr))
     notes = []
     if sensors := robot.all("sensor"):
         notes.append(f"{_donde(path, sensors[0].line)}: los <sensor> de un URDF no dan marcos ({len(sensors)} aquí): "
                      f"si necesitas el marco de uno, ponlo como un <link> con un <joint type=\"fixed\">")
     names = tuple(moved_by[n] for n in order if n in moved_by and joints[moved_by[n]].attrs.get("type") in _URDF_1DOF)
-    return Model(path, "urdf", tuple(frames), names, tuple(notes))
+    return Model(path, "urdf", tuple(frames), names, tuple(notes), tuple(info[n] for n in names))
 
 
-def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, err, child, attr) -> Frame:
-    """El marco de un <link>: el de la articulación que lo une a su padre."""
+def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, info: dict, err, child, attr) -> Frame:
+    """El marco de un <link>: el de la articulación que lo une a su padre. Si es de un solo número, la apunta en `info`."""
     node = joints[name]
     what = f"la articulación {_q(name)}"
     kind = attr(node, "type", what)
@@ -488,6 +521,7 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, err,
         axis = tuple(a / big for a in axis)             # así no se desborda con números enormes
         axis = tuple(a / math.hypot(*axis) + 0.0 for a in axis)
     joint_type, joint = _URDF_1DOF[kind], name
+    info[name] = Joint(name, joint_type, axis, link, path, node.line)
 
     if (mimic := child(node, "mimic", what)) is not None:
         joint = attr(mimic, "joint", f"el <mimic> de {what}")
@@ -729,7 +763,9 @@ class _MjcfReader:
         for i in range(m.nbody):
             self.body(i)
         one_number = (self.mj.mjtJoint.mjJNT_HINGE, self.mj.mjtJoint.mjJNT_SLIDE)
-        joints = [self.name("joint", j) for j in range(m.njnt) if int(m.jnt_type[j]) in one_number]
+        joints = [Joint(self.name("joint", j), self.joint_type(j), self.axis(j), self.name("body", int(m.jnt_bodyid[j])),
+                        *self.where("body", int(m.jnt_bodyid[j])))
+                  for j in range(m.njnt) if int(m.jnt_type[j]) in one_number and self.name("joint", j)]
         cameras = []
         for i in range(m.ncam):
             if self.name("camera", i):
@@ -737,16 +773,22 @@ class _MjcfReader:
         for i, name in cameras:
             moving = int(m.cam_mode[i]) != self.mj.mjtCamLight.mjCAMLIGHT_FIXED
             parent = self.anchor[int(m.cam_bodyid[i])][0]
-            self.attached("camera", "cam", i, name, f"la cámara se mueve sola (mode = {self.camera_mode(i)}). "
+            self.attached("camera", "cam", i, name, _CAMARA, f"la cámara se mueve sola (mode = {self.camera_mode(i)}). "
                           f"{_write_frame(name, parent)}, o ponle mode=\"fixed\"" if moving else "")
             file, line = self.where("camera", i)
             optical = self.claim(self.name("camera", i) + "_optical", "camera", i, "el marco óptico")
-            self.frames.append(Frame(optical, name, FIXED, _CERO, _MEDIA_VUELTA_X, file=file, line=line))
+            self.frames.append(Frame(optical, name, FIXED, _CERO, _OPTICO, file=file, line=line))
         for i in range(m.nsite):
             if self.name("site", i):
-                self.attached("site", "site", i, self.claim(self.name("site", i), "site", i, "el site"))
+                self.attached("site", "site", i, self.claim(self.name("site", i), "site", i, "el site"), _SIN_GIRO)
         self.note_unnamed()
-        return Model(self.path, "mjcf", tuple(self.frames), tuple(filter(None, joints)), tuple(self.notes))
+        return Model(self.path, "mjcf", tuple(self.frames), tuple(j.name for j in joints), tuple(self.notes), tuple(joints))
+
+    def joint_type(self, j: int) -> str:
+        return REVOLUTE if int(self.m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_HINGE else PRISMATIC
+
+    def axis(self, j: int) -> tuple[float, float, float]:
+        return tuple(float(v) + 0.0 for v in self.m.jnt_axis[j])
 
     def camera_mode(self, i: int) -> str:
         return self.mj.mjtCamLight(int(self.m.cam_mode[i])).name.removeprefix("mjCAMLIGHT_").lower()
@@ -762,8 +804,8 @@ class _MjcfReader:
                 self.notes.append(f"{self.path}: {what} sin nombre: {len(unnamed)}{at}. No dan marco: ponles name si los "
                                   f"necesitas")
 
-    def attached(self, tag: str, kind: str, i: int, name: str, problem: str = "") -> None:
-        """El marco de algo que va fijo a un cuerpo (una cámara o un site)."""
+    def attached(self, tag: str, kind: str, i: int, name: str, turn, problem: str = "") -> None:
+        """El marco de algo que va fijo a un cuerpo (una cámara o un site). `turn`: de sus ejes en MuJoCo a los del marco."""
         parent, at, lost = self.anchor[int(getattr(self.m, f"{kind}_bodyid")[i])]
         file, line = self.where(tag, i)
         if lost:
@@ -772,7 +814,8 @@ class _MjcfReader:
             self.frames.append(_unsupported(name, parent, problem, file, line))
         else:
             pose = self.pose(kind, i, file, line, f"el marco {_q(name)}")
-            self.frames.append(Frame(name, parent, FIXED, *_compose(at, pose), file=file, line=line))
+            self.frames.append(Frame(name, parent, FIXED, *_compose(_compose(at, pose), (_CERO, turn)), file=file,
+                                     line=line))
 
     def body(self, i: int) -> None:
         m, name = self.m, self.name("body", i)
@@ -804,9 +847,8 @@ class _MjcfReader:
         elif len(joints) > 1:
             which = ", ".join(_q(self.name("joint", j) or "sin nombre") for j in joints)
             frame = _unsupported(name, parent, f"el cuerpo tiene {len(joints)} articulaciones ({which}), y un marco se "
-                                 f"mueve con una sola. "
-                                 f"{_write_frame(name, parent)} (y otro por cada articulación de más), o usa un cuerpo por "
-                                 f"articulación en el modelo", file, line)
+                                 f"mueve con una sola. Usa un cuerpo por articulación en el modelo, o "
+                                 f"{self.chain(name, parent, fixed, joints, file, line)}", file, line)
         else:
             frame = self.jointed(name, parent, fixed, first, file, line)
         self.frames.append(frame)
@@ -821,26 +863,43 @@ class _MjcfReader:
             return _unsupported(name, parent, "su articulación no tiene nombre, y el estado de las articulaciones se busca "
                                 f"por nombre. {_write_frame(name, parent)}; o ponle name a ese <joint> en el modelo",
                                 file, line)
-        joint_type = REVOLUTE if int(m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_HINGE else PRISMATIC
-        axis = tuple(float(v) + 0.0 for v in m.jnt_axis[j])
-        # en MuJoCo, con q = ref el cuerpo está donde dice su pos: ese desfase va en la parte fija
-        ref, pos = float(m.qpos0[m.jnt_qposadr[j]]), tuple(float(v) for v in m.jnt_pos[j])
-        _check_finite((*axis, *pos, ref), file, line, f"la articulación {_q(joint)}")
-        back = _shift(joint_type, axis, -ref)
-        along = sum(p * a for p, a in zip(pos, axis))
-        if joint_type == REVOLUTE and math.dist(pos, [along * a for a in axis]) > _FUERA_DEL_EJE:
-            # exacto, pero con dos marcos: uno que gira en la articulación y el cuerpo, fijo a él
-            hinge = _compose(_compose(fixed, (pos, _SIN_GIRO)), back)
-            tries = (f"{name}_eje{n if n > 1 else ''}" for n in range(1, len(self.names) + 2))
-            eje = next(e for e in tries if e not in self.names)
+        joint_type, axis, pos, back = self.motion(j, file, line)
+        if any(pos):
             return _unsupported(
                 name, parent, f"la articulación {_q(joint)} no gira en el origen del cuerpo (su pos es {_nums(pos)}), y un "
-                f"marco gira en su origen. En el modelo, pon el origen del cuerpo en la articulación; o escribe en "
-                f"robot.toml dos [[frame]]: \"{_clean(eje)}\" (parent = \"{parent}\", xyz = {_nums(hinge[0])}, "
-                f"quat = {_nums(hinge[1])}, joint = \"{_clean(joint)}\", axis = {_nums(axis)}) y \"{_clean(name)}\" "
-                f"(parent = \"{_clean(eje)}\", xyz = {_nums(-v + 0.0 for v in pos)}, "
-                f"override = true)", file, line)
+                f"marco gira en su origen. En el modelo, pon el origen del cuerpo en la articulación; o "
+                f"{self.chain(name, parent, fixed, [j], file, line)}", file, line)
         return Frame(name, parent, JOINT, *_compose(fixed, back), joint, joint_type, axis, file=file, line=line)
+
+    def motion(self, j: int, file: str, line: int):
+        """Una articulación de un número: su tipo, su eje, por dónde pasa (0 si es por el origen del cuerpo, o si se
+        desliza) y el desfase de ref: en MuJoCo, con q = ref el cuerpo está donde dice su pos. Va en la parte fija."""
+        m, joint_type, axis = self.m, self.joint_type(j), self.axis(j)
+        ref, pos = float(m.qpos0[m.jnt_qposadr[j]]), tuple(float(v) for v in m.jnt_pos[j])
+        _check_finite((*axis, *pos, ref), file, line, f"la articulación {_q(self.name('joint', j))}")
+        along = sum(p * a for p, a in zip(pos, axis))
+        if joint_type == PRISMATIC or math.dist(pos, [along * a for a in axis]) <= _FUERA_DEL_EJE:
+            pos = _CERO
+        return joint_type, axis, pos, _shift(joint_type, axis, -ref)
+
+    def chain(self, name: str, parent: str, fixed, joints, file: str, line: int) -> str:
+        """Qué escribir en robot.toml para un cuerpo que un solo marco no puede seguir: los [[frame]] exactos, uno por
+        articulación, y el cuerpo fijo al último si ese no gira en su origen."""
+        if any(not self.name("joint", j) or int(self.m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL for j in joints):
+            return (f"e{_write_frame(name, parent)[1:]}. Con sus articulaciones solo se puede si todas tienen name y "
+                    f"ninguna es de bola")
+        tables = []
+        numbers = (f"{name}_eje{n if n > 1 else ''}" for n in range(1, len(self.names) + len(joints) + 2))
+        for j in joints:
+            joint_type, axis, pos, back = self.motion(j, file, line)
+            last = j == joints[-1] and not any(pos)
+            new = name if last else next(e for e in numbers if e not in self.names)
+            fixed = _compose(_compose(fixed, (pos, _SIN_GIRO)), back)
+            tables.append(_frame_table(new, parent, fixed, (self.name("joint", j), joint_type, axis)))
+            parent, fixed = new, (tuple(-v + 0.0 for v in pos), _SIN_GIRO)
+        if parent != name:
+            tables.append(_frame_table(name, parent, fixed))
+        return "escribe en robot.toml, con sus articulaciones en [[joints]]:\n\n" + "\n\n".join(tables) + "\n"
 
 
 def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], bool, bool]:
