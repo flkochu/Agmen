@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .. import schema, wire
-from ..hub import FRAME_TREE_SCHEMA, POSE_SCHEMAS
+from ..hub import FRAME_TREE_SCHEMA, POSE_SCHEMAS, SOURCE_GONE_S
 from ..ws import MAX_DATA
 from . import foxglove_big as big
 from . import foxglove_frames as ff
@@ -42,7 +42,7 @@ AGAIN_NS = 60_000_000_000                  # uno que se arregló se dice otra ve
 # §3.2 pide avisar si timestamp y t_data difieren más de 1 ms. Uno suelto es normal (armar una nube tarda), y diez seguidos
 # ya no.
 LATE_IN_A_ROW = 10
-SOURCE_TIMEOUT_NS = 3_000_000_000          # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
+SOURCE_TIMEOUT_NS = int(SOURCE_GONE_S * 1e9)      # /frames llega cada segundo: sin nada, quien lo publicaba ya no está
 
 # ----------------------------------------------------------------------
 # Las imágenes: los mismos campos que en Foxglove (RFC 0008 D4), solo cambia el nombre

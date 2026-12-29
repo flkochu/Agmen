@@ -21,6 +21,8 @@ import json
 import math
 import os
 import random
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import agmen  # noqa: E402
-from agmen import clock, frames_cmd, frames_pub, frames_tree, hub, msgs, play, pubsub, wire  # noqa: E402
+from agmen import clock, frames_cmd, frames_config, frames_pub, frames_tree, hub, msgs, play, pubsub, wire  # noqa: E402
 from agmen import frames_math as fm  # noqa: E402
 from agmen import hubproto as hp  # noqa: E402
 from agmen.record import Recorder  # noqa: E402
@@ -558,6 +560,18 @@ class TestArbolQueLlego(unittest.TestCase):
                             ("/y", "'malo' no está en el árbol"), ("/a", "mueve al marco 'a'"), ("/dos", "está 2 veces")):
             self.assertTrue(any(f"del topic '{topic}': " in x and dice in x for x in problemas), (topic, problemas))
 
+    def test_un_nombre_demasiado_largo(self):
+        largo = "a" * frames_config.NAME_MAX
+        self.assertEqual(self.revisar(F(name=largo, parent="r"))[0], ["r", largo])
+        quedan, _, problemas = self.revisar(F(name="b" * 400_000, parent="r"), F(name="c", parent="b" * 400_000))
+        self.assertEqual(quedan, ["r"])
+        self.assertEqual(len(problemas), 1, problemas)
+        self.assertIn("mide 400000 caracteres y el máximo es 200", problemas[0])
+
+    def test_un_topic_que_mueve_dos_marcos(self):
+        """En robot.toml es un error; si llega así, los dos valen: la pose es la misma."""
+        self.assertEqual(self.revisar(por_topic("a", "/p"), por_topic("b", "/p"))[::2], (["r", "a", "b"], []))
+
     def test_tamano(self):
         T = msgs.TopicFrame
         n = frames_tree.LIST_MAX
@@ -1068,7 +1082,7 @@ class TestReproduccion(ConHub):
             tree, (linea,), player = self.plan(path, [])
             self.assertEqual((tree, "/frames" in player.topics), (None, False))
             self.assertIn("Robot.toml no declara", linea)
-            self.assertNotIn("/frames", self.plan(path, topics=["/frames"])[2].topics)
+            self.assertEqual(self.plan(path, topics=["/frames"])[2].topics, [])
             # uno sirve: manda la grabación, y lo que no sirve se dice
             tree, lines, player = self.plan(grabacion(os.path.join(d, "w.mcap"), malo, arbol()))
             self.assertEqual((tree, "/frames" in player.topics), (None, True))
@@ -1265,8 +1279,10 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
             grabacion(self.path, t, topics=("/imu",))
             self.assertEqual(self.revisar(tablas)[0], [])
             p = play.Player(self.path, None, paused=True, quiet=True)
-            self.addCleanup(p.reader.close)
-            tree, lines = frames_pub.plan(cargar(MINIMO + "".join(tablas), "replay"), p)
+            try:
+                tree, lines = frames_pub.plan(cargar(MINIMO + "".join(tablas), "replay"), p)
+            finally:
+                p.reader.close()                      # en Windows no se puede reescribir un archivo que sigue abierto
             self.assertIsNone(tree)                                               # manda el de la grabación
             self.assertIn("⚠ manda el /frames de la grabación, y es distinto", lines[0])
             self.assertIn("[[joints]]", lines[0])
@@ -1333,6 +1349,51 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         self.assertTrue(p.stderr.startswith("error: --play: la grabación y robot.toml no tienen las mismas"), p.stderr)
         self.assertNotIn("Traceback", p.stderr)
         self.assertEqual(sorted(os.listdir(self.dir)), ["huella.py", "robot.toml", "vuelta.mcap"])
+
+    def test_agmen_run_sin_nada_que_reproducir(self):
+        """Solo trae un /frames que no sirve: se dice con palabras, no con un hueco."""
+        malo = msgs.FrameTree(frames=[msgs.Frame(name=f"m{i}") for i in range(2001)])
+        grabacion(self.path, malo, malo, topics=())
+        Path(self.dir, "nada.py").write_text("import time; time.sleep(60)", encoding="utf-8")
+        Path(self.dir, "robot.toml").write_text('[robot]\nname = "r"\n\n[[node]]\nname = "n"\ncmd = "python nada.py"\n\n'
+                                                '[web]\nenabled = false\n', encoding="utf-8")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+                   "AGMEN_HUB": f"127.0.0.1:{s.getsockname()[1]}"}
+        kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+        p = subprocess.Popen([sys.executable, "-u", "-m", "agmen", "run", "robot.toml", "--play", self.path], cwd=self.dir,
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", **kw)
+        salida = []
+        hilo = threading.Thread(target=lambda: salida.extend(iter(p.stdout.readline, "")), daemon=True)
+        hilo.start()
+        try:
+            self.assertTrue(esperar(lambda: "reproducción de" in "".join(salida), 30), salida)
+        finally:
+            p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            try:
+                p.wait(30)
+            finally:
+                p.kill()
+                hilo.join(5)
+                p.stdout.close()
+        self.assertIn(f"reproducción de {self.path} (ningún topic que sirva; 1.0 s), lo manda", "".join(salida))
+
+    def test_un_indice_que_lleva_a_otro_topic(self):
+        """El mensaje al que lleva el índice dice de qué canal es: si no es el pedido, el archivo está dañado."""
+        from agmen import _mcap
+
+        grabacion(self.path, arbol())
+        data = bytearray(Path(self.path).read_bytes())
+        with _mcap.Reader(self.path) as r:
+            pide, otro = (next(c.id for c in r.channels.values() if c.topic == t) for t in ("/frames", "/imu"))
+            chunk = next(c for c in r.chunks if pide in c.index and otro in c.index)
+        # MessageIndex: opcode (1), largo (8), canal (2), tamaño de la lista (4) y (hora, lugar) de cada mensaje
+        lugar = {c: chunk.index[c] + 1 + 8 + 2 + 4 + 8 for c in (pide, otro)}
+        data[lugar[pide]:lugar[pide] + 8] = data[lugar[otro]:lugar[otro] + 8]
+        Path(self.path).write_bytes(data)
+        with _mcap.Reader(self.path) as r, self.assertRaisesRegex(_mcap.McapError, "el índice de un chunk lleva a otro topic"):
+            list(_mcap.indexed_messages(r, "/frames"))
 
     def test_por_el_indice(self):
         """Leer /frames por el índice da lo mismo que recorrer todo; cortada (sin índice), también."""
@@ -1467,6 +1528,271 @@ class TestComandos(ConHub):
             self.assertIn("(no hay un agmen hub en 127.0.0.1:9)", self.correr("list")[2])
             self.assertLess(time.monotonic() - t0, 2.5)
 
+    def test_un_hub_que_tarda_no_es_que_nadie_publica(self):
+        """Con la computadora cargada el hub tarda en contestar quién publica: se insiste, y si no contesta se dice eso."""
+        self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        real, veces = frames_pub.publishers, []
+
+        def tarda(**kw):
+            veces.append(1)
+            if len(veces) < 3:
+                raise ConnectionError("no contesta")
+            return real(**kw)
+        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3), mock.patch.object(frames_pub, "publishers", tarda):
+            self.assertIn("no llegó nada. Si es una reproducción en pausa", self.correr("list")[2])
+        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3), mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.5), \
+                mock.patch.object(frames_pub, "publishers", side_effect=ConnectionError("no contesta")):
+            err = self.correr("list")[2]
+            self.assertIn("no contesta en 0.5 s: no sé si alguien publica /frames", err)
+            self.assertNotIn("nadie publica", err)
+            self.publicar()
+            with mock.patch.object(frames_cmd, "TREE_WAIT_S", 3.0):
+                code, out, _ = self.correr("list")
+            self.assertEqual(code, 0)
+            self.assertIn("/frames de no sé quién (el hub no contesta)", out)
+
+    def test_un_hub_lento(self):
+        """Contesta en 1.3 s, a todo: hay hub, y hay quien publica."""
+        real = self.hub._handle_one
+
+        def lento(op, *args):
+            if op in ("ping", "query"):
+                time.sleep(1.3)
+            return real(op, *args)
+        self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        with mock.patch.object(self.hub, "_handle_one", lento), mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3):
+            self.assertIn("no llegó nada. Si es una reproducción en pausa", self.correr("list")[2])
+            self.publicar()
+            with mock.patch.object(frames_cmd, "TREE_WAIT_S", 5.0):
+                code, out, err = self.correr("list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("└─ base_link", out)
+
+    def test_un_hub_que_no_contesta(self):
+        """El puerto está abierto y nadie contesta (kill -STOP): no se sabe si alguien publica, y no se inventa."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as mudo:
+            mudo.bind(("127.0.0.1", 0))
+            donde = f"127.0.0.1:{mudo.getsockname()[1]}"
+            with mock.patch.dict(os.environ, {"AGMEN_HUB": donde}), mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.5):
+                for args in (["list"], ["echo", "a", "b"]):
+                    code, out, err = self.correr(*args)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertTrue(err.startswith(f"NO_TREE: el agmen hub de {donde} no contesta en 0.5 s: no sé si "), err)
+                    self.assertNotIn("nadie publica", err)
+                    self.assertNotIn("no hay un agmen hub", err)
+        self.assertEqual(frames_cmd.HUB_WAIT_S, 3.0)
+
+    def test_no_gira_si_el_error_es_inmediato(self):
+        """En Windows, preguntar a un puerto cerrado falla en el acto."""
+        veces = []
+
+        def falla(**kw):
+            veces.append(1)
+            raise ConnectionError
+        with mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.5), mock.patch.object(frames_pub, "publishers", falla):
+            self.assertIsNone(frames_cmd._sources())
+        self.assertIn(len(veces), range(2, 8))
+
+    def test_cambia_el_camino(self):
+        """El título del camino nuevo sale antes de su primera pose, aunque el árbol acabe de cambiar."""
+        T, dicho, stop = msgs.FrameTree, [], threading.Event()
+        caminos = [T(frames=[F(name="r"), por_topic("a", f"/p{i}")]) for i in (1, 2)]
+        for i in (1, 2):
+            self.emitir(f"/p{i}", msgs.Pose, msgs.Pose(position=V(i, 0, 0)))
+        pub, actual = agmen.Publisher(T, "/frames"), [caminos[0]]
+
+        def manda():
+            while not stop.wait(0.03):
+                pub.publish(actual[0])
+            pub.close()
+        manda = threading.Thread(target=manda, daemon=True)
+        manda.start()
+        eco = frames_cmd.FrameEcho("a", "r", 0, dicho.append, dicho.append)
+        hilo = threading.Thread(target=eco.run, args=(stop,), daemon=True)
+        hilo.start()
+
+        def pose(i):
+            return f"xyz (   {i}.0000,"
+        try:
+            for i in (1, 2, 1, 2):                                # el segundo cambio, menos de 5 s después del primero
+                actual[0], desde = caminos[i - 1], len(dicho)
+                self.assertTrue(esperar(lambda i=i, desde=desde: any(pose(i) in x for x in dicho[desde:]), 4), dicho[-5:])
+            quieto = [x for x in dicho if x.startswith("# a visto desde r")]
+            self.assertEqual(len(quieto), 4, quieto)
+            # y si no para: uno por segundo, como mucho
+            desde, t0 = len(dicho), time.monotonic()
+            with mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05):
+                while time.monotonic() - t0 < 3:
+                    actual[0] = caminos[int((time.monotonic() - t0) / 0.15) % 2]
+                    time.sleep(0.02)
+        finally:
+            stop.set()
+            hilo.join(5)
+            manda.join(5)
+            eco.close()
+        self.assertLessEqual(sum(x.startswith("# a visto desde r") for x in dicho[desde:]), 4)
+        titulo = None
+        for x in dicho:                                           # ninguna pose sale con el título de otro camino
+            if x.startswith("# a visto desde r"):
+                titulo = 1 if "/p1" in x else 2
+            elif x.startswith("xyz"):
+                self.assertIn(pose(titulo), x)
+
+    def test_sin_salida(self):
+        """agmen frame … >&-: Python arranca con sys.stdout = None."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + "".join(TABLAS), encoding="utf-8")
+            for cual, codigo, args in (("stdout", 0, ["list", path]), ("stderr", 0, ["list", path]),
+                                       ("stdout", 1, ["echo", "a", "b"]), ("stderr", 1, ["echo", "a", "b"])):
+                with self.subTest(cual=cual, args=args):
+                    p = subprocess.run([sys.executable, "-c", f"import sys; sys.{cual} = None\nfrom agmen.cli import main\n"
+                                                              f"sys.exit(main(['frame', *sys.argv[1:]]))", *args],
+                                       env={**os.environ, "PYTHONPATH": str(HERE), "PYTHONUTF8": "1",
+                                            "AGMEN_HUB": "127.0.0.1:9"},
+                                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(p.returncode, codigo, p.stderr)
+                    self.assertNotIn("Traceback", p.stderr)
+                    if cual == "stderr":
+                        self.assertNotIn("NO_TREE", p.stdout)      # un error no se cuela en la salida
+
+    def test_cuando_se_acepta_a_otro_publicador(self):
+        """3 s sin nada del primero (RFC 0013 §5.2), en agmen frame y en el panel."""
+        from agmen.panel import foxglove
+
+        self.assertEqual((hub.SOURCE_GONE_S, foxglove.SOURCE_TIMEOUT_NS), (3.0, 3_000_000_000))
+        feed = self.abrir(frames_cmd.TreeFeed(self.logs.append))
+        otro = arbol()
+        otro.frames.pop()
+
+        def llega(tree, source):
+            feed._next.clear()
+            datos = [(wire.encode(tree, 0, 1, topic="/frames", source_id=source), "x"), None]
+            with mock.patch.object(feed.rx, "receive_raw", lambda t: datos.pop(0)):
+                return feed.poll()
+        self.assertTrue(llega(arbol(), 1))
+        feed._heard -= 2.5
+        self.assertFalse(llega(otro, 2))
+        self.assertIn("hay dos publicadores", self.logs[-1])
+        feed._heard -= 0.6
+        self.assertTrue(llega(otro, 2))
+        self.assertEqual((feed._source, len(feed.tree.frames)), (2, len(otro.frames)))
+
+    def test_muchos_publicadores(self):
+        """Se guarda algo de SOURCES_MAX como mucho, y nunca se tira lo de quien se usa."""
+        feed = self.abrir(frames_cmd.TreeFeed(self.logs.append))
+        feed._source, feed._heard = 1, time.monotonic()
+        datos = [(wire.encode(arbol(), 0, 1, topic="/frames", source_id=i), "x") for i in range(1, 60)] + [None]
+        with mock.patch.object(feed.rx, "receive_raw", lambda t: datos.pop(0)), \
+                mock.patch.object(frames_cmd, "DRAIN_S", 30.0):
+            feed._drain(0)
+        self.assertEqual(len(feed._new), frames_cmd.SOURCES_MAX)
+        self.assertEqual((1 in feed._new, 59 in feed._new), (True, True))
+
+    def inundar(self, *trees, cada=0.01):
+        self.emitir("/frames", msgs.FrameTree, *trees, cada=cada)
+
+    def enormes(self, n=1992):
+        """Árboles válidos que cambian: cada uno tarda en revisarse más que lo que tarda en llegar el siguiente."""
+        fijos = [F(name=f"g{j}", parent="odom") for j in range(n - 3)]
+        return [msgs.FrameTree(robot="r", frames=[F(name="odom"), por_topic("base", "/odom", "odom"),
+                                                  F(name="c", parent="base", translation=V(i, 0, 0)), *fijos])
+                for i in range(6)]
+
+    def test_un_frames_que_no_para(self):
+        """100 árboles distintos por segundo: list termina, y de lo que llega solo se revisa lo más nuevo."""
+        self.inundar(*self.enormes())
+        real, veces = frames_tree.checked_tree, []
+        with mock.patch.object(frames_tree, "checked_tree", lambda p: (veces.append(1), real(p))[1]):
+            t0 = time.monotonic()
+            code, out, err = self.correr("list")
+            self.assertEqual((code, err), (0, ""))
+            self.assertLess(time.monotonic() - t0, 6)
+            self.assertIn("1992 marcos", out)
+            self.assertLessEqual(len(veces), 2)
+            veces.clear()
+            _, say = self.eco("c", "odom", hasta="nada que lo diga", segundos=3.0, falla=False)
+            self.assertLessEqual(len(veces), 9)
+        self.assertEqual(sum("cambió" in x for x in say), 1, say)
+
+    def test_uno_que_no_sirve_y_no_para(self):
+        """Todos malos y todos distintos: el plazo de wait() se cumple igual."""
+        malos = [msgs.FrameTree(frames=[F(name=f"m{i}_{j}") for j in range(2001)]) for i in range(6)]
+        self.inundar(*malos)
+        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 1.0):
+            t0 = time.monotonic()
+            code, out, err = self.correr("list")
+        self.assertEqual((code, out, len(err.splitlines())), (1, "", 2), err)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_llega_mas_rapido_de_lo_que_se_lee(self):
+        """La cola nunca se vacía: poll() vuelve igual, y wait() mira su plazo."""
+        feed, n = self.abrir(frames_cmd.TreeFeed(self.logs.append)), iter(range(10 ** 9))
+        malo = msgs.FrameTree(frames=[F(name="a", kind=9)])
+
+        def siempre(timeout):
+            if time.monotonic() - t0 > 8:
+                return None                                                       # (que la prueba no se quede colgada)
+            return wire.encode(malo, next(n), 1, topic="/frames", source_id=7), "x"
+        with mock.patch.object(feed.rx, "receive_raw", siempre), mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.5):
+            t0 = time.monotonic()
+            self.assertIn("no sirve", feed.wait())
+            self.assertLess(time.monotonic() - t0, 5)
+
+    def test_se_usa_el_ultimo(self):
+        """Lo que se saltó no importa, pero el último sí: al dejar de cambiar, queda ese."""
+        *_, ultimo = trees = self.enormes(5)
+        feed = self.abrir(frames_cmd.TreeFeed(self.logs.append))
+        pub = self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        self.assertTrue(esperar(lambda: pub.publish(trees[0]) and feed.poll(0.02)))
+        for t in trees * 3:
+            pub.publish(t)
+        self.assertTrue(esperar(lambda: feed.poll(0.02) and feed.version == frames_tree.tree_version(ultimo)))
+        self.assertGreater(feed.changes, 10)
+
+    def test_avisos_con_tope(self):
+        """Cada cosa se dice una vez; y si cada árbol trae otras, hay un máximo."""
+        def malos(i, n):
+            return msgs.FrameTree(frames=[F(name="r"), F(name="a", parent="r", translation=V(i, 0, 0)),
+                                          *(F(name=f"x{i * k}", parent="zz") for k in range(1, n))])
+        dicho = []
+        feed = self.abrir(frames_cmd.TreeFeed(dicho.append))
+        pub = self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+
+        def manda(t):
+            self.assertTrue(esperar(lambda: pub.publish(t) and feed.poll(0.02)))
+        with mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.0):
+            for i in range(3):
+                manda(msgs.FrameTree(frames=[F(name="r"), F(name="a", parent="r", translation=V(i, 0, 0)),
+                                             F(name="x", parent="zz")]))
+            self.assertEqual(dicho, ["⚠ /frames: no uso el marco 'x': cuelga de 'zz', que no está"])
+            for i in range(10, 30):
+                manda(malos(i, 6))
+        self.assertEqual(len(dicho), frames_cmd.NOTICES_MAX + 1)
+        self.assertIn("ya no digo más", dicho[-1])
+
+    def test_echo_resume_los_cambios(self):
+        """El primero, enseguida; si sigue cambiando, cuántas veces y cada vez más espaciado."""
+        base = [F(name="r"), por_topic("m", "/odom", "r")]
+        self.emitir("/odom", msgs.Pose, msgs.Pose())
+        self.inundar(*(msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i, 0, 0))]) for i in range(5)))
+        with mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", 0.5):
+            out, say = self.eco("a", "r", hasta="nada que lo diga", segundos=5.0, falla=False)
+        self.assertEqual(say[1:2], ["# cambió el árbol de /frames"], say)
+        for x in say[2:]:
+            self.assertRegex(x, r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica")
+        self.assertIn(len(say), (4, 5), say)                    # a los 0.5, 1.5 y 3.5 s
+        self.assertGreater(len(out), 50)                        # y las poses siguen saliendo
+        self.assertFalse(any("NO_DATA" in x for x in say))
+
+    def test_ctrl_c_mientras_revisa(self):
+        """Un árbol enorme se está revisando y llega Ctrl+C: sale con 0, como siempre, y no como si hubiera un error."""
+        suelta = threading.Event()
+        self.addCleanup(suelta.set)
+        with mock.patch("agmen.cli._wait_for_ctrl_c", lambda stop: time.sleep(0.2)), \
+                mock.patch.object(frames_cmd.FrameEcho, "run", lambda *a: suelta.wait(10) and 1):
+            self.assertEqual(self.correr("echo", "a", "b")[0], 0)
+
     def test_echo_fijo(self):
         self.publicar()
         code, out, _ = self.correr("echo", "camara_optical", "camara")
@@ -1510,14 +1836,16 @@ class TestComandos(ConHub):
         self.assertEqual(code, 1)
         self.assertIn("NO_PATH: 'imu' y 'mesa' no están en el mismo árbol", err)
 
-    def eco(self, *args, hasta: str, segundos: float = 6.0):
-        """Un FrameEcho en un hilo hasta que diga `hasta`. Devuelve (lo que mostró, lo que avisó)."""
+    def eco(self, *args, hasta: str, segundos: float = 6.0, falla: bool = True):
+        """Un FrameEcho en un hilo hasta que diga `hasta` (con falla=False, `segundos`). Devuelve (lo que mostró, lo que
+        avisó)."""
         out, say, stop = [], [], threading.Event()
         eco = frames_cmd.FrameEcho(*args, 0, out.append, say.append)
         hilo = threading.Thread(target=eco.run, args=(stop,), daemon=True)
         hilo.start()
         try:
-            self.assertTrue(esperar(lambda: any(hasta in x for x in out + say), segundos), (out, say))
+            dijo = esperar(lambda: any(hasta in x for x in out + say), segundos)
+            self.assertTrue(dijo or not falla, (out, say))
             time.sleep(0.3)
         finally:
             stop.set()
@@ -1719,9 +2047,11 @@ class TestComandos(ConHub):
     # --- como otro proceso
 
     def proceso(self, *args, **kw):
+        """agmen frame … en otro proceso. Su salida se lee como texto: en Windows los renglones terminan en \\r\\n."""
         env = {k: v for k, v in os.environ.items() if k != "PYTHONWARNINGS"}
         env.update(PYTHONPATH=str(HERE), PYTHONUTF8="1")
-        p = subprocess.Popen([sys.executable, "-m", "agmen", "frame", *args], env=env, **kw)
+        p = subprocess.Popen([sys.executable, "-m", "agmen", "frame", *args], env=env, text=True,
+                             encoding="utf-8", **kw)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         return p
@@ -1740,9 +2070,9 @@ class TestComandos(ConHub):
                     os.close(lee)
                     p = self.proceso(*args, stdout=escribe, stderr=escribe if juntos else subprocess.PIPE)
                     os.close(escribe)
-                    err = p.communicate(timeout=20)[1] or b""
+                    err = p.communicate(timeout=20)[1] or ""
                     self.assertEqual(p.returncode, 0, err)
-                    for feo in (b"Traceback", b"BrokenPipe", b"Exception"):
+                    for feo in ("Traceback", "BrokenPipe", "Exception"):
                         self.assertNotIn(feo, err)
 
     def test_nadie_lee_ya(self):
@@ -1750,13 +2080,13 @@ class TestComandos(ConHub):
         self.publicar()
         self.emitir("/odom", msgs.Pose, msgs.Pose())
         p = self.proceso("echo", "camara", "odom", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertIn(b"xyz (", p.stdout.readline())
+        self.assertIn("xyz (", p.stdout.readline())
         p.stdout.close()
         self.assertEqual(p.wait(20), 0)
         err = p.stderr.read()
         p.stderr.close()
-        self.assertNotIn(b"Traceback", err)
-        self.assertNotIn(b"Exception", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Exception", err)
 
     def test_echo_usa_el_reloj_del_robot(self):
         """Con simulación o --play, echo toma el reloj de /frames, y desde la primera línea sabe la hora."""
@@ -1773,7 +2103,7 @@ class TestComandos(ConHub):
                     eco = self.proceso("echo", "camara", "odom", "--count", "1", stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
                     try:
-                        out, err = (x.decode() for x in eco.communicate(timeout=15))
+                        out, err = eco.communicate(timeout=15)
                     except subprocess.TimeoutExpired:
                         eco.kill()
                         self.fail(f"echo no mostró nada: {eco.communicate()}")

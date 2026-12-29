@@ -254,6 +254,12 @@ class TestClaves(Caso):
             with self.subTest(bueno):
                 self.assertIn(bueno, self.marcos(BASE + marco(bueno)))
 
+    def test_nombre_demasiado_largo(self):
+        largo = "a" * fc.NAME_MAX
+        self.assertIn(largo, self.marcos(BASE + marco(largo)))
+        texto = self.error(BASE + marco(largo + "a"), "mide 201 caracteres y el máximo es 200. Acórtalo", linea=11)
+        self.assertLess(len(texto), 300)
+
     def test_parent_mal_escrito(self):
         for malo in ("", "  ", 3, ["base_link"], True):
             with self.subTest(malo):
@@ -840,7 +846,7 @@ class TestAlAzar(Caso):
             rng.shuffle(nombres)
             marcos = [fc.FrameConfig(x, padre[x], line=i + 1, file="r.toml") for i, x in enumerate(nombres)]
             with self.subTest(vuelta):
-                got, _ = fc.check_frames(marcos, "real", ("real",), [], [])
+                got, *_ = fc.check_frames(marcos, "real", ("real",), [], [])
                 self.assertEqual(got, marcos)
                 x = rng.choice(nombres)
                 abajo = {x}                      # x y lo que cuelga de él: colgarlo de ahí hace un ciclo
@@ -932,6 +938,15 @@ class TestSinMarcos(Caso):
             out = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True,
                                  env={**os.environ, "PYTHONPATH": str(HERE)})
             self.assertEqual((out.returncode, out.stderr), (0, ""))
+
+    def test_el_panel_tampoco_los_carga(self):
+        """agmen run abre el panel siempre: sin marcos, ni los módulos de marcos ni los mensajes se cargan al arrancar."""
+        code = ("import sys, agmen.panel.server\n"
+                "print([m for m in ('frames_config', 'frames_math', 'frames_tree', 'frames_pub', 'model', 'msgs')\n"
+                "       if 'agmen.' + m in sys.modules])")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             env={**os.environ, "PYTHONPATH": str(HERE)})
+        self.assertEqual((out.stdout, out.stderr), ("[]\n", ""))
 
 
 if __name__ == "__main__":

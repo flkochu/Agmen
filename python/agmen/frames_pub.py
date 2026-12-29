@@ -29,11 +29,12 @@ ALIVE_S = 1.6          # un endpoint que latió hace más que esto ya se fue, au
 DIFFERENCES = 6        # cuántas diferencias se dicen, como mucho
 
 
-def publishers(timeout: float = 0.5, but: str = "") -> list[dict]:
-    """Quién publica /frames ahora, según el hub (sus líneas `ep`), menos el endpoint `but`. ConnectionError sin hub."""
+def publishers(timeout: float = 0.5, but: str = "", alive: float = ALIVE_S) -> list[dict]:
+    """Quién publica /frames ahora, según el hub (sus líneas `ep`), menos el endpoint `but`. `alive`: cuántos segundos
+    puede tener su último latido. ConnectionError sin hub."""
     return [f for op, f in hubmod.query(hub_address(), timeout=timeout, say=None)
             if op == "ep" and f.get("kind") == "pub" and f.get("topic") == TOPIC and f.get("id") != but
-            and float(f.get("age", 0)) <= ALIVE_S]
+            and float(f.get("age", 0)) <= alive]
 
 
 def who(e: dict) -> str:

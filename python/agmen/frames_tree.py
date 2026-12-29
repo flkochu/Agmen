@@ -25,7 +25,6 @@ from typing import NamedTuple
 from . import frames_math as fm
 from . import hubproto as hp
 from . import schema, wire
-from .frames_config import _check_name, _codes, _nfc
 from .msgs import Frame, FrameKind, FrameTree, JointGroup, JointType, Quaternion, TopicFrame, Vector3
 from .run import _PROFILE_NAME, ConfigError, _clip
 
@@ -123,7 +122,10 @@ def checked_tree(received: bytes | FrameTree) -> CheckedTree:
 
     Lo que queda se puede usar sin más revisión: nombres únicos, todo marco llega a una raíz, topics que son topics (y
     nunca una dirección), rotaciones que miden 1, ejes que no son cero, y un topic trae poses o articulaciones, no las
-    dos. Una articulación que no está en ningún grupo sí se queda: la consulta dice NO_DATA."""
+    dos. Una articulación que no está en ningún grupo sí se queda: la consulta dice NO_DATA.
+
+    Una regla de robot.toml aquí no se exige: que un topic mueva un solo marco. Si llega uno que mueve dos, los dos valen
+    (la pose es la misma y se puede calcular); en robot.toml es un error, porque casi siempre es un descuido."""
     if isinstance(received, FrameTree):
         tree = received
     else:
@@ -200,6 +202,8 @@ def _good_groups(tree: FrameTree, problems: list[str]) -> list[JointGroup]:
 
 
 def _good_frames(tree: FrameTree, joints: Sequence[JointGroup], problems: list[str]) -> list[Frame]:
+    from .frames_config import _check_name       # aquí, y no arriba: el panel carga este módulo aunque no haya marcos
+
     names = Counter(f.name for f in tree.frames)
     owners = Counter(n for g in joints for n in g.names)
     carried = {t: g.name for g in tree.joints for t in (g.state, g.command) if t}
@@ -363,6 +367,8 @@ def _same(key: str, x, y, tolerance: float | None) -> bool:
 def _apart(name: str, others: Collection[str]) -> str:
     """El nombre; si entre los otros hay uno distinto que se ve igual (la "á" de un carácter y la de dos), con lo que no
     es ASCII en \\uXXXX."""
+    from .frames_config import _codes, _nfc
+
     return _codes(name) if any(n != name and _nfc(n) == _nfc(name) for n in others) else _clip(name)
 
 

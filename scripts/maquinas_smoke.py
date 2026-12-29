@@ -373,11 +373,16 @@ except KeyboardInterrupt:
 """
 
 
-# Los marcos del robot (RFC 0013 §3.7), iguales en las dos computadoras.
+# Los marcos del robot (RFC 0013 §3.7), iguales en las dos computadoras: base_link y mastil salen de su modelo ([robot]
+# model), y los demás, de robot.toml.
+MODELO = """<robot name="r">
+  <link name="base_link"/>
+  <link name="mastil"/>
+  <joint name="soporte" type="fixed"><parent link="base_link"/><child link="mastil"/><origin xyz="{} 0 0.5"/></joint>
+""" + "".join(f"""  <link name="{pieza}"/>
+  <joint name="{nombre}" type="continuous"><parent link="mastil"/><child link="{pieza}"/><axis xyz="0 0 1"/></joint>
+""" for nombre, pieza in (("base", "giro"), ("hombro", "hueso"), ("codo", "mano"))) + "</robot>\n"
 MARCOS = """
-[[frame]]
-name = "base_link"
-
 [[frame]]
 name = "camara"
 parent = "base_link"
@@ -403,8 +408,9 @@ def toml_del_robot(dest: Path, ip: str, puerto: int) -> Path:
     (dest.parent / "nodo_mux.py").write_text(MUX_PY, encoding="utf-8")
     # 4c §6.2: como lista de argumentos (una ruta con espacios no lo rompe)
     before = json.dumps(["python", antes.as_posix(), (dest.parent / "marcas").as_posix()])
+    (dest.parent / "robot.urdf").write_text(MODELO.format("0.0"), encoding="utf-8")
     titulo = 'name = "robot del tutorial, en dos computadoras"\n'
-    for viejo, nuevo in ((titulo, f"{titulo}before = [{before}]\n"),
+    for viejo, nuevo in ((titulo, f'{titulo}before = [{before}]\nmodel = "robot.urdf"\n'),
                          ('host = "192.168.1.20"', f'host = "{ip}:{puerto}"'),
                          ("../../build/bin/publisher", f"{base}/build/bin/publisher"),
                          ("python cerebro.py", f"python {base}/examples/tutorial/cerebro.py")):
@@ -594,8 +600,9 @@ def main():
         # --- 4a. los marcos (RFC 0013 §3.7): /frames lo publica solo agmen run, en la laptop, y llega al robot por el
         # puente. `agmen frame` corre en el robot, con el hub del robot, y dice de quién lo recibió.
         arbol = cli("robot", ["frame", "list"], 60)
-        check("con los mismos marcos en las dos computadoras, /frames llega al robot por el puente",
-              arbol.returncode == 0 and "└─ camara_optical" in arbol.stdout and "/frames de 'agmen run'" in arbol.stdout,
+        check("con los mismos marcos en las dos computadoras (también los del modelo), /frames llega al robot por el puente",
+              arbol.returncode == 0 and "└─ camara_optical" in arbol.stdout and " mastil " in arbol.stdout
+              and "/frames de 'agmen run'" in arbol.stdout,
               f"código {arbol.returncode}\n{arbol.stdout}{arbol.stderr}")
         eco = cli("robot", ["frame", "echo", "camara", "base_link", "--count", "1"], 60)
         check("agmen frame echo da en el robot la transformación entre dos marcos",
@@ -721,9 +728,11 @@ def main():
               f"código {code}\n{otro_mux.out}\n--- agmen agent ---\n{del_robot}")
         toml.write_text(original, encoding="utf-8")
 
-        # --- un marco en otro lugar en cada computadora (RFC 0013 §3.7)
+        # --- un marco en otro lugar en cada computadora (RFC 0013 §3.7): uno de robot.toml y uno del modelo
         de_la_laptop.write_text(original, encoding="utf-8")
-        toml.write_text(original.replace(MARCOS.format("0.10"), MARCOS.format("0.12")), encoding="utf-8")
+        (tmp / "otro.urdf").write_text(MODELO.format("0.2"), encoding="utf-8")
+        toml.write_text(original.replace(MARCOS.format("0.10"), MARCOS.format("0.12"))
+                        .replace('model = "robot.urdf"', 'model = "otro.urdf"'), encoding="utf-8")
         n0, b0, h0, l0 = arranques(), befores_del_robot(), hubs_del_robot(), len(agente.lines)
         otros = lanzar("laptop", "run_marcos", ["run", str(de_la_laptop), "--no-browser", "--no-web"])
         wait_for(lambda: not otros.vivo(), 60)
@@ -736,7 +745,9 @@ def main():
               code == 2 and not otros.dijo("▶ iniciado") and "▶ iniciado" not in del_robot and arranques() == n0
               and befores_del_robot() == b0 and hubs_del_robot() == h0
               and otros.dijo("en el marco 'camara' cambia dónde está ([0.1, 0, 0.08] en tu robot.toml, [0.12, 0, 0.08] en "
-                             "su robot.toml)"),
+                             "su robot.toml)")
+              and otros.dijo("en el marco 'mastil' cambia dónde está ([0, 0, 0.5] en tu robot.toml, [0.2, 0, 0.5] en su "
+                             "robot.toml)"),
               f"código {code}\n{otros.out}\n--- agmen agent ---\n{del_robot}")
         toml.write_text(original, encoding="utf-8")
 

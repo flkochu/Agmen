@@ -892,7 +892,7 @@ def _hostiles() -> dict:
                                        ["no mando a Foxglove los marcos 'x': nadie dice dónde están sus articulaciones"]),
         "topic_vacio": ([F(name="r"), F(name="x", parent="r", kind=TOPIC)], ["no uso el marco 'x': "]),
         "sin_nombre": ([F(name="r"), F(name="", parent="r")], ["name está vacío"]),
-        "nombre_enorme": ([F(name="r"), F(name="/" * 5000, parent="r")], ["lleva '/'"]),
+        "nombre_enorme": ([F(name="r"), F(name="/" * 5000, parent="r")], ["mide 5000 caracteres y el máximo es 200"]),
         "invisible": ([F(name="r"), F(name="\x1b[31m\u202e", parent="nada")], ["un carácter que no se ve"]),
         "raiz_con_lugar": ([F(name="r"), F(name="x", translation=V(1, 0, 0))], ["no hay respecto a qué ponerlo"]),
         "topic_que_no_es_topic": ([F(name="r"), F(name="x", parent="r", kind=TOPIC, topic="127.0.0.1:80")],
