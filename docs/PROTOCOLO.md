@@ -290,6 +290,14 @@ agmen-hub/1 <operación> clave=valor clave=valor ...
 - El hub escucha en `127.0.0.1:7390` (o en `AGMEN_HUB`).
 - Cada endpoint late cada 1 s (`BEAT_S`). Sin latir 3 s (`EXPIRE_S`), el hub lo
   da por muerto.
+- El hub no espera esos 3 s si el puerto del muerto ya es de otro. Cuando llega un
+  `sub` de esta computadora cuyo `port` es el mismo puerto del que salió el
+  datagrama, quita a los demás Subscriber de esta computadora con esa misma
+  dirección (IP y puerto) y se lo dice a sus publicadores. Se quita al de otro `pid`,
+  y al del mismo `pid` solo si es del mismo topic: un proceso puede escuchar varios
+  topics en un socket. Un `port` distinto del de salida no quita a nadie, y las
+  entradas de otras computadoras (`machine=`) ni quitan ni se quitan. En `subs`, cada
+  dirección va una sola vez. *(Regla por confirmar por Adán. No cambia ningún byte.)*
 - Un valor que no es UTF-8 después de leer sus `%XX` es un error. Por ejemplo, `%FF`
   (el byte 0xFF nunca va en UTF-8). Antes de 0.15.0, un datagrama así dejaba sordo al hub.
 
