@@ -6,7 +6,8 @@
     agmen frame publish robot.toml         publica /frames sin agmen run, hasta Ctrl+C
 
 `echo ORIGEN DESTINO` da la transformación que lleva los puntos de ORIGEN a DESTINO: es la pose de ORIGEN vista desde
-DESTINO. Usa lo último que llegó de cada topic (dice de cuándo es) y solo escucha los topics del camino.
+DESTINO. Es lo mismo que contesta lookup(at=LATEST) de agmen.frames: un solo instante para todo el camino, el último que
+todos sus topics pueden contestar, y dice de cuándo es. Solo escucha los topics del camino.
 """
 
 from __future__ import annotations
@@ -35,7 +36,6 @@ NO_DATA_S = 1.5            # cuánto se espera el primer dato de un topic antes 
 REPEAT_S = 1.0             # si no llega nada nuevo, echo repite la línea cada tanto, para que se vea crecer la edad
 COUNT_WAIT_S = 10.0        # con --count: cuánto se espera sin que salga ni una pose
 INDENT_MAX = 40            # niveles que se dibujan con sangría; los más hondos quedan en esa
-_CLOCK_NAMES = {wire.CLOCK_REAL: "real", wire.CLOCK_SIM: "de simulación", wire.CLOCK_REPLAY: "de reproducción"}
 _MODES = {wire.CLOCK_REAL: clock.REAL, wire.CLOCK_SIM: clock.SIM, wire.CLOCK_REPLAY: clock.REPLAY}
 
 
@@ -423,18 +423,21 @@ def cmd_list(args) -> int:
 
 class FrameEcho:
     def __init__(self, source: str, target: str, max_hz: float, out=None, say=None) -> None:
+        from .frames_buffer import Buffer
+
         self.source, self.target = source, target
         self.period = 1.0 / max_hz if max_hz > 0 else 0.0
         self.out = out or _print
         self.say = say or _warn
         self.feed = TreeFeed(self.say)
+        self.buffer = Buffer(say=self._note)
         self.rx: dict = {}                    # topic → RawSubscriber: solo los del camino
-        self.last: dict[str, tuple] = {}      # topic → (t_data, {marco: lo que lo mueve})
         self.since: dict[str, float] = {}     # topic → desde cuándo se escucha
         self.names: dict[int, str] = {}       # schema_id → el nombre del tipo, de los anuncios
         self.told: set = set()
-        self.tree = self.path = None
+        self.path = None
         self.lines = 0
+        self._refused = ""                    # por qué no salió la última pose
         self._titled = None                   # el camino que ya se dijo
         self._changed = False                 # ¿cambió el árbol y falta decirlo?
         self._said, self._calm = float("-inf"), CHANGE_SAY_S       # cuándo se dijo, y cuánto se espera para el siguiente
@@ -449,20 +452,42 @@ class FrameEcho:
             self.told.add(key)
             self.say(text)
 
+    def _note(self, key: tuple[str, str], text: str) -> None:
+        """Un aviso del historial: (topic, qué pasó)."""
+        from .frames_buffer import COUNTED, OTHER_CLOCK, WRONG_TYPE
+
+        text = text.removesuffix(COUNTED)
+        if key[1] in (OTHER_CLOCK, WRONG_TYPE):
+            reason = "NO_DATA" if key[1] == WRONG_TYPE else OTHER_CLOCK
+            text = f"{reason}: {text.removeprefix('⚠ ').removesuffix(': no uso esos datos.')}"
+        self._once(key, text)
+
+    @property
+    def last(self) -> dict[str, int]:
+        """topic del camino → el t_data de lo último que sirve."""
+        out = {}
+        for feed in self.buffer.feeds():
+            if feed.topic not in self.path.topics:
+                continue
+            ends = [h.block.times[-1] for h in (t.history for t in feed.tracks if t.frame in self.path.moving)
+                    if h.block.values]
+            if len(ends) == sum(t.frame in self.path.moving for t in feed.tracks):
+                out[feed.topic] = min(ends)
+        return out
+
     def _use_tree(self) -> None:
         """Calcula el camino con el árbol nuevo y escucha solo sus topics. FrameError si no hay camino."""
-        from .frames_math import FrameError, Tree
+        from .frames_math import FrameError
         from .pubsub import RawSubscriber
 
-        before = {t: self._moves(t) for t in self.last}
-        self.tree = Tree(self.feed.tree)
-        self.path = self.tree.path(self.source, self.target)
+        before = self.last if self.path else {}
+        self.buffer.clock = clock.domain()
+        self.buffer.set_tree(self.feed.tree)
+        self.path = self.buffer.path(self.source, self.target)
+        for topic in before.keys() - self.last.keys():       # con otro árbol, un mismo topic puede mover otro marco
+            self.since[topic] = time.monotonic()
         for topic in [t for t in self.rx if t not in self.path.topics]:
             self.rx.pop(topic).close()
-        for topic, moves in before.items():  # con otro árbol, un mismo topic puede mover otro marco
-            if topic not in self.path.topics or self._moves(topic) != moves:
-                del self.last[topic]
-                self.since[topic] = time.monotonic()
         for topic in self.path.topics:
             if topic not in self.rx:
                 try:
@@ -472,62 +497,19 @@ class FrameEcho:
                                                 f"{len(self.path.topics)}): {e}") from None
                 self.since[topic] = time.monotonic()
 
-    def _moved_by(self, topic: str) -> list:
-        return [self.tree.frames[name] for name, t in self.path.sources if t == topic]
-
-    def _moves(self, topic: str) -> list:
-        """Qué mueve un topic: cada marco, con la articulación que lo mueve y su lugar en el grupo."""
-        return [(f.name, f.kind, f.joint, self.tree.joints.get(f.joint, (None, 0))[1]) for f in self._moved_by(topic)]
-
     def _take(self, topic: str, data) -> bool:
         """Un paquete de un topic del camino. True si sirve."""
-        from . import msgs
-        from .frames_math import TOPIC, BadSample, pose_of
+        from .frames import _take
 
-        frames = self._moved_by(topic)
-        who = ", ".join(_shown(f.name) for f in frames)
-        try:
-            env, payload = wire.parse(data)
-            if env.encoding == wire.ENC_SCHEMA:
-                self.names[env.schema_id] = schema.Layout(wire.read_announcement(env, payload)[1]).name
-                return False
-            if env.clock != clock.domain():
-                self._once((topic, "reloj", env.clock),
-                           f"OTHER_CLOCK: {topic} llega con reloj {_CLOCK_NAMES.get(env.clock, '?')} y este nodo usa el "
-                           f"{_CLOCK_NAMES[clock.domain()]}")
-                return False
-            types = {t.SCHEMA_ID: t for t in (msgs.Odometry, msgs.Pose, msgs.Transform)}
-            need = "Odometry, Pose o Transform"
-            if frames[0].kind != TOPIC:
-                group = self.tree.joints[frames[0].joint][0]
-                state = msgs.JointState[len(group.names)]
-                types, need = {state.SCHEMA_ID: state}, f"JointState[{len(group.names)}]"
-            kind = types.get(env.schema_id)
-            if kind is None:
-                name = _shown(self.names.get(env.schema_id, "")) or f"schema_id {env.schema_id:016x}"
-                same = " (con otra forma)" if name in need else ""
-                self._once((topic, "tipo", name), f"NO_DATA: {topic}, de donde sale {who}, trae {name}{same} y ahí va "
-                                                  f"{need}")
-                return False
-            message = kind.from_dict(kind.LAYOUT.unpack_rows(payload)[-1])
-            if frames[0].kind == TOPIC:
-                pose = pose_of(message)
-                moved = {f.name: pose for f in frames}
-            else:
-                moved = {f.name: float(message.position[self.tree.joints[f.joint][1]]) for f in frames}
-                bad = next((f for f in frames if not math.isfinite(moved[f.name])), None)
-                if bad is not None:
-                    raise BadSample(f"la posición de '{_shown(bad.joint)}' es {moved[bad.name]}")
-        except (wire.WireError, schema.SchemaError, BadSample, IndexError) as e:
-            self._once((topic, "malo"), f"⚠ {topic} trae un dato que no sirve ({e}): no lo uso, ni los que vengan así")
-            return False
-        self.last[topic] = (env.t_data, moved)
-        return True
+        feed = self.buffer.feed(topic)
+        used = feed.used
+        _take(self.buffer, feed, data, self.names, clock.mono_ns(), time.monotonic_ns())
+        return feed.used > used
 
     def _missing(self) -> None:
         """Dice, una vez, qué topic del camino no llega."""
-        now = time.monotonic()
-        late = [t for t in self.path.topics if t not in self.last and now - self.since[t] > NO_DATA_S
+        now, last = time.monotonic(), self.last
+        late = [t for t in self.path.topics if t not in last and now - self.since[t] > NO_DATA_S
                 and not any(isinstance(k, tuple) and k[0] == t for k in self.told)]
         if not late:
             return
@@ -540,39 +522,48 @@ class FrameEcho:
         except (ConnectionError, OSError, hp.ProtocolError):
             pubs = None                       # no contestó: no es lo mismo que nadie
         for topic in late:
-            who = ", ".join(_shown(f.name) for f in self._moved_by(topic))
+            who = self.buffer.feed(topic).moves
             self._once((topic, "nada"), f"NO_DATA: no ha llegado nada de {topic}, de donde sale {who}, y el agmen hub no "
                        f"contesta quién lo publica" if pubs is None else
                        f"NO_DATA: hay quien publique {topic}, de donde sale {who}, pero no ha llegado nada"
                        if topic in pubs else f"NO_DATA: nadie publica {topic}, de donde sale {who}")
 
     def _gave_up(self, missing: list[str], count: int) -> str:
-        why = [f"de {t} no ha llegado nada que sirva, y de ahí sale {', '.join(_shown(f.name) for f in self._moved_by(t))}"
+        why = [f"de {t} no ha llegado nada que sirva, y de ahí sale {self.buffer.feed(t).moves}"
                for t in missing[:3]] + ([f"y faltan {len(missing) - 3} topics más"] if len(missing) > 3 else [])
         return (f"NO_DATA: en {COUNT_WAIT_S:g} s no salió ninguna pose (llevo {self.lines} de {count}): "
-                f"{'; '.join(why) or 'el camino no deja de cambiar'}. Sin --count, espero hasta Ctrl+C")
+                f"{'; '.join(why) or self._refused.rstrip('.') or 'el camino no deja de cambiar'}. Sin --count, espero "
+                f"hasta Ctrl+C")
 
-    def _age(self) -> str:
-        if not self.last:
+    def _age(self, age: float) -> str:
+        if not self.path.topics:
             return "todo el camino es fijo: no cambia"
-        topic, (t, _) = min(self.last.items(), key=lambda kv: kv[1][0])
-        if clock.mode() != clock.REAL and not clock.state().received:
+        last = self.last
+        topic = min(last, key=last.get)
+        if math.isnan(age):
             return f"edad ? ({topic}; no llega /clock)"
-        age = (clock.now_ns() - t) / 1e9
         note = " ⚠ del futuro: los relojes de las computadoras no coinciden" if age < -0.1 else ""
         return f"edad {age if note else max(age, 0.0):.3f} s ({topic}){note}"
 
-    def show(self) -> None:
+    def show(self) -> bool:
+        """Una línea con lo último. False (y se dice por qué, una vez) si no se puede."""
+        from .frames_buffer import LATEST
         from .frames_math import rpy_deg
 
-        moved: dict = {}
-        for _, values in self.last.values():
-            moved.update(values)
-        t = self.path.resolve(moved)
-        x, y, z = (round(v, 4) + 0.0 for v in t.translation)
-        roll, pitch, yaw = (round(v, 2) + 0.0 for v in rpy_deg(t.rotation))
-        self.out(f"xyz ({x:9.4f}, {y:9.4f}, {z:9.4f}) m · giro ({roll:7.2f}, {pitch:7.2f}, {yaw:7.2f})° · {self._age()}")
+        known = clock.mode() == clock.REAL or clock.state().received
+        r = self.buffer.lookup(self.source, self.target, LATEST, clock.now_ns() if known else None, time.monotonic_ns())
+        if not r:
+            self._refused = f"{r.reason}: {r.text}"
+            self._once(r.reason, self._refused)
+            return False
+        self._refused = ""
+        self.told -= {"NO_DATA", "TOO_OLD", "OTHER_CLOCK"}          # si vuelve a pasar, se vuelve a decir
+        t, q = r.transform.translation, r.transform.rotation
+        x, y, z = (round(v, 4) + 0.0 for v in (t.x, t.y, t.z))
+        roll, pitch, yaw = (round(v, 2) + 0.0 for v in rpy_deg((q.x, q.y, q.z, q.w)))
+        self.out(f"xyz ({x:9.4f}, {y:9.4f}, {z:9.4f}) m · giro ({roll:7.2f}, {pitch:7.2f}, {yaw:7.2f})° · {self._age(r.age)}")
         self.lines += 1
+        return True
 
     def run(self, stop: threading.Event, count: int = 0) -> int:
         from .frames_math import FrameError
@@ -645,17 +636,19 @@ class FrameEcho:
                         break
                     fresh = self._take(topic, got[0]) or fresh
             now = time.monotonic()
-            missing = [t for t in self.path.topics if t not in self.last]
+            last = self.last
+            missing = [t for t in self.path.topics if t not in last]
             no_clock = clock.mode() != clock.REAL and not clock.state().received and now < clock_by
             hold = no_clock or self._path_changed()          # primero el título, y después sus poses
             due = shown + (self.period if fresh else REPEAT_S)
             if missing:
                 self._missing()
             elif now >= due and not hold:
-                self.show()
-                fresh, shown, quiet = False, now, now
+                shows = self.show()
+                fresh, shown = False, now
+                quiet = now if shows else quiet
                 due = now + self.period
-                if count and self.lines >= count:
+                if shows and count and self.lines >= count:
                     return 0
             if count and now - quiet > COUNT_WAIT_S:
                 return _error(self._gave_up(missing, count))

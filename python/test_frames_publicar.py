@@ -1925,6 +1925,53 @@ class TestComandos(ConHub):
         self.assertIn("xyz ({:9.4f}, {:9.4f}, {:9.4f}) m".format(*t.translation), out)
         self.assertRegex(out, r"edad 0\.\d+ s \(/")
 
+    def test_echo_un_solo_instante(self):
+        """La misma regla que lookup(at=LATEST): /odom avanza 1 m por segundo y las patas llegan 0.5 s tarde; todo el camino se
+        contesta en el último instante de las patas, no lo último de cada uno."""
+        self.publicar()
+        eco, J, t = self.abrir(frames_cmd.FrameEcho("muslo", "odom", 0, (salio := []).append, print)), msgs.JointState[2], 0
+        eco.feed.tree = arbol()
+        eco._use_tree()
+        eco._title = lambda: None
+        for k in range(21):
+            t = clock.now_ns() if not k else t + 100_000_000
+            odo = msgs.Odometry()
+            odo.pose.position.x = k / 10
+            self.assertTrue(eco._take("/odom", wire.encode(odo, k, t, topic="/odom", source_id=1)))
+            if k <= 15:
+                eco._take("/patas/estado", wire.encode(J(position=[0.0, 0.0], velocity=[0.0] * 2, effort=[0.0] * 2), k, t,
+                                                       topic="/patas/estado", source_id=2))
+        self.assertTrue(eco.show())
+        muslo = fm.Tree(arbol()).frames["muslo"].translation.x
+        self.assertIn(f"xyz ({1.5 + muslo:9.4f},", salio[0])
+        self.assertIn("(/patas/estado)", salio[0])
+
+    def test_echo_count_dice_por_que_no_salio(self):
+        """Llega de todos los topics, pero ningún instante lo pueden contestar todos: --count se rinde y dice eso."""
+        self.publicar()
+        eco, J = self.abrir(frames_cmd.FrameEcho("muslo", "odom", 0, print, (dicho := []).append)), msgs.JointState[2]
+        eco.feed.tree = arbol()
+        eco._use_tree()
+        t = clock.now_ns()
+        eco._take("/odom", wire.encode(msgs.Odometry(), 0, t, topic="/odom", source_id=1))
+        eco._take("/patas/estado", wire.encode(J(position=[0.0, 0.0], velocity=[0.0] * 2, effort=[0.0] * 2), 0, t - 5 * 10**9,
+                                               topic="/patas/estado", source_id=2))
+        self.assertEqual(sorted(eco.last), ["/odom", "/patas/estado"])
+        self.assertFalse(eco.show())
+        self.assertIn(dicho[-1].rstrip("."), eco._gave_up([], 1))
+        self.assertNotIn("no deja de cambiar", eco._gave_up([], 1))
+
+    def test_echo_dos_fuentes(self):
+        self.publicar()
+        self.emitir("/odom", msgs.Odometry, msgs.Odometry(), cada=0.01)
+        time.sleep(0.2)
+        lejos = msgs.Odometry()
+        lejos.pose.position.x = 100.0
+        self.emitir("/odom", msgs.Odometry, lejos, cada=0.01)
+        out, say = self.eco("base_link", "odom", hasta="dos nodos publican /odom")
+        self.assertEqual(len({x.split("·")[0] for x in out}), 1, out)
+        self.assertEqual([x for x in say if "dos nodos" in x and "frames.topics" in x], [])
+
     def test_echo_solo_escucha_el_camino(self):
         self.publicar()
         self.emitir("/odom", msgs.Odometry, msgs.Odometry())
