@@ -53,6 +53,7 @@ HERE = Path(__file__).resolve().parent
 INDEX_HTML = (HERE / "index.html").read_bytes()
 AGMEN_JS = (HERE / "agmen.js").read_bytes()
 MCAP_JS = (HERE / "mcap.js").read_bytes()
+FRAMES_JS = (HERE / "frames.js").read_bytes()    # dónde está cada marco; el panel todavía no lo carga
 COOKIE = "agmen_t"
 
 # Visores que pueden abrir el WebSocket desde otra página (solo con el
@@ -828,6 +829,9 @@ class Panel:
                     return
                 if path == "/mcap.js":
                     self._send(HTTPStatus.OK, "text/javascript; charset=utf-8", MCAP_JS)
+                    return
+                if path == "/frames.js":
+                    self._send(HTTPStatus.OK, "text/javascript; charset=utf-8", FRAMES_JS)
                     return
                 if not self._authorized():
                     if path in ("/", "/index.html"):

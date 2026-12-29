@@ -141,6 +141,7 @@ def main() -> int:
     check("agmen.Recording lee un .mcap", accel == [0.0, 1.0, 2.0], str(accel))
     panel = Path(agmen.__file__).with_name("panel")
     check("el panel trae mcap.js (abrir grabaciones)", (panel / "mcap.js").is_file() and (panel / "agmen.js").is_file())
+    check("el panel trae frames.js (dónde está cada marco)", (panel / "frames.js").is_file())
 
     # Mandos del panel y quién manda (RFC 0012): agmen.msgs.MuxEstado, los mandos y el vigilante.
     from agmen.msgs import MuxEstado

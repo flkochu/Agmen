@@ -31,7 +31,7 @@
   const CACHE_BYTES = 192 * 1024 * 1024;      // chunks ya leídos que se guardan (los más recientes)
   const MAX_SUMMARY = 64 * 1024 * 1024;       // un resumen de verdad mide KB (unos 100 bytes por chunk)
   const MAX_CHUNK = 2 ** 31 - 1;              // lo más que se aparta para un chunk descomprimido
-  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });   // (un U+FEFF al principio se queda, como en Python)
 
   class McapError extends Error {}
 

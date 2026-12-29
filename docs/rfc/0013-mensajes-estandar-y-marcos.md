@@ -1209,6 +1209,12 @@ si lo viejo sigue siendo cierto. Es mejor no contestar.
   uno de 1 Hz puede no retroceder más de 1 s, y lo suyo de una corrida queda en el tramo de otra. En
   6000 grabaciones simuladas pasó en un tercio de las que tenían corridas de menos de 3 s, y en
   ninguna de las que las tenían más largas.
+- **Un `/frames` con un `kind` o un `joint_type` que no existe se rechaza entero**, con un aviso, y
+  sigue valiendo el anterior; igual en Python, C++ y JavaScript. Lo eligió el orquestador, no se
+  votó, y Adán puede revertirlo. Es un árbol de otra versión de Agmen: usar solo los marcos que sí
+  se entienden daría media imagen, que engaña más que ninguna.
+- **Límite de los nombres que no se ven.** Qué carácter "no se ve" depende de la versión de Unicode
+  de cada quien (la de Python, la del navegador): uno recién agregado puede valer en uno y no en otro.
 
 **En C++ (`<agmen/frames.hpp>`).** Contesta lo mismo que Python, con los mismos motivos y textos.
 Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se votó:
