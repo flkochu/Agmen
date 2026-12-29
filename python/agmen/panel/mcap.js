@@ -13,7 +13,8 @@
 //
 // Chunks sin comprimir o con lz4. Los de zstd los descomprime `agmen web` (el
 // navegador no trae zstd). Sin el índice (el grabador se cayó) se lee todo de
-// principio a fin, hasta el último chunk completo, como agmen info.
+// principio a fin, hasta el último chunk completo, como agmen info. Lo mismo si
+// el índice está dañado (su CRC no coincide): `damaged` lo dice.
 //
 // Sin dependencias. Funciona en el navegador (global `AgmenMcap`) y en Node (require).
 (function (root, factory) {
@@ -86,8 +87,8 @@
     }
     return t;
   })();
-  function crc32(b) {
-    let c = 0xffffffff;
+  function crc32(b, before = 0) {                // before: el CRC de lo que va antes, para seguirlo
+    let c = (before ^ 0xffffffff) >>> 0;
     for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8);
     return (c ^ 0xffffffff) >>> 0;
   }
@@ -188,6 +189,7 @@
       this.metadata = [];           // [{ name, values }]
       this.complete = false;        // ¿trae el resumen (índice)?
       this.truncated = false;       // ¿se cortó a la mitad?
+      this.damaged = false;         // ¿el resumen está dañado? Entonces no se usa: se lee todo
       this._cache = new Map(); this._cacheBytes = 0;
     }
     get start() { return this.statistics ? this.statistics.messageStartTime : 0n; }
@@ -210,26 +212,34 @@
       const h = new Cursor(head, hc.pos, hc.pos + hlen);
       this.profile = h.str(); this.library = h.str();
       this._dataStart = hc.pos + hlen;
-      let summaryStart = 0;
+      let summaryStart = 0, crc = 0, foot = null;
       if (size >= this._dataStart + FOOTER_LEN + MAGIC.length) {
         const tail = await this.source.read(size - FOOTER_LEN - MAGIC.length, FOOTER_LEN + MAGIC.length);
         if (MAGIC.every((x, i) => tail[FOOTER_LEN + i] === x) && tail[0] === OP.FOOTER) {
           const f = new Cursor(tail, 1);
-          if (f.num() === 20) summaryStart = f.num();
+          if (f.num() === 20) {
+            const from = f.u64();                                   // dañado puede ser cualquier número: no es un error
+            summaryStart = from > BigInt(size) ? size : Number(from);
+            f.u64(); crc = f.u32(); foot = tail.subarray(0, FOOTER_LEN - 4);
+          }
         }
       }
       const summaryEnd = size - FOOTER_LEN - MAGIC.length;
-      if (summaryStart >= this._dataStart && summaryStart < summaryEnd && summaryEnd - summaryStart <= MAX_SUMMARY) {
-        await this._readSummary(summaryStart, summaryEnd);
-      } else {
-        await this._scan();
+      const inside = summaryStart >= this._dataStart && summaryStart < summaryEnd;
+      let summary = null;
+      if (inside && summaryEnd - summaryStart <= MAX_SUMMARY) summary = await this.source.read(summaryStart, summaryEnd - summaryStart);
+      // El CRC cubre el resumen y el pie, hasta antes de él mismo. 0 = quien lo escribió no lo calculó.
+      if (crc && summaryStart && (summary ? crc32(foot, crc32(summary)) !== crc : !inside)) {
+        this.damaged = true; summary = null;
       }
+      if (summary) await this._readSummary(summary);
+      else await this._scan();
       this.chunks.sort((a, b) => (a.messageStartTime < b.messageStartTime ? -1 : a.messageStartTime > b.messageStartTime ? 1 : 0));
       return this;
     }
 
-    async _readSummary(from, to) {
-      const b = await this.source.read(from, to - from), c = new Cursor(b);
+    async _readSummary(b) {
+      const c = new Cursor(b);
       const metaAt = [];
       while (c.pos + 9 <= c.end) {
         const op = c.u8(), n = c.num(), end = c.pos + n;
@@ -325,7 +335,9 @@
                               "'agmen web archivo.mcap', que la descomprime (o grábala sin --compress, o con lz4)");
         }
         rec = await this.source.decompress(chunk);
-      } else if (comp !== "") throw new McapError(`compresión '${comp}' desconocida`);
+      } else if (comp !== "") {
+        throw new McapError(`la grabación está dañada: un bloque dice usar la compresión ${JSON.stringify(comp.slice(0, 20))}, y solo hay zstd y lz4`);
+      }
       if (rec.length !== size) throw new McapError("el chunk no mide lo que dice");
       if (crc && comp !== "zstd" && crc32(rec) !== crc) throw new McapError("el chunk está dañado (CRC)");
       return rec;

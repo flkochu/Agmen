@@ -266,6 +266,28 @@ class TestControl(HubCase):
 
 
 class TestInfo(HubCase):
+    def test_indice_danado(self):
+        """agmen info cuenta los mensajes de verdad y lo dice una vez; --reparar lo arregla."""
+        path = os.path.join(self.dir, "x.mcap")
+        w = _mcap.Writer(path, profile="agmen")
+        c = w.add_channel("/imu", "agmen", w.add_schema("X", "agmen", b"agmen/1 X{f32 x}"))
+        for i in range(37):
+            w.add_message(c, i + 1, i + 1, i, b"dato")
+        w.close()
+        with open(path, "rb") as f:
+            data = bytearray(f.read())
+        cuenta = data.rindex((37).to_bytes(8, "little"))                # la del canal, en las estadísticas del resumen
+        data[cuenta] = 99
+        with open(path, "wb") as f:
+            f.write(data)
+        for reparar, avisos in ((False, 1), (True, 0), (False, 0)):
+            with self.subTest(reparar=reparar), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(record.cmd_info(type("A", (), {"archivo": path, "reparar": reparar})()), 0)
+                self.assertRegex(out.getvalue(), r"/imu +X +37 ")
+                self.assertNotIn("99", out.getvalue())
+                self.assertEqual((out.getvalue() + err.getvalue()).count("⚠"), avisos, out.getvalue() + err.getvalue())
+
     def test_info_y_reparar(self):
         path = os.path.join(self.dir, "f.mcap")
         rec = record.Recorder(path, ["*"], quiet=True, chunk_size=20_000).start()

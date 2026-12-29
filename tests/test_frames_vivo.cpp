@@ -622,6 +622,19 @@ int destroy_from_its_own_thread() {
     return 1;
 }
 
+/// Ya cerrado, se puede destruir en cualquier hilo: también en uno nuevo que recibe el número del suyo, que ya terminó (en
+/// Linux es lo común). Si lo confunde con el suyo, termina el programa.
+void test_destroyed_later_in_another_thread() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    for (int i = 0; i < 20; ++i) {
+        auto frames = std::make_unique<Frames>(node);
+        frames->close();
+        std::thread([&] { frames.reset(); }).join();
+        CHECK(frames == nullptr);
+    }
+}
+
 /// Mil marcos sobre un mismo topic comparten su historial, que crece sin copiarse.
 void test_one_history_per_topic() {
     namespace fr = agmen::frames;
@@ -766,6 +779,7 @@ int main(int argc, char** argv) {
     test_what_is_dropped();
     test_who_reads_the_notices();
     test_wakes_soon();
+    test_destroyed_later_in_another_thread();
     test_a_tree_that_never_stops_changing();
     test_the_one_in_use_goes_first();
     test_one_history_per_topic();

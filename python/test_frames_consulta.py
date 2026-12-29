@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import dis
 import importlib.util
 import io
 import json
@@ -402,6 +403,70 @@ ROBOT = {"frames": [{"name": "map", "kind": 0}, {"name": "odom", "parent": "map"
 
 
 class TestHistorial(unittest.TestCase):
+    def test_ctrl_c_no_deja_tomado_el_candado(self):
+        """Un Ctrl+C en cualquier vuelta de un ciclo suelta el candado: si no, la consulta siguiente se cuelga. (En Python 3.12 y
+        3.13, dentro de una lista o un diccionario con `if`, no pasa por el final del `with`.)"""
+        tree = {"frames": [{"name": "odom", "kind": 0}] + [{"name": f"m{i}", "parent": "odom", "kind": 1, "topic": f"/t{i}"} for i in range(3)]}
+        saltos: dict = {}                                       # de cada función, dónde da otra vuelta
+
+        def usar(b):
+            b.set_tree(arbol(tree))
+            for i in range(3):
+                b.lookup(f"m{i}", "odom", 0)
+            b.set_tree(arbol(tree))
+            b.keep_only({"/t1"})
+
+        def interrumpe(cual):
+            """Usa un Buffer con un Ctrl+C en la vuelta número `cual`. None si no hubo tantas."""
+            van = 0
+
+            def traza(marco, evento, _):
+                nonlocal van
+                codigo = marco.f_code
+                if codigo.co_filename != fb.__file__:
+                    return None
+                nuevo = not marco.f_trace_opcodes
+                marco.f_trace_opcodes = True                    # en cada evento: Python 3.13 lo olvida
+                if nuevo and sys.version_info[:2] == (3, 12):   # no le hace caso hasta el siguiente settrace
+                    sys.settrace(traza)
+                if codigo not in saltos:
+                    saltos[codigo] = {i.offset for i in dis.get_instructions(codigo) if i.opname.startswith("JUMP_BACKWARD")}
+                if evento == "opcode" and marco.f_lasti in saltos[codigo]:
+                    van += 1
+                    if van == cual:
+                        raise KeyboardInterrupt
+                return traza
+
+            b, antes = fb.Buffer(), sys.gettrace()
+            sys.settrace(traza)
+            try:
+                usar(b)
+            except KeyboardInterrupt:
+                return b
+            finally:
+                sys.settrace(antes)
+            return None
+
+        cual = 0
+        while (b := interrumpe(cual := cual + 1)) is not None:
+            self.assertFalse(b._lock.locked(), f"en la vuelta {cual}")
+        self.assertGreater(cual, 20)
+
+    def test_posicion_mala_despues_de_cambiar_el_arbol(self):
+        """Lo mismo en C++: test_frames.cpp."""
+        def con(nombre):
+            return arbol({"frames": [{"name": "o", "kind": 0}, {"name": "a", "parent": "o", "kind": 2, "joint": nombre, "axis": [0, 0, 1]}],
+                          "joints": [{"name": "g", "state": "/estado", "names": [nombre]}]})
+
+        b = fb.Buffer()
+        b.set_tree(con("hombro"))
+        b.lookup("a", "o", LATEST)
+        b.add("/estado", 1, 0, 1, estado([0.5]))
+        self.assertTrue(b.lookup("a", "o", LATEST))
+        b.set_tree(con("codo"))
+        b.add("/estado", 2, 0, 1, estado([math.nan]))
+        self.assertIn("la posición de 'codo' es nan", b.lookup("a", "o", LATEST).text)
+
     def test_una_hora_no_crece(self):
         """Una hora simulada: 12 articulaciones a 50 Hz y una odometría a 25 Hz. La memoria se queda como a los 20 s."""
         names = [f"j{i}" for i in range(12)]
@@ -1467,6 +1532,53 @@ class TestGrabacion(EnVivo):
         self.err.truncate(0)
         Frames.from_recording(self.abrir(agmen.Recording(path)))
         self.assertIn("Hasta ahí no trae ningún mensaje", self.err.getvalue())
+
+    def test_ceros_al_final(self):
+        """Se fue la luz y quedaron ceros a medio bloque, justo en el nombre de su compresión: dice que está dañada, y no que falta un
+        paquete."""
+        path = self.grabar(self.corrida(), chunk_size=2000)
+        with agmen.Recording(path) as rec:
+            bloque = sorted(c.start for c in rec._r.chunks)[8]
+        with open(path, "rb") as f:
+            entera = f.read()
+        nombre = bloque + 9 + 28                                # tras el registro, sus dos horas, su tamaño y su CRC
+        with open(path, "wb") as f:
+            f.write(entera[:nombre] + b"\x04\0\0\0" + bytes(len(entera) - nombre - 4))
+        g = Frames.from_recording(self.abrir(agmen.Recording(path)))
+        self.assertTrue(g.lookup(source="base_link", target="odom", at=LATEST))
+        dice = self.err.getvalue()
+        self.assertIn("no se puede leer r.mcap completa (el archivo está dañado: un bloque dice usar la compresión "
+                      "'\\x00\\x00\\x00\\x00', y solo hay zstd y lz4). Se lee bien hasta t = ", dice)
+        self.assertNotIn("pip install", dice)
+
+    def test_indice_danado(self):
+        """Con el índice del final dañado contesta lo mismo que con la grabación sana, y lo dice una vez."""
+        path = self.grabar(self.corrida(), chunk_size=2000)
+        with open(path, "rb") as f:
+            entera = bytearray(f.read())
+        pide = [dict(source=s, target=t, at=at) for s, t in (("base_link", "odom"), ("laser", "map")) for at in (0, SEC, 3 * SEC, LATEST)]
+
+        def contesta():
+            with agmen.Recording(path) as rec:
+                g = Frames.from_recording(rec)
+                return [(r.reason, r.transform) for r in (g.lookup(**q) for q in pide)]
+
+        sana = contesta()
+        self.assertEqual(self.err.getvalue(), "")
+        pie = len(entera) - len(_mcap.MAGIC) - _mcap._FOOTER_LEN
+        pos, indices = int.from_bytes(entera[pie + 9:pie + 17], "little"), []
+        while pos < pie:
+            op, largo = _mcap._REC.unpack_from(entera, pos)
+            if op == _mcap.OP_CHUNK_INDEX:
+                indices.append(pos + 9)
+            pos += 9 + largo
+        for k in indices[-3:]:                                  # sus dos horas, dónde está, cuánto mide y cuánto mide lo que sigue:
+            for canal in range(3):                              # los canales que trae, cada uno con dónde está su índice
+                entera[k + 36 + 10 * canal] ^= 0x40             # en los últimos bloques, otros que no existen
+        with open(path, "wb") as f:
+            f.write(entera)
+        self.assertEqual(contesta(), sana)
+        self.assertEqual((self.err.getvalue().count("el índice del final está dañado"), self.err.getvalue().count("\n")), (1, 1))
 
     def test_un_frames_que_no_se_lee(self):
         """Un /frames malo entre los buenos se dice."""

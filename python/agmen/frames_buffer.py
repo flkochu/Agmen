@@ -472,12 +472,15 @@ class Buffer:
 
     def keep_only(self, topics: set[str]) -> None:
         """Olvida los demás topics y los caminos que los usan: la consulta que los necesite los pide otra vez, desde cero."""
+        if (state := self._state) is None:
+            return
+        # Sin el candado: en Python 3.12 y 3.13, un Ctrl+C dentro de un filtro (el `if` de estos dos) no pasa por el final
+        # del `with`, y el candado se queda tomado para siempre. Aquí nadie más cambia el árbol: es de una grabación.
+        feeds = {topic: f for topic, f in state.feeds.items() if topic in topics}
+        plans = {pair: p for pair, p in state.plans.items() if all(f.topic in topics for f in p.feeds)}
         with self._lock:
-            if (state := self._state) is None:
-                return
-            state.feeds = {topic: f for topic, f in state.feeds.items() if topic in topics}
-            state.plans = {pair: p for pair, p in state.plans.items() if all(f.topic in topics for f in p.feeds)}
-            self._pairs &= state.plans.keys()
+            state.feeds, state.plans = feeds, plans
+            self._pairs &= plans.keys()
 
     @property
     def has_tree(self) -> bool:

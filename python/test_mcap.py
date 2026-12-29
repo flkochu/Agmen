@@ -10,8 +10,11 @@ archivo dañado solo lanza McapError.
 from __future__ import annotations
 
 import collections
+import contextlib
+import io
 import os
 import random
+import struct
 import tempfile
 import unittest
 
@@ -190,7 +193,8 @@ class TestArchivoDanado(unittest.TestCase):
                     for _ in range(rng.randint(1, 6)):
                         b[rng.randrange(len(b))] = rng.randrange(256)
                     try:
-                        r = _mcap.Reader(bytes(b))
+                        with contextlib.redirect_stderr(io.StringIO()):      # los avisos de índice dañado
+                            r = _mcap.Reader(bytes(b))
                         for _ in r.messages():
                             pass
                         kinds["ok"] += 1
@@ -209,6 +213,91 @@ class TestArchivoDanado(unittest.TestCase):
         with self.assertRaisesRegex(_mcap.McapError, "pip install agmen"):
             _mcap.Writer(os.path.join(tempfile.mkdtemp(), "x.mcap"), compression="zstd")
 
+
+
+class TestResumenDanado(unittest.TestCase):
+    """El CRC del resumen se revisa: con el índice dañado se saltarían bloques enteros sin decir nada."""
+
+    AVISO = "el índice del final está dañado (su CRC no coincide) y no lo uso"
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, "x.mcap")
+        sample(self.path, chunk_size=3000)
+        self.full = read(self.path)
+        self.pie = len(self.full) - len(_mcap.MAGIC) - _mcap._FOOTER_LEN
+        self.inicio = struct.unpack_from("<Q", self.full, self.pie + 9)[0]
+
+    def escribe(self, *cambios) -> str:
+        b = bytearray(self.full)
+        for donde, valor in cambios:
+            b[donde:donde + len(valor)] = valor
+        with open(self.path, "wb") as f:
+            f.write(b)
+        _mcap._told_damaged.clear()
+        return self.path
+
+    @staticmethod
+    def todo(r):
+        return ([(m.channel.topic, m.sequence, m.log_time, m.publish_time, bytes(m.data)) for m in r.messages()],
+                [bytes(m.data) for m in _mcap.indexed_messages(r, "/img")], r.metadata,
+                [(a.name, bytes(a.data)) for a in r.attachments])
+
+    def leer(self, path=None):
+        with contextlib.redirect_stderr(io.StringIO()) as e, _mcap.Reader(path or self.path) as r:
+            return self.todo(r), r.complete, r.summary_damaged, e.getvalue()
+
+    def test_un_bit_cambiado_en_cualquier_lugar(self):
+        """Se lee lo mismo que de la grabación sana, y se avisa una vez."""
+        sana = self.leer()
+        self.assertEqual(sana[1:], (True, False, ""))
+        rng = random.Random(5)
+        # Todo el pie (menos su opcode y su largo: sin ellos no hay resumen), y 200 lugares del resumen
+        lugares = [*range(self.pie + 9, self.pie + 29), *rng.sample(range(self.inicio, self.pie), 200)]
+        for k in lugares:
+            with self.subTest(byte=k - self.inicio):
+                todo, complete, danado, dice = self.leer(self.escribe((k, bytes([self.full[k] ^ 1 << rng.randrange(8)]))))
+                self.assertEqual(todo, sana[0])
+                self.assertEqual((complete, danado, dice.count(self.AVISO), dice.count("\n")), (False, True, 1, 1), dice)
+
+    def test_sin_crc_se_acepta(self):
+        """0 quiere decir que el programa que lo escribió no lo calculó."""
+        self.escribe((self.pie + 25, bytes(4)))
+        self.assertEqual(self.leer()[1:], (True, False, ""))
+
+    def test_se_dice_una_vez_por_archivo(self):
+        self.escribe((self.inicio + 20, b"\xff"))
+        self.assertIn(self.AVISO, self.leer()[3])
+        self.assertEqual(self.leer()[3], "")
+        self.escribe((self.inicio + 21, b"\xff\xff"))
+        self.assertIn(self.AVISO, self.leer()[3])
+
+    def test_ademas_un_bloque_danado(self):
+        """Sin índice no se sabe seguir después de un bloque dañado: no se dice que se leyó todo."""
+        with _mcap.Reader(self.full) as r:
+            tercero = sorted(c.start for c in r.chunks)[2]
+        self.escribe((self.inicio + 20, b"\xff"), (tercero + 100, bytes([self.full[tercero + 100] ^ 1])))
+        dice = self.leer()[3]
+        self.assertEqual((dice.count("\n"), dice.count("además hay una parte dañada en medio, y solo se lee hasta ahí")), (2, 1), dice)
+
+    def test_reparar(self):
+        sana = self.leer()[0]
+        self.escribe((self.inicio + 20, b"\xff"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            _mcap.repair(self.path, self.path + ".bien")
+        self.assertEqual(self.leer(self.path + ".bien"), (sana, True, False, ""))
+
+
+class TestCompresionQueNoExiste(unittest.TestCase):
+    def test_ceros_es_un_archivo_danado(self):
+        """Se fue la luz y quedaron ceros donde iba el nombre de la compresión: no falta ningún paquete."""
+        for nombre in ("\0\0\0\0", "zst\0", "gzip"):
+            with self.subTest(nombre), self.assertRaises(_mcap.McapError) as e:
+                _mcap._need(nombre)
+            self.assertIn("el archivo está dañado", str(e.exception))
+            self.assertNotIn("pip", str(e.exception))
+            self.assertTrue(str(e.exception).isprintable(), str(e.exception))
 
 
 class TestVector(unittest.TestCase):
