@@ -100,6 +100,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   (y las ganancias, si tampoco). La 0.14.0 no arranca con un `robot.toml` que tiene
   `[[joints]]` (dice `clave desconocida 'joints'`), así que conviene actualizar las dos
   computadoras a la vez.
+- **Los `[[mux]]` se comparan entre computadoras** (RFC 0013 §5.1). La laptop manda los
+  `[[mux]]` de su perfil activo al conectarse, y el agente los compara con los de su
+  `robot.toml`: salida, `hold_ms`, `machine` y cada entrada (nombre, topic y prioridad). Si
+  no son iguales, `agmen run` no arranca y dice qué `[[mux]]` difiere. Quien viene de la
+  0.14.0 no los manda ni los compara: la sesión abre, y la computadora nueva avisa una vez,
+  solo si su `robot.toml` tiene `[[mux]]`. Con su sección en el capítulo 19.
 - **Avisos al reconectar**: si el agente del robot vuelve con un `robot.toml` distinto y
   rechaza la sesión, la laptop lo dice otra vez solo cuando el motivo cambia, y reintenta
   cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
@@ -131,6 +137,15 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **Un nodo del robot con un nombre de más de 64 caracteres, o con un carácter que no se
+  ve, nunca arrancaba en un robot de dos computadoras.** El agente cortaba a 64 caracteres
+  el nombre que le mandaba la laptop y le cambiaba los caracteres que no se ven, así que no
+  coincidía con el de su robot.toml, y rechazaba siempre la sesión.
+  Ahora los nombres se comparan tal cual. El tope es de 1 024 caracteres y no se admite
+  U+0000: un nombre así se rechaza con un error que dice cuál es.
+- **El hub ya no se atrasa si le llegan muchos mensajes grandes y mal hechos.** Leer uno de
+  18 KB le costaba 1.4 ms; con mil por segundo se le llenaba el búfer y el sistema tiraba los
+  mensajes de los demás. Ahora cuesta unas 20 veces menos. Ya pasaba en la 0.14.0.
 - **El `[[mux]]` ya no se queda sordo en un robot de dos computadoras.** Antes, 1 o 2 s
   después de conectarse las dos, el mux decía "nadie manda" y no volvía a recibir nada, ni
   siquiera de un nodo de su misma computadora; reiniciarlo no ayudaba. Ya pasaba en la 0.14.0.

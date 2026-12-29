@@ -943,6 +943,19 @@ cruzadas: lo contrario de lo que promete la §3.4.
   con `require_names = true`. Si no son los mismos en los dos lados, `agmen run` no
   arranca. `nombres: 1` en `sesion_ok` dice que se compararon las dos cosas.
 
+**`[[mux]]` distintos en dos computadoras (lo decidió Adán el 2026-12-29):** `agmen
+run` **tampoco arranca** si los `[[mux]]` del perfil activo no son iguales en la laptop
+y en el robot. Una entrada de mux hereda la lista y `require_names`; si se llama
+distinto en cada `robot.toml`, la laptop no sabe que ese topic los exige, y un nodo sin
+`names` puede mover el robot. También cambiaría quién manda y con qué prioridad.
+
+- La laptop manda en `sesion` un campo nuevo, `muxes`: cada `[[mux]]` del perfil, en
+  cualquier computadora, con su salida, sus entradas (nombre, topic o dirección y
+  prioridad), `hold_ms` y `machine`, ya con los valores por defecto. El agente lo
+  compara con el suyo; un `[[mux]]` que está en uno solo también es una diferencia.
+- Si comparó, el agente lo dice en `sesion_ok` con `muxes: 1`.
+- Con una versión anterior, la misma regla: la sesión abre y el lado nuevo avisa.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |

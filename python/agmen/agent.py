@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -44,7 +45,7 @@ from typing import Callable
 from . import hubproto as hp
 from . import relojes
 from ._version import __version__
-from .run import Node, joint_gains_text
+from .run import MuxConfig, Node, joint_gains_text
 
 try:
     import tomllib  # Python 3.11+
@@ -101,6 +102,8 @@ ERROR_TEXT_MAX = 8000           # bytes del texto de un sesion_error
 ERROR_TEXT_OLD = 2000           # … a una laptop anterior a 0.15.0, que corta ahí lo que recibe
 GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
 NAME_DIFFS_MAX = 6              # lo mismo, de los nombres de [[joints]]
+MUX_DIFFS_MAX = 6               # … y de los [[mux]]
+NODE_NAME_MAX = 1024            # caracteres del nombre de un nodo que manda la laptop
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -698,24 +701,28 @@ def written_nodes(config, machine: str) -> dict[str, dict]:
     return {n.name: written(n) for n in config.nodes if n.machine == machine}
 
 
-def diff_nodes(machine: str, profile: str, theirs: dict, mine: dict) -> list[str]:
+def diff_nodes(machine: str, profile: str, theirs: dict, mine: dict, told=frozenset()) -> list[str]:
     """Qué difiere entre lo escrito en la laptop (`theirs`) y en esta computadora
-    (`mine`), en frases. Vacía si son iguales."""
+    (`mine`), en frases. Vacía si son iguales. Los nombres se comparan tal cual y se limpian
+    solo al escribirlos. `told`: los nodos de los que ya se dijo que aquí están en un solo
+    lado (un [[mux]] también es un nodo: moved_muxes)."""
     out = []
+    here = f"(con machine = \"{machine}\" en el perfil '{profile}')"
+    looks = [{_look(n): n for n in side} for side in (theirs, mine)]
     for name, t in theirs.items():
         if name not in mine:
-            out.append(f"el nodo {name} no está en su robot.toml (con machine = \"{machine}\" en el perfil "
-                       f"'{profile}')")
+            if name not in told:
+                out.append(f"el nodo {_clean(name)} no está en su robot.toml {here}{_twin(name, looks[1], False)}")
             continue
         m = mine[name]
         t = t if isinstance(t, dict) else {}
         keys = [k for k in WRITTEN_KEYS if t.get(k, _ABSENT) != m.get(k, _ABSENT)]
         if keys:
-            out.append(f"el nodo {name} es distinto en su robot.toml ({', '.join(keys)})")
+            out.append(f"el nodo {_clean(name)} es distinto en su robot.toml ({', '.join(keys)})")
     for name in mine:
-        if name not in theirs:
-            out.append(f"el nodo {name} está en su robot.toml (con machine = \"{machine}\" en el perfil "
-                       f"'{profile}') y no en el tuyo")
+        if name not in theirs and name not in told:
+            out.append(f"el nodo {_clean(name)} está en su robot.toml {here} y no en el tuyo"
+                       + _twin(name, looks[0], True))
     return out
 
 
@@ -745,8 +752,43 @@ def join_diffs(machine: str, diffs: list[str], limit: int) -> str:
     return head + "; ".join(diffs[:shown]) + rest(shown) + tail
 
 
+def _look(text) -> str:
+    """Cómo se ve, más o menos, un texto ya limpio (_clean): la "é" de un carácter y la de dos (e + acento) se ven igual.
+    Quita también las marcas sueltas: unas no se ven y otras sí, por eso _twin dice "muy parecido" y no "igual"."""
+    return "".join(c for c in unicodedata.normalize("NFC", _clean(text)) if not unicodedata.category(c).startswith("M"))
+
+
+def _foreign(c: str) -> bool:
+    return not c.isascii() and not unicodedata.name(c, "").startswith("LATIN")
+
+
+def _apart(mine: str, theirs: str) -> str:
+    """En qué se distinguen dos textos distintos que en pantalla se pueden confundir, para ponerlo tras los dos valores:
+    la diferencia está después del corte, no se ve, o es una letra de otro alfabeto (una "а" cirílica se ve como la
+    nuestra). Si no, vacío."""
+    same = _look(mine) == _look(theirs)
+    for i, (x, y) in enumerate(zip(mine, theirs, strict=False), start=1):
+        if x != y:
+            return (f" (se distinguen en el carácter {i}: U+{ord(x):04X} en el suyo y U+{ord(y):04X} en el "
+                    f"tuyo)") if same or _foreign(x) or _foreign(y) else ""
+    extra = max(mine, theirs, key=len)[min(len(mine), len(theirs)):]   # uno empieza con todo el otro
+    if not same and not _foreign(extra[:1]):
+        return ""
+    return f" (largo: {len(mine)} en el suyo y {len(theirs)} en el tuyo)"
+
+
+def _twin(name: str, others: dict[str, str], ours: bool, other: str = "otro") -> str:
+    """Para un nombre que solo está en un lado (`ours`: en el de esta computadora): si en el otro lado hay uno distinto pero
+    muy parecido, lo dice (si no, parecería que sí está). `others`: {_look(nombre): nombre} del otro lado."""
+    twin = others.get(_look(name))
+    if twin is None:
+        return ""
+    where, note = ("tuyo", _apart(name, twin)) if ours else ("suyo", _apart(twin, name))
+    return f", y en el {where} hay {other} muy parecid{other[-1]}{note}"
+
+
 # ---------------------------------------------------------------------------
-# Los nombres y las ganancias de [[joints]] (RFC 0013 §5.1)
+# Los nombres y las ganancias de [[joints]], y los [[mux]] (RFC 0013 §5.1)
 # ---------------------------------------------------------------------------
 
 def joint_names(config) -> dict[str, tuple[str, ...]]:
@@ -796,7 +838,7 @@ def _first_diffs(diffs: list[str], limit: int, what: str) -> list[str]:
     more = len(diffs) - limit
     if more <= 0:
         return diffs
-    return [*diffs[:limit], f"y {more} diferencia{'' if more == 1 else 's'} más en {what} de [[joints]]"]
+    return [*diffs[:limit], f"y {more} diferencia{'' if more == 1 else 's'} más en {what}"]
 
 
 def _joints_count(shown: str, theirs: int, mine: int) -> str:
@@ -843,16 +885,25 @@ def diff_names(profile: str, theirs: dict, mine: dict, required: tuple[set[str],
         if topic in mine and (topic in required[0]) != (topic in required[1]):
             where = "en su robot.toml y no en el tuyo" if topic in required[1] else "en el tuyo y no en su robot.toml"
             out.append(f"'{_clean(topic)}' exige la lista de nombres (require_names = true) {where}")
-    return _first_diffs(out, NAME_DIFFS_MAX, "los nombres")
+    return _first_diffs(out, NAME_DIFFS_MAX, "los nombres de [[joints]]")
 
 
-def _not_compared(names: bool, gains: bool) -> tuple[str, str]:
-    """Con un Agmen anterior del otro lado: qué de [[joints]] no se comparó, y qué pasa si no es lo mismo."""
-    if not gains:
-        return "names", "un comando puede llegarle a otra articulación"
-    if not names:
-        return "kp y kd", "cada computadora usa los suyos"
-    return "names, kp y kd", "un comando puede llegarle a otra articulación, y cada computadora usa sus ganancias"
+def _not_compared(names: bool, gains: bool, muxes: bool) -> tuple[str, str]:
+    """Con un Agmen anterior del otro lado: qué no se comparó (al menos una cosa), y qué pasa si no es lo mismo."""
+    what, risk = [], []
+    if names and gains:
+        what.append("names, kp y kd de [[joints]]")
+        risk.append("un comando puede llegarle a otra articulación, y cada computadora usa sus ganancias")
+    elif names:
+        what.append("names de [[joints]]")
+        risk.append("un comando puede llegarle a otra articulación")
+    elif gains:
+        what.append("kp y kd de [[joints]]")
+        risk.append("cada computadora usa los suyos")
+    if muxes:
+        what.append("los [[mux]]")
+        risk.append("puede mandar una fuente que no esperas")
+    return " ni ".join(what), "; además, ".join(risk)
 
 
 def gains_text(config) -> str:
@@ -867,7 +918,8 @@ def _any_gain(gains: dict) -> bool:
 
 
 def _says_equal(msg: dict | None, key: str) -> bool:
-    """¿El agente dijo que comparó los "nombres" (o las "ganancias") y son iguales (`key`: 1 en sesion_ok)?"""
+    """¿El agente dijo que comparó los "nombres" (o las "ganancias", o los "muxes") y son iguales (`key`: 1 en
+    sesion_ok)?"""
     value = (msg or {}).get(key)
     return type(value) is int and value == 1
 
@@ -942,7 +994,128 @@ def diff_gains(profile: str, theirs: dict, mine: dict, names: tuple[dict, dict] 
                     rest = f", y {more} más de esa lista" if more else ""
                     out.append(f"la ganancia {key}[{i}] de '{shown}' es distinta ({_gain_number(b[i])} en su "
                                f"robot.toml, {_gain_number(a[i])} en el tuyo){rest}")
-    return _first_diffs(out, GAIN_DIFFS_MAX, "las ganancias")
+    return _first_diffs(out, GAIN_DIFFS_MAX, "las ganancias de [[joints]]")
+
+
+MUX_KEYS = ("name", "output", "hold_ms", "machine", "input")   # un [[mux]] en `muxes`, con las palabras de robot.toml
+INPUT_KEYS = ("name", "listen", "priority")                    # … y cada una de sus entradas
+
+
+def written_muxes(config) -> list[dict]:
+    """Los `muxes` de la sesión: cada [[mux]] del perfil activo, corra en la computadora que corra, con los valores por
+    defecto ya puestos (hold_ms 300; machine "" = donde corre agmen run). Una entrada con `topic` va en `listen`, como
+    la guarda run.py. Sin su `profile`: se comparan los que corren en este perfil."""
+    return [{"name": m.name, "output": m.output, "hold_ms": m.hold_ms, "machine": m.machine,
+             "input": [dict(zip(INPUT_KEYS, i, strict=True)) for i in m.inputs]}
+            for m in getattr(config, "muxes", None) or []]
+
+
+def _check_fields(obj, keys: tuple[str, ...], who: str) -> None:
+    """Un objeto con esas claves y ninguna más: una que esta versión no conoce no se puede comparar, y se dice."""
+    if not isinstance(obj, dict):
+        raise hp.ProtocolError(f"{who}: llegó '{_clean(obj, 40)}' y se esperaba un objeto con {', '.join(keys)}")
+    for key in keys:
+        if key not in obj:
+            raise hp.ProtocolError(f"{who}: falta {key}")
+    for key in obj:
+        if key not in keys:
+            raise hp.ProtocolError(f"{who}: trae '{_clean(key, 40)}', que esta versión no conoce")
+    for key in keys:
+        if key in ("name", "output", "machine", "listen") and not isinstance(obj[key], str):
+            raise hp.ProtocolError(f"{who}: {key} no es un texto")
+
+
+def parse_muxes(value) -> dict[str, MuxConfig]:
+    """El campo `muxes` de la sesión, revisado: {nombre: MuxConfig}, sin profiles. hp.ProtocolError si no vale (su
+    texto puede citar lo que llegó: pásalo por _clean). Vale todo lo que run.py deja pasar en un [[mux]]. Cuántos trae
+    no tiene un tope propio, como los nombres: ya lo acota el de la línea (MAX_LINE)."""
+    if not isinstance(value, list):
+        raise hp.ProtocolError(f"llegó '{_clean(value)}' y se esperaba una lista de [[mux]]")
+    out: dict[str, MuxConfig] = {}
+    for i, raw in enumerate(value, start=1):
+        _check_fields(raw, MUX_KEYS, f"el [[mux]] #{i}")
+        name, hold = raw["name"], raw["hold_ms"]
+        who = f"el [[mux]] '{_clean(name, 40)}'"
+        if name in out:
+            raise hp.ProtocolError(f"{who} viene dos veces")
+        try:
+            if not isinstance(hold, (int, float)) or isinstance(hold, bool) or hold <= 0:
+                raise ValueError
+            hold = float(hold)
+        except (ValueError, OverflowError):   # (OverflowError: un entero de cientos de cifras)
+            raise hp.ProtocolError(f"{who}: hold_ms no es un número de milisegundos mayor que 0") from None
+        if not isinstance(raw["input"], list) or not raw["input"]:
+            raise hp.ProtocolError(f"{who}: input no es una lista con sus entradas")
+        inputs: dict[str, tuple[str, str, int]] = {}
+        for k, inp in enumerate(raw["input"], start=1):
+            _check_fields(inp, INPUT_KEYS, f"{who}, entrada #{k}")
+            if inp["name"] in inputs:
+                raise hp.ProtocolError(f"{who}: la entrada '{_clean(inp['name'], 40)}' viene dos veces")
+            if not isinstance(inp["priority"], int) or isinstance(inp["priority"], bool):
+                raise hp.ProtocolError(f"{who}: la priority de la entrada '{_clean(inp['name'], 40)}' no es un entero")
+            inputs[inp["name"]] = (inp["name"], inp["listen"], inp["priority"])
+        out[name] = MuxConfig(name, raw["output"], list(inputs.values()), hold, machine=raw["machine"])
+    return out
+
+
+def moved_muxes(theirs: dict[str, MuxConfig], mine: dict[str, MuxConfig]) -> set[str]:
+    """Los [[mux]] que están en un solo lado o corren en otra computadora: diff_muxes ya lo dice, y diff_nodes no lo
+    repite (un [[mux]] con machine también viaja como nodo)."""
+    return {n for n in (*theirs, *mine)
+            if n not in theirs or n not in mine or theirs[n].machine != mine[n].machine}
+
+
+def _millis(x: float) -> str:
+    """300.0 → '300'. Exacto: dos valores distintos nunca se escriben igual (y nan, que run.py acepta, es igual a sí
+    mismo)."""
+    return repr(x).removesuffix(".0")
+
+
+def diff_muxes(profile: str, theirs: dict[str, MuxConfig], mine: dict[str, MuxConfig]) -> list[str]:
+    """Qué difiere entre los [[mux]] de la laptop (`theirs`) y los de esta computadora (`mine`), los dos {nombre:
+    MuxConfig} del perfil activo, en frases. El orden de los [[mux]] no importa. El de sus entradas tampoco: el Mux las
+    ordena por prioridad, y dos con la misma no se aceptan (run.py y mux.py), así que nunca decide cuál va primero en
+    el archivo. Una entrada que escucha lo mismo con otro nombre se dice así, no como una de más y otra de menos."""
+    out = []
+    looks = [{_look(n): n for n in side} for side in (theirs, mine)]
+    for name in dict.fromkeys([*theirs, *mine]):
+        t, m = theirs.get(name), mine.get(name)
+        mux = f"el [[mux]] '{_clean(name)}'"
+        if t is None or m is None:
+            out.append(f"{mux} solo está en {'tu' if m is None else 'su'} robot.toml (en el perfil '{profile}')"
+                       + _twin(name, looks[m is None], t is None))
+            continue
+        if t.output != m.output:
+            out.append(f"{mux} escribe en '{_clean(m.output)}' en su robot.toml y en '{_clean(t.output)}' en el tuyo"
+                       + _apart(m.output, t.output))
+        if _millis(t.hold_ms) != _millis(m.hold_ms):
+            out.append(f"{mux} tiene hold_ms = {_millis(m.hold_ms)} en su robot.toml y {_millis(t.hold_ms)} en el tuyo")
+        if t.machine != m.machine:
+            here, there = (f"tiene machine = \"{_clean(x.machine)}\"" if x.machine else "no tiene machine" for x in (m, t))
+            out.append(f"{mux} {here} en su robot.toml y {there} en el tuyo{_apart(m.machine, t.machine)}")
+        ours, yours = {i[0]: i for i in m.inputs}, {i[0]: i for i in t.inputs}
+        in_looks = [{_look(n): n for n in side} for side in (yours, ours)]
+        renamed = {i[1]: i for i in m.inputs if i[0] not in yours}   # las de aquí sin ese nombre allá, por lo que oyen
+        for n, listen, priority in t.inputs:
+            shown = f"la entrada '{_clean(n)}' del {mux[3:]}"
+            other = ours.get(n)
+            if other is None:
+                other = renamed.pop(listen, None)
+                if other is None:
+                    out.append(f"{shown} solo está en tu robot.toml{_twin(n, in_looks[1], False, 'otra')}")
+                    continue
+                shown = f"la entrada de '{_clean(listen)}' del {mux[3:]}"
+                out.append(f"{shown} se llama '{_clean(other[0])}' en su robot.toml y '{_clean(n)}' en el tuyo"
+                           + _apart(other[0], n))
+            if listen != other[1]:
+                out.append(f"{shown} escucha '{_clean(other[1])}' en su robot.toml y '{_clean(listen)}' en el tuyo"
+                           + _apart(other[1], listen))
+            if priority != other[2]:
+                out.append(f"{shown} tiene priority = {_clean(other[2])} en su robot.toml y {_clean(priority)} en el tuyo"
+                           + _apart(str(other[2]), str(priority)))
+        out += [f"la entrada '{_clean(i[0])}' del {mux[3:]} solo está en su robot.toml"
+                + _twin(i[0], in_looks[0], True, "otra") for i in renamed.values()]
+    return _first_diffs(out, MUX_DIFFS_MAX, "los [[mux]]")
 
 
 # ---------------------------------------------------------------------------
@@ -998,7 +1171,8 @@ class _Plan:
     hub_warnings: tuple[str, ...] = ()   # los avisos de prepare_hub (un hub anterior que no compara los nombres)
     names_equal: bool = False    # la laptop mandó los nombres de sus [[joints]] y son los de aquí (RFC 0013 §5.1)
     gains_equal: bool = False    # … y sus ganancias
-    joints_warning: str = ""     # la laptop es anterior y no mandó algo de eso, y aquí hay [[joints]]
+    muxes_equal: bool = False    # … y sus [[mux]]
+    joints_warning: str = ""     # la laptop es anterior y no mandó algo de eso, que aquí sí hay
 
 
 class _Refused(Exception):
@@ -1534,8 +1708,14 @@ class AgentServer:
                 or not isinstance(version, str) or not isinstance(theirs, dict) \
                 or not all(isinstance(v, dict) for v in theirs.values()):
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
+        for name in theirs:   # (se comparan tal cual: aquí solo se revisa que se puedan usar)
+            bad = (f"mide {len(name)} caracteres y el máximo es {NODE_NAME_MAX}" if len(name) > NODE_NAME_MAX else
+                   "trae un carácter nulo (U+0000)" if "\0" in name else "está vacío" if not name.strip() else "")
+            if bad:
+                raise _Refused("protocolo", f"{m}: el nombre del nodo '{_clean(name)}' {bad}. Cambia su name en los dos "
+                                            f"robot.toml")
         machine, profile, version = _clean(machine, 64), _clean(profile, 64), _clean(version, 40)
-        their_names = their_gains = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
+        their_names = their_gains = their_muxes = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
         their_required: set[str] = set()
         if "nombres" in msg or "nombres_exigidos" in msg:
             try:
@@ -1558,6 +1738,12 @@ class AgentServer:
                 raise _Refused("protocolo", f"{m}: la sesión no trae bien las ganancias de [[joints]]: llegó {got}, y "
                                             f"se esperaba topic=n:kp:kd (o -). ¿Las dos computadoras tienen la misma "
                                             f"versión de Agmen?") from None
+        if "muxes" in msg:
+            try:
+                their_muxes = parse_muxes(msg["muxes"])
+            except hp.ProtocolError as e:
+                raise _Refused("protocolo", f"{m}: la sesión no trae bien los [[mux]]: {_clean(e, 300)}. "
+                                            f"¿Las dos computadoras tienen la misma versión de Agmen?") from None
         if machine != m:
             raise _Refused("maquina", f"esta computadora es '{m}' en su robot.toml, no '{machine}'. Revisa host de "
                                       f"[[machine]] '{machine}' en tu robot.toml (¿es la IP de otra computadora?), "
@@ -1582,23 +1768,29 @@ class AgentServer:
             raise _Refused("perfil", f"{m}: en su {file}, el perfil '{profile}' dice local = true (todo corre en "
                                      f"la laptop): no hace falta el agente. Haz git pull en {m} o en tu laptop")
         mine_nodes = [n for n in cfg.nodes if n.machine == m]
-        theirs = {_clean(k, 64): v for k, v in theirs.items()}
-        # Primero lo más peligroso (los nombres) y lo que son pocas frases (las ganancias, el reloj): si no cabe todo,
-        # lo que se queda fuera son nodos.
-        diffs, joints_warning, both_names = [], "", ({}, {})
+        # Primero lo más peligroso (los nombres y quién manda) y lo que son pocas frases (las ganancias, el reloj): si no
+        # cabe todo, lo que se queda fuera son nodos.
+        diffs, joints_warning, both_names, moved = [], "", ({}, {}), set()
         if their_names is not None:
             both_names = their_names, joint_names(cfg)
             diffs += diff_names(profile, *both_names, (their_required, set(required_names(cfg))))
+        if their_muxes is not None:
+            my_muxes = {x.name: x for x in cfg.muxes}
+            diffs += diff_muxes(profile, their_muxes, my_muxes)
+            moved = moved_muxes(their_muxes, my_muxes)
         if their_gains is not None:
             diffs += diff_gains(profile, their_gains, parse_gains(gains_text(cfg)), both_names)
-        if cfg.joints and (their_names is None or their_gains is None):
-            what, risk = _not_compared(their_names is None, their_gains is None)
-            joints_warning = (f"no comparé {what} de [[joints]] con los de la laptop: su Agmen ({version}) es anterior "
-                              f"y no los manda. Si no son los mismos en los dos robot.toml, {risk}. Actualiza Agmen en "
-                              f"la laptop (pip install -U agmen) y vuelve a correr agmen run")
+        # Lo que hay aquí y no llegó, en un solo aviso (de lo que aquí no hay no se avisa).
+        missing = (bool(cfg.joints) and their_names is None, bool(cfg.joints) and their_gains is None,
+                   bool(cfg.muxes) and their_muxes is None)
+        if any(missing):
+            what, risk = _not_compared(*missing)
+            joints_warning = (f"no comparé {what} con los de la laptop: su Agmen ({version}) es anterior y no los manda. "
+                              f"Si no son los mismos en los dos robot.toml, {risk}. Actualiza Agmen en la laptop (pip "
+                              f"install -U agmen) y vuelve a correr agmen run")
         if clock != "replay" and clock != cfg.clock.mode:
             diffs.append(f"el reloj es distinto ({cfg.clock.mode} en su robot.toml, {clock} en el tuyo)")
-        diffs += diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
+        diffs += diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes}, moved)
         if diffs:   # (una laptop que no manda nombres ni ganancias es anterior: corta el texto antes)
             old = their_names is None and their_gains is None
             raise _Refused("distinto", join_diffs(m, diffs, ERROR_TEXT_OLD if old else ERROR_TEXT_MAX))
@@ -1626,7 +1818,7 @@ class AgentServer:
             self.say(f"⚠ la laptop usa Agmen {version} y esta computadora Agmen {__version__}")
         return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings,
                      names_equal=their_names is not None, gains_equal=their_gains is not None,
-                     joints_warning=joints_warning)
+                     muxes_equal=their_muxes is not None, joints_warning=joints_warning)
 
 
 class _Outbox:
@@ -2333,6 +2525,8 @@ class _Session:
                 ok["nombres"] = 1
             if plan.gains_equal:
                 ok["ganancias"] = 1
+            if plan.muxes_equal:
+                ok["muxes"] = 1
             self.send(ok)
             self.ready.set()
             with self.server.lock:   # la IP de la última sesión ACEPTADA conserva su lugar aunque otros fallen
@@ -2910,10 +3104,12 @@ def session_message(config, machine: str, clock: str, desde: str | None = None, 
         msg["desde"] = desde
         if sonda:
             msg["sonda"] = 1
-    # RFC 0013 §5.1: los nombres (y dónde se exigen) y las ganancias de [[joints]]: el agente los compara con los suyos.
+    # RFC 0013 §5.1: los nombres (y dónde se exigen) y las ganancias de [[joints]], y los [[mux]]: el agente los compara
+    # con los suyos. Sin ninguno van vacíos: sin el campo, el agente entendería que esta laptop es anterior.
     msg["nombres"] = {topic: hp.format_joint_names(names) for topic, names in joint_names(config).items()}
     msg["nombres_exigidos"] = required_names(config)
     msg["ganancias"] = gains_text(config)
+    msg["muxes"] = written_muxes(config)
     msg["relojes"] = 1   # bloque 5 (8.5): mide la diferencia de relojes en ping/pong (con o sin puente)
     return msg
 
@@ -3068,7 +3264,7 @@ class AgentLink:
         self._tables = False
         self._no_tables = ""                # por qué el agente no hace puente, si lo dijo ("sin_tablas", §8.6)
         self._told_tables = False
-        self._told_joints = False           # ¿ya se dijo que ese agente no comparó los [[joints]]? (RFC 0013 §5.1)
+        self._told_joints = False           # ¿ya se dijo que ese agente no comparó los [[joints]] o los [[mux]]? (RFC 0013 §5.1)
         self._stopping = False              # finish()/close(): ya no sale ninguna tabla (§8.7)
         # La prueba de red (4c): si el agente dijo "sonda" en su último sesion_ok/reanudar_ok; la que espera ahora sus
         # sonda_ok/sonda_fin (una _Prueba, con su conexión; None: ninguna); cómo salió la última (None: no se sabe) y
@@ -3167,17 +3363,19 @@ class AgentLink:
         self._reader.start()
 
     def _check_joints(self, ok: dict) -> None:
-        """RFC 0013 §5.1: si el agente no dijo que comparó los nombres y las ganancias de [[joints]] (es anterior) y
-        aquí hay [[joints]], se avisa, una vez."""
-        names, gains = not _says_equal(ok, "nombres"), not _says_equal(ok, "ganancias")
-        if self._told_joints or not (names or gains) or not (self._session or {}).get("nombres"):
+        """RFC 0013 §5.1: si el agente no dijo que comparó los nombres y las ganancias de [[joints]], o los [[mux]] (es
+        anterior), se avisa una vez, solo de lo que aquí hay."""
+        session = self._session or {}
+        joints, muxes = bool(session.get("nombres")), bool(session.get("muxes"))
+        missing = (joints and not _says_equal(ok, "nombres"), joints and not _says_equal(ok, "ganancias"),
+                   muxes and not _says_equal(ok, "muxes"))
+        if self._told_joints or not any(missing):
             return
         self._told_joints = True
-        what, risk = _not_compared(names, gains)
-        self._notice(f"⚠ {self.name} ({self.shown}): no comparó {what} de [[joints]] con los de aquí: su Agmen "
-                     f"({self.version}) es anterior. Si no son los mismos en los dos robot.toml, {risk}. Actualiza "
-                     f"Agmen en {self.name} (pip install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr "
-                     f"agmen run")
+        what, risk = _not_compared(*missing)
+        self._notice(f"⚠ {self.name} ({self.shown}): no comparó {what} con los de aquí: su Agmen ({self.version}) es "
+                     f"anterior. Si no son los mismos en los dos robot.toml, {risk}. Actualiza Agmen en {self.name} (pip "
+                     f"install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr agmen run")
 
     @property
     def waiting(self) -> bool:
@@ -3373,7 +3571,8 @@ class AgentLink:
 
         return (f"lo que hay que mandarle para abrir la sesión no cabe en un mensaje de {MAX_LINE} bytes: lo escrito de "
                 f"sus nodos en robot.toml ocupa {size('nodos')}, los nombres de [[joints]] "
-                f"{size('nombres', 'nombres_exigidos')} y sus ganancias {size('ganancias')}. Acorta cmd y env de los "
+                f"{size('nombres', 'nombres_exigidos')}, sus ganancias {size('ganancias')} y los [[mux]] "
+                f"{size('muxes')}. Acorta cmd y env de los "
                 f"nodos con machine = \"{self.name}\" (ej. pásales un archivo), usa nombres de articulación más cortos, "
                 f"o usa un solo número en kp y kd (ej. kp = 20.0) donde todas las articulaciones lleven la misma "
                 f"ganancia")

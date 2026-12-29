@@ -66,6 +66,10 @@ escuchando `/cmd` como siempre.
 (`listen = "127.0.0.1:7510"`, `output = "127.0.0.1:7500"`), por ejemplo si
 un nodo no usa el hub.
 
+Si la laptop y el robot tienen un `[[mux]]` distinto (otra salida, otra entrada, otra
+prioridad o `hold_ms`), `agmen run` no arranca. Lo explica el
+[capítulo 19](19-articulaciones.md#dos-computadoras-con-robottoml-distintos).
+
 ## 3. Pruébalo
 
 ```bash
