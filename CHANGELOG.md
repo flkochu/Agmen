@@ -25,9 +25,11 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `agmen/msgs.agmen`: `LaserScan` (una vuelta de láser), `PointCloud` (con
   `PackedElementField` y `NumericType`), `Grid` (un mapa 2D), `PosesInFrame` (un camino),
   `FrameTransforms` (con `FrameTransform`) y `JointTrajectory` (un `tensor<f32,2>` de
-  `[T, N]`). Llevan los campos de Foxglove, con `timestamp` y `frame_id`. `NumericType`
-  tiene `FLOAT16 = 9` (RFC 0013 §5.3). Un puente con ROS 2 traduce por nombre, nunca por
-  número.
+  `[T, N]`). Los que existen en Foxglove llevan sus mismos campos. `LaserScan`, `PointCloud`,
+  `Grid` y `PosesInFrame` dicen su `timestamp` y su `frame_id`. `JointTrajectory` lleva
+  `timestamp` y el nombre de su grupo, y `FrameTransforms`, la hora y los dos marcos en cada
+  transformación. `NumericType` tiene `FLOAT16 = 9` (RFC 0013 §5.3). Un puente con ROS 2
+  traduce por nombre, nunca por número.
 - **Python: `as_array()` y `from_array()`** de `LaserScan`, `PointCloud` y `Grid`, y de
   `JointTrajectory`. Con NumPy, usan la memoria del arreglo sin copiarla cuando puede. Sin
   NumPy, los mensajes se arman y se leen con listas (`from_array()` pide NumPy).
@@ -40,27 +42,36 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   un error. Un mapa cuyo máximo es 1 con `occupied=100` avisa una vez por proceso.
 - **`JointTrajectory.check()`** en Python y **`agmen::msgs::check()`** en C++
   (`<agmen/trajectory.hpp>`): la forma `[T, N]` contra los instantes, los tiempos en orden,
-  las posiciones sin `nan`, y `joints` no vacío. No se llama al decodificar, para que
-  `agmen topic echo` pueda mostrar un mensaje malo. Quien mueve el robot lo llama.
+  las posiciones sin `nan` ni infinito, y `joints` no vacío. No conoce tu robot: no revisa
+  que el grupo exista, cuántas articulaciones tiene, los límites, la velocidad ni dónde está
+  el brazo. No se llama al decodificar, para que `agmen topic echo` pueda mostrar un mensaje
+  malo. Quien mueve el robot lo llama.
 - **C++**: los mensajes grandes son `struct` con `std::vector` y, para `tensor`,
   `agmen::Tensor<T>` (`shape` y `data`, en orden de renglones).
 - **Panel: el inspector muestra un resumen** de cada mensaje grande (sus campos, el rayo
   más cerca y el más lejos, las celdas libres, ocupadas y sin saber), no sus datos. La
   página pide cada topic grande con `summary: true` (RFC 0002 §5.2).
 - **Foxglove recibe `LaserScan`, `PointCloud`, `Grid`, `PosesInFrame` y `FrameTransforms`**
-  (este último en `/tf`) con sus esquemas oficiales. `JointTrajectory` no va a Foxglove:
-  Foxglove no tiene un tipo para ella. Un mensaje que Foxglove no puede dibujar no se manda,
-  y el aviso dice por qué: un `nan` o un infinito en una pose, en los ángulos o en el tamaño
-  de una celda, o un cuaternión que no mide 1. Si el `frame_id` no está en `/frames` ni en
-  `/tf`, se manda y se avisa: no se puede dibujar junto al robot. Un rayo sin eco sale como `1e999`. Un `PosesInFrame` en vivo con más de 5000
-  poses no se manda, y se avisa (la grabación y `agmen export` las escriben todas).
-- **Red lenta en el panel y en Foxglove**: lo chico pasa primero. De un topic grande que la
-  red no alcanza, llega solo el más nuevo, y dos cámaras van por turnos. Un navegador que no
-  lee no le quita la imagen a nadie. Entre todas las conexiones se guardan hasta 128 MiB de
-  mensajes grandes en espera. Si la red no alcanza para un topic, el panel lo dice con un
-  mensaje `error` que trae `topic`, deja de mandarlo y vuelve a probar después de una pausa
-  que crece (50 veces lo que tardó, hasta 10 min). La página recibe `state.late_ms` (cuánto
-  tarda en llegarle lo que se le manda) y `bridge.dropped` (mensajes que no se mandaron).
+  (este último en `/tf`) con sus esquemas oficiales. `JointTrajectory` llega como datos
+  (JSON), sin dibujo: Foxglove no tiene un tipo para ella. Un mensaje que Foxglove no puede
+  dibujar no se manda, y el aviso dice por qué: un `nan` o un infinito en una pose, en los
+  ángulos o en el tamaño de una celda, un cuaternión que no mide 1, datos que no cuadran con
+  sus medidas, o más de 64 MiB en JSON. Si el `frame_id` no está en `/frames` ni en `/tf`,
+  se manda y se avisa: no se puede dibujar junto al robot. Un `PosesInFrame` en vivo con más
+  de 5000 poses no se manda, y se avisa (la grabación y `agmen export` las escriben todas).
+- **Un láser en Foxglove**: un rayo sin eco (`+inf`) y una lectura mala (`nan`) salen como `1e999`, y
+  uno demasiado cerca (`-inf`), como `-1e999`. Foxglove no dibuja ninguno: **que no se vea nada
+  enfrente no quiere decir que esté libre**. El aviso cuenta solo las lecturas malas. Si
+  `intensities` trae `nan` o infinito, el láser va sin intensidades, y se avisa.
+- **Red lenta en el panel y en Foxglove**: lo chico pasa antes que lo grande que espera (a
+  lo que ya va saliendo no lo puede adelantar). De un topic grande que la red no alcanza,
+  llega solo el más nuevo, y dos cámaras van por turnos. Un navegador que no lee no le quita
+  la imagen a nadie. Entre todas las conexiones se guardan hasta 128 MiB de mensajes grandes
+  en espera. Si la red no alcanza para un topic, el panel lo dice con un mensaje `error` que
+  trae `topic` (a Foxglove, con un `status`), deja de mandarlo y vuelve a probar después de
+  una pausa (50 veces lo que tardó, hasta 10 min). Quitar el topic y volver a ponerlo la
+  termina antes. La página recibe `state.late_ms` (cuánto tarda en llegarle lo que se le
+  manda) y `bridge.dropped` (mensajes que no se mandaron).
 - **`scripts/foxglove_check.py`** prueba los cinco tipos de Foxglove con el cliente oficial
   (`@foxglove/ws-protocol`). No se probó la aplicación de Foxglove.
 - **`examples/tutorial/sensores_grandes.py`**: un sensor de mentira (láser, nube, mapa y
@@ -212,30 +223,41 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
 ### Cambiado
 - **`Imagen.from_array()` ya no trunca el `timestamp`**: un decimal (`timestamp=1.5`) es
   error y dice que son nanosegundos enteros (`agmen.clock.now_ns()`). Antes se guardaba como
-  `1`. Un arreglo con máscara (`np.ma`) también es error: la máscara no viaja, y el error
-  dice con qué llenarlo.
+  `1`.
+- **Un arreglo con máscara de NumPy (`np.ma`) ahora es error donde antes se publicaba lo
+  tapado**: en `Imagen.from_array()`, en cualquier lista, `bytes` o `tensor` de un mensaje
+  (`Imagen(data=…)`, un `f64[]` tuyo) y en `gains(...).fill(cmd)`. También un `bool` tapado,
+  que antes salía como `False`. La máscara no viaja; el error dice con qué llenar esos
+  lugares, por ejemplo `arreglo.filled(np.nan)`. En un campo de tamaño fijo con decimales
+  (`JointState[N]`, `Twist`) no cambia nada: lo tapado sale como `nan`.
+- **Un cliente WebSocket propio que no contesta los pings ya no recibe mensajes de 64 KiB o
+  más** (una imagen, una nube), ni en el panel ni en Foxglove. El panel usa esos pings para
+  medir la red, y a los 5 s le dice por qué. Qué hacer: contesta cada ping con un pong que
+  lleve los mismos bytes. Los navegadores y casi todas las librerías ya lo hacen solos.
 - **En C++, un `tensor` sin llenar nace con su forma en cero**, como en Python. Antes,
-  publicar un `JointTrajectory` con solo `positions` lanzaba una excepción. No cambia ningún
+  publicar un mensaje tuyo con un `tensor` sin llenar lanzaba una excepción. No cambia ningún
   byte ni el `schema_id`. **Vuelve a generar los `.hpp` que usen `tensor`** con
   `python -m agmen gen ARCHIVO.agmen --cpp CARPETA`.
-- **Un `tensor` en `agmen topic echo --json`** sale como `{"shape": [...], "data": [...]}`
-  cuando NumPy no está instalado, y como listas anidadas cuando sí lo está. El panel y
-  Foxglove siempre usan `{"shape", "data"}`. `nan` e infinito salen como `null`.
-
+- **Un `tensor` llega a Foxglove siempre como `{"shape": [...], "data": [...]}`**, en vivo y
+  con `agmen export`. Antes, si el robot tenía NumPy, llegaba como listas anidadas: si una
+  gráfica tuya de Foxglove leía esas listas, cambia su ruta para leer `data`. `agmen topic
+  echo --json` no cambió.
 - **Ahora son error, en `robot.toml`, valores que antes cargaban**: `before = ""` (ahora
   `before` es una lista de comandos), `[web] http = 8080` (un número; `http` es un texto con
   su puerto, también con `enabled = false`), y `name = 1.5` en una entrada de `[[mux.input]]`
   (un nombre es un texto). Cada error dice cómo escribirlo.
-- **Los nombres `Frame`, `FrameKind`, `JointType`, `JointGroup`, `TopicFrame` y `FrameTree`
-  quedan ocupados** al importar `agmen/msgs.agmen`. Un `.agmen` que importa ese archivo y
-  define uno de esos nombres da error con las dos salidas: usar el de Agmen, o cambiarle el
-  nombre (cambiarlo cambia su `schema_id`).
+- **Los nombres `Frame`, `FrameKind`, `JointType`, `JointGroup`, `TopicFrame`, `FrameTree`,
+  `LaserScan`, `NumericType`, `PackedElementField`, `PointCloud`, `Grid`, `PosesInFrame`,
+  `FrameTransform`, `FrameTransforms` y `JointTrajectory` quedan ocupados** al importar
+  `agmen/msgs.agmen`. Un `.agmen` que importa ese archivo y define uno de esos nombres da
+  error con las dos salidas: usar el de Agmen, o cambiarle el nombre (cambiarlo cambia su
+  `schema_id`).
 - **`/frames` y `/tf` ahora son nombres de Agmen.** Si tu `robot.toml` los usa para otra cosa
   (un `[[topic]]` con otro `type`, un `[[mux]]`, el `state` de un `[[joints]]`, el teleop o un
   mando del panel), `agmen run` ya no arranca y dice quién lo usa. Y si un nodo usa
   `/frames` con otro tipo, el hub lo rechaza. Qué hacer: cambia el nombre de ese
   topic, en `robot.toml` y en tus nodos (por ejemplo, `/mis_marcos`). `/tf` con el tipo
-  `FrameTransforms` se acepta, pero Foxglove todavía no muestra esos marcos: solo los de `/frames`.
+  `FrameTransforms` se acepta, y sus marcos van a Foxglove junto con los de `/frames`.
 - **Un topic que mueve un marco no lleva `frame`**: `[[topic]] name = "/odom"` con `frame`,
   aunque coincida con el del marco, es un error que pide quitarlo.
 - **Un `[[frame]]` que contradice al modelo es un error** sin `override = true`. Con
@@ -285,8 +307,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   mandaron", sin decir por qué. Ahora una imagen de 1080p (6.2 MB) llega, y lo que no cabe
   se dice. Límite conocido: en una red de 0.5 MB/s, la primera imagen sin comprimir tarda
   unos 12 s en llegar y el panel se congela ese tiempo. Usa `ImagenComprimida`.
-- **Un mensaje grande ya no atrasa a los chicos en una red lenta.** Antes, todo iba en una
-  sola cola, en orden: una imagen que tardaba en salir dejaba esperando a los demás.
+- **Un mensaje grande atrasa mucho menos a los chicos en una red lenta.** Antes, todo iba en una
+  sola cola, en orden: varias imágenes en espera dejaban atrás a los demás. Ahora lo chico espera,
+  como mucho, a que termine lo que ya va saliendo.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía

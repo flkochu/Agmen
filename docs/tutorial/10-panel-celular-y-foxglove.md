@@ -208,6 +208,9 @@ Notas:
 - Los mensajes grandes (un láser, una nube de puntos, un mapa) también llegan a
   Foxglove con sus tipos oficiales, y en el panel se ven como un resumen, no como
   megas de números. Lo que no se manda y por qué, en el capítulo 21.
+- ¿Escribes tu propio cliente WebSocket? Contesta cada ping con un pong. Si no, el panel no te
+  manda los mensajes de 64 KiB o más. Las librerías de WebSocket casi siempre lo hacen solas,
+  mientras sigas leyendo.
 - Desde la versión web de Foxglove, el navegador solo te deja conectar a tu
   propia computadora. Para ver un robot en otra máquina usa la app de
   escritorio con el link de `--red` (`ws://192.168.1.20:8080/ws?t=…`).

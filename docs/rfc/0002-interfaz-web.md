@@ -118,9 +118,13 @@ Reglas:
   1 kHz llega 1 de cada 10. Cada pestaña pide lo suyo.
 - **Lo chico pasa primero** (bloque 5): un mensaje grande espera aparte y no ocupa la cola de lo
   chico. De un topic grande que la red no alcanza llega solo el más nuevo (`key`), y dos topics
-  grandes van por turnos. Lo grande que va en camino se mide por ventanas de 0.1 s; si una
-  conexión no contesta, deja de recibir grandes. Entre todas las conexiones, lo que espera
-  tiene un tope de 128 MiB.
+  grandes van por turnos. Lo chico pasa antes que lo grande que espera, pero no puede adelantar a
+  lo que ya va saliendo. Entre todas las conexiones, lo que espera tiene un tope de 128 MiB.
+- **Hay que contestar los pings** (bloque 5): un mensaje es grande desde 64 KiB. El panel
+  manda un ping antes y otro después de cada uno, y con eso mide la red. A un cliente que no
+  contesta cada ping con un pong que lleve los mismos bytes (RFC 6455 §5.5.3) no se le
+  mandan mensajes grandes, y se le dice con un `error` (en Foxglove, con un `status`). Los
+  navegadores y las librerías de WebSocket contestan solos.
 - **Mandar nunca bloquea** (regla 12): cada conexión tiene su cola acotada
   (4 MiB). Si un celular con mala señal no da abasto, se descartan *datos*
   (se cuentan en `state.bridge.dropped`) y nunca se frena al puente ni a los
@@ -142,13 +146,18 @@ solo para ellos**, el puente convierte a JSON:
 
 - Mensajes grandes (bloque 5, RFC 0013 §3.5): `LaserScan`, `PointCloud`, `Grid` y
   `PosesInFrame` salen con su esquema oficial de Foxglove (`foxglove.LaserScan`…), y
-  `FrameTransforms` en `/tf` (`foxglove.FrameTransforms`). Un tensor sale como
-  `{"shape": [...], "data": [...]}`; un `nan` o un infinito, como `null`, salvo el rayo sin eco de
-  un láser, que sale como `1e999` (un lector de JSON que no conoce el infinito lo rechazaría).
-  `JointTrajectory` no se manda: Foxglove no tiene tipo para ella. Un mensaje con `nan` o
-  infinito en una pose, en los ángulos o en el tamaño de una celda, o con un cuaternión que no
-  mide 1, no se manda, y el aviso dice por qué. En vivo, un `PosesInFrame` de más de 5000
-  poses no se manda (la grabación y `agmen export` van todas).
+  `FrameTransforms` en `/tf` (`foxglove.FrameTransforms`). Un tensor sale como `{"shape":
+  [...], "data": [...]}`; un `nan` o un infinito, como `null`, salvo en los `ranges` de un
+  láser: un rayo sin eco (`+inf`) y una lectura mala (`nan`) salen como `1e999`, y uno
+  demasiado cerca (`-inf`), como `-1e999` (un lector de JSON estricto puede rechazarlos).
+  Foxglove no dibuja ninguno de los tres (RFC 0013 §5.3): que no se vea nada no quiere decir
+  que esté libre. Solo las lecturas malas dan un aviso. `JointTrajectory` sale como datos,
+  con el JSON de siempre y sin dibujo: Foxglove no tiene un tipo para ella. No se manda, y
+  el aviso dice por qué, un mensaje con `nan` o infinito en una pose, en los ángulos o en el
+  tamaño de una celda, con un cuaternión que no mide 1, con datos que no cuadran con sus
+  medidas, o que pasa de 64 MiB en JSON. Un láser con `nan` o infinito en `intensities` se
+  manda sin intensidades. En vivo, un `PosesInFrame` de más de 5000 poses no se manda (la
+  grabación y `agmen export` las llevan todas).
 - `serverInfo` sin capacidades: no se publica desde Foxglove todavía.
 - Se prueba en el CI con el **cliente oficial** `@foxglove/ws-protocol`
   (`scripts/foxglove_check.py`).

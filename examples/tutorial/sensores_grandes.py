@@ -4,7 +4,13 @@ No hay hardware: este script inventa los datos con NumPy. Sirve para ver los
 mensajes grandes en `agmen topic echo`, en el panel y en Foxglove sin tener un
 láser de verdad. Un robot de verdad los calcula con sus sensores.
 
-    python examples/tutorial/sensores_grandes.py       # 20 mensajes de cada uno, a 5 Hz, y se acaba
+Abre tres terminales en la carpeta del repositorio, en este orden:
+
+    agmen hub                                       # 1: el directorio de topics (déjalo corriendo)
+    agmen topic echo /laser --count 1               # 2: se queda esperando un mensaje
+    python examples/tutorial/sensores_grandes.py    # 3: 20 mensajes de cada uno, a 5 Hz, y se acaba
+
+Si abres el 2 cuando el 3 ya se acabó, se queda esperando: vuelve a correr el 3.
 """
 
 import math

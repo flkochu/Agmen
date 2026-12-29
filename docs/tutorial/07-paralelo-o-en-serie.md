@@ -71,8 +71,8 @@ se acerca a ×2.)
 | Panel | Varios navegadores conectados no se hacen esperar entre sí |
 | Dentro de un nodo | Un control a 1 kHz y una IA lenta en **otro grupo** del mismo nodo no se frenan (ver la sección 4) |
 | Cámara | Una cámara de 27 MB/s al panel no frena al control a 1 kHz, aunque un navegador no lea |
-| Articulaciones y Foxglove | 12 articulaciones a 500 Hz, con un Foxglove que mira sus marcos, no pierden ciclos por eso |
-| Nube | Una nube de 100 000 puntos a 10 Hz, con Foxglove y el inspector, no frena al control (capítulo 21) |
+| Articulaciones y Foxglove | Con 12 articulaciones a 500 Hz y un Foxglove que mira sus marcos, el control a 1 kHz casi no cambia (arriba: 26 ciclos saltados, contra 14 sin Foxglove) |
+| Nube | Una nube de 100 000 puntos a 10 Hz, con Foxglove y el inspector, casi no cambia al control (arriba: 19 ciclos saltados, contra 7 sin nadie mirando; capítulo 21) |
 
 ## 3. El cuello de botella que encontramos (y corregimos)
 

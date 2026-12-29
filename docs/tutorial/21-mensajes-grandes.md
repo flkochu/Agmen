@@ -12,9 +12,11 @@ sin código extra.
 
 Hay tres ideas que te ahorran errores:
 
-1. **Todo mensaje grande lleva `timestamp` y `frame_id`.** El `timestamp` son
-   nanosegundos enteros (`agmen.clock.now_ns()`), y el `frame_id` dice en qué
-   marco están los datos (capítulo 20).
+1. **Un dato dice cuándo y dónde se midió.** `LaserScan`, `PointCloud`, `Grid` y
+   `PosesInFrame` llevan `timestamp` y `frame_id`. El `timestamp` son nanosegundos
+   enteros (`agmen.clock.now_ns()`), y el `frame_id` dice en qué marco están los datos
+   (capítulo 20). `JointTrajectory` no tiene `frame_id`: lleva `timestamp` y, en
+   `joints`, el nombre de su grupo de articulaciones.
 2. **`inf` y `nan` son respuestas válidas.** En un láser, `inf` quiere decir "el
    rayo no tocó nada", `-inf` quiere decir "hay algo **demasiado cerca** para
    medirlo" y `nan` quiere decir "la lectura salió mal". Nunca los cambies por
@@ -30,7 +32,8 @@ Hay tres ideas que te ahorran errores:
 | `PosesInFrame` | un camino: varias poses en un mismo marco | `poses` |
 | `JointTrajectory` | una trayectoria de N articulaciones en T instantes | `positions`, de forma `[T, N]` |
 
-`FrameTransforms` (las transformaciones de `/tf`) ya lo viste en el capítulo 20.
+`FrameTransforms` (las transformaciones de `/tf`) ya lo viste en el capítulo 20. Cada
+transformación lleva su propia hora y sus dos marcos.
 
 Para los ejemplos necesitas NumPy (`pip install numpy`). Un poco más adelante
 verás que sin NumPy también funciona, con listas.
@@ -65,20 +68,34 @@ Dos cosas para entender:
   `points(keep_invalid=True)` quedan como `nan`, y el punto k sigue siendo el del
   rayo k.
 
-⚠️ **Para frenar ante un obstáculo, compara las distancias, no los puntos.** Con
-`ranges < 0.5`, un rayo con algo **demasiado cerca** (`-inf`) cuenta como obstáculo, que
-es lo que quieres. `points()` lo deja fuera, igual que a los rayos sin eco. Una lectura
-mala (`nan`) no cuenta en ninguna comparación: si todo el láser da `nan`, no quiere decir
-que el camino esté libre, así que revísalo aparte con `np.isnan`:
+⚠️ **Para frenar ante un obstáculo, compara las distancias, no los puntos.** `points()`
+deja fuera un rayo con algo **demasiado cerca** (`-inf`), igual que a los rayos sin eco.
+
+Un mensaje que llega de la red trae `ranges` como una lista de Python, y
+`scan.ranges < 0.5` da error. Usa `scan.as_array()`, que te da un arreglo:
 
 <!-- tutorial_check: comparar-inf -->
 ```python
 import numpy as np
+from agmen import wire
+from agmen.msgs import LaserScan
 
-r = np.array([1.0, -np.inf, np.nan, 2.0])
-print((r < 0.5).any())    # True  el -inf cuenta
-print((r < 0.5)[2])       # False  el nan no cuenta
+# Un mensaje igual al que recibe tu nodo: se hace bytes, como al mandarlo, y se vuelve a leer.
+enviado = LaserScan.from_array(np.array([1.0, -np.inf, np.nan, 2.0]), -1.0, 1.0, timestamp=1, frame_id="laser")
+_, scan = wire.decode(LaserScan, wire.encode(enviado, 1, topic="/laser"))
+
+print(type(scan.ranges).__name__)    # list
+distancias = scan.as_array()
+print((distancias < 0.5).any())      # True  el -inf cuenta: hay algo demasiado cerca
+print(np.isnan(distancias).any())    # True  hay una lectura mala: en ese rayo no sabes si está libre
+print((distancias < 0.5)[2])         # False  por eso va aparte: el nan no cuenta en la comparación
 ```
+
+- **`-inf` es un obstáculo**, y `distancias < 0.5` lo cuenta. No lo quites antes con `np.isfinite`.
+- **`nan` no quiere decir libre.** Ninguna comparación lo cuenta: si todo el láser da `nan`,
+  `(distancias < 0.5).any()` dice `False`. Revísalo con `np.isnan` y decide qué hace tu robot.
+  Si tienes dudas, frena.
+- **Un láser sin rayos tampoco quiere decir libre.** Si `len(scan.ranges)` es 0, no mediste nada.
 
 ### Sin NumPy
 
@@ -96,7 +113,23 @@ print(len(scan.points()))                   # 2
 print(len(scan.points(keep_invalid=True)))  # 3
 ```
 
-`from_array()` sí necesita NumPy: sin él, da un error que dice `pip install numpy`.
+`from_array()` y `as_array()` sí necesitan NumPy: sin él, dan un error que dice
+`pip install numpy`. Para frenar, compara rayo por rayo. Las reglas son las mismas:
+
+<!-- tutorial_check: comparar-sin-numpy -->
+```python
+import math
+from agmen import wire
+from agmen.msgs import LaserScan
+
+# Un mensaje igual al que recibe tu nodo: se hace bytes, como al mandarlo, y se vuelve a leer.
+enviado = LaserScan(timestamp=1, frame_id="laser", start_angle=-1.0, end_angle=1.0,
+                    ranges=[1.0, -math.inf, math.nan, 2.0], intensities=[])
+_, scan = wire.decode(LaserScan, wire.encode(enviado, 1, topic="/laser"))
+
+print(any(r < 0.5 for r in scan.ranges))          # True  el -inf cuenta: hay algo demasiado cerca
+print(any(math.isnan(r) for r in scan.ranges))    # True  hay una lectura mala: en ese rayo no sabes si está libre
+```
 
 ## 2. Una nube de puntos
 
@@ -174,10 +207,19 @@ print("trayectoria OK")      # trayectoria OK
 ```
 
 `check()` revisa que las formas cuadren, que los tiempos vayan en orden, que no
-haya `nan` en las posiciones y que `joints` diga el nombre del grupo de
-`[[joints]]` (capítulo 19). Si algo falla, lanza un error. Quien mueve el robot
-debe llamarlo: al leer un mensaje, Agmen no lo revisa, para que puedas ver también
-los malos.
+haya `nan` ni infinito en las posiciones y que `joints` no esté vacío. Ahí va el
+nombre de un grupo de `[[joints]]` (capítulo 19), pero `check()` no revisa que ese
+grupo exista. Si algo falla, lanza un error. Quien mueve el robot debe llamarlo: al
+leer un mensaje, Agmen no lo revisa, para que puedas ver también los malos.
+
+⚠️ **`check()` no conoce tu robot.** Una trayectoria puede pasar `check()` y aun así ser
+peligrosa. No revisa:
+
+- que el grupo exista en `robot.toml`, ni que N sea su número de articulaciones;
+- los límites de cada articulación, ni la velocidad;
+- que el primer instante esté cerca de donde está el brazo ahora.
+
+Eso lo tiene que revisar quien mueve el robot, antes de mover.
 
 ## 5. Lo que dice el error
 
@@ -268,8 +310,8 @@ agmen.wire.WireError: JointTrajectory: no dice qué articulaciones mueve (joints
 Dos cosas que conviene saber:
 
 - **Un cuaternión en ceros** (`x`, `y`, `z` y `w` en 0) no da error al crear el
-  mensaje. Un cuaternión sano mide 1. Foxglove y el panel no mandan una pose con un
-  cuaternión que no mide 1: ese mensaje no llega, y el panel lo dice.
+  mensaje. Un cuaternión sano mide 1. Si no mide 1, Foxglove no recibe ese mensaje, y
+  el panel lo dice en los logs. El inspector del panel sí lo enseña, para que veas qué trae.
 - **`Imagen(timestamp=1.5)` escrito a mano** (sin `from_array()`) todavía no da
   error: se guarda como `1`. Mientras eso se arregla, pasa un entero, como
   `timestamp=agmen.clock.now_ns()`.
@@ -342,7 +384,8 @@ en el CHANGELOG).
 El panel no manda a tu navegador una nube de 100 000 puntos: sería demasiado. Para
 un mensaje grande manda un **resumen**, y el inspector lo muestra. Así se ve un
 láser con cinco rayos, uno sin eco (`+inf`), uno demasiado cerca (`-inf`) y uno
-con lectura mala (`nan`):
+con lectura mala (`nan`). El resumen solo sale en vivo: si abres una grabación en el panel,
+el inspector enseña los campos del mensaje.
 
 <!-- tutorial_check: resumen-laser -->
 ```
@@ -389,23 +432,34 @@ trayectoria, sus instantes y su forma.
 ## 8. Lo que ves en Foxglove
 
 Foxglove recibe cinco de estos mensajes con su tipo oficial: `LaserScan`,
-`PointCloud`, `Grid`, `PosesInFrame` y `FrameTransforms` (en `/tf`). Hay tres
-cosas que no se mandan, y el panel lo dice:
+`PointCloud`, `Grid`, `PosesInFrame` y `FrameTransforms` (en `/tf`).
+`JointTrajectory` llega como datos, sin dibujo: Foxglove no tiene un tipo para ella.
+La puedes ver en un panel **Raw Messages**.
 
-- **`JointTrajectory`**: Foxglove no tiene un tipo para ella. Se ve en el panel
-  de Agmen, no en Foxglove.
+Hay mensajes que no se mandan, y el panel dice por qué en los logs:
+
 - **Un mensaje con `nan` o infinito en una pose, en los ángulos o en el tamaño de
   una celda.** Foxglove no lo puede dibujar: el mensaje no se manda, y lo que ves
   es el último bueno.
+- **Un mensaje con un cuaternión que no mide 1**, como uno en ceros.
+- **Un mensaje con datos que no cuadran**, como la nube de 13 bytes de la sección 5.
+- **Un mensaje que pasa de 64 MiB** ya convertido a JSON.
 - **Un `PosesInFrame` con más de 5000 poses** (un camino largo): en vivo, ese mensaje
   no se manda. El aviso dice cómo publicarlo (una de cada tantas).
   En la grabación y con `agmen export` sí van todas.
 
-Dos detalles que parecen raros:
+⚠️ **Que en Foxglove no se vea nada enfrente no quiere decir que esté libre.** Un rayo sin
+eco (`+inf`), uno con algo demasiado cerca (`-inf`) y una lectura mala (`nan`) se ven igual:
+Foxglove no dibuja ninguno. El aviso cuenta solo las lecturas malas. Para saber cuántos
+hay de cada uno, mira el inspector del panel.
 
-- Un rayo sin eco sale en Foxglove como `1e999`. JSON no tiene un número infinito,
-  y Foxglove lee `1e999` como infinito. Un lector de JSON muy estricto puede
-  rechazar el archivo exportado: por eso el aviso cuenta esos rayos.
+Tres detalles que parecen raros:
+
+- Un rayo sin eco y una lectura mala salen en Foxglove como `1e999`, y uno demasiado
+  cerca, como `-1e999`. JSON no tiene un número infinito, y Foxglove los lee como infinito. Un
+  lector de JSON muy estricto puede rechazar el archivo exportado.
+- Si `intensities` trae un `nan` o un infinito, el láser se manda sin intensidades, y
+  sale un aviso.
 - Si el `frame_id` no está en `/frames` ni en `/tf`, el mensaje sí llega, pero Foxglove
   no puede dibujarlo junto al robot, y sale un aviso. El capítulo 20 dice cómo declararlo.
 
@@ -436,48 +490,89 @@ Lo que hay que hacer:
 - **Pruébalo otra vez.** El aviso dice cuándo vuelve a probar el panel. Si tu red
   ya mejoró, quita el topic del panel y vuelve a ponerlo, o recarga la página.
 
-Lo chico no espera a lo grande: un `Twist` o un `JointState` pasa primero, aunque
-haya una imagen en camino. Y si varios mensajes del mismo topic se acumulan porque
-la red no da, solo llega el más nuevo. Un navegador que no lee no frena a los
-demás: el panel guarda hasta 128 MiB de mensajes grandes en espera, y lo que no
-cabe se descarta y se dice.
+Lo chico, como un `Twist` o un `JointState`, pasa antes que lo grande que espera. Pero no
+puede adelantar a una imagen que ya va saliendo: espera a que termine. Y si varios
+mensajes grandes del mismo topic se acumulan porque la red no da, solo llega el más nuevo.
+
+Un navegador que no lee no frena a los demás. El panel guarda hasta 128 MiB de mensajes
+grandes en espera, entre todos los navegadores y Foxglove. Lo que no cabe se descarta y se
+cuenta: deja el ratón sobre el uso de CPU del panel y verás "mensajes que no se mandaron".
 
 **Límite que conviene conocer:** en una red de medio MB/s, la primera imagen sin
-comprimir (una de 1080p, de 6.2 MB) tarda unos 12 s en llegar. Eso sale de hacer la
-cuenta (6.2 MB entre 0.5 MB/s), no de medirlo en una red real. Mientras tanto, el
-panel se congela. Por eso, en una red así, usa `ImagenComprimida`.
+comprimir (una de 1080p, de 6.2 MB) tarda unos 12 s en llegar. Mientras tanto, el
+panel se congela. Lo medimos en una red simulada, no en una real. Por eso, en una red
+así, usa `ImagenComprimida`.
+
+**Si escribes tu propio cliente WebSocket**, contesta cada ping con un pong que lleve los
+mismos bytes. Con eso el panel mide tu red. Si no contestas, no recibes los mensajes de
+64 KiB o más. Los navegadores y casi todas las librerías de WebSocket lo hacen solos, mientras
+sigas leyendo.
 
 ## 10. Un sensor de mentira para probar
 
 El repositorio trae `examples/tutorial/sensores_grandes.py`. No necesita hardware:
 publica un láser, una nube, un mapa y una trayectoria, 20 veces cada uno.
 
-Con el hub de Agmen corriendo en esta computadora:
+Abre tres terminales en la carpeta del repositorio, y sigue este orden.
 
+**Terminal 1**, el directorio de topics. Déjalo corriendo (`agmen run` lo trae solo):
+
+<!-- tutorial_check: orden-hub -->
 ```bash
-agmen hub &                                   # el directorio de topics (agmen run lo trae solo)
-python examples/tutorial/sensores_grandes.py  # publica /laser, /nube, /mapa y /trayectoria
-agmen topic echo /laser --count 1             # ve un mensaje de /laser, resumido
+agmen hub
 ```
+
+**Terminal 2**, para ver un mensaje de `/laser`. Se queda esperando a que llegue:
+
+<!-- tutorial_check: orden-echo -->
+```bash
+agmen topic echo /laser --count 1
+```
+
+**Terminal 3**, el sensor de mentira. Publica unos 4 segundos y termina:
+
+<!-- tutorial_check: orden-sensor -->
+```bash
+python examples/tutorial/sensores_grandes.py
+```
+
+En la terminal 2 sale el mensaje. Estas son algunas de sus líneas:
 
 <!-- tutorial_check: echo-laser -->
 ```
   frame_id: 'laser'
   start_angle: -3.14159
   end_angle: 3.14159
+  ranges: [2, 2, 2, … 36 elementos]
+  intensities: []
 ```
 
+¿La terminal 2 se quedó esperando? El sensor ya había terminado cuando la abriste. Vuelve a
+correr el de la terminal 3. Al final, cierra el hub con Ctrl+C.
+
 `agmen topic echo` resume los campos grandes. Una lista de números sale con sus
-primeros valores y el total, como `ranges: [2, 2, 2, … 36 elementos]`, y un tensor
-sale como `tensor [2, 2] float32`: el tamaño, no todos los números. Para ver todo
-en una línea de JSON, usa `--json`.
+primeros valores y el total. Un tensor sale con su tamaño, no con todos sus números:
+`positions` de `/trayectoria` sale como `tensor [3, 2] float32`. Para ver todo en una
+línea de JSON, usa `--json`.
 
 ## 11. Si ya usabas Agmen
 
-Los mensajes de esta sección son nuevos, así que no rompen tu código de antes.
-Lo que sí cambió es `Imagen.from_array()`, que ya existía: un `timestamp` con
-decimales ahora es un error, y un arreglo con máscara (`np.ma`) también. El error
-dice cómo arreglarlo.
+Los mensajes de este capítulo son nuevos, pero hay cambios que pueden dar un error en tu
+código de antes. Cada error dice cómo arreglarlo.
+
+**Los nombres nuevos quedan ocupados.** Si tu `.agmen` importa `agmen/msgs.agmen` y define un
+`Grid`, un `PointCloud` u otro de estos nombres, ahora da error: `LaserScan`, `NumericType`,
+`PackedElementField`, `PointCloud`, `Grid`, `PosesInFrame`, `FrameTransform`,
+`FrameTransforms` y `JointTrajectory`. Usa el de Agmen, o cámbiale el nombre al tuyo.
+
+**`Imagen.from_array()` no acepta un `timestamp` con decimales.**
+
+**Un arreglo con máscara (`np.ma`) es un error donde antes se publicaba lo tapado:** en
+`Imagen.from_array()`, en cualquier lista, `bytes` o `tensor` de un mensaje (como
+`Imagen(data=...)` o un `f64[]` tuyo) y en `gains(...).fill(cmd)` (capítulo 19). También un
+`bool` tapado, que antes salía como `False`.
+
+**Tu propio cliente WebSocket tiene que contestar los pings** para recibir lo grande (sección 9).
 
 En C++, si generaste un `.hpp` con `tensor`, vuelve a generarlo con
 `python -m agmen gen tu_archivo.agmen --cpp tu_carpeta`. Antes, un tensor sin
@@ -488,18 +583,21 @@ llenar daba una excepción al publicarse. Ahora nace con forma `[0, 0]`.
 - Sin NumPy, `agmen topic echo --json` escribe un tensor como
   `{"shape": [2, 2], "data": [0.0, 1.5, 0.25, 2.0]}`.
 - Con NumPy, lo escribe como listas anidadas: `[[0.0, 1.5], [0.25, 2.0]]`.
-- El panel y Foxglove siempre usan `{"shape", "data"}`.
+- El panel y Foxglove siempre usan `{"shape", "data"}`. En Foxglove esto cambió: antes, si el
+  robot tenía NumPy, recibía listas anidadas.
 
-Los números que no existen (`nan` e infinito) salen como `null` en
-`agmen topic echo --json`.
+⚠️ En `agmen topic echo --json`, `nan`, `+inf` y `-inf` salen los tres como `null`. No se
+distingue un rayo sin eco de uno demasiado cerca: **no uses ese JSON para decidir si algo
+estorba**.
 
 ## 12. Lo que no está probado
 
 - **La aplicación real de Foxglove** no se probó. Lo que sí se probó es su
   cliente oficial (`@foxglove/ws-protocol`), con `scripts/foxglove_check.py`: ve
   los cinco tipos y cada uno cumple su esquema oficial.
-- **El límite de la red lenta** (sección 9) es una cuenta, no una medida en una red
-  real.
+  Tampoco vimos en la aplicación que un rayo infinito no se dibuje: es lo que esperamos.
+- **El límite de la red lenta** (sección 9) se midió en una red simulada de 0.5 MB/s, no en
+  una red real.
 
 ## Lo que aprendiste
 
@@ -509,6 +607,8 @@ Los números que no existen (`nan` e infinito) salen como `null` en
   un láser, con o sin NumPy.
 - `inf` y `nan` son respuestas válidas. Nunca pongas `0` en su lugar.
 - `occupied=` dice qué número es "ocupado" en tu mapa. Es obligatorio.
-- `check()` antes de mover un robot con una trayectoria.
+- Para frenar, compara las distancias: `-inf` es un obstáculo, y `nan` no quiere decir libre.
+- `check()` antes de mover un robot con una trayectoria. Después, compárala con tu robot: `check()`
+  no lo conoce.
 - El panel muestra un resumen de los mensajes grandes. Foxglove recibe los suyos.
 - Una imagen sin comprimir puede no caber en una red lenta: usa `ImagenComprimida`.

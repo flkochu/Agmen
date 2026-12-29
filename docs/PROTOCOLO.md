@@ -101,14 +101,19 @@ Los `schema_id` de `agmen/msgs.agmen` (en hexadecimal, los que comprueban C++ y 
 
 - `NumericType` es un `u8` con el valor de cada tipo de número en `data`: `UNKNOWN = 0`,
   `UINT8 = 1`, `INT8 = 2`, `UINT16 = 3`, `INT16 = 4`, `UINT32 = 5`, `INT32 = 6`, `FLOAT32 = 7`,
-  `FLOAT64 = 8` y `FLOAT16 = 9` (IEEE 754 de media precisión, en little-endian). `FLOAT16` está
-  desde 0.15.0: un lector anterior rechaza la nube completa.
+  `FLOAT64 = 8` y `FLOAT16 = 9` (IEEE 754 de media precisión, en little-endian).
 - Un puente con otro sistema traduce **por nombre**, nunca por número. En `sensor_msgs/PointField`
   el 9 es `INT64`.
 - Un `tensor<f32,2>` (como `positions` de `JointTrajectory`) va como `[forma, datos]` en orden de
   renglones. Una forma con 0 es un tensor vacío, y no es un error del formato.
-- Un `nan` o un infinito viajan tal cual. Quien los lee decide qué significan: un rayo con infinito
-  es "no tocó nada", y un `nan` en una posición es "sin objetivo".
+- Un `nan` o un infinito viajan tal cual, y lo que quieren decir depende del campo:
+  - En `ranges` de `LaserScan`, `+inf` es "no tocó nada". `-inf` es "hay algo **demasiado cerca**", y
+    cuenta como obstáculo. `nan` es una lectura mala: no quiere decir que esté libre.
+  - En `positions` de `JointTrajectory`, un `nan` o un infinito es un error, y `check()` lo rechaza. En
+    `velocities`, `accelerations` y `effort`, `nan` es "no lo mando" y un infinito es un error.
+    ("Sin objetivo de posición" es de otro mensaje: `position` en `JointCommand`.)
+- Al leer una `JointTrajectory` no se revisa nada de eso. Quien mueve el robot tiene que revisarla
+  antes, y comparar además con su robot: `check()` no conoce el grupo, los límites ni dónde está el brazo.
 
 ## Payload `compact` (encoding = 1)
 
