@@ -30,6 +30,7 @@ Cuando alguien los anuncia, el hub avisa si su tipo no trae una pose. Ver Hub._c
 from __future__ import annotations
 
 import difflib
+import errno
 import os
 import re
 import socket
@@ -282,6 +283,104 @@ def _names_hint(names: tuple[str, ...]) -> str:
     return f"{', '.join(names[:NAMES_SHOWN])}{more} ({len(names)} nombre{'' if len(names) == 1 else 's'})"
 
 
+def ephemeral_range() -> tuple[int, int]:
+    """Los puertos que el sistema reparte a quien no pide uno: en Linux los dice /proc (de fábrica, 32768 a 60999); en
+    Windows y macOS, los de fábrica."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range", encoding="ascii") as f:
+            low, high = f.read().split()
+            return int(low), int(high)
+    except (OSError, ValueError):
+        return 49152, 65535
+
+
+# Lo que puede seguir a `agmen` en una línea de comando: se copia solo si es una de estas palabras.
+_AGMEN_COMMANDS = ("hub", "run", "agent", "mux", "web", "frame", "topic", "node", "echo", "play", "record")
+
+
+def _program(args: list[str], comm: str) -> str:
+    """El nombre del programa, sin sus argumentos: ahí puede ir una clave, y esto acaba en el log. Con un intérprete de
+    Python, también el módulo (-m) o el guion; de agmen, además, cuál de sus comandos (así se sabe si es un agmen hub).
+    `args`: su línea de comando. `comm`: como lo llama el sistema, para el que reescribió la suya."""
+    first = args[0] if args else ""
+    if not first or any(c.isspace() for c in first):         # sin línea, o reescrita: "postgres: ana 10.0.0.2 …"
+        return comm or "sin nombre"
+    name, rest = os.path.basename(first), args[1:]
+    if re.fullmatch(r"(python|pypy)[\d.]*", name):
+        what, rest = _python_target(rest)
+        if what in ("-c", ""):
+            return f"{name} {what}".strip()
+        name, last = f"{name} {what}", what.removeprefix("-m ")
+    else:
+        last = name
+    return f"{name} {rest[0]}" if last == "agmen" and rest and rest[0] in _AGMEN_COMMANDS else name
+
+
+def _python_target(args: list[str]) -> tuple[str, list[str]]:
+    """De los argumentos de python: ("-m módulo", "-c", "guion.py" o "", lo que le sigue)."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if not arg.startswith("-") or arg == "-":
+            return ("" if arg == "-" else os.path.basename(arg)), args[i:]
+        if arg.startswith("--"):
+            i += arg == "--check-hash-based-pycs"             # la única larga que lleva su valor aparte
+            continue
+        for k, letter in enumerate(arg[1:], 2):               # juntas: -um agmen, -Werror
+            if letter == "c":
+                return "-c", []
+            if letter in "mWX":
+                value = arg[k:]
+                if not value:
+                    value, i = (args[i] if i < len(args) else ""), i + 1
+                if letter == "m":
+                    return (f"-m {value}" if re.fullmatch(r"[\w.]+", value) else ""), args[i:]
+                break
+    return "", []
+
+
+def _udp_owner(host: str, port: int) -> str:
+    """Quién tiene abierto host:port en UDP, si el sistema lo dice (Linux, y solo de tus propios procesos). El mismo
+    número en otra IP no estorba y no cuenta; 0.0.0.0 (o ::) choca con todas."""
+    try:
+        # /proc escribe la IP como un entero del procesador; en udp6, una IPv4 son los últimos 8 dígitos.
+        mine = f"{int.from_bytes(socket.inet_aton(socket.gethostbyname(host)), sys.byteorder):08X}"
+        any4, mapped = "0" * 8, f"{'0' * 16}{int.from_bytes(bytes([0, 0, 255, 255]), sys.byteorder):08X}"
+
+        def clashes(local: str) -> bool:
+            ip, p = local.rsplit(":", 1)
+            if int(p, 16) != port:
+                return False
+            if len(ip) == 32:
+                if ip == "0" * 32:
+                    return True
+                if not ip.startswith(mapped):
+                    return False
+                ip = ip[24:]
+            return ip == mine or any4 in (ip, mine)
+
+        inodes = set()
+        for table in ("/proc/net/udp", "/proc/net/udp6"):
+            if os.path.exists(table):
+                with open(table, encoding="ascii") as f:
+                    inodes |= {x[9] for x in map(str.split, f.readlines()[1:]) if clashes(x[1])}
+        links = {f"socket:[{i}]" for i in inodes}
+        for pid in filter(str.isdigit, os.listdir("/proc") if links else []):
+            try:
+                if any(os.readlink(f"/proc/{pid}/fd/{fd}") in links for fd in os.listdir(f"/proc/{pid}/fd")):
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        args = f.read().decode(errors="replace").split("\0")
+                    with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                        comm = f.read().strip()
+                    return f"el proceso {pid} ({_cut(_clean(_program(args, comm)), 120)})"
+            except OSError:
+                continue                       # terminó, o es de otro usuario
+    except (OSError, ValueError, IndexError):
+        pass
+    return "otro programa"
+
+
 class Hub:
     def __init__(self, listen: str = hp.DEFAULT_HUB, expected: list[Expected] | None = None,
                  log=print, grace_s: float = 5.0, robot: str = "", joints: list[JointNames] | None = None,
@@ -295,8 +394,7 @@ class Hub:
         try:
             self.sock.bind((host, int(port)))
         except OSError as e:
-            raise OSError(f"no se pudo abrir el hub en {listen}: {e}. ¿Ya hay un agmen hub corriendo? "
-                          f"(compruébalo con 'agmen topic list')") from None
+            raise OSError(f"no se pudo abrir el hub en {listen}: {e}. {self._why_not(listen, host, int(port), e)}") from None
         try:   # con cientos de endpoints de otra computadora, el puente le late muchas líneas de golpe (§9.1)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, QUERY_RCVBUF)
         except OSError:
@@ -341,6 +439,25 @@ class Hub:
         self._state_size = 0      # lo que midió en partes la última lista (para el tope, antes de armar otra)
 
     # --- modo red ---
+    def _why_not(self, listen: str, host: str, port: int, e: OSError) -> str:
+        """Quién tiene el puerto y qué hacer."""
+        self.sock.close()
+        if e.errno == errno.EACCES:
+            return ("El sistema no deja usar ese puerto (en Windows puede estar apartado: revísalo con 'netsh int ipv4 "
+                    "show excludedportrange protocol=udp'). Usa otro con AGMEN_HUB=127.0.0.1:<puerto>")
+        if e.errno != errno.EADDRINUSE:
+            return "¿La dirección es de esta computadora?"
+        version = ping(listen)
+        if version is not None:
+            return f"Ahí ya corre un agmen hub (Agmen {_cut(_clean(version), 32)}): usa ese, o ciérralo"
+        # (Puede ser un agmen hub detenido u ocupado: entonces el nombre del proceso lo dice.)
+        text = f"No contesta como un agmen hub: lo tiene {_udp_owner(host, port)}"
+        low, high = ephemeral_range()
+        if low <= port <= high:
+            return (f"{text}. El {port} está entre los que el sistema reparte a cualquier programa ({low} a {high}), así "
+                    f"que puede pasar otra vez: pon en AGMEN_HUB uno fuera de ahí (el de siempre es {hp.DEFAULT_HUB})")
+        return f"{text}. Ciérralo, o usa otro puerto con AGMEN_HUB=127.0.0.1:<puerto>"
+
     @property
     def net_mode(self) -> bool:
         return bool(self.peers)
@@ -527,8 +644,9 @@ class Hub:
     def _push_subs(self, pub: Endpoint) -> None:
         # RFC 0011 §9.2: un Subscriber de otra computadora con `solo` es destino solo de los Publisher de su lista.
         subs = [s for s in self.subscribers_of(pub.topic) if s.solo is None or pub.id in s.solo]
-        to = ",".join(f"{s.addr[0]}:{s.addr[1]}" for s in subs)
-        tcp = ",".join(f"{s.addr[0]}:{s.tcp}" for s in subs if s.tcp)
+        # Cada dirección una vez: con dos iguales (una es de alguien que murió), cada mensaje llegaba dos veces.
+        to = ",".join(dict.fromkeys(f"{s.addr[0]}:{s.addr[1]}" for s in subs))
+        tcp = ",".join(dict.fromkeys(f"{s.addr[0]}:{s.tcp}" for s in subs if s.tcp))
         self._send(hp.encode("subs", id=pub.id, topic=pub.topic, to=to, tcp=tcp), pub.addr)
 
     def _push_topic(self, topic: str) -> None:
@@ -697,13 +815,39 @@ class Hub:
                 if e.kind == "sub":
                     self._push_topic(e.topic)
         elif op in ("pub", "sub"):
-            self._register(op, f, addr, now, repeated)
+            retired = self._retire_previous(f, addr) if op == "sub" else set()
+            try:
+                self._register(op, f, addr, now, repeated)
+            finally:                        # después: el publicador del mismo topic no se queda un momento sin nadie
+                for t in retired:
+                    self._push_topic(t)
         elif op == "stat":
             # Cuentas de un agmen.Node (RFC 0006): temporizadores y colas.
             key = (f["node"], f.get("pid", ""), f["kind"], f["name"])
             self.stats[key] = (dict(f), now)
         else:
             raise hp.ProtocolError(f"operación desconocida '{op}'")
+
+    def _retire_previous(self, f: dict[str, str], src: tuple[str, int]) -> set[str]:
+        """Quita a los Subscriber que estaban en el puerto de quien manda este `sub`, y devuelve sus topics.
+
+        Un nodo que muere sin despedirse se queda aquí EXPIRE_S; si el sistema le da su puerto a otro, los publicadores
+        del muerto le mandaban a él. Que el puerto ya es del nuevo no se le cree por decirlo (`port` puede ser
+        cualquiera): lo prueba que el `sub` salió de ese mismo puerto, que solo puede tener abierto un proceso. Por
+        eso solo vale entre los de esta computadora: a los de otra los registra el puente, desde el suyo. También se
+        le pide al viejo: quien se registró desde otro socket (un cliente escrito a mano) puede seguir vivo. A los
+        del mismo proceso no los quita: un socket puede escuchar dos topics, y dos registros iguales se quitarían uno
+        al otro en cada latido."""
+        if f.get("machine") or f.get("port") != str(src[1]) or src[0] not in (hp.LOCALHOST, self.net_ip):
+            return set()
+        old = [e for e in self.endpoints.values()
+               if e.kind == "sub" and not e.machine and e.addr == src and e.src == src and e.pid != f.get("pid", "")]
+        for e in old:
+            del self.endpoints[e.id]
+            self._forget(e)
+            self.log(f"✖ {self._who(e.node)} se quita de {e.topic}: murió sin despedirse, y su puerto "
+                     f"({src[1]}) ya es de {self._who(f.get('node', '?'))}")
+        return {e.topic for e in old}
 
     def _register(self, kind: str, f: dict[str, str], addr: tuple[str, int], now: float,
                   repeated: frozenset[str] = frozenset()) -> None:

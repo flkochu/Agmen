@@ -25,7 +25,6 @@ import json
 import math
 import os
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -38,15 +37,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 EXE = ".exe" if sys.platform == "win32" else ""
 BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else ROOT / "build" / "bin"
 T0 = 5_000_000_000
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 # --------------------------------------------------------------------------------------------
@@ -562,7 +556,7 @@ def main() -> int:
     from agmen import _backend
     from agmen.hub import ping
 
-    hub_addr = f"127.0.0.1:{free_port()}"
+    hub_addr = f"127.0.0.1:{puerto_libre()}"
     env0 = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "AGMEN_HUB": hub_addr}
     py = [sys.executable, "-u"]
     peer = str(BIN / f"estandar_peer{EXE}")

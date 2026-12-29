@@ -70,6 +70,7 @@ class NodeConfig:
     profiles: tuple[str, ...] = ()   # en qué perfiles corre (RFC 0011); vacía = en todos
     machine: str = ""                # en qué [[machine]] corre (RFC 0011 §3.4); vacío = donde corre agmen run
     raw: dict = field(default_factory=dict)   # la tabla tal como se escribió en robot.toml (para comparar dos copias)
+    by_skip: bool = False            # autostart = False lo puso agmen run --skip, no robot.toml
     joint_gains: str = ""            # AGMEN_JOINT_GAINS para este nodo (RFC 0013 §5.1, B2); vacío = no se le pone
 
 
@@ -204,6 +205,8 @@ class RobotConfig:
     # Los marcos del perfil activo, ya revisados (RFC 0013 §3.6): los de [robot] model y los [[frame]].
     frames: list[FrameConfig] = field(default_factory=list)
     frame_detail: FrameDetail | None = None   # de los marcos, lo que no cabe en warnings: agmen frame list robot.toml
+    # Lo que está en robot.toml y no en este perfil: (tabla, nombre) → sus perfiles. ("topic": solo los que dicen frame.)
+    elsewhere: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
 
     def topics_used(self) -> set[str]:
         """Los topics que este robot.toml dice que usa: [[topic]], los de los [[mux]],
@@ -658,8 +661,10 @@ def _check_reserved(uses, note: str = "") -> None:
     for who, topic, type_name in uses:
         if topic in ("/frames", "/tf") and type_name and type_name != builtin_type(topic):
             what = "el árbol de marcos del robot" if topic == "/frames" else "los marcos que no se conocen de antemano"
-            raise ConfigError(f"{_clip(who, 120)} usa '{topic}' para {_clip(type_name)}{note}, y ese es un topic de Agmen: "
-                              f"{what}, de tipo {builtin_type(topic)}. Usa otro nombre de topic")
+            uses = (f"dice type = \"{_clip(type_name)}\"" if who.endswith(f"'{topic}'") else      # [[topic]] '/frames'
+                    f"usa '{topic}' para {_clip(type_name)}")
+            raise ConfigError(f"{_clip(who, 120)} {uses}{note}, y ese es un topic de Agmen: {what}, de tipo "
+                              f"{builtin_type(topic)}. Usa otro nombre de topic")
 
 
 def _check_joints_web(joints: list[JointsConfig], web: WebConfig, table: str = "web", note: str = "",
@@ -975,10 +980,20 @@ def _read_toml(path: Path) -> tuple[str, dict]:
     return text, data
 
 
-def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
+def error_in(archivo, e: Exception) -> str:
+    """"error en ARCHIVO…: qué pasó": muchos errores ya empiezan con el nombre del archivo y su línea, y no se repite."""
+    text, name = str(e), Path(archivo).name
+    if text.startswith(f"{name}:"):          # "robot.toml:41: …"
+        return f"error en {archivo}{text[len(name):]}"
+    if text.startswith(f"{name} "):          # "robot.toml no declara…"
+        text = text[len(name) + 1:]
+    return f"error en {archivo}: {text}"
+
+
+def load_config(path: str | Path, profile: str | None = None, *, need_nodes: bool = True) -> RobotConfig:
     """Lee robot.toml y lo resuelve para un perfil (RFC 0011): nodes, muxes y
     topics traen solo lo que corre en él. Sin `profile`, usa [robot] profile o
-    "real"."""
+    "real". `need_nodes`: sin ningún [[node]] es un error (no, si solo se quiere el árbol de marcos)."""
     path = Path(path).resolve()
     if not path.exists():
         raise ConfigError(f"no existe el archivo {path}")
@@ -998,7 +1013,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
 
     nodes: list[NodeConfig] = []
     raw_nodes = data.get("node", [])
-    if not isinstance(raw_nodes, list) or not raw_nodes:
+    if not isinstance(raw_nodes, list) or need_nodes and not raw_nodes:
         raise ConfigError(f"{path.name} no declara ningún nodo. Agrega al menos uno:\n\n"
                           "  [[node]]\n  name = \"motor\"\n  cmd = \"./build/bin/motor\"")
     declared: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
@@ -1244,6 +1259,11 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         model, source = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None)
         frames, frame_warnings, frame_detail = check_frames(frames_all, profile, known, joints_all, topics, places, model,
                                                             source)
+    elsewhere: dict[tuple[str, str], tuple[str, ...]] = {}
+    for table, those in (("topic", [t for t in topics if t.frame]), ("frame", frames_all), ("joints", joints_all)):
+        for x in those:
+            if not _runs_in(x.profiles, profile):
+                elsewhere[table, x.name] = (*elsewhere.get((table, x.name), ()), *x.profiles)
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
     joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
     # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al
@@ -1316,7 +1336,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                        local=bool(active.get("local", False)), machines=machines,
                        warnings=_typo_warnings(mentions, raw_tables, who_names) + mux_warnings
                        + joints_web_warnings + gains_warnings + frame_warnings, joints=joints,
-                       inherited=inherited, frames=frames, frame_detail=frame_detail)
+                       inherited=inherited, frames=frames, frame_detail=frame_detail, elsewhere=elsewhere)
 
 
 def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
@@ -1644,6 +1664,7 @@ class Node:
         self.restarts = 0
         self.exit_code: int | None = None
         self.wanted = False              # ¿el usuario quiere que esté corriendo?
+        self.closed = False              # agmen run se está cerrando: ya no arranca, lo pida quien lo pida
         self._generation = 0
 
     @property
@@ -1678,7 +1699,7 @@ class Node:
     # --- ciclo de vida ---
     def start(self) -> None:
         with self.lock:
-            if self.proc is not None and self.proc.poll() is None:
+            if self.closed or (self.proc is not None and self.proc.poll() is None):
                 return
             self.wanted = True
             self._spawn()
@@ -2039,6 +2060,8 @@ class Launcher:
         for node in self.nodes.values():
             if node.cfg.autostart:
                 node.start()
+            elif node.cfg.by_skip:
+                self.say(f"'{node.cfg.name}' no arranca: lo pediste con --skip; si lo quieres, inícialo desde el panel")
             else:
                 self.say(f"'{node.cfg.name}' no arranca solo (autostart = false); inícialo desde el panel")
 
@@ -2057,6 +2080,9 @@ class Launcher:
         for t in threads:
             t.join()
         local = [n for n in self.nodes.values() if n.cfg.machine not in self.remotes]
+        for n in local:   # un "reiniciar" del panel a medias lo arrancaría después de detenido, y quedaría vivo solo
+            with n.lock:
+                n.closed = True
         threads = [threading.Thread(target=n.stop) for n in local]
         for t in threads:
             t.start()

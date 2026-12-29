@@ -644,6 +644,12 @@ def _weak_mmap_ok() -> bool:
 _WEAK_MMAP = _weak_mmap_ok()
 
 
+def give_back(descriptor, peer) -> None:
+    """Devuelve sin abrirlo el bloque de un mensaje que no se va a entregar."""
+    d = Descriptor.unpack(descriptor)
+    peer.say(record(OP_RELEASE, d.slot, d.generation))
+
+
 class Receiver:
     """La memoria compartida de UN Subscriber: abre los bloques que le mandan,
     presta las vistas y lleva la cuenta de cuántas tiene prestadas."""

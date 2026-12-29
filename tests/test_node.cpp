@@ -6,6 +6,8 @@
 #include <agmen/agmen.hpp>
 #include <agmen/msgs.hpp>
 
+#include "puerto_libre.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -649,12 +651,12 @@ void send_all(agmen::net::TcpStream& tcp, std::span<const std::uint8_t> data) {
 // al proceso (se acababa la pila), y cualquier WireError de una suscripción
 // detenía spin(). El Node corre en un std::thread: en Windows su pila es la
 // normal de 1 MB, donde 300 niveles ya bastaban para tumbarlo.
-void test_invalid_packets(int port) {
+void test_invalid_packets(int udp_port, int tcp_port) {
     namespace w = agmen::wire;
     using agmen::msgs::Imagen;
     using agmen::wire::ImuSample;
-    const std::string udp_at = "127.0.0.1:" + std::to_string(port);
-    const std::string tcp_at = "127.0.0.1:" + std::to_string(port + 1);
+    const std::string udp_at = "127.0.0.1:" + std::to_string(udp_port);
+    const std::string tcp_at = "127.0.0.1:" + std::to_string(tcp_port);
     agmen::Node node("prueba");
     std::atomic<int> imus{0}, images{0};
     node.subscribe<ImuSample>(udp_at, [&](const ImuSample&) { ++imus; }, {.queue = 64});
@@ -726,12 +728,12 @@ int main() {
     test_real_slow_function();
     test_every_rate();
     test_groups();
-    test_queue(1, 47811);
-    test_queue(5, 47812);
-    test_sample_callback(47813);
-    test_pull_deadline(47816);
-    test_pull_flood(47817);
-    test_invalid_packets(47814);   // y 47815
+    test_queue(1, puerto_libre());
+    test_queue(5, puerto_libre());
+    test_sample_callback(puerto_libre());
+    test_pull_deadline(puerto_libre());
+    test_pull_flood(puerto_libre());
+    test_invalid_packets(puerto_libre(), puerto_libre());
     test_exception();
     test_stop();
     test_sim_clock();

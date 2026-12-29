@@ -10,7 +10,10 @@ El número de articulaciones se compara siempre: lo dice el tipo grabado. Un gru
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from . import hubproto as hp
+from ._shell import shell_command
 
 NAMES_MAX = 64          # nombres de cada lista que se muestran, como mucho
 TOPICS_MAX = 12         # --play-topic que se escriben en el comando sugerido, como mucho
@@ -32,10 +35,11 @@ def recorded_names(trees) -> dict[str, list[tuple[str, ...]]]:
     return out
 
 
-def check(config, player, trees, archivo: str, profile: str | None = None) -> list[str]:
+def check(config, player, trees, archivo: str, options: Sequence[str] = ()) -> list[str]:
     """Compara las listas de los topics que `player` va a reproducir (y las de /frames, si es uno de ellos). ValueError, con las dos listas y qué hacer, si
     alguna es distinta. Si no, deja en player.names la lista que declara cada topic y devuelve lo que hay que decir.
-    `trees`: los FrameTree de la grabación (frames_pub.recorded_trees)."""
+    `trees`: los FrameTree de la grabación (frames_pub.recorded_trees). `options`: las demás opciones que escribió quien
+    corre agmen run (--skip, --profile...), para que el comando que se sugiere las conserve."""
     from .run import joint_names_table
 
     today, recorded = joint_names_table(config), recorded_names(trees)
@@ -82,7 +86,7 @@ def check(config, player, trees, archivo: str, profile: str | None = None) -> li
                     problems.setdefault(key, []).append(topic)
                     only_tree.add(key)
     if problems:
-        raise ValueError(_error(problems, only_tree, player, archivo, profile))
+        raise ValueError(_error(problems, only_tree, player, archivo, options))
     return lines
 
 
@@ -103,7 +107,7 @@ def _difference(a: tuple[str, ...], b: tuple[str, ...]) -> str:
     return f"la primera diferencia es la articulación {k + 1}: {here} en la grabación, {there} en robot.toml"
 
 
-def _error(problems, only_tree, player, archivo: str, profile: str | None) -> str:
+def _error(problems, only_tree, player, archivo: str, options: Sequence[str]) -> str:
     out, bad = [], set()
     for (old, names, changes), topics in problems.items():
         bad.update(topics)
@@ -125,9 +129,9 @@ def _error(problems, only_tree, player, archivo: str, profile: str | None) -> st
     rest = [t for t in player.topics if t not in bad and t != "/frames"]
     todo = [f"  - corrige robot.toml, o usa el del día en que se grabó{how}"]
     if rest and len(rest) <= TOPICS_MAX:
-        command = ["agmen", "run", archivo, *(["--profile", profile] if profile else []), "--play", player.path,
-                   *(x for t in rest for x in ("--play-topic", t))]
-        todo.append("  - o reproduce solo lo demás, con los marcos de robot.toml: " + " ".join(f'"{x}"' if " " in x else x for x in command))
+        todo.append("  - o reproduce solo lo demás, con los marcos de robot.toml: "
+                    + shell_command("agmen", "run", archivo, *options, "--play", player.path,
+                                    *(x for t in rest for x in ("--play-topic", t))))
     elif rest:
         todo.append(f"  - o reproduce solo lo demás: un --play-topic por cada topic que quieras, sin {', '.join(sorted(bad))} "
                     f"ni /frames (así valen los marcos de robot.toml)")

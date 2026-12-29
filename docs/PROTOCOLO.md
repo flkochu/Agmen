@@ -129,6 +129,14 @@ El receptor rechaza el paquete y explica por qué si:
 | 5 | `schema_id` ≠ el que espera el receptor (`TIPO INCOMPATIBLE`, con el esquema que llegó si ya se anunció) |
 | 6 | `compact`: el payload no mide lo que dice el esquema |
 
+Antes de las reglas 3 a 6 se mira el topic. Si el receptor escucha un topic y el
+paquete trae un `topic_id` que no es 0 ni el de ese topic, lo descarta, lo cuenta y
+lo avisa, sin tratarlo como un error: es de quien tenía antes ese puerto, o de
+alguien que publica directo a la dirección sin decir el topic. Si venía por memoria
+compartida, también lo descarta, pero devuelve su bloque ("suelto el bloque") sin
+abrirlo. Quien escucha una dirección fija, o todos los topics, acepta cualquier
+`topic_id`. *(Regla por confirmar por Adán. No cambia ningún byte.)*
+
 ## Memoria compartida (flags.SHM, desde Agmen 0.11)
 
 Diseño y razones en el [RFC 0009](rfc/0009-memoria-compartida.md). Solo para
@@ -220,6 +228,7 @@ Algunos topics los publica Agmen mismo. No hace falta declararlos en
 |---|---|---|
 | `/clock` | `Clock{time t;f64 speed;bool paused}` | `agmen run` (`[clock] source = "agmen"`), tu simulador o `agmen play`: el tiempo de la simulación o de la grabación ([RFC 0006](rfc/0006-executor-y-reloj.md)) |
 | `/mux/<nombre>` (desde 0.13) | `agmen.msgs.MuxEstado{string mux;string entrada;string topic;i32 prioridad;time desde;string antes;bool callada;u64 fuente;u32 cambios}` (`arrow`) | Cada `[[mux]]`: quién manda, cada vez que cambia y una vez por segundo ([RFC 0012](rfc/0012-mandos-del-panel-y-quien-manda.md)). `entrada = ""` si nadie manda; `callada = true` si el cambio fue porque `antes` dejó de hablar |
+| `/frames` (desde 0.15.0) | `agmen.msgs.FrameTree{string robot;string profile;u64 version;Frame[] frames;JointGroup[] joints;TopicFrame[] topics}` (`arrow`: tiene listas) | `agmen run`, una vez por segundo, cada vez que el árbol cambia y a cada suscriptor nuevo; `agmen frame publish` si no hay `agmen run`; `agmen run --play` manda el de la grabación. El panel rechaza un `kind` o un `joint_type` fuera de rango, y un árbol de más de 1 MiB o de más de 2000 marcos entero ([RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §3.7) |
 
 El nombre de `/mux/<nombre>` sale del nombre del `[[mux]]`, con las letras
 que no valen en un topic cambiadas por `_`.
@@ -281,6 +290,13 @@ agmen-hub/1 <operación> clave=valor clave=valor ...
 - El hub escucha en `127.0.0.1:7390` (o en `AGMEN_HUB`).
 - Cada endpoint late cada 1 s (`BEAT_S`). Sin latir 3 s (`EXPIRE_S`), el hub lo
   da por muerto.
+- El hub no espera esos 3 s si el puerto del muerto ya es de otro. Cuando llega un
+  `sub` de esta computadora cuyo `port` es el mismo puerto del que salió el
+  datagrama, quita a los demás Subscriber de esta computadora con esa misma
+  dirección (IP y puerto) y se lo dice a sus publicadores. Solo quita a los de otro
+  `pid` que también se registraron desde el puerto que dicen. Un `port` distinto del
+  de salida no quita a nadie ni se quita, y tampoco las entradas de otras
+  computadoras (`machine=`): caducan a los 3 s, como siempre. *(Regla por confirmar por Adán. No cambia ningún byte.)*
 - Un valor que no es UTF-8 después de leer sus `%XX` es un error. Por ejemplo, `%FF`
   (el byte 0xFF nunca va en UTF-8). Antes de 0.15.0, un datagrama así dejaba sordo al hub.
 
@@ -416,7 +432,7 @@ El hub arranca en **modo local**: como hoy, todo se queda en esta computadora.
 | nodo → hub | `stat` | `node pid kind name …` | Cuentas de un `agmen.Node` (RFC 0006), cada segundo |
 | herramienta → hub | `query` | — | Pide el estado completo: líneas `state`, `topic`, `ep` y `stat` |
 | herramienta → hub | `ping` | — | ¿Hay hub? Contesta `pong` |
-| hub → Publisher | `subs` | `id topic to=ip:puerto,… [tcp=…]` | A quién mandarle los datos. `to` son los puertos UDP y `tcp` los TCP. Se repite en cada latido |
+| hub → Publisher | `subs` | `id topic to=ip:puerto,… [tcp=…]` | A quién mandarle los datos. `to` son los puertos UDP y `tcp` los TCP; cada dirección va una sola vez, aunque haya dos Subscriber registrados con ella. Se repite en cada latido |
 | hub → Subscriber | `ok` | `id` | Latido recibido |
 | hub → nodo | `error` | `id msg` | Registro o línea no aceptados (nombre inválido, un topic con dos tipos, una línea que no se puede leer). Un fallo interno del hub no se contesta: va a su log |
 | hub → herramienta | `pong` | `version` | Respuesta a `ping` |

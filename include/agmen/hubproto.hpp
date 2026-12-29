@@ -138,6 +138,8 @@ void check_peer_ip(std::string_view ip, bool loopback = false);
 
 [[nodiscard]] std::string format_peers(const std::vector<std::pair<std::string, std::string>>& peers);
 
+/// El puerto de hub_address(), o 0 si no se entiende (el error claro lo da quien lo usa).
+[[nodiscard]] std::uint16_t hub_port() noexcept;
 /// Dónde está el hub: $AGMEN_HUB o 127.0.0.1:7390.
 [[nodiscard]] std::string hub_address();
 

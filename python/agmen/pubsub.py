@@ -62,6 +62,12 @@ def _net_ip() -> str | None:
     return net_ip_from_env()
 
 
+def _bind_sender(sock: socket.socket, dest: tuple[str, int]) -> socket.socket:
+    """Un socket que solo manda a `dest`: su puerto se elige ya (con el primer envío lo elegiría el sistema, y
+    podría ser el del hub)."""
+    return _tcp.bind_libre(sock, hp.LOCALHOST if dest[0] == hp.LOCALHOST else "0.0.0.0")
+
+
 def _hub_from(addr: tuple[str, int]) -> tuple[str, int]:
     """La dirección del hub como la ve quien recibe sus respuestas: la IP resuelta (AGMEN_HUB puede ser un
     nombre, como localhost). Un hub en 0.0.0.0 contesta desde 127.0.0.1."""
@@ -433,7 +439,7 @@ class _NetSend:
             return
         s = _tcp.propio(wire.udp_socket())
         try:
-            s.bind((self._net_ip or "0.0.0.0", 0))   # AGMEN_NET_IP: los envíos salen desde esa IP
+            s = _tcp.bind_libre(s, self._net_ip or "0.0.0.0")   # AGMEN_NET_IP: los envíos salen desde esa IP
             s.setblocking(False)
         except OSError as e:
             s.close()
@@ -459,7 +465,8 @@ class _PurePublisher(_NetSend):
     def __init__(self, msg_type, to: str, topic: str | None = None, *, source_id: int | None = None,
                  node: str | None = None, names=None) -> None:
         """`to` = topic ("/cmd") o dirección ("127.0.0.1:7500"). Con dirección,
-        `topic` es solo una etiqueta (default "/" + nombre del tipo). `source_id`:
+        `topic` es de qué topic se dice que es (default "/" + nombre del tipo): si quien
+        escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje. `source_id`:
         el de una grabación (agmen play); si no, uno al azar. `node`: su nombre en
         el hub (si no, el del proceso). `names`: los nombres de las articulaciones en
         el orden de los arreglos (RFC 0013 §3.4): el hub la compara con robot.toml."""
@@ -495,11 +502,14 @@ class _PurePublisher(_NetSend):
         self._topic_id = wire.topic_id(self.topic)
         # Modo red (RFC 0011 §3): los destinos que no son 127.0.0.1 salen por otro socket (_net_sock).
         self._init_net(_net_ip() if hp.is_topic(to) else None)
+        self.dests: list[tuple[str, int]] = [] if hp.is_topic(to) else [_addr(to)]
+        # El puerto, antes del Fanout (que abre sockets y un hilo): si no hay, no queda nada abierto. Por topic, local
+        # (nivel 2): Windows no pregunta por el firewall.
+        self._sock = (_tcp.bind_libre(self._sock, hp.LOCALHOST) if hp.is_topic(to)
+                      else _bind_sender(self._sock, self.dests[0]))
         self._tcp = (_tcp.Fanout(self.topic, self.source_id, self._topic_id, net=hp.is_topic(to),
                                  net_ip=self._net_ip) if self.arrow else None)
         if hp.is_topic(to):
-            self.dests: list[tuple[str, int]] = []
-            self._sock.bind(("127.0.0.1", 0))   # local (nivel 2): Windows no pregunta por el firewall
             self._sock.setblocking(False)
             self._lock = threading.Lock()
             self._link = None
@@ -515,7 +525,6 @@ class _PurePublisher(_NetSend):
                 time.sleep(0.005)
                 self._drain()
         else:
-            self.dests = [_addr(to)]
             self._link = None
             if self._tcp is not None:
                 # Dirección fija: a otra computadora espera hasta 1 s, una sola vez (§13 C).
@@ -724,6 +733,30 @@ class Sample:
     sender: str        # "ip:puerto" de quien lo mandó
 
 
+def other_topic_text(topic: str, data, sender: str) -> str:
+    """El aviso de un mensaje de otro topic (el mismo texto que from_other_topic de src/pubsub.cpp)."""
+    name = ""
+    if data[6] == wire.ENC_SCHEMA:             # un anuncio trae el nombre; cada publicador empieza con uno
+        try:
+            name = wire.read_announcement(*wire.parse(data))[0]
+            hp.check_topic(name)
+        except (wire.WireError, hp.ProtocolError):
+            name = ""
+    if name and len(name) <= _MAX_TOPIC_SHOWN:
+        what = f"'{name}'"
+    else:
+        what = f"topic_id {int.from_bytes(data[16:24], 'little'):016x}"
+    return (f"[agmen] '{topic}': llegó un mensaje de otro topic, {what}, de {sender}: lo descarté. Si acabas de "
+            f"reiniciar un nodo es normal: este puerto era de otro Subscriber, y se quita solo en unos "
+            f"{hp.EXPIRE_S:.0f} s. Si publicas directo a esta dirección, di de qué topic es: en Python, "
+            f"Publisher(Tipo, direccion, topic=\"{topic}\"); en C++, Publisher<Tipo>(direccion, \"{topic}\")")
+
+
+_MAX_TOPIC_SHOWN = 200
+_SOBRE_V1 = wire.MAGIC + bytes([wire.WIRE_VERSION])
+_SIN_TOPIC = bytes(8)
+
+
 class _Receiver:
     """Lo común de Subscriber y RawSubscriber: un socket propio, y en modo
     topic, el registro con el hub."""
@@ -756,6 +789,9 @@ class _Receiver:
         self._old_until: float | None = None    # hasta cuándo se lee (NET_OLD_S tras la confirmación)
         self._net_failed = False
         self._rejected = 0
+        # Con topic, el topic_id que deben traer sus paquetes (None: "*" o una dirección fija, cualquiera).
+        self._topic_key = wire.topic_id(where).to_bytes(8, "little") if hp.is_topic(where) else None
+        self._other_topics: set = set()   # (quién, topic_id) de otro topic ya avisados
         self._rejected_ips: set = set()
         self._last_ok = 0.0                     # cuándo llegó el último `ok` del hub (modo red, §9.2)
         self._expired = False                   # ya se volvió a solo lo local por falta de `ok` (avisado)
@@ -770,7 +806,7 @@ class _Receiver:
         if by_topic:
             hp.check_topic(where, allow_wildcard=True)
             self.topic = where
-            self._sock.bind(("127.0.0.1", 0))
+            self._sock = _tcp.bind_libre(self._sock, hp.LOCALHOST)
             port = self._sock.getsockname()[1]
             self.listen = f"127.0.0.1:{port}"
             if tcp:
@@ -786,7 +822,11 @@ class _Receiver:
             self.topic = ""
             self.listen = where
             try:
-                self._sock.bind(_addr(where))
+                ip, port = _addr(where)
+                if port == 0:
+                    self._sock = _tcp.bind_libre(self._sock, ip)
+                else:
+                    self._sock.bind((ip, port))
             except OSError:           # puerto ocupado (otro robot, otro agmen web): sin dejar el socket abierto
                 self._sock.close()
                 raise
@@ -821,6 +861,9 @@ class _Receiver:
         last: OSError | None = None
         for _ in range(_SAME_PORT_TRIES):
             listener = _tcp.Listener((host, 0), shm=shm)
+            if listener.port == _tcp.hub_port():   # ese número, en UDP, es del hub
+                listener.close()
+                continue
             udp = _tcp.propio(wire.udp_socket())
             try:
                 udp.bind((host, listener.port))
@@ -867,7 +910,8 @@ class _Receiver:
     @property
     def rejected(self) -> int:
         """Datos (datagramas o conexiones TCP) descartados por venir de una IP que no es de esta
-        computadora ni de [[machine]] (RFC 0011 §2), y mensajes de control que no vinieron del hub (§9.1)."""
+        computadora ni de [[machine]] (RFC 0011 §2), mensajes de control que no vinieron del hub (§9.1) y
+        mensajes de otro topic (de quien tenía antes este puerto)."""
         return self._rejected
 
     def filenos(self) -> list:
@@ -900,6 +944,8 @@ class _Receiver:
                 allowed = self._allowed
                 if allowed is not None and got[1].rsplit(":", 1)[0] not in allowed:
                     self._reject(got[1].rsplit(":", 1)[0])   # leído antes de que su IP dejara de valer
+                    continue
+                if self._topic_key is not None and got[0][16:24] != self._topic_key and self._other_topic(*got):
                     continue
                 return got
             if self._old_until is not None and now >= self._old_until:
@@ -964,7 +1010,29 @@ class _Receiver:
                 if sock is not self._sock:
                     return _OTRA_VEZ   # el socket de antes, o recién se cambió: que _recv vuelva a empezar
                 continue
+            if self._topic_key is not None and data[16:24] != self._topic_key \
+                    and self._other_topic(data, f"{sender[0]}:{sender[1]}", None):
+                continue
             return data, f"{sender[0]}:{sender[1]}", None
+
+    def _other_topic(self, data, sender: str, peer) -> bool:
+        """¿`data` es de otro topic? Entonces se descarta y se cuenta (en `rejected`). Pasa cuando este Subscriber
+        estrena un puerto que era de otro que murió sin despedirse: hasta que el hub lo quita (hp.EXPIRE_S), los
+        publicadores del otro topic siguen mandando aquí. Sin mirar esto, un mensaje de otro tipo tumba al nodo y uno
+        del mismo tipo se entrega como si fuera de este topic. topic_id 0 (sin topic) no dice de quién es: se acepta."""
+        if len(data) < wire.ENVELOPE_LEN or data[:4] != _SOBRE_V1 or data[16:24] == _SIN_TOPIC:
+            return False                         # no es un sobre v1, o no dice de qué topic: lo de siempre
+        if peer is not None and data[7] & wire.FLAG_SHM:
+            if not peer.hello or data[6] == wire.ENC_NONE:
+                return False                     # la prueba de memoria compartida se contesta igual
+            _shm.give_back(wire.parse(data, shm=True)[1], peer)      # el bloque estaba apartado para nosotros
+        self._rejected += 1
+        # Una vez por quien manda y topic; con un tope, como en _reject.
+        who = (sender, bytes(data[16:24]))
+        if who not in self._other_topics and len(self._other_topics) < _MAX_WARNED:
+            self._other_topics.add(who)
+            print(other_topic_text(self.topic, data, sender), file=sys.stderr, flush=True)
+        return True
 
     # --- modo red (RFC 0011 §2) ---
     def _on_ok(self, f: dict[str, str], sock: socket.socket) -> None:
@@ -990,7 +1058,7 @@ class _Receiver:
         ip = self._net_ip or "0.0.0.0"
         udp = _tcp.propio(wire.udp_socket())
         try:
-            udp.bind((ip, 0))
+            udp = _tcp.bind_libre(udp, ip)
             if self._tcp is not None:
                 self._tcp.rebind((ip, 0))   # si falla, el Listener queda como estaba
         except OSError as e:
@@ -1329,7 +1397,7 @@ class RawPublisher(_NetSend):
         self._init_net(_net_ip())   # antes de abrir nada: si AGMEN_NET_IP no sirve, error claro
         self.source_id = wire.new_source_id()
         self._sock = _tcp.propio(wire.udp_socket())
-        self._sock.bind(("127.0.0.1", 0))
+        self._sock = _tcp.bind_libre(self._sock, hp.LOCALHOST)
         self._sock.setblocking(False)
         self.dests: list[tuple[str, int]] = []
         self.schema_text: str | None = None
@@ -1571,7 +1639,8 @@ class _NativePublisher:
 
     def __init__(self, msg_type, to: str, topic: str | None = None, *, names=None) -> None:
         """`to` = topic ("/cmd") o dirección ("127.0.0.1:7500"). Con dirección,
-        `topic` es solo una etiqueta (default "/" + nombre del tipo). `names`: ver
+        `topic` es de qué topic se dice que es (default "/" + nombre del tipo): si quien
+        escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje. `names`: ver
         _PurePublisher; el núcleo de C++ la lleva al hub en el registro, igual."""
         self.type = msg_type
         self.to = to
@@ -1747,7 +1816,8 @@ class _NativeSubscriber:
 
     @property
     def rejected(self) -> int:
-        """Datos de una computadora que no es de [[machine]], y control que no vino del hub (RFC 0011 §2, §9.1)."""
+        """Datos de una computadora que no es de [[machine]], control que no vino del hub (RFC 0011 §2, §9.1) y
+        mensajes de otro topic (de quien tenía antes este puerto)."""
         return self._core.rejected
 
     def _beat(self) -> None:

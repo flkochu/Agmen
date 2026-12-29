@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 from . import _mcap, clock, schema, wire
 from . import hubproto as hp
+from ._shell import shell_command
 from .pubsub import ANNOUNCE_EVERY_S, _PurePublisher, declared_names
 
 _OFF_CLOCK = 60          # el campo `clock` del sobre (RFC 0001 §3)
@@ -454,8 +455,8 @@ class Player:
         elif self.from_run:            # agmen run --play y el topic no tiene lista: basta el texto del hub
             todo = ""
         else:
-            todo = (f" {why}, reproduce con agmen run robot.toml --play {os.path.basename(self.path)}: declara la "
-                    f"lista de robot.toml")
+            again = shell_command("agmen", "run", "robot.toml", "--play", os.path.basename(self.path))
+            todo = f" {why}, reproduce con {again}: declara la lista de robot.toml"
         print(f"[agmen] ✗ {text}. No reproduzco '{topic}' mientras el hub lo rechace.{todo}", file=self.out,
               flush=True)
 

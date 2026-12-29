@@ -18,6 +18,7 @@ from agmen import hub as H
 from agmen import hubproto as hp
 from agmen import wire
 from agmen.pubsub import RawSubscriber
+from puertos_prueba import puerto_libre
 
 
 @dataclass
@@ -27,19 +28,11 @@ class Cmd(wire.Message):
     right: float
 
 
-def free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
 class HubFixture:
     """Un hub en un hilo, en un puerto libre, con AGMEN_HUB apuntando a él."""
 
     def __init__(self, expected=None, port=None):
-        self.port = port or free_port()
+        self.port = port or puerto_libre()
         self.addr = f"127.0.0.1:{self.port}"
         self.logs: list[str] = []
         self.hub = H.Hub(self.addr, expected or [], log=self.logs.append, grace_s=0.3)
@@ -323,7 +316,7 @@ class TestModoRedProtocolo(unittest.TestCase):
 class TestModoRed(unittest.TestCase):
     def setUp(self):
         self.logs: list[str] = []
-        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+        self.hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=self.logs.append, grace_s=0.0)
         self.sent: list[tuple[str, tuple[str, int]]] = []
         self.hub._send = lambda data, addr: self.sent.append((data.decode(), addr))
 
@@ -344,6 +337,70 @@ class TestModoRed(unittest.TestCase):
             fields["port"] = 6000
         fields.update(extra)
         return self.send("sub", src=src, now=now, **fields)
+
+    def test_a_un_vivo_no_lo_saca_nadie(self):
+        """Solo quita a otro quien manda el `sub` DESDE ese puerto (un proceso lo tiene). `port` lo puede decir
+        cualquiera."""
+        self.red()
+        dueno = ("127.0.0.1", 6000)
+        self.sub("vivo", src=dueno)
+        self.sub("lejos", machine="robot", addr=f"{ROBOT}:6000")
+        for i, (src, extra) in enumerate([
+                (("127.0.0.1", 40001), dict(pid=2)),                             # dice el puerto de otro
+                ((ROBOT, 6000), dict(pid=2)),                                    # otra IP
+                (dueno, dict(pid=2, machine="robot", addr=f"{ROBOT}:6000")),     # una entrada del puente
+                (dueno, dict(pid=1, topic="/otro")),                             # el mismo proceso, otro topic
+                (dueno, dict(pid=1))]):                                          # y el mismo topic
+            with self.subTest(src=src, extra=extra):
+                self.sub(f"x{i}", src=src, **extra)
+                self.assertIn("vivo", self.hub.endpoints)
+                self.assertIn("lejos", self.hub.endpoints)
+
+    def test_a_quien_se_registro_desde_otro_socket_no_lo_quita(self):
+        """Un cliente escrito a mano que registra desde otro puerto puede seguir vivo (p. ej. solo usa su TCP)."""
+        self.sub("a_mano", src=("127.0.0.1", 50001), tcp=6000)
+        self.sub("nuevo", src=("127.0.0.1", 6000), pid=2)
+        self.assertEqual(set(self.hub.endpoints), {"a_mano", "nuevo"})
+
+    def test_dos_registros_del_mismo_proceso_no_se_quitan_en_cada_latido(self):
+        dueno = ("127.0.0.1", 6000)
+        for t in range(4):
+            self.sub("s1", src=dueno, now=t)
+            self.sub("s2", src=dueno, now=t + 0.5)
+        self.assertEqual(set(self.hub.endpoints), {"s1", "s2"})
+        self.assertFalse([t for t in self.logs if "murió" in t])
+
+    def test_el_mismo_puerto_en_otra_ip_no_se_quita(self):
+        """Uno en 127.0.0.1 y otro en AGMEN_NET_IP con el mismo número: son dos sockets, los dos vivos."""
+        self.hub.net_ip = "127.0.0.9"
+        self.sub("local", src=("127.0.0.1", 6000))
+        self.sub("red", src=("127.0.0.9", 6000), pid=2)
+        self.sub("local", src=("127.0.0.1", 6000), now=1.0)
+        self.assertEqual(set(self.hub.endpoints), {"local", "red"})
+        self.sub("nuevo", src=("127.0.0.9", 6000), pid=3)                # en su IP sí
+        self.assertEqual(set(self.hub.endpoints), {"local", "nuevo"})
+
+    def test_quien_tiene_el_puerto_quita_al_muerto(self):
+        dueno = ("127.0.0.1", 6000)
+        self.pub()
+        self.sub("muerto", src=dueno)
+        self.pub("p2", topic="/otro", src=("127.0.0.1", 40002))
+        enviado = self.sub("nuevo", src=dueno, pid=2, topic="/otro")
+        self.assertEqual({e for e in self.hub.endpoints}, {"p1", "p2", "nuevo"})
+        subs = {f["id"]: f["to"] for (op, f), _ in enviado if op == "subs"}
+        self.assertEqual(subs, {"p1": "", "p2": "127.0.0.1:6000"})       # a los publicadores de los dos topics
+        self.assertTrue(any("murió sin despedirse" in t for t in self.logs), self.logs)
+        # Aunque a quien llega se le rechace (otro tipo): el puerto sigue siendo suyo.
+        enviado = self.sub("tercero", src=dueno, pid=3, schema="00000000000000bb")
+        self.assertEqual(sorted(op for (op, _), _ in enviado), ["error", "subs"])
+        self.assertNotIn("nuevo", self.hub.endpoints)
+
+    def test_una_direccion_repetida_sale_una_vez(self):
+        self.sub("a")
+        self.sub("b", pid=2, tcp=6000)
+        self.sub("c", pid=3, tcp=6000)
+        ((_, f), _), = self.pub()
+        self.assertEqual((f["to"], f["tcp"]), ("127.0.0.1:6000", "127.0.0.1:6000"))
 
     def pub(self, eid="p1", topic="/cmd", now=0.0, src=("127.0.0.1", 40000), schema="00000000000000aa", **extra):
         return self.send("pub", src=src, now=now, id=eid, node="n_" + eid, pid=1, topic=topic,
@@ -619,7 +676,7 @@ class TestListaEnPartes(unittest.TestCase):
     """RFC 0011 §9.1: la respuesta a `query` que no cabe en un datagrama sale en partes de como mucho ~32 KiB."""
 
     def hub(self, topics=0, text_len=300, eps_per_topic=1):
-        h = H.Hub(f"127.0.0.1:{free_port()}", log=lambda t: None)
+        h = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda t: None)
         self.addCleanup(h.close)
         texto = ("Largo{" + ", ".join(f"f32 campo{i}" for i in range(text_len)))[:text_len - 1] + "}"
         for i in range(topics):
@@ -850,7 +907,7 @@ class TestNetIp(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, env):
             if not net_ip:
                 os.environ.pop("AGMEN_NET_IP", None)
-            h = H.Hub(f"127.0.0.1:{free_port()}", log=lambda t: None, grace_s=0.0)
+            h = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda t: None, grace_s=0.0)
         self.addCleanup(h.close)
         sent = []
         h._send = lambda data, addr: sent.append((hp.parse(data)[0], addr))
@@ -962,7 +1019,7 @@ class TestRechazoMuestraLaForma(unittest.TestCase):
     ID12, ID2 = "00000000000000c1", "00000000000000c2"
 
     def setUp(self):
-        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None, grace_s=0.0)
+        self.hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda _: None, grace_s=0.0)
         self.sent: list[bytes] = []
         self.hub._send = lambda data, addr: self.sent.append(data)
 
@@ -1090,7 +1147,7 @@ class TestLineaPorLinea(unittest.TestCase):
 
     def setUp(self):
         self.logs: list[str] = []
-        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+        self.hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=self.logs.append, grace_s=0.0)
         self.addCleanup(self.hub.sock.close)
         self.sent: list[tuple[bytes, tuple[str, int]]] = []
         self.hub._send = lambda data, addr: self.sent.append((data, addr))
@@ -1381,7 +1438,7 @@ class TestLineaPorLineaAtaques(unittest.TestCase):
 
     def setUp(self):
         self.logs: list[str] = []
-        self.hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+        self.hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=self.logs.append, grace_s=0.0)
         self.addCleanup(self.hub.sock.close)
         self.sent: list[tuple[bytes, tuple[str, int]]] = []
         self.hub._send = lambda data, addr: self.sent.append((data, addr))
@@ -1401,7 +1458,7 @@ class TestLineaPorLineaAtaques(unittest.TestCase):
     def test_buenas_y_malas_en_todas_las_posiciones(self):
         n = 5
         for mascara in range(1 << n):
-            hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda t: None, grace_s=0.0)
+            hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda t: None, grace_s=0.0)
             sent: list[bytes] = []
             hub._send = lambda data, addr, sent=sent: sent.append(data)
             lineas, buenas, malas = [], [], []
@@ -1479,7 +1536,7 @@ class TestLineaPorLineaAtaques(unittest.TestCase):
         }
         for nombre, (data, esperado) in casos.items():
             with self.subTest(nombre=nombre):
-                hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda t: None, grace_s=0.0)
+                hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda t: None, grace_s=0.0)
                 sent: list[bytes] = []
                 hub._send = lambda d, a, sent=sent: sent.append(d)
                 hub.handle(data, LOCAL, 0.0)
@@ -1494,7 +1551,7 @@ class TestLineaPorLineaAtaques(unittest.TestCase):
             for sep in (" ", "\t"):
                 data = f"{prefijo}{sep}pub id=h names=%FF".encode()
                 with self.subTest(prefijo=prefijo, sep=repr(sep)):
-                    hub = H.Hub(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+                    hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=self.logs.append, grace_s=0.0)
                     hub._send = lambda d, a: self.fail("no debe contestar a un prefijo que no es el del hub")
                     self.logs.clear()
                     hub.handle(data, LOCAL, 0.0)
@@ -1780,13 +1837,12 @@ class TestCerrar(unittest.TestCase):
     desde otro hilo mientras serve estaba en recvfrom daba `OSError: [WinError 10038]` en Windows."""
 
     GUION = r"""
-import socket, sys, threading, time
+import sys, threading, time
 from agmen import hub as H
 from agmen import hubproto as hp
+from puertos_prueba import puerto_libre
 for i in range(20):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]; s.close()
-    h = H.Hub(f"127.0.0.1:{port}", log=lambda t: None)
+    h = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda t: None)
     stop = threading.Event()
     hilo = threading.Thread(target=h.serve, args=(stop,), daemon=True)
     hilo.start()

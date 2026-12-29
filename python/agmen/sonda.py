@@ -139,15 +139,16 @@ class Lado:
         self._closed = threading.Event()
         self._threads: list[threading.Thread] = []
         self.udp = self.tcp = None
+        from ._tcp import bind_libre
+
         ip = net_ip or "0.0.0.0"
         try:
-            self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.udp = bind_libre(socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ip)
             if hasattr(socket, "SIO_UDP_CONNRESET"):   # Windows: un ICMP "puerto cerrado" no rompe el recvfrom
                 try:
                     self.udp.ioctl(socket.SIO_UDP_CONNRESET, False)
                 except (OSError, ValueError):
                     pass
-            self.udp.bind((ip, 0))
             self.tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.tcp.bind((ip, 0))
             self.tcp.listen(CONEXIONES_MAX)

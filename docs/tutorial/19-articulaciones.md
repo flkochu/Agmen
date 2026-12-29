@@ -1015,5 +1015,5 @@ Este capítulo muestra lo que ya funciona. Estas cosas **todavía no**:
   ellas. Nunca pone ceros. Por un mux, `position`, `kp` y `kd` pueden llegar en `nan`:
   el driver los llena.
 
-**Siguiente:** los marcos de referencia (el bloque 3 del plan del RFC 0013). Todavía no
-están en Agmen.
+**Siguiente:** los marcos de referencia, en el [capítulo 20](20-marcos.md): dónde está la
+cámara respecto al centro del robot, y cómo ver el árbol en Foxglove.

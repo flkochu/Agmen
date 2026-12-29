@@ -18,7 +18,7 @@ import json
 import math
 import struct
 from collections import Counter
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -306,11 +306,14 @@ _LABELS = {"parent": "su padre", "kind": "lo que lo mueve", "translation": "dón
 
 
 def tree_diff(a: FrameTree, b: FrameTree, in_a: str = "la grabación", in_b: str = "robot.toml",
-              tolerance: float | None = None) -> list[str]:
+              tolerance: float | None = None, elsewhere: Mapping[tuple[str, str], tuple[str, ...]] | None = None,
+              profile: str = "") -> list[str]:
     """En qué se distinguen dos árboles, una frase por diferencia; vacía si son iguales. Primero los nombres de las
     articulaciones (lo que más daño hace), luego los marcos y los topics. No compara el robot ni el perfil: con otro
     perfil el árbol puede ser el mismo. Los números se comparan redondeados, como en tree_version. Con `tolerance`, dónde
-    está, cómo está girado y el eje son iguales si ningún número se aparta más que eso, y se dice cuánto valen."""
+    está, cómo está girado y el eje son iguales si ningún número se aparta más que eso, y se dice cuánto valen.
+    `elsewhere`: lo que robot.toml declara para otros perfiles que `profile` (RobotConfig.elsewhere); si solo falta por
+    eso, se dice."""
     from .hub import _where_differ, names_difference
 
     out = []
@@ -321,7 +324,8 @@ def tree_diff(a: FrameTree, b: FrameTree, in_a: str = "la grabación", in_b: str
         for where, x, y in ((in_a, mine, theirs), (in_b, theirs, mine)):
             names = [n for n in x if n not in y]
             if names:
-                out.append(f"solo en {where}: {what} {_some([_apart(n, y) for n in names])}")
+                why = _elsewhere(what, names, elsewhere, profile) if x is mine and elsewhere else ""
+                out.append(f"solo en {where}: {what} {_some([_apart(n, y) for n in names])}{why}")
         return [n for n in mine if n in theirs]
 
     def changes(x: dict, y: dict) -> str:
@@ -353,6 +357,24 @@ def tree_diff(a: FrameTree, b: FrameTree, in_a: str = "la grabación", in_b: str
         if x != y:
             out.append(f"el frame de '{_clip(topic, 80)}': en {in_a}, '{_apart(x, [y])}'; en {in_b}, '{_apart(y, [x])}'")
     return out
+
+
+def _elsewhere(what: str, names: list[str], elsewhere: Mapping, profile: str) -> str:
+    """De `names`, los que robot.toml sí declara, pero en un perfil que no es el que corre; "" si ninguno."""
+    from .run import _of_profiles
+
+    table = {"[[joints]]": "joints", "los marcos": "frame", "el frame de": "topic"}[what]
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for n in names:
+        if (table, n) in elsewhere:
+            groups.setdefault(elsewhere[table, n], []).append(n)
+    parts = []
+    for profiles, those in groups.items():
+        one, everyone = len(those) == 1, len(those) == len(names)
+        who = (f"{'ese' if one else 'esos'} [[{table}]]" if everyone else
+               f"{'el' if one else 'los'} [[{table}]] {_some([_clip(n) for n in those])}")
+        parts.append(f"{who} {'es' if one else 'son'} {_of_profiles(profiles)}")
+    return f" ({'; '.join(parts)}, y aquí corre el perfil '{profile}')" if parts else ""
 
 
 def _same(key: str, x, y, tolerance: float | None) -> bool:

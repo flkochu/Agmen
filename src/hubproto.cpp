@@ -6,6 +6,7 @@
 #include <mutex>
 
 #include <cstdio>
+#include <charconv>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -506,6 +507,20 @@ std::string format_peers(const std::vector<std::pair<std::string, std::string>>&
 }
 
 std::string hub_address() { return env_or("AGMEN_HUB", kDefaultHub); }
+
+std::uint16_t hub_port() noexcept {
+    try {
+        const auto addr = hub_address();
+        const auto colon = addr.rfind(':');
+        std::uint16_t port = 0;
+        if (colon == std::string::npos) return 0;
+        const char* end = addr.data() + addr.size();
+        const auto [last, ec] = std::from_chars(addr.data() + colon + 1, end, port);
+        return ec == std::errc{} && last == end ? port : std::uint16_t{0};
+    } catch (...) {
+        return 0;
+    }
+}
 
 std::string process_id() {
 #ifdef _WIN32

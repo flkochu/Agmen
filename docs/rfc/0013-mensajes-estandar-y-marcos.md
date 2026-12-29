@@ -670,8 +670,13 @@ message FrameTree {
   resume todo el árbol y los nombres. Al conectarse, el agente compara la suya
   con la de `agmen run`, además de lo que ya compara (RFC 0011 D7), y si son
   distintas no arranca (es un dato nuevo en la conexión del agente; con D18,
-  el agente también lee el modelo para calcularla):
-  `robot: su robot.toml tiene otros marcos u otras articulaciones. Haz git pull en el robot`.
+  el agente también lee el modelo para calcularla). Dice qué marcos,
+  articulaciones o topics cambian, con el valor de cada copia:
+  `en el marco 'imu' cambia dónde está ([0.05, 0.01, 0.03] en tu robot.toml, [0, 0, 0] en su robot.toml)`,
+  y termina con qué hacer (`Haz git pull en …`). Solo si el árbol no cabe en el
+  mensaje que abre la sesión dice nada más que `su robot.toml tiene otros marcos
+  u otras articulaciones`, y manda correr `agmen frame list robot.toml` en las
+  dos computadoras para compararlos.
 - **Grabaciones**: `/frames` se graba como cualquier topic, así que una
   grabación trae su árbol, sus nombres de articulaciones y sus marcos adentro
   (requisito c). Con `agmen run --play`, manda el `/frames` **de la
@@ -1026,8 +1031,9 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
   raíces, `NO_PATH` nombra las dos y dice qué `[[frame]]` las une.
 - **Los nombres de articulación aceptan `:`** (`robot0:slide0`: lo usan 12 de 165 modelos
   públicos que se probaron). Amplía qué nombres acepta el campo `names` de `agmen-hub/1`, que
-  todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Después de la
-  0.15.0, un hub anterior los rechazaría.
+  todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Por eso se decide
+  ahora: un hub anterior a la 0.15.0 ignora `names` (§3.4), pero uno de la 0.15.0 sí lo revisa, y
+  si `:` se aceptara en una versión posterior, el de la 0.15.0 rechazaría esos nombres.
 
 **Corregir desde `robot.toml` lo que trae el modelo (el mismo consejo, después de que una
 revisión halló marcos falsos sin aviso).**

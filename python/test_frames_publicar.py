@@ -41,6 +41,7 @@ from agmen import frames_math as fm  # noqa: E402
 from agmen import hubproto as hp  # noqa: E402
 from agmen.record import Recorder  # noqa: E402
 from agmen.run import ConfigError, load_config, prepare_hub  # noqa: E402
+from puertos_prueba import puerto_libre  # noqa: E402
 
 try:
     import numpy as np
@@ -896,7 +897,8 @@ class TestRobotToml(unittest.TestCase):
 
     def test_reservados(self):
         self.falla('\n[[topic]]\nname = "/frames"\ntype = "Imu"\n', "[[topic]] '/frames'", "de tipo FrameTree")
-        self.falla('\n[[topic]]\nname = "/tf"\ntype = "Pose"\n', "de tipo FrameTransforms")
+        self.falla('\n[[topic]]\nname = "/tf"\ntype = "Pose"\n', "de tipo FrameTransforms",
+                   "[[topic]] '/tf' dice type = \"Pose\", y ese es un topic de Agmen: ")
         self.falla('\n[[mux]]\nname = "m"\noutput = "/frames"\n[[mux.input]]\nname = "x"\ntopic = "/b"\npriority = 1\n',
                    "[[mux]] 'm'", "'/frames'")
         self.falla('\n[web.teleop]\ntarget = "/tf"\n', "'/tf'", "FrameTransforms")
@@ -1126,7 +1128,7 @@ class TestReproduccion(ConHub):
         self.assertIsNone(cli._frames_for(cargar(MINIMO), mock.Mock(say=dicho.append)))
         with tempfile.TemporaryDirectory() as d:            # y con --play, lo mismo
             player = play.Player(grabacion(os.path.join(d, "v.mcap"), topics=("/imu",)), paused=True, quiet=True)
-            tree, _ = cli._plan_play(cfg, mock.Mock(archivo="robot.toml", profile=None), player)
+            tree, _ = cli._plan_play(cfg, mock.Mock(archivo="robot.toml", profile=None, http=None, skip=[]), player)
             player.reader.close()
         self.assertEqual([g.name for g in tree.joints], ["brazo"])
 
@@ -1138,6 +1140,22 @@ class TestReproduccion(ConHub):
         self.assertIsNotNone(tree)
         self.assertIn("solo en la grabación: los marcos pie", linea)
         self.assertIn("agrega --play-topic /frames", linea)
+
+    def test_lo_que_falta_es_de_otro_perfil(self):
+        """El capítulo 20: [[topic]] /camara es del perfil sim y se reproduce con replay. Dice que por eso falta."""
+        sim = 'profile = "sim"\n'
+        path = self.grabar([arbol()])
+        aviso = "⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: solo en la grabación: "
+        self.assertEqual(self.plan(path, [TABLAS[0], TABLAS[1] + sim, *TABLAS[2:]])[1],
+                         [aviso + "el frame de /camara (ese [[topic]] es del perfil 'sim', y aquí corre el perfil 'replay')"])
+        varios = [TABLAS[0], TABLAS[1] + sim, *TABLAS[2:7], TABLAS[7] + sim, TABLAS[8] + sim, *TABLAS[9:]]
+        self.assertIn("solo en la grabación: los marcos camara, camara_optical (esos [[frame]] son del perfil 'sim', y aquí "
+                      "corre el perfil 'replay')", self.plan(path, varios)[1][0])
+        # Uno es de otro perfil y el otro ya no está: solo se explica el primero
+        self.assertIn("los marcos muslo, pie (el [[frame]] muslo es del perfil 'sim', y aquí corre el perfil 'replay')",
+                      self.plan(path, [*TABLAS[:9], TABLAS[9] + sim])[1][0])
+        # Ya no está en ningún perfil: no hay nada que explicar
+        self.assertEqual(self.plan(path, [TABLAS[0], *TABLAS[2:]])[1], [aviso + "el frame de /camara"])
 
     def test_robot_toml_sin_marcos(self):
         tree, lines, _ = self.plan(self.grabar([arbol()]), [])
@@ -1253,6 +1271,28 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         pedidos = [b for a, b in zip(orden, orden[1:], strict=False) if a == "--play-topic"]
         self.assertEqual(self.revisar(topics=pedidos)[0], [])
 
+    def test_el_comando_sugerido_conserva_tus_opciones(self):
+        """Sin el --skip, el nodo y la grabación publicarían lo mismo a la vez."""
+        import shlex
+
+        from agmen._shell import shell_command
+        from agmen.cli import main
+
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        toml = os.path.join(self.dir, "mi robot.toml")
+        Path(toml).write_text(MINIMO + '\n[[node]]\nname = "odometria"\ncmd = "./odo"\n' + TABLAS[2], encoding="utf-8")
+        for puestas in ([], ["--profile", "real", "--http", "127.0.0.1:0", "--skip", "motor", "--skip", "odometria",
+                             "--record", "--no-web", "--no-browser", "--red", "--no-net-check"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(main(["run", toml, *puestas, "--play", self.path, "--play-topic", "/imu",
+                                       "--play-topic", "/patas/cmd"]), 2)
+            orden = err.getvalue().split("con los marcos de robot.toml: ")[1].splitlines()[0]
+            partes = ["agmen", "run", toml, *puestas, "--play", self.path, "--play-topic", "/imu"]
+            self.assertEqual(orden, shell_command(*partes))
+            if os.name != "nt":      # shlex lee como bash: en Windows se comería las \ de las rutas (test_comillas.py)
+                self.assertEqual(shlex.split(orden), partes)
+
     def test_solo_en_el_arbol(self):
         """La grabación no trae los topics de las articulaciones, pero sí /frames con otra lista (consejo, §5.2)."""
         for nombres in (("rodilla", "cadera"), ("cadera",), ("cadera", "rodilla", "pie")):
@@ -1357,10 +1397,8 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         Path(self.dir, "nada.py").write_text("import time; time.sleep(60)", encoding="utf-8")
         Path(self.dir, "robot.toml").write_text('[robot]\nname = "r"\n\n[[node]]\nname = "n"\ncmd = "python nada.py"\n\n'
                                                 '[web]\nenabled = false\n', encoding="utf-8")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
-                   "AGMEN_HUB": f"127.0.0.1:{s.getsockname()[1]}"}
+        env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+               "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         p = subprocess.Popen([sys.executable, "-u", "-m", "agmen", "run", "robot.toml", "--play", self.path], cwd=self.dir,
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", **kw)
@@ -1427,6 +1465,44 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
             self.assertEqual(n, len(leer(r.messages(["/frames"]))))
 
 
+class RelojDeMentira:
+    """El tiempo, los mensajes y el "para ya" de un FrameEcho, sin hilos ni red: nada depende de lo cargada que esté la
+    máquina. Hace de time, de select y de stop (threading.Event) en frames_cmd; el tiempo solo pasa cuando FrameEcho
+    espera. `llegan`: {topic: [(cuándo, mensaje)]}. `paron`: (cuándo, cuánto): ese rato el proceso no corre, y lo que
+    llega se queda en la cola, como con la máquina cargada."""
+
+    def __init__(self, llegan, hasta: float, paron=None) -> None:
+        self.ahora, self.hasta, self.paron = 0.0, hasta, paron
+        self.colas = {topic: [(t, wire.encode(m, i, 1, topic=topic, source_id=7)) for i, (t, m) in enumerate(ms)]
+                      for topic, ms in llegan.items()}
+
+    def monotonic(self) -> float:
+        return self.ahora
+
+    def pasa(self, segundos: float) -> None:
+        self.ahora += max(segundos, 0.001)
+        if self.paron is not None and self.ahora >= self.paron[0]:
+            self.ahora, self.paron = self.ahora + self.paron[1], None
+
+    sleep = wait = pasa
+
+    def is_set(self) -> bool:
+        return self.ahora >= self.hasta
+
+    def select(self, leen, _escriben, _errores, segundos):
+        self.pasa(min([segundos, *(cola[0][0] - self.ahora for cola in self.colas.values() if cola)]))
+        return leen, [], []
+
+    def suscriptor(self, topic):
+        cola = self.colas[topic]
+
+        def receive_raw(timeout=0):
+            if timeout and not (cola and cola[0][0] <= self.ahora):
+                self.pasa(min([timeout, *(t - self.ahora for t, _ in cola[:1])]))
+            return (cola.pop(0)[1], "127.0.0.1:1") if cola and cola[0][0] <= self.ahora else None
+        return mock.Mock(receive_raw=receive_raw, filenos=lambda: [0])
+
+
 # --- agmen frame ------------------------------------------------------------------------------------------------
 
 class TestComandos(ConHub):
@@ -1488,6 +1564,60 @@ class TestComandos(ConHub):
             self.assertEqual(code, 1)
             self.assertIn("no declara marcos", err)
             self.assertEqual(self.correr("list", os.path.join(d, "no.toml"))[0], 2)
+
+    def test_un_archivo_sin_nodos(self):
+        """Para ver o publicar el árbol no hacen falta nodos; para agmen run, sí."""
+        from agmen.cli import main
+
+        texto = '[robot]\nname = "r"\n' + "".join(TABLAS[4:6])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(texto, encoding="utf-8")
+            code, out, err = self.correr("list", path)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("└─ base_link", out)
+            vistos = []
+            with mock.patch("agmen.cli._wait_for_ctrl_c", lambda stop: vistos.append(esperar(lambda: "/frames" in {
+                    e.topic for e in list(self.hub.endpoints.values())}))):
+                code, out, err = self.correr("publish", path)
+            self.assertEqual((code, err, vistos), (0, "", [True]))
+            self.assertIn("# publico /frames: robot 'r'", out)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(main(["run", path, "--no-web"]), 2)
+            self.assertTrue(err.getvalue().startswith(f"error en {path}: no declara ningún nodo. "), err.getvalue())
+            Path(path).write_text("node = 3\n" + texto, encoding="utf-8")      # mal escrito sí es un error, también aquí
+            self.assertEqual(self.correr("list", path)[0], 2)
+
+    def test_los_errores_dicen_el_archivo_una_vez(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + TABLAS[6], encoding="utf-8")
+            code, _, err = self.correr("list", path)
+            self.assertEqual(code, 2)
+            self.assertTrue(err.startswith(f"error en {path}:8: el marco 'imu' cuelga de 'base_link', que no existe"), err)
+            self.assertEqual(err.count("robot.toml:"), 1, err)
+            Path(path).write_text(MINIMO + "".join(f'\n[[frame]]\nname = "m{i}"\n' for i in range(2001)), encoding="utf-8")
+            code, _, err = self.correr("list", path)
+        self.assertEqual((code, err),
+                         (1, f"error: el árbol de {path} trae 2001 marcos y el máximo es 2000. Con más, /frames no se publica: "
+                             f"nadie podría preguntar por un marco, ni verlos en Foxglove. Quita los que nadie usa, de "
+                             f"robot.toml o del modelo\n"))
+
+    def test_skip_no_se_confunde_con_autostart(self):
+        """Los dos dejan el nodo sin arrancar, y el aviso dice cuál de los dos fue."""
+        from agmen.run import Launcher
+
+        cfg = cargar(MINIMO + '\n[[node]]\nname = "vision"\ncmd = "./vision"\nautostart = false\n')
+        motor, vision = cfg.nodes
+        motor.autostart, motor.by_skip = False, True                 # lo que hace agmen run --skip motor
+        self.assertFalse(vision.by_skip)
+        salida, dicho = io.StringIO(), []
+        lanzador = Launcher(cfg, salida)
+        with mock.patch.object(lanzador, "say", dicho.append):
+            lanzador.start_all()
+        self.assertEqual(dicho[:2], ["'motor' no arranca: lo pediste con --skip; si lo quieres, inícialo desde el panel",
+                                     "'vision' no arranca solo (autostart = false); inícialo desde el panel"])
 
     def test_topic_list(self):
         """/frames es de Agmen: con [[topic]] declarados no se marca como ajeno a robot.toml; los demás, sí."""
@@ -1711,8 +1841,10 @@ class TestComandos(ConHub):
             self.assertIn("1992 marcos", out)
             self.assertLessEqual(len(veces), 2)
             veces.clear()
-            _, say = self.eco("c", "odom", hasta="nada que lo diga", segundos=3.0, falla=False)
-            self.assertLessEqual(len(veces), 9)
+            t0 = time.monotonic()
+            with mock.patch.object(frames_cmd, "CHANGE_SAY_S", 60.0):      # aunque la máquina vaya cargada y tarde más
+                _, say = self.eco("c", "odom", hasta="nada que lo diga", segundos=3.0, falla=False)
+            self.assertLessEqual(len(veces), 1 + (time.monotonic() - t0) / frames_cmd.TREE_PERIOD_S)
         self.assertEqual(sum("cambió" in x for x in say), 1, say)
 
     def test_uno_que_no_sirve_y_no_para(self):
@@ -1771,19 +1903,61 @@ class TestComandos(ConHub):
         self.assertEqual(len(dicho), frames_cmd.NOTICES_MAX + 1)
         self.assertIn("ya no digo más", dicho[-1])
 
+    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5):
+        """Un FrameEcho de "a" vista desde "r" con el reloj de RelojDeMentira. Devuelve (lo que mostró, [(cuándo, lo que
+        avisó)])."""
+        odom = [(0.02 * i, msgs.Pose()) for i in range(int(segundos / 0.02))]
+        reloj = RelojDeMentira({"/frames": frames, "/odom": odom}, segundos, paron)
+        out, say = [], []
+        with mock.patch.object(frames_cmd, "time", reloj), mock.patch.object(frames_cmd, "select", reloj), \
+                mock.patch.object(pubsub, "RawSubscriber", reloj.suscriptor), \
+                mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma):
+            eco = frames_cmd.FrameEcho("a", "r", 0, out.append, lambda x: say.append((round(reloj.ahora, 1), x)))
+            self.assertEqual(eco.run(reloj), 0)
+        return out, say
+
+    @staticmethod
+    def cambios(desde: float, hasta: float, cada: float = 0.01):
+        """[(cuándo, árbol)]: un /frames que cambia sin parar."""
+        base = [F(name="r"), por_topic("m", "/odom", "r")]
+        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i % 5, 0, 0))]))
+                for i in range(round((hasta - desde) / cada))]
+
+    RESUMEN = r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica"
+
     def test_echo_resume_los_cambios(self):
         """El primero, enseguida; si sigue cambiando, cuántas veces y cada vez más espaciado."""
-        base = [F(name="r"), por_topic("m", "/odom", "r")]
-        self.emitir("/odom", msgs.Pose, msgs.Pose())
-        self.inundar(*(msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i, 0, 0))]) for i in range(5)))
-        with mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", 0.5):
-            out, say = self.eco("a", "r", hasta="nada que lo diga", segundos=5.0, falla=False)
-        self.assertEqual(say[1:2], ["# cambió el árbol de /frames"], say)
-        for x in say[2:]:
-            self.assertRegex(x, r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica")
-        self.assertIn(len(say), (4, 5), say)                    # a los 0.5, 1.5 y 3.5 s
+        out, say = self.eco_de_mentira(self.cambios(0, 5))
+        self.assertEqual(say[1][1], "# cambió el árbol de /frames", say)
+        for _, x in say[2:]:
+            self.assertRegex(x, self.RESUMEN)
+        t0 = say[1][0]
+        self.assertLessEqual(t0, 0.2)
+        self.assertEqual([round(t - t0, 1) for t, _ in say[1:]], [0.0, 0.5, 1.5, 3.5], say)
         self.assertGreater(len(out), 50)                        # y las poses siguen saliendo
-        self.assertFalse(any("NO_DATA" in x for x in say))
+        self.assertFalse(any("NO_DATA" in x for _, x in say))
+
+    def test_echo_parado_no_es_quieto(self):
+        """Este proceso se queda parado (la máquina va cargada) y el árbol nunca dejó de cambiar: sigue el resumen."""
+        for paron in ((0.3, 1.2), (0.6, 2.5), (1.0, 3.0), (1.7, 5.0)):
+            with self.subTest(paron=paron):
+                _, say = self.eco_de_mentira(self.cambios(0, 12), 12.0, paron)
+                self.assertEqual(say[1][1], "# cambió el árbol de /frames", say)
+                self.assertGreater(len(say), 3)
+                for _, x in say[2:]:
+                    self.assertRegex(x, self.RESUMEN)
+
+    def test_echo_vuelve_a_empezar_si_estuvo_quieto(self):
+        """Si de verdad dejó de cambiar un rato, lo siguiente se dice enseguida y la espera vuelve a la de antes. Sigue
+        llegando el mismo árbol cada segundo, como con agmen run."""
+        fijo = self.cambios(0, 1)[-1][1]
+        latidos = [(1.0 + i, fijo) for i in range(8)]
+        _, say = self.eco_de_mentira([*self.cambios(0, 1), *latidos, *self.cambios(9, 11)], 11.0)
+        otra = [(t, x) for t, x in say if t >= 9]
+        self.assertEqual(otra[0][1], "# cambió el árbol de /frames", say)
+        self.assertLess(otra[0][0], 9.2)
+        self.assertRegex(otra[1][1], self.RESUMEN)
+        self.assertEqual(round(otra[1][0] - otra[0][0], 1), 0.5, say)
 
     def test_ctrl_c_mientras_revisa(self):
         """Un árbol enorme se está revisando y llega Ctrl+C: sale con 0, como siempre, y no como si hubiera un error."""
@@ -1798,6 +1972,24 @@ class TestComandos(ConHub):
         code, out, _ = self.correr("echo", "camara_optical", "camara")
         self.assertEqual(code, 0)
         self.assertRegex(out, r"^xyz \( +0\.0000, +0\.0000, +0\.0000\) m · giro \( -90\.00, +0\.00, +-90\.00\)° · todo el")
+
+    def test_count_sin_datos(self):
+        """Con --count es un comando que termina: si no sale ninguna pose, lo dice y sale con 1."""
+        self.assertEqual(frames_cmd.COUNT_WAIT_S, 10.0)
+        self.publicar()
+        with mock.patch.object(frames_cmd, "COUNT_WAIT_S", 2.0):
+            code, out, err = self.correr("echo", "camara", "odom", "--count", "3")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("NO_DATA: nadie publica /odom, de donde sale base_link\n", err)
+            self.assertTrue(err.endswith("\nNO_DATA: en 2 s no salió ninguna pose (llevo 0 de 3): de /odom no ha llegado nada "
+                                         "que sirva, y de ahí sale base_link. Sin --count, espero hasta Ctrl+C\n"), err)
+            # Sin --count sigue esperando
+            _, say = self.eco("camara", "odom", hasta="no salió ninguna", segundos=3.0, falla=False)
+            self.assertFalse(any("no salió ninguna" in x for x in say), say)
+            # Y si salen, llega hasta el final aunque en total tarde más que eso
+            self.emitir("/odom", msgs.Odometry, msgs.Odometry())
+            code, out, err = self.correr("echo", "camara", "odom", "--count", "7", "--max-hz", "2")
+        self.assertEqual((code, len(out.splitlines())), (0, 7), err)
 
     def test_echo_en_vivo(self):
         """pie → odom: un topic, una articulación que gira y una que se desliza, contra la cuenta a mano."""

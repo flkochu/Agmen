@@ -57,6 +57,8 @@ class UdpSocket {
 public:
     /// Abre un socket escuchando en "ip:puerto" (ej. "127.0.0.1:7400",
     /// "0.0.0.0:7400" para todas las interfaces, "0.0.0.0:0" = puerto libre).
+    /// Con el puerto 0 lo elige el sistema, pero nunca es el del hub (AGMEN_HUB): un nodo que arranca
+    /// antes que el hub se lo quitaría, y el robot se quedaría sin topics.
     [[nodiscard]] static UdpSocket bind(std::string_view address);
 
     UdpSocket(UdpSocket&& other) noexcept;
@@ -89,6 +91,7 @@ public:
                                                     std::chrono::milliseconds timeout);
 
 private:
+    static UdpSocket bind_any(std::string_view address);
     explicit UdpSocket(std::intptr_t handle);   // lo anota en el registro (ver detail::cover_inherited_sockets)
     void close() noexcept;
 

@@ -25,7 +25,6 @@ import random
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -36,6 +35,7 @@ from pathlib import Path
 
 from agmen import _backend
 from agmen import hub as H
+from puertos_prueba import puerto_libre
 
 ROOT = Path(os.environ.get("AGMEN_CIERRE_RAIZ") or Path(__file__).resolve().parent)
 POSIX = os.name == "posix"
@@ -59,12 +59,6 @@ fin = time.monotonic() + float(sys.argv[3]) + random.random() * float(sys.argv[4
 while time.monotonic() < fin:
     pubs[0].publish(msg)
 """
-
-
-def puerto_libre() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def dos_nucleos() -> list[str]:

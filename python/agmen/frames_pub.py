@@ -190,7 +190,8 @@ def _plan(config, tree, player, trees) -> tuple[FrameTree | None, list[str]]:
         if replayed:
             lines.append(f"marcos: los de la grabación ({_count(recorded[-1])}); robot.toml no declara ninguno")
         return None, lines
-    differences = next((d for d in (tree_diff(r, tree) for r in recorded) if d), [])
+    differences = next((d for d in (tree_diff(r, tree, elsewhere=config.elsewhere, profile=config.profile)
+                                 for r in recorded) if d), [])
     several = f" (trae {len(recorded)} árboles distintos: digo el primero que cambia)" if len(recorded) > 1 else ""
     if replayed:
         lines.append(f"⚠ manda el /frames de la grabación{several}, y es distinto del robot.toml de hoy: "

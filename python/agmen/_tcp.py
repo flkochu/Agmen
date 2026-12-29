@@ -37,6 +37,7 @@ import time
 import weakref
 
 from . import _shm, wire
+from . import hubproto as hp
 
 ENVELOPE_LEN = wire.ENVELOPE_LEN
 _HEADER_LEN_AT = struct.Struct("<H")         # offset 4
@@ -62,6 +63,38 @@ def propio(s: socket.socket) -> socket.socket:
     """Anota un socket de agmen (para cerrarlo en el hijo de un fork) y lo devuelve."""
     _sockets.add(s)
     return s
+
+
+def hub_port() -> int:
+    """El puerto del hub de este robot (AGMEN_HUB), o 0 si no se entiende (el error claro lo da quien lo usa)."""
+    try:
+        return int(os.environ.get("AGMEN_HUB", hp.DEFAULT_HUB).rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def bind_libre(s: socket.socket, ip: str) -> socket.socket:
+    """Pone `s` en un puerto que elija el sistema, pero nunca en el del hub, y devuelve el socket que quedó (`s` u otro
+    igual, si `s` cayó ahí). Si el puerto del hub está en el rango que el sistema reparte y el hub todavía no abre, un
+    nodo que arranca antes se lo podía quitar: el hub ya no abría y el robot se quedaba sin topics. Si falla, `s` queda
+    cerrado."""
+    try:
+        s.bind((ip, 0))
+    except OSError:
+        s.close()
+        raise
+    if s.getsockname()[1] != hub_port():
+        return s
+    try:
+        other = propio(wire.udp_socket())
+        try:
+            other.bind((ip, 0))        # con `s` todavía abierto, el sistema no puede repetir ese número
+        except OSError:
+            other.close()
+            raise
+    finally:
+        s.close()
+    return other
 
 
 def soltar_heredados() -> None:

@@ -23,6 +23,7 @@ import test_agent as TA
 from agmen import agent, cli, sonda
 from agmen.agent import agent_handshake
 from agmen.run import load_config
+from puertos_prueba import puerto_libre
 
 TOPE_S = 15.0
 
@@ -45,15 +46,6 @@ def hay_ip(ip: str) -> bool:
         return False
     finally:
         s.close()
-
-
-def puerto_cerrado() -> int:
-    """Un puerto donde (ya) no escucha nadie, ni UDP ni TCP."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 class Lados:
@@ -84,9 +76,9 @@ def mal_manda(case, lado: str, que: str):
         es_robot = threading.current_thread().name in ("agmen-agent-sonda", "falso-sonda")
         if es_robot == (lado == "robot"):
             if que == "udp":
-                udp = puerto_cerrado()
+                udp = puerto_libre()
             else:
-                tcp = puerto_cerrado()
+                tcp = puerto_libre()
         return orig(self, peer, udp, tcp, dato)
 
     p = mock.patch.object(sonda.Lado, "send", send)
@@ -1081,7 +1073,7 @@ class TestAgmenRun(TA.LinkCase):
         self.sin_arrancar_nada()   # ni los del robot ni el de aquí
         self.assertTrue(until(lados.cerrados))
         # El mismo código que cuando el agente no contesta.
-        mudo = puerto_cerrado()
+        mudo = puerto_libre()
         self.write_toml(**{"[hub]\nenabled = false": "[hub]\nenabled = true",
                            f"127.0.0.1:{self.port}": f"127.0.0.1:{mudo}"})
         codigo_mudo, salida_mudo = self.run_aqui()
@@ -1106,7 +1098,7 @@ class TestAgmenRun(TA.LinkCase):
         self.assertTrue(until(lados.cerrados))
 
     def test_no_net_check_avisa_y_no_pide_la_prueba(self):
-        mudo = puerto_cerrado()
+        mudo = puerto_libre()
         self.write_toml(**{"[hub]\nenabled = false": "[hub]\nenabled = true",
                            f"127.0.0.1:{self.port}": f"127.0.0.1:{mudo}"})
         codigo, salida = self.run_aqui("--no-net-check")
@@ -1208,6 +1200,27 @@ class TestVariosRobots(FalsoCase):
         self.assertTrue(until(lambda: a.ordenes[-1:] == ["adios"] and c.ordenes[-1:] == ["adios"]),
                         (a.ordenes, c.ordenes))
 
+
+    def test_cerrar_justo_cuando_llega_sesion_ok_tambien_se_despide(self):
+        """El intercalado que hacía fallar a la anterior de vez en cuando: el sesion_ok llega entre que close() ve la
+        espera sin terminar y que le pide parar. El lector terminaba bien, sin adios, y close() creía que ya lo había
+        mandado: la conexión quedaba abierta y los nodos del robot, corriendo."""
+        a = Falso(self)
+        link = self.link(a)
+        self.assertTrue(link.waiting)
+        esp = link._waiting
+        pide_parar = esp.halt.set
+
+        def tarde():
+            link.go_on()                             # el falso contesta sesion_ok en el acto
+            self.assertTrue(esp.done.wait(TOPE_S))
+            pide_parar()
+
+        with mock.patch.object(esp.halt, "set", tarde):
+            link.close()
+        self.assertIsNone(esp.error)
+        self.assertTrue(until(lambda: a.ordenes == ["sigue", "adios"]), a.ordenes)
+        self.assertEqual(esp.channel.sock.fileno(), -1)
 
     def test_dos_robots_en_paralelo(self):
         barrera = threading.Barrier(2)

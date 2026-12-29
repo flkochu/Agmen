@@ -23,6 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 import agmen  # noqa: E402
 from agmen import wire  # noqa: E402
 
@@ -40,15 +41,9 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     failures += 0 if ok else 1
 
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def main() -> None:
     msgs = agmen.load(ARCA9)
-    eco_port, reply_port = free_port(), free_port()
+    eco_port, reply_port = puerto_libre(), puerto_libre()
     sub = agmen.Subscriber(msgs.Estado, f"127.0.0.1:{reply_port}")
     eco = subprocess.Popen([str(BIN / f"arca9_eco{EXE}"), "--escuchar", f"127.0.0.1:{eco_port}",
                             "--responder", f"127.0.0.1:{reply_port}", "--count", "100000"],

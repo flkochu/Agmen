@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from agmen import arrow, schema, wire  # noqa: E402
+from puertos_prueba import puerto_libre  # noqa: E402
 
 VECTORS = HERE.parent / "tests" / "vectors" / "v1.txt"
 
@@ -366,29 +367,6 @@ class TestNumpyAlCrear(unittest.TestCase):
                "from agmen.clock import Clock\n"
                "assert 'numpy' not in sys.modules, 'numpy ya estaba importado antes de crear nada'\n")
 
-    @staticmethod
-    def _puertos(n: int) -> list[int]:
-        """`n` puertos distintos y libres en UDP y en TCP (un Subscriber usa los dos). Uno fijo no sirve: el sistema
-        se lo puede haber dado ya a otra conexión."""
-        import socket
-
-        abiertos, out = [], []
-        try:
-            while len(out) < n:
-                tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                abiertos += [tcp, udp]   # abiertos hasta tener todos: así no se repite ninguno
-                tcp.bind(("127.0.0.1", 0))
-                try:
-                    udp.bind(tcp.getsockname())
-                except OSError:
-                    continue
-                out.append(tcp.getsockname()[1])
-        finally:
-            for s in abiertos:
-                s.close()
-        return out
-
     def _numpy_tras(self, codigo: str) -> bool:
         import subprocess
 
@@ -398,7 +376,7 @@ class TestNumpyAlCrear(unittest.TestCase):
         return r.stdout.strip().splitlines()[-1] == "True"
 
     def test_arrow_lo_importa(self):
-        a, b, c = self._puertos(3)
+        a, b, c = (puerto_libre() for _ in range(3))
         casos = {
             "Subscriber": f"s = agmen.Subscriber(Imagen, '127.0.0.1:{a}'); s.close()",
             "Publisher": f"p = agmen.Publisher(Imagen, '127.0.0.1:{b}'); p.close()",
@@ -409,7 +387,7 @@ class TestNumpyAlCrear(unittest.TestCase):
                 self.assertTrue(self._numpy_tras(codigo), f"{nombre} de un tipo arrow no importó numpy")
 
     def test_compact_no_lo_importa(self):
-        a, b = self._puertos(2)
+        a, b = puerto_libre(), puerto_libre()
         codigo = (f"s = agmen.Subscriber(Clock, '127.0.0.1:{a}')\n"
                   f"p = agmen.Publisher(Clock, '127.0.0.1:{a}')\n"
                   f"n = agmen.Node('x'); n.on(Clock, '127.0.0.1:{b}', lambda s: None)\n"

@@ -623,6 +623,12 @@ void test_el_codigo_de_antes_compila() {
     auto np = node.publisher<Cmd>("/antes");
     auto nd = node.publisher<Cmd>("127.0.0.1:7999");
     CHECK(nd.raw().topic() == "/JointCommand");
+    auto vacias = node.publisher<Cmd>("/antes", {});   // llaves vacías: sin opciones, no un topic
+    CHECK(vacias.raw().topic() == "/antes");
+    auto con_topic = node.publisher<Cmd>("127.0.0.1:7999", "/etiqueta");
+    CHECK(con_topic.raw().topic() == "/etiqueta");
+    const std::string otra = "/otra";
+    CHECK(node.publisher<Cmd>("127.0.0.1:7999", otra).raw().topic() == "/otra");
     node.subscribe<Cmd>("/antes", [](const agmen::Sample<Cmd>&) {});
     node.subscribe<Cmd>("/antes", [](const Cmd&) {}, {.queue = 5});
     node.subscribe<Cmd>("/antes", [](const Cmd&) {}, {.queue = 5, .group = agmen::Group{}});

@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -220,6 +221,15 @@ public:
     template <wire::Message M>
     [[nodiscard]] NodePublisher<M> publisher(const std::string& to, const TopicOptions& options = {}) {
         auto p = std::make_shared<Publisher<M>>(to, options);
+        add_heartbeat([p] { p->heartbeat(); });
+        return NodePublisher<M>(std::move(p));
+    }
+
+    /// Un publicador que manda a una dirección ("127.0.0.1:7500") y dice de qué `topic` es, como
+    /// Publisher<M>(to, topic). (Con la plantilla T, publisher<M>(to, {}) sigue siendo "sin opciones".)
+    template <wire::Message M, std::convertible_to<std::string> T>
+    [[nodiscard]] NodePublisher<M> publisher(const std::string& to, T&& topic) {
+        auto p = std::make_shared<Publisher<M>>(to, std::string(std::forward<T>(topic)));
         add_heartbeat([p] { p->heartbeat(); });
         return NodePublisher<M>(std::move(p));
     }

@@ -1,0 +1,50 @@
+# robot_marcos.toml — el robot del tutorial con marcos de referencia (capítulo 20).
+#
+#   agmen frame list examples/tutorial/robot_marcos.toml   # el árbol de marcos, sin correr nada
+#   agmen run examples/tutorial/robot_marcos.toml --sim    # el mismo robot en MuJoCo, con sus marcos
+#
+# El modelo (examples/sim/robot.xml) ya dice dónde están la cámara, la IMU y las ruedas.
+# Aquí solo queda lo que el modelo no sabe: los marcos map y odom, de dónde sale la pose
+# del robot (/odom) y en qué marco se mide cada topic. Las rutas son relativas a este archivo.
+
+[robot]
+name = "robot del tutorial (marcos)"
+model = "../sim/robot.xml"
+
+[[node]]
+name = "mundo"                                 # MuJoCo: el robot y el piso (capítulo 17)
+cmd = "python ../sim/mundo.py"
+profile = "sim"
+
+[[frame]]
+name = "map"                                   # la raíz: no cuelga de nadie
+
+[[frame]]
+name = "odom"
+parent = "map"
+
+[[frame]]
+name = "robot"                                 # el cuerpo libre del modelo: su pose llega por /odom
+parent = "odom"
+topic = "/odom"
+
+[[topic]]
+name = "/imu"
+type = "ImuSample"
+frame = "imu"                                  # los datos de la IMU están medidos en el marco "imu"
+
+[[topic]]
+name = "/camara"
+type = "Imagen"
+frame = "camara_optical"                       # la imagen se mide en el marco óptico de la cámara
+profile = "sim"
+
+[[topic]]
+name = "/cmd"
+type = "MotorCommand"
+
+# Las ruedas: el modelo ya dice cómo giran; aquí solo se dice en qué orden llega su estado.
+[[joints]]
+name = "ruedas"
+state = "/ruedas/estado"
+names = ["rueda_izq", "rueda_der"]

@@ -16,6 +16,7 @@ import types
 from pathlib import Path
 
 from . import idl, schema
+from ._shell import shell_command
 from ._version import __version__
 from .idl import AgmenFile, EnumDef, FieldDef, StructDef
 
@@ -760,7 +761,8 @@ def main(args) -> int:
             old = path.read_text(encoding="utf-8") if path.is_file() else None
             if args.check_files:
                 if old != text:
-                    print(f"desactualizado: {path} (corre agmen gen {name} para regenerarlo)", file=sys.stderr)
+                    print(f"desactualizado: {path} (corre {shell_command('agmen', 'gen', name)} para regenerarlo)",
+                          file=sys.stderr)
                     status = 1
                 continue
             if old == text:           # sin cambios: no tocar el archivo (CMake no recompila de más)

@@ -41,7 +41,6 @@ Variables:
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -51,6 +50,7 @@ from pathlib import Path
 
 from agmen import _backend
 from agmen import hub as H
+from puertos_prueba import puerto_libre
 
 AQUI = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("AGMEN_HILOS_RAIZ") or AQUI).resolve()
@@ -60,12 +60,6 @@ TSAN = os.environ.get("AGMEN_HILOS_TSAN") == "1"
 SOLO = os.environ.get("AGMEN_HILOS_SOLO", "")
 TOPE_HIJO = 150.0 if TSAN else 30.0   # TSan hace todo 5-15 veces más lento
 AVISO_CLOSE = "close() del Subscriber regresó sin liberar el puerto"   # el aviso del núcleo de C++
-
-
-def puerto_libre() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def libtsan() -> str:
@@ -804,16 +798,10 @@ RED = r'''
 sys.path.insert(0, os.environ["AGMEN_HILOS_PY"])
 import socket as _socket
 import test_red as TR
+from puertos_prueba import puerto_libre
 HR = TR.Hub("127.0.0.3")
 HR.red("b@127.0.0.2")
 _REMOTOS = []
-
-def _puerto_tcp_cerrado():
-    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-    s.bind(("127.0.0.2", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
 
 def red_par(nombre, calienta=True):
     """(Publisher, Subscriber) de "a" en el mismo topic, más un suscriptor remoto en "b". Con calienta=False
@@ -826,7 +814,7 @@ def red_par(nombre, calienta=True):
     u.bind(("127.0.0.2", 0))
     _REMOTOS.append(u)
     HR.remote_sub("r%d" % next(_cont), TIPO, topic, "b", "127.0.0.2", u.getsockname()[1],
-                  tcp=0 if TIPO is Chico else _puerto_tcp_cerrado())
+                  tcp=0 if TIPO is Chico else puerto_libre("127.0.0.2"))
     if calienta:
         fin = time.monotonic() + 8
         while time.monotonic() < fin and not red_lista(topic):

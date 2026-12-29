@@ -23,7 +23,9 @@ perfiles, y robot.toml agrega los suyos. from_model dice qué queda de él en un
 from __future__ import annotations
 
 import difflib
+import functools
 import math
+import os
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
@@ -31,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from ._shell import shell_command
 from .run import (ConfigError, JointsConfig, TopicConfig, _check_keys, _clip, _fmt_profiles, _parse_profiles,
                   _runs_in, _show, tomllib)
 
@@ -105,8 +108,34 @@ class FrameConfig:
         return _place(self.file, self.line)
 
 
+def short_path(file: str) -> str:
+    """Una ruta para leerla en un mensaje: sin "carpeta/..", y vista desde la carpeta actual si así es más corta."""
+    try:
+        return _short_from(file, os.getcwd()) if os.path.dirname(file) else file
+    except OSError:                                                  # la carpeta actual ya no existe
+        return file
+
+
+@functools.lru_cache(256)
+def _short_from(file: str, here: str) -> str:
+    try:
+        path = os.path.normpath(file)
+        if path != file and os.path.lexists(file) and not os.path.samefile(path, file):
+            return file                                              # "enlace/.." no es la carpeta del enlace
+        short = os.path.relpath(path, here)
+        if short.split(os.sep)[0] == os.pardir:                      # ¿está dentro, pero con otro nombre de la carpeta?
+            folder, name = os.path.split(path)                       # (un enlace, o C:\Users\RUNNER~1 en Windows)
+            inside = os.path.relpath(os.path.join(os.path.realpath(folder), name), os.path.realpath(here))
+            if inside.split(os.sep)[0] != os.pardir:
+                return inside
+        return min(short, path, key=len)
+    except (OSError, ValueError):                                    # (ValueError: en otra unidad de Windows)
+        return file
+
+
 def _place(file: str, line: int) -> str:
     """El principio de un error: "robot.toml:41: ", o "robot.toml: " si la línea no se sabe."""
+    file = short_path(file)
     return f"{file}:{line}: " if line else f"{file}: " if file else ""
 
 
@@ -1291,7 +1320,8 @@ class _Tree:
     @property
     def command(self) -> str:
         file = self.places.file if self.places is not None else "robot.toml"
-        return f"agmen frame list {file}" + (f" --profile {self.profile}" if self.profile != "real" else "")
+        profile = ("--profile", self.profile) if self.profile != "real" else ()
+        return shell_command("agmen", "frame", "list", file, *profile)
 
     def warnings(self) -> tuple[list[str], FrameDetail]:
         """Lo que falta y no impide arrancar: los marcos cuya articulación no tiene quien diga dónde está (el grupo no
@@ -1316,8 +1346,8 @@ class _Tree:
                        f"names de un [[joints]] con state, el topic de su JointState")
         if self.free:
             first = self.free[0]
-            out.append(f"del modelo, se {'mueve libre' if len(self.free) == 1 else 'mueven libres'} "
-                       f"{_some(f.name for f in self.free)}, y ningún [[frame]] dice con qué topic: "
+            out.append(f"del modelo, {_some(_q(f.name) for f in self.free)} se "
+                       f"{'mueve libre' if len(self.free) == 1 else 'mueven libres'}, y ningún [[frame]] dice con qué topic: "
                        f"{'queda como otra raíz' if len(self.free) == 1 else 'quedan como otras raíces'}, sin camino hasta "
                        f"{_q(first.parent)}. Para decirlo: [[frame]] con name = \"{_clip(first.name, 80)}\", parent (ej. "
                        f"\"{_clip(first.parent, 80)}\") y topic (ej. \"/odom\")")
