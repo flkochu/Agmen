@@ -33,6 +33,7 @@ FRAMES_ID = wire.topic_id(fox.FRAMES_TOPIC)
 JOINT_PERIOD_S = fox.JOINT_PERIOD_NS / 1e9
 FIXED_PERIOD_S = fox.FIXED_PERIOD_NS / 1e9
 TREE_PERIOD_S = 0.5        # un árbol que cambia sin parar: se lee como mucho 2 veces por segundo
+CHECK_PERIOD_S = 1.0       # lo que se sabe por lo que no llega (_check)
 NO_TREE_S = 3.0            # cuánto se espera al primer /frames antes de decir que falta
 SMALL_BYTES = 8 << 10      # lo que se convierte en el hilo que recibe, si es de tamaño fijo: unas decenas de µs
 WAITING_BYTES = 1 << 20    # lo que guarda un canal sin convertir (siempre cabe el último mensaje, mida lo que mida)
@@ -64,23 +65,23 @@ class Channel:                      # un canal de Foxglove = un (topic, tipo)
     view: fox.View
     layout: schema.Layout | None = None        # None: /tf, que lo arma el puente
     since: float = 0.0
-    waiting: deque = field(default_factory=deque)       # mensajes sin convertir: (payload, t_data)
+    waiting: deque = field(default_factory=deque)       # mensajes sin convertir: (payload, t_data, source_id)
     waiting_bytes: int = 0
 
-    def keep(self, payload, t: int) -> int:
+    def keep(self, payload, t: int, source: int) -> int:
         """Guarda un mensaje para el hilo. Devuelve cuántos viejos tiró para que cupiera."""
         lost = 0
         while self.waiting and self.waiting_bytes + len(payload) > WAITING_BYTES:
             self.take()
             lost += 1
-        self.waiting.append((payload, t))
+        self.waiting.append((payload, t, source))
         self.waiting_bytes += len(payload)
         return lost
 
     def take(self) -> tuple:
-        payload, t = self.waiting.popleft()
-        self.waiting_bytes -= len(payload)
-        return payload, t
+        message = self.waiting.popleft()
+        self.waiting_bytes -= len(message[0])
+        return message
 
     def forget(self) -> None:
         self.waiting.clear()
@@ -106,8 +107,10 @@ class FoxgloveFeed:
         self.tf: Channel | None = None                            # /tf, si el árbol tiene algo que mandar o está named
         self.named: Channel | None = None                         # el /tf de Agmen: va dentro de self.tf
         self.named_frames = big.NamedFrames()                     # (solo lo usa el hilo)
+        self.stale = False                                        # nadie miró /tf un rato: lo que sabe no está al día
+        self.held_t = 0                                           # t_data de lo que guarda named_frames.held
         self.busy: deque[Channel] = deque()                       # canales con mensajes sin convertir, por turnos
-        self.skipped = 0                                          # mensajes que nadie vio: llegaron otros más nuevos
+        self.skipped = 0        # mensajes que no se mandaron: llegaron otros más nuevos, o traen algo que no sirve
         self.next_channel = 1
         self.notices = fox.Notices(self._warn)
         self.say = self.notices.once
@@ -127,7 +130,7 @@ class FoxgloveFeed:
         self.pending: dict[str, tuple] = {}
         self.wake = threading.Event()
         self.thread: threading.Thread | None = None
-        self.next_tree = self.next_fixed = self.next_joints = 0.0      # cuándo le toca cada cosa al hilo
+        self.next_tree = self.next_fixed = self.next_joints = self.next_check = 0.0    # cuándo le toca cada cosa al hilo
 
     # ------------------------------------------------------------------
     # Lo que llega de Agmen
@@ -161,7 +164,7 @@ class FoxgloveFeed:
             if ch is self.named or not layout.fixed or len(payload) > SMALL_BYTES:
                 if not ch.waiting:
                     self.busy.append(ch)
-                self.skipped += ch.keep(payload, env.t_data)
+                self.skipped += ch.keep(payload, env.t_data, env.source_id)
                 self.wake.set()
             else:
                 self._small(ch, payload, env.t_data)
@@ -171,29 +174,39 @@ class FoxgloveFeed:
 
     def _small(self, ch: Channel, payload, t: int) -> None:
         self._why(ch)
-        for data in self._convert(ch.topic, ch.layout, ch.view, payload, t, self.say):
+        out, found, lost = self._convert(ch.topic, ch.layout, ch.view, payload, t)
+        self.notices.message(ch.topic, found)
+        self.skipped += lost
+        for data in out:
             for c, sid in self._subs(ch):
                 c.send(sid, t, data)
 
     def _why(self, ch: Channel) -> None:
         # Al arrancar, /frames puede tardar un segundo: que falta se dice después.
-        if ch.view.why and (self.tree is not None or time.monotonic() - ch.since >= NO_TREE_S):
+        if ch.view.why and (self.tree is not None or not ch.view.needs_tree or time.monotonic() - ch.since >= NO_TREE_S):
             self.notices.why(ch.topic, ch.view, self.tree)
 
     @staticmethod
-    def _convert(topic: str, layout: schema.Layout, view: fox.View, payload, t: int, say) -> list[bytes]:
-        """Un payload → sus mensajes en JSON, una sola vez para todos los clientes. No necesita el candado."""
-        out = []
+    def _convert(topic: str, layout: schema.Layout, view: fox.View, payload, t: int) -> tuple[list[bytes], dict, int]:
+        """Un payload → sus mensajes en JSON, una sola vez para todos los clientes; lo que hay que decir de él (para
+        Notices.message) y cuántos no se mandan. No necesita el candado."""
+        out: list[bytes] = []
+        found: dict[str, str] = {}
+        lost = 0
         try:
             for row in layout.unpack_rows(payload):
-                data = view.json(row, t)
+                data = view.json(row, t, found.__setitem__)
                 if data is None:
-                    say(("nan", topic), fox.nan_notice(topic))
+                    lost += 1
+                elif len(data) > MAX_DATA:
+                    found["grande"] = fox.too_big_notice(topic, len(data), "a Foxglove")
+                    lost += 1
                 else:
                     out.append(data)
         except (schema.SchemaError, wire.WireError) as e:
-            say(("ilegible", topic), fox.unreadable_notice(topic, e))
-        return out
+            found["ilegible"] = fox.unreadable_notice(topic, e)
+            lost += 1
+        return out, found, lost
 
     def _moved(self, env: wire.Envelope, payload, layout: schema.Layout) -> None:
         """Si el mensaje mueve marcos del árbol, al canal /tf: los de una pose, ya; los de las articulaciones, en el hilo."""
@@ -205,6 +218,8 @@ class FoxgloveFeed:
             items = fox.topic_transforms(self.moved[env.topic_id], self.tree, layout, rows, env.t_data, self.say)
             if items:
                 self._send_tf(ff.transforms_json(items), env.t_data)
+            else:
+                self.skipped += 1
         if env.topic_id in self.joints:
             first = not self.pending
             self.pending[self.joints[env.topic_id]] = (layout, payload, env.t_data)
@@ -309,6 +324,8 @@ class FoxgloveFeed:
             if view.name != ch.view.name:
                 ch.id = self._id()
             ch.view = view
+            if not view.why:
+                self.say(("tipo", ch.topic), "")
         self._offer(before)
         self.notices.tree(tree)
         self._send_fixed(self.tf_subs)     # el árbol nuevo se ve ya, sin esperar al siguiente segundo
@@ -376,6 +393,7 @@ class FoxgloveFeed:
         self.tf_subs = [(c, c.by_channel[tf]) for c in self.clients if tf in c.by_channel]
         if not self.tf_subs:
             self.pending.clear()
+            self.stale = True
         new = [s for s in self.tf_subs if s not in before]
         if new:
             self._send_fixed(new)
@@ -421,7 +439,7 @@ class FoxgloveFeed:
                 self.refresh_tree()
             else:
                 waits.append(self.next_tree - now)
-        work, tree, large = {}, None, None
+        work, tree, large, check = {}, None, None, False
         with self.lock:
             if not self.clients:
                 self.thread = None
@@ -438,16 +456,24 @@ class FoxgloveFeed:
                     self.next_joints = now + JOINT_PERIOD_S
                 elif self.pending:
                     waits.append(self.next_joints - now)
+            if self.stale:
+                self.stale, self.held_t = False, 0
+                self.named_frames.forget()
+            if now >= self.next_check:
+                check, self.next_check = True, now + CHECK_PERIOD_S
+            waits.append(self.next_check - now)
             if self.busy:                  # uno por vuelta: ni los marcos ni los demás topics esperan a una cámara
                 large = ch = self.busy.popleft()
-                view, (payload, t) = ch.view, ch.take()
+                view, (payload, t, source) = ch.view, ch.take()
                 subs, named, on = self._subs(ch), self.tf_subs if ch is self.named else [], self.tree
                 if ch.waiting:
                     self.busy.append(ch)
         if work:
             self._joints(work, tree)
+        if check:
+            self._check()
         if large and named:
-            self._named(large, payload, t, on)
+            self._named(large, payload, t, source, on)
         elif large and subs:
             self._large(large, view, payload, t)
         if self.busy:
@@ -458,57 +484,107 @@ class FoxgloveFeed:
         """Los marcos que mueven las articulaciones. Las cuentas van sin el candado del puente."""
         items: list[str] = []
         notices: list = []
+        lost = 0
         last = 0
         for topic, (layout, payload, t) in work.items():
             try:
-                got = fox.joint_transforms(topic, tree, layout, payload, t, lambda *n: notices.append(n))
+                got = fox.joint_transforms(topic, tree, layout, payload, t, self._later(notices))
             except (schema.SchemaError, wire.WireError):
                 continue
+            lost += not got
             if got:
                 items += got
                 last = max(last, t)
         data = ff.transforms_json(items) if items else None
         with self.lock:
             self._say_all(notices)
+            self.skipped += lost
             if data is not None and tree is self.tree:
                 self._send_tf(data, last)
 
     def _large(self, ch: Channel, view: fox.View, payload, t: int) -> None:
         """Un mensaje grande. La conversión y las copias, que crecen con lo que mide, van sin el candado del puente."""
-        notices: list = []
-        out = self._convert(ch.topic, ch.layout, view, payload, t, lambda *n: notices.append(n))
-        notices += [(("grande", ch.topic), fox.too_big_notice(ch.topic, len(data), "a Foxglove"))
-                    for data in out if len(data) > MAX_DATA]
+        out, found, lost = self._convert(ch.topic, ch.layout, view, payload, t)
         with self.lock:
             self._why(ch)
-            self._say_all(notices)
+            self.notices.message(ch.topic, found)
+            self.skipped += lost
             subs = self._subs(ch) if ch.view.name == view.name else []      # si cambió de tipo, es otro canal
         for data in out:
             for c, sid in subs:
                 c.send(sid, t, data)
 
-    def _named(self, ch: Channel, payload, t: int, tree: ff.Tree | None) -> None:
+    def _named(self, ch: Channel, payload, t: int, source: int, tree: ff.Tree | None) -> None:
         """Un mensaje del /tf de Agmen, al canal de los marcos."""
-        now = time.monotonic()
-        if tree is None and now - ch.since < NO_TREE_S:
-            return                         # /frames tarda hasta un segundo: antes no se sabe qué marcos son del robot
-        notices: list = []
-        say = lambda *n: notices.append(n)                                  # noqa: E731
-        items: list[str] = []
+        rows: list[dict] = []
+        found: dict[str, str] = {}
         if len(payload) > big.MAX_TF_BYTES:
-            say("tf-grande", fox.big_tf_notice(len(payload)))
+            found["grande"] = fox.big_tf_notice(len(payload))
         else:
             try:
-                for row in ch.layout.unpack_rows(payload):
-                    items += self.named_frames.accept(row["transforms"], tree, int(now * 1e9), say)
+                rows = ch.layout.unpack_rows(payload)
             except (schema.SchemaError, wire.WireError) as e:
-                say(("ilegible", ch.topic), fox.unreadable_notice(ch.topic, e))
+                found["ilegible"] = fox.unreadable_notice(ch.topic, e)
+        with self.lock:
+            self.notices.message(ch.topic, found)
+            self.skipped += bool(found)
+        transforms = [x for row in rows for x in row["transforms"]]
+        if tree is None and time.monotonic() - ch.since < NO_TREE_S:
+            # /frames tarda hasta un segundo: antes no se sabe qué marcos son del robot.
+            self.named_frames.hold(transforms, source)
+            self.held_t = max(self.held_t, t)
+        else:
+            self._send_named(ch, transforms, source, t, tree)
+
+    def _send_named(self, ch: Channel, transforms: list[dict], source: int, t: int, tree: ff.Tree | None) -> None:
+        notices: list = []
+        named, before = self.named_frames, self.named_frames.left_out
+        if named.held:                     # primero lo que esperaba
+            transforms = [*named.held.values(), *transforms]
+            named.held, t, self.held_t = {}, max(t, self.held_t), 0
+        items = named.accept(transforms, tree, wire.now_ns(), self._later(notices), source, t)
         data = ff.transforms_json(items) if items else None
         with self.lock:
+            if tree is None:
+                self.say("tf-sin-arbol", fox.NO_TREE)
             self._say_all(notices)
+            self.skipped += named.left_out - before
             subs = self.tf_subs
         if data is not None:
             self._send_tf(data, t, subs)
+
+    def _check(self) -> None:
+        """Una vez por segundo: lo que se sabe por lo que NO llega. Los marcos de /tf que caducaron, los que esperaban a
+        /frames, y los mensajes medidos en un marco que no existe."""
+        now = time.monotonic()
+        notices: list = []
+        say = self._later(notices)
+        with self.lock:
+            tree, named, on_tf = self.tree, self.named, bool(self.tf_subs)
+            bigs = [(ch.topic, ch.view.big) for ch in self.channels.values() if ch.view.big and ch.view.big.frame is not None]
+        if on_tf and named is not None:
+            if self.named_frames.held and (tree is not None or now - named.since >= NO_TREE_S):
+                self._send_named(named, [], 0, 0, tree)
+            self.named_frames.expire(wire.now_ns(), say)
+        names = self.named_frames.names() | (tree.names if tree is not None else set())
+        for topic, b in bigs:
+            frame = b.frame
+            if frame and named is not None and not on_tf:
+                continue                   # nadie mira /tf: no se sabe qué marcos trae
+            if not frame or not names or frame in names:
+                b.lost_at = None
+            elif b.lost_at is None:
+                b.lost_at = now
+            if b.lost_at is not None and now - b.lost_at < NO_TREE_S:
+                continue                   # quizá su marco viene en camino
+            b.frame = None                 # el siguiente mensaje lo vuelve a poner
+            say(("marco", topic), fox.frame_problem(topic, frame, names, tree.declared if tree is not None else set()))
+        with self.lock:
+            self._say_all(notices)
+
+    def _later(self, notices: list):
+        """Un `say` para usar sin el candado: _say_all lo dice después. Que algo ya no pasa solo importa si se dijo."""
+        return lambda key, text: notices.append((key, text)) if text or key in self.notices.keys else None
 
     def _say_all(self, notices: list) -> None:
         for key, text in notices:

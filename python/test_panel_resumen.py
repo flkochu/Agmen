@@ -6,6 +6,7 @@
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -231,7 +232,7 @@ class TestPagina(unittest.TestCase):
 {utiles}
 const box = {{}}, $ = (id) => id === "insp" ? box : {{ checked: false }};
 const focus = "/nube", tstate = {{ "/nube": {{ last: {{ sum: {json.dumps(mensaje)} }} }} }};
-const fmtTime = (ns) => typeof ns === "bigint" ? "hora" : "MAL", fmtBytes = (n) => n + " B";
+const fmtTime = (ns) => typeof ns === "bigint" ? "hora" : "MAL", fmtBytes = (n) => n + " B", rec = null;
 {script}
 renderInspector();
 process.stdout.write(JSON.stringify(box.innerHTML));"""
@@ -242,6 +243,44 @@ process.stdout.write(JSON.stringify(box.innerHTML));"""
         for texto in ("&lt;img src=x&gt;", "PointCloud · seq 1152921504606846977 · emisor 0x0000000000000007 · hora", ">fields<",
                       '<span class="f">  position</span>'):
             self.assertIn(texto, got)
+
+    def test_lo_que_foxglove_no_dibuja_no_se_promete(self):
+        html = (Path(summaries.__file__).with_name("index.html")).read_text(encoding="utf-8")
+        ids = html[html.index("const BIG = new Set("):html.index("function foxDraws")]
+        self.assertEqual({int(x, 16) for x in re.findall(r"0x[0-9a-f]{16}", ids)}, set(summaries.BIG_SCHEMAS.values()))
+        funcion = next(x for x in html.splitlines() if x.startswith("function foxDraws"))
+        js = funcion + """
+process.stdout.write(JSON.stringify([["PointCloud", "/a"], ["FrameTransforms", "/tf"], ["FrameTransforms", "/objetos"],
+                                     ["JointTrajectory", "/plan"]].map((x) => foxDraws(...x))));"""
+        r = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual((r.stdout, r.stderr), ("[true,true,false,false]", ""))
+        self.assertIn('(foxDraws(type, topic) ? " Para verlo dibujado, conecta Foxglove." : "")', html)
+
+    def test_en_una_grabacion_se_dice_que_el_resumen_solo_sale_en_vivo(self):
+        html = (Path(summaries.__file__).with_name("index.html")).read_text(encoding="utf-8")
+        ids = html[html.index("const BIG = new Set("):html.index("function foxDraws")]
+        utiles = html[html.index("function esc(t)"):].splitlines()[0]
+        script = html[html.index("function fmtVal(v)"):html.index("setInterval(renderInspector")]
+        for msg, dice in ((nube(), True), (msgs.Odometry(), False)):
+            cable = wire.encode(msg, 1, topic="/x").hex()
+            js = f"""
+const Agmen = require({json.dumps(str(Path(summaries.__file__).with_name("agmen.js")))});
+{utiles}
+{ids}
+const box = {{}}, $ = (id) => id === "insp" ? box : {{ checked: false }}, focus = "/x", tstate = {{}};
+const layout = new Agmen.Layout({json.dumps(type(msg).LAYOUT.text)}), env = Agmen.parseEnvelope(Buffer.from("{cable}", "hex"));
+const rows = layout.decodeRows(env.payload);
+tstate[focus] = {{ last: {{ m: {{ env, layout, rows }}, row: rows[0] }} }};
+let rec = {{}};
+{script}
+renderInspector(); const grabado = box.innerHTML; rec = null; renderInspector();
+process.stdout.write(JSON.stringify([grabado, box.innerHTML]));"""
+            r = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            grabado, vivo = json.loads(r.stdout)
+            self.assertEqual("su resumen solo sale en vivo" in grabado and "agmen export" in grabado, dice)
+            self.assertNotIn("solo sale en vivo", vivo)
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

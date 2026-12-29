@@ -1069,8 +1069,8 @@ revisión halló marcos falsos sin aviso).**
   al exportar. Se avisa si se alternan, no cuando `agmen run` se reinicia.
 - Las articulaciones salen 30 veces por segundo en total, no por grupo. El tiempo de los
   marcos fijos es el del último `/frames`.
-- Hasta el bloque 5, un topic `/tf` propio no se ofrece aparte ni se mezcla, y el aviso lo
-  dice. `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
+- Un topic `/tf` de otro tipo no se ofrece aparte ni se mezcla, y el aviso lo dice (el de tipo
+  `FrameTransforms` sí va en ese canal, desde el bloque 5). `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
 
 ### 5.3 Lo que quedó por decidir en el bloque 5
 
@@ -1120,6 +1120,43 @@ puede revertirlas. Las dos primeras, y D-a, D-b y D-c, 3 votos de 3.
   una vez por proceso, nunca un error. Hubo 2 votos por pedirlo solo cuando el máximo es 1 y 1
   por pedirlo siempre; el orquestador eligió pedirlo siempre, porque los tres señalaron el
   mismo riesgo (un nodo que truena según los datos) y la función aún no se publica.
+
+**Cómo ve Foxglove los mensajes grandes.** Otro consejo de tres, la misma noche, también por
+delegación de Adán, que puede revertirlo. Miraron el código de Lichtblick, la versión abierta;
+Foxglove real no se pudo verificar. Todo vale igual en vivo y en `agmen export --foxglove`.
+
+- **Un rayo sin eco (infinito) sale como `1e999`** (3 de 3): es JSON válido, `JSON.parse` lo lee
+  como infinito y ese rayo no se dibuja; con `null` se dibujaría a 0 m. Un `nan` sale igual, y
+  un aviso dice cuántos: la grabación conserva el original. **Un lector de JSON estricto puede
+  rechazar ese archivo exportado.** En `intensities` el infinito se pinta con el color máximo:
+  si traen `nan` o infinito, van vacías, con aviso.
+- **Con `nan` o infinito en una pose, en los ángulos o en el tamaño de una celda, el mensaje no
+  se manda** (2 de 3, también `PosesInFrame`). El aviso dice cuántas poses, cuál es la primera
+  y que lo que se ve es el último mensaje bueno. Un cuaternión que no mide 1 cuenta igual: es
+  la regla de `/tf`, y vale en toda pose que sale a Foxglove, también `Pose` y `Odometry`.
+- **Va el `timestamp` del mensaje, aunque sea 0** (3 de 3), con aviso si es 0 y el del sobre no.
+  El aviso de §3.2 (difieren más de 1 ms) sale tras 10 mensajes seguidos así: uno suelto es
+  normal.
+- **`FrameTransforms` fuera de `/tf` va como datos** (3 de 3), sin tipo de Foxglove. El aviso
+  dice que se publique en `/tf`; en `/tf_static`, que se declare como `[[frame]]`.
+- **Sin `/frames`, el `/tf` de Agmen se manda a los 3 s** (3 de 3), con aviso de que no se revisa
+  de qué cuelga. De lo que llegó en esos 3 s se guarda el último de cada marco. Al exportar no
+  hay que esperar.
+- **Las reglas de `/tf` (§3.7) se quedan**, y se dicen: un marco que caduca (Foxglove lo sigue
+  dibujando donde estaba), uno cuyo padre caducó, y dos nodos con el mismo marco. De esos vale
+  el que llegó primero mientras no calle 3 s; un nodo que se reinicia no se avisa. También se
+  dice si un marco cambia de padre a cada rato, aunque sí se manda.
+- **Un `frame_id` vacío, o que no está en `/frames` ni en `/tf`, se avisa** con el nombre más
+  parecido: es la causa más común de "no sale nada". En vivo se esperan 3 s, por si el marco
+  viene en camino. No se revisa si hay un `/tf` y nadie lo mira, ni en las imágenes.
+- **El panel** no ofrece Foxglove para lo que no dibuja (`JointTrajectory`), y en una grabación
+  dice que el resumen solo sale en vivo y menciona `agmen export`.
+- **Cada aviso sale una vez por motivo y topic**, y otra si se arregló y volvió a pasar tras 60 s.
+  Lo que no se manda suma en "mensajes que no se mandaron" del panel; al exportar, en el
+  aviso final.
+
+Quedan para después: protobuf para láser, nubes y mapas (sin el rodeo de `1e999` ni base64), y
+una captura con la aplicación real de Foxglove.
 
 ## 6. Las partes difíciles
 

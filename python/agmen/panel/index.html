@@ -909,7 +909,7 @@ function onState(m) {
     const pct = 100 * (m.cpu_s - onState.cpu[0]) / ((now - onState.cpu[1]) / 1000);
     $("cpu").textContent = pct.toFixed(1) + " %";
     const br = m.bridge || {};
-    $("cpu").parentElement.title = `CPU que usa el panel en el robot. Navegadores: ${br.clients} · Foxglove: ${br.foxglove} · mensajes descartados por navegadores lentos: ${br.dropped}`;
+    $("cpu").parentElement.title = `CPU que usa el panel en el robot. Navegadores: ${br.clients} · Foxglove: ${br.foxglove} · mensajes que no se mandaron (no dieron tiempo, no cabían o Foxglove no puede usarlos): ${br.dropped} · problemas en lo que va a Foxglove: ${br.foxglove_notices || 0} (cuáles, en los logs)`;
   }
   onState.cpu = [m.cpu_s, now];
   const bad = m.nodes.filter((n) => n.state === "falló").length;
@@ -951,6 +951,11 @@ function follow(ts, src, srcNow) {
   if (ts.followSrc === null || srcNow - (ts.lastSeen[ts.followSrc] || 0) > 500) { ts.followSrc = src; ts.buf.length = 0; }
   return src === ts.followSrc;
 }
+// Los mensajes grandes de agmen.msgs, por su schema_id (summaries.BIG_SCHEMAS), y cuáles dibuja Foxglove (los marcos,
+// solo en /tf).
+const BIG = new Set(["0xde0034a32f1e5e0c", "0x09ac145efc4b2b42", "0xbb40b4446256d96f", "0x1828de147188788b",
+                     "0x288813c49b0df461", "0x5138fada51a98b70"]);
+function foxDraws(type, topic) { return type !== "JointTrajectory" && (type !== "FrameTransforms" || topic === "/tf"); }
 // Un mensaje grande, resumido por el panel (summaries.py): sus renglones van al inspector.
 function onSummary(m) {
   if (rec || !selected.has(m.topic)) return;
@@ -1093,7 +1098,8 @@ function layoutCharts() {
     if (ts.last && ts.last.sum) {                      // un mensaje grande: sus números, en el inspector
       const type = ts.last.sum.type;
       sec.innerHTML = `<h3>${esc(topic)} <small>${esc(type)}</small></h3><div class="empty">Es un mensaje grande: su resumen ` +
-        "está en el inspector" + (topic === focus ? "" : " (clic en el topic, arriba)") + ". Para verlo dibujado, conecta Foxglove.</div>";
+        "está en el inspector" + (topic === focus ? "" : " (clic en el topic, arriba)") + "." +
+        (foxDraws(type, topic) ? " Para verlo dibujado, conecta Foxglove." : "") + "</div>";
       ts.groups = []; ts.groupsKey = "summary|" + type; ts.cam = null;
       box.appendChild(sec);
       continue;
@@ -1210,6 +1216,9 @@ function renderInspector(force) {
   const out = [`<div class="env">${esc(m.layout.name)} · seq ${e.seq} · emisor ${Agmen.hex64(e.sourceId)} · ` +
                `${fmtTime(e.tData)} · ${e.payloadLen + e.headerLen} bytes` +
                (m.rows.length > 1 ? ` · ${m.rows.length} filas (se muestra la última)` : "") + `<br>${esc(m.layout.text)}</div>`];
+  if (rec && BIG.has(Agmen.hex64(e.schemaId)))
+    out.push('<div class="row"><span class="val wrap">Es un mensaje grande, y su resumen solo sale en vivo: aquí van sus campos, ' +
+             'recortados. Para verlo completo en Foxglove: agmen export ARCHIVO.mcap --foxglove SALIDA.mcap</span></div>');
   treeRows(row, 0, "", out);
   box.innerHTML = out.join("");
 }

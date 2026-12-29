@@ -1,7 +1,8 @@
 """Foxglove con los mensajes grandes y el /tf de Agmen (RFC 0013 §3.5, §3.7 y §3.10), en vivo y al exportar.
 
-- LaserScan, PointCloud, Grid, PosesInFrame y FrameTransforms salen con su nombre de Foxglove y cumplen su esquema
-  oficial (la copia de tests/vectors/foxglove/). JointTrajectory no tiene uno: va como cualquier tipo de Agmen.
+- LaserScan, PointCloud, Grid y PosesInFrame salen con su nombre de Foxglove y cumplen su esquema oficial (la copia de
+  tests/vectors/foxglove/). JointTrajectory no tiene uno: va como cualquier tipo de Agmen. FrameTransforms, tampoco
+  fuera de /tf.
 - El /tf de Agmen va dentro del único canal /tf, y un marco de robot.toml no lo mueve nadie más.
 - La conversión solo ocurre si alguien la pidió, y sin el candado del puente: ahí espera el alto de la teleoperación.
 
@@ -59,7 +60,7 @@ def tf(*marcos, t=T0) -> msgs.FrameTransforms:
     return msgs.FrameTransforms([FT(t, p, h, *(r or (V(1, 2, 3), Q()))) for p, h, *r in marcos])
 
 
-GRANDES = {"/laser": laser(), "/nube": nube(), "/mapa": mapa(), "/camino": camino(), "/objetos": tf(("odom", "caja"))}
+GRANDES = {"/laser": laser([1.0, math.inf, -math.inf, 2.5]), "/nube": nube(), "/mapa": mapa(), "/camino": camino()}
 PLAN = msgs.JointTrajectory(timestamp=T0, joints="brazo", time_from_start=[0, MS],
                             positions=Tensor((2, 2), [0.0, 1.0, math.nan, 3.0]))
 
@@ -81,10 +82,10 @@ class TestMensajesGrandes(CasoGrande):
     def ver(self, topic, msg, t=T0 + 7):
         f = self.pedir(topic, type(msg))
         self.mandar(topic, msg, t=t)
-        esperar(lambda: f.mensajes(topic) or self.panel.logs.lineas)
+        esperar(lambda: f.mensajes(topic))
         return f, [m for _, m in f.mensajes(topic)]
 
-    def test_los_cinco_cumplen_su_esquema_oficial(self):
+    def test_los_cuatro_cumplen_su_esquema_oficial(self):
         for topic, msg in GRANDES.items():
             with self.subTest(topic):
                 tipo = f"foxglove.{type(msg).LAYOUT.name}"
@@ -104,12 +105,9 @@ class TestMensajesGrandes(CasoGrande):
         self.assertEqual((m["column_count"], m["row_stride"], m["cell_stride"], m["cell_size"]), (3, 4, 1, {"x": 0.05, "y": 0.05}))
         _, (m,) = self.ver("/camino", camino(5000))
         self.assertEqual([p["position"]["x"] for p in m["poses"]], list(range(5000)))
-        _, (m,) = self.ver("/objetos", tf(("odom", "caja"), t=5))
-        self.assertEqual(m["transforms"], [{"timestamp": {"sec": 0, "nsec": 5}, "parent_frame_id": "odom", "child_frame_id": "caja",
-                                            "translation": {"x": 1, "y": 2, "z": 3}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1}}])
 
     def test_un_rayo_sin_eco_llega_como_infinito(self):
-        """null se dibujaría a 0 m. NaN tampoco es una distancia: igual que sin eco, no se dibuja."""
+        """null se dibujaría a 0 m. NaN tampoco es una distancia: igual que sin eco, no se dibuja, y se dice."""
         f = self.pedir("/laser", msgs.LaserScan)
         self.mandar("/laser", laser([1.0, math.inf, -math.inf, math.nan, 2.5] * 2000, intensities=[math.nan, 3.0] * 5000))
         esperar(lambda: f.ws.datos)
@@ -117,23 +115,121 @@ class TestMensajesGrandes(CasoGrande):
         self.assertIn(b"[1.0,1e999,-1e999,1e999,2.5,", crudo)
         m = json_estricto(crudo)
         self.assertEqual(m["ranges"], [1.0, math.inf, -math.inf, math.inf, 2.5] * 2000)
-        self.assertEqual(m["intensities"][:2], [math.inf, 3.0])
+        self.assertEqual(m["intensities"], [], "Foxglove pinta el infinito con el color máximo")
+        self.assertEqual(len(self.avisos("'/laser': 2000 lecturas malas (NaN) se ven en Foxglove como sin eco; la grabación "
+                                         "conserva el original")), 1)
+        self.assertEqual(len(self.avisos("'/laser': sus intensities traen NaN o infinito")), 1)
+        f.limpiar()
+        self.mandar("/laser", laser([1.0, math.inf], intensities=[3.0, math.inf]))
+        self.mandar("/laser", laser([1.0, math.inf], intensities=[3.0, 4.0]))
+        esperar(lambda: len(f.ws.datos) == 2)
+        self.assertEqual([m["intensities"] for _, m in f.mensajes("/laser")], [[], [3.0, 4.0]])
+        self.assertEqual((len(self.panel.logs.lineas), self.b.info()["foxglove_notices"]), (2, 3))
 
     def test_nan_donde_foxglove_pide_un_numero(self):
         mala = msgs.Pose(V(math.nan, 0, 0), Q())
-        c = camino(4)
-        c.poses[2] = mala
-        casos = {"/laser": laser(pose=mala), "/laser2": laser(end_angle=math.nan), "/nube": nube(pose=mala),
-                 "/mapa": mapa(cell_size=msgs.Vector2(math.inf, 1)), "/camino": c,
-                 "/objetos": tf(("a", "b", V(0, math.nan, 0), Q()))}
-        for topic, msg in casos.items():
+        girada = msgs.Pose(V(), Q(0, 0, 0, 1.01))           # la misma regla que en /tf: un cuaternión mide 1
+        c = camino(5)
+        c.poses[2], c.poses[4] = mala, girada
+        casos = {"/laser": (laser(pose=mala), "su pose no sirve (trae NaN o infinito)"),
+                 "/laser2": (laser(end_angle=math.nan), "su start_angle o su end_angle es NaN"),
+                 "/nube": (nube(pose=girada), "su pose no sirve (su cuaternión mide 1.01 y una rotación mide 1)"),
+                 "/mapa": (mapa(cell_size=msgs.Vector2(math.inf, 1)), "su cell_size es NaN o infinito"),
+                 "/mapa2": (mapa(pose=girada), "su pose no sirve (su cuaternión"),
+                 "/camino": (c, "2 de sus 5 poses no sirven; la primera es poses[2] (trae NaN o infinito)")}
+        for topic, (msg, texto) in casos.items():
             f = self.pedir(topic, type(msg))
             for _ in range(3):
                 self.mandar(topic, msg)
-            esperar(lambda: self.avisos(f"'{topic}' trae NaN o infinito en una pose, en sus ángulos"))
+            (aviso,) = esperar(lambda: self.avisos(f"'{topic}': {texto}"))       # noqa: B023
+            self.assertIn("ese mensaje no se manda a Foxglove, y lo que ahí se ve es el último bueno", aviso)
             esperar(lambda: not self.b.foxglove.busy)
             self.assertEqual(f.mensajes(topic), [])
         self.assertEqual(len(self.panel.logs.lineas), len(casos), "cada uno, una vez")
+        esperar(lambda: self.b.info()["dropped"] == 3 * len(casos))
+
+    def test_el_timestamp_del_mensaje(self):
+        """§3.2: a Foxglove va el del mensaje. Se avisa si es 0 y el del sobre no, y si siempre difieren más de 1 ms."""
+        f = self.pedir("/nube", msgs.PointCloud)
+        self.mandar("/nube", nube(timestamp=0), t=T0)
+        esperar(lambda: f.ws.datos)
+        self.assertEqual([(t, m["timestamp"]) for t, m in f.mensajes("/nube")], [(T0, {"sec": 0, "nsec": 0})])
+        self.assertIn("node.now()", self.avisos("'/nube': su timestamp es 0, o sea 1970")[0])
+        g = self.pedir("/laser", msgs.LaserScan)
+        def laseres(n, tarde):
+            for _ in range(n):
+                k = len(g.ws.datos)
+                self.mandar("/laser", laser([1.0]), t=T0 + tarde)
+                esperar(lambda: len(g.ws.datos) == k + 1)
+        laseres(fox.LATE_IN_A_ROW + 5, MS)                 # 1 ms justo: bien
+        laseres(fox.LATE_IN_A_ROW - 1, 5 * MS)             # algunos tarde: normal
+        laseres(1, 0)
+        laseres(fox.LATE_IN_A_ROW - 1, 5 * MS)
+        self.assertEqual(self.avisos("'/laser'"), [])
+        laseres(10, 5 * MS)
+        (aviso,) = self.avisos("'/laser'")
+        self.assertIn("difieren 5.0 ms", aviso)
+        self.assertIn("t_data=msg.timestamp", aviso)
+
+    def test_marcos_fuera_de_tf_van_como_datos(self):
+        for topic, como in (("/objetos", "Publícalo ahí"), ("/tf_static", "[[frame]]")):
+            f, (m,) = self.ver(topic, tf(("odom", "caja"), t=5))
+            self.assertEqual(f.tipo(topic), "FrameTransforms", "sin tipo de Foxglove")
+            self.assertEqual(m["transforms"][0]["timestamp"], 5, "tal como está en el mensaje")
+            (aviso,) = self.avisos(f"Foxglove recibe '{topic}' (FrameTransforms) como datos")
+            self.assertIn(como, aviso)
+            self.assertNotIn("/frames", aviso)
+        self.arbol(dos_ruedas())
+        self.mandar("/objetos", tf(("odom", "caja")))
+        self.assertEqual(len(self.panel.logs.lineas), 2, "el árbol no cambia nada: no se repite")
+
+    def test_en_que_marco(self):
+        """La causa más común de «no sale nada»: un frame_id vacío o mal escrito."""
+        a = dos_ruedas()
+        a.frames.append(F(name="roto", parent="nada"))
+        self.arbol(a)
+        for topic in ("/bien", "/mal", "/vacio", "/roto", "/lejos"):
+            self.anunciar(topic, msgs.LaserScan)
+            self.anunciados[topic] = msgs.LaserScan
+        self.foxglove("/bien", "/mal", "/vacio", "/roto", "/lejos")
+        def todos():
+            for topic, marco in (("/bien", "camara"), ("/mal", "camra"), ("/vacio", ""), ("/roto", "roto"), ("/lejos", "zzz")):
+                self.mandar(topic, laser([1.0], frame_id=marco))
+        with mock.patch.object(live, "CHECK_PERIOD_S", 0.02), mock.patch.object(live, "NO_TREE_S", 0.2):
+            t0 = time.monotonic()
+            todos()
+            esperar(lambda: self.avisos("'/vacio' llega con frame_id vacío"))
+            esperar(lambda: self.avisos("'/mal' se mide en el marco 'camra', que no está en /frames ni en /tf"))
+            self.assertGreaterEqual(time.monotonic() - t0, 0.2, "su marco podría venir en camino")
+            esperar(lambda: len(self.avisos("se mide en el marco")) == 3)
+            for _ in range(5):
+                todos()
+                time.sleep(0.03)
+        self.assertIn("¿Quisiste decir 'camara'?", self.avisos("'camra'")[0])
+        self.assertIn("está en robot.toml pero no se puede usar", self.avisos("'/roto' se mide")[0])
+        self.assertIn("Los que hay: 'base_link'", self.avisos("'zzz'")[0])
+        self.assertEqual((self.avisos("'/bien'"), len(self.avisos("se mide en el marco")), len(self.avisos("frame_id vacío"))),
+                         ([], 3, 1))
+
+    def test_un_marco_de_tf_tambien_cuenta(self):
+        self.arbol(dos_ruedas())
+        for topic, cls in (("/laser", msgs.LaserScan), ("/tf", msgs.FrameTransforms)):
+            self.anunciar(topic, cls)
+            self.anunciados[topic] = cls
+        with mock.patch.object(live, "CHECK_PERIOD_S", 0.02), mock.patch.object(live, "NO_TREE_S", 0.1):
+            f = self.foxglove("/laser")
+            self.mandar("/laser", laser([1.0], frame_id="caja"))
+            time.sleep(0.3)
+            self.assertEqual(self.panel.logs.lineas, [], "nadie mira /tf: no se sabe si ese marco existe")
+            g = self.foxglove("/tf")
+            for _ in range(10):
+                self.mandar("/tf", tf(("odom", "caja")))
+                self.mandar("/laser", laser([1.0], frame_id="caja"))
+                time.sleep(0.02)
+            self.assertEqual(self.panel.logs.lineas, [])
+            self.mandar("/laser", laser([1.0], frame_id="caj"))
+            esperar(lambda: self.avisos("¿Quisiste decir 'caja'?"))
+        self.assertTrue(f.ws.datos and g.ws.datos)
 
     def test_la_trayectoria_va_con_su_tipo_de_agmen(self):
         f, (m,) = self.ver("/plan", PLAN)
@@ -213,7 +309,8 @@ class TestCosto(CasoGrande):
         with mock.patch.object(live, "MAX_DATA", 1 << 20):
             for k in range(3):
                 self.mandar("/nube", nube(data=bytes(12 * 100_000)))
-                esperar(lambda: len(f.ws.datos) == k + 1)       # noqa: B023
+                esperar(lambda: self.b.info()["dropped"] == k + 1)       # noqa: B023
+        self.assertEqual(f.ws.datos, [])
         self.assertEqual(len(self.avisos("un mensaje de '/nube' mide 2 MiB al mandarlo a Foxglove")), 1)
 
 
@@ -246,7 +343,7 @@ class TestHiloGrandes(_Hilo):
                 self.assertEqual(tomado, [], topic)
             while self.fg.busy:
                 self.assertEqual(self.fg._step(time.monotonic()) == 0, bool(self.fg.busy))
-        self.assertGreaterEqual(len(tomado), 7 * 3)
+        self.assertGreaterEqual(len(tomado), 6 * 3)
         # Los marcos fijos salen con el candado: son del árbol y ya están en JSON.
         self.assertEqual(sum(tomado), sum(1 for sid, *_ in f.ws.datos if f.subs[sid] == "/tf") - 1)
         self.assertEqual({f.subs[sid] for sid, *_ in f.ws.datos}, {*GRANDES, "/tf", "/imagen"})
@@ -410,11 +507,54 @@ class TestTfDeAgmen(CasoGrande):
         esperar(lambda: not self.b.foxglove.busy)
         time.sleep(0.02)
         self.assertEqual(self.recibidos(f), {}, "/frames tarda hasta un segundo: podría ser un marco del robot")
+        self.assertEqual(self.panel.logs.lineas, [])
+        self.mandar("/tf", tf(("mundo", "mesa", V(4, 0, 0), Q())), source=2)
+        self.mandar("/tf", tf(("mundo", "caja", V(5, 0, 0), Q()), t=T0 + 1), t=T0 + 9)
+        esperar(lambda: not self.b.foxglove.busy)
         self.b.foxglove.named.since -= live.NO_TREE_S
+        esperar(lambda: self.recibidos(f), 3)              # sin que llegue otro mensaje
+        self.assertEqual(self.recibidos(f), {"caja": ("mundo", 5), "mesa": ("mundo", 4)}, "el último de cada marco")
+        self.assertEqual([t for t, _ in f.mensajes("/tf")], [T0 + 9])
+        self.assertEqual({k: v.source for k, v in self.b.foxglove.named_frames.known.items()}, {"caja": 1, "mesa": 2})
+        self.assertEqual(len(self.avisos("sin revisar de qué cuelgan: no ha llegado /frames")), 1)
         self.mandar("/tf", tf(("mundo", "caja"), ("y", "x"), ("x", "y")))
-        esperar(lambda: self.recibidos(f))
-        self.assertEqual(self.recibidos(f), {"caja": ("mundo", 1)})
-        self.assertEqual(len(self.avisos("un ciclo, sin raíz")), 2)
+        esperar(lambda: len(self.avisos("un ciclo, sin raíz")) == 2)
+        self.assertEqual(len(self.panel.logs.lineas), 3)
+
+    def test_lo_que_esperaba_sale_cuando_llega_frames(self):
+        f = self.pedir("/tf", msgs.FrameTransforms)
+        self.mandar("/tf", tf(("odom", "caja"), ("odom", "imu", V(99, 0, 0), Q())))
+        esperar(lambda: not self.b.foxglove.busy)
+        self.arbol(dos_ruedas())
+        esperar(lambda: "caja" in self.recibidos(f), 3)
+        self.assertEqual(self.recibidos(f)["imu"][1], 0.05, "gana robot.toml")
+        self.assertEqual((self.avisos("sin revisar"), len(self.avisos("ya está en robot.toml"))), ([], 1))
+
+    def test_uno_que_deja_de_llegar_se_dice(self):
+        f = self.con_arbol()
+        self.mandar("/tf", tf(("odom", "mesa")))
+        esperar(lambda: "mesa" in self.recibidos(f))
+        with mock.patch.object(big, "NAMED_LIFE_NS", 1):
+            (aviso,) = esperar(lambda: self.avisos("'mesa' de /tf lleva más de"), 3)
+        self.assertIn("Foxglove lo sigue dibujando donde estaba. Repítelo, o decláralo como [[frame]]", aviso)
+
+    def test_dos_nodos_con_el_mismo_marco(self):
+        f = self.con_arbol()
+        for k in range(4):
+            self.mandar("/tf", tf(("odom", "caja", V(k, 0, 0), Q())), source=1)
+            self.mandar("/tf", tf(("odom", "caja", V(50 + k, 0, 0), Q())), source=2)
+        esperar(lambda: self.recibidos(f).get("caja") == ("odom", 3))
+        esperar(lambda: not self.b.foxglove.busy)
+        self.assertEqual([m["transforms"][0]["translation"]["x"] for _, m in f.mensajes("/tf")
+                          if m["transforms"][0]["child_frame_id"] == "caja"], [0, 1, 2, 3], "un marco, un dueño")
+        self.assertEqual(len(self.avisos("dos nodos publican el marco 'caja' en /tf")), 1)
+        esperar(lambda: self.b.info()["dropped"] == 4)
+
+    def test_un_marco_de_tf_sin_timestamp(self):
+        f = self.con_arbol()
+        self.mandar("/tf", tf(("odom", "caja"), t=0))
+        esperar(lambda: "caja" in self.recibidos(f))
+        self.assertEqual(len(self.avisos("el marco 'caja' trae timestamp = 0, o sea 1970")), 1)
 
     def test_un_mensaje_enorme_no_se_lee(self):
         f = self.con_arbol()
@@ -430,16 +570,21 @@ class TestNamedFrames(unittest.TestCase):
         payload = wire.parse(wire.encode(dos_ruedas(), 1, topic="/frames"))[1]
         self.tree = ff.read_tree(payload)
 
-    def meter(self, *nombres, ahora=0, padre="odom"):
+    def meter(self, *nombres, ahora=0, padre="odom", quien=1):
         return len(self.n.accept(wire_row(tf(*((padre, n) for n in nombres)))["transforms"], self.tree, ahora,
-                                 lambda k, t: self.assertNotIn(k, self.dicho) or self.dicho.update({k: t})))
+                                 self.decir, quien))
+
+    def decir(self, k, texto):
+        if texto:
+            self.dicho[k] = texto
+        else:
+            self.dicho.pop(k, None)
 
     def test_2000_a_la_vez_y_caducan(self):
         tope = LIST_MAX
         self.assertEqual(self.meter(*(f"m{k}" for k in range(tope))), tope)
         self.assertEqual((self.meter("otro"), list(self.dicho)), (0, ["tf-lleno"]))
-        self.assertEqual(self.meter("m0", "m5"), 2, "los que ya estaban, sí")
-        self.dicho.clear()
+        self.assertEqual((self.meter("m0", "m5"), self.dicho), (2, {}), "los que ya estaban, sí")
         self.assertEqual(self.meter("m0", "m1", ahora=9_000_000_000), 2)
         self.assertEqual(self.meter("otro", ahora=11_000_000_000), 1, "los que dejaron de llegar hacen lugar")
         self.assertEqual(set(self.n.known), {"m0", "m1", "otro"})
@@ -449,7 +594,52 @@ class TestNamedFrames(unittest.TestCase):
         self.meter("mesa")
         self.assertEqual(self.meter("vaso", padre="mesa", ahora=9_000_000_000), 1)
         self.assertEqual(self.meter("vaso", padre="mesa", ahora=12_000_000_000), 0)
-        self.assertIn("llega hasta 'mesa'", self.dicho["tf", "suelto", "vaso"])
+        self.assertIn("llega hasta 'mesa', que lleva más de 10 s sin repetirse en /tf. Repítelo",
+                      self.dicho["tf", "suelto", "vaso"], "y no «no está en /tf»")
+        self.assertIn("'mesa' de /tf lleva más de 10 s sin repetirse", self.dicho["tf", "caducó", "mesa"])
+        self.meter("mesa", ahora=12_000_000_000)
+        self.assertEqual(self.meter("vaso", padre="mesa", ahora=12_000_000_000), 1)
+        self.assertEqual(self.dicho, {}, "ya se arregló")
+
+    def test_un_dueno_a_la_vez(self):
+        s = 1_000_000_000
+        self.assertEqual((self.meter("a", quien=1), self.meter("a", quien=2, ahora=s)), (1, 0))
+        self.assertEqual(self.dicho, {}, "todavía puede ser un nodo que se reinició")
+        self.assertEqual([self.meter("a", quien=2, ahora=k * s) for k in (2, 3, 4)], [0, 1, 1], "a los 3 s, el nuevo")
+        self.assertEqual((self.dicho, self.n.left_out), ({}, 2), "un reinicio no se avisa")
+        self.assertEqual((self.meter("a", quien=1, ahora=5 * s), self.meter("a", quien=2, ahora=6 * s)), (0, 1))
+        self.assertIn("dos nodos publican el marco 'a'", self.dicho["tf", "dueños", "a"])
+        self.meter("a", quien=2, ahora=7 * s)
+        self.assertEqual(self.dicho, {})
+
+    def test_dos_nodos_por_turnos_lentos(self):
+        """Cada uno calla más de 3 s: los dos entran, y al volver el primero se ve que son dos."""
+        s = 1_000_000_000
+        self.assertEqual([self.meter("a", quien=1 + k % 2, ahora=4 * k * s) for k in range(3)], [1, 1, 1])
+        self.assertIn(("tf", "dueños", "a"), self.dicho)
+
+    def test_un_marco_que_cambia_de_padre_a_cada_rato(self):
+        s = 1_000_000_000
+        for k in range(3):                                 # tomó algo y lo soltó: bien
+            self.meter("a", padre=("odom", "base_link")[k % 2], ahora=k * s)
+        self.assertEqual(self.dicho, {})
+        self.assertEqual(self.meter("a", padre="base_link", ahora=3 * s), 1, "se manda, y se dice")
+        self.assertIn("entre 'odom' y 'base_link'", self.dicho["tf", "padre", "a"])
+
+    def test_el_reloj_regresa(self):
+        """Una simulación que empieza otra vez: se olvida lo de antes, sin decir que caducó."""
+        self.meter("a", ahora=100_000_000_000)
+        self.assertEqual((self.meter("b", ahora=5), set(self.n.known), self.dicho), (1, {"b"}, {}))
+
+    def test_lo_que_espera_a_frames_tiene_tope(self):
+        fila = wire_row(tf(("odom", "x")))["transforms"][0]
+        for k in range(3 * LIST_MAX):
+            self.n.hold([{**fila, "child_frame_id": f"m{k}"}], 1)
+        self.assertEqual((len(self.n.held), list(self.n.held)[-1]), (LIST_MAX, f"m{3 * LIST_MAX - 1}"))
+        for k in range(20):
+            self.n.hold([{**fila, "child_frame_id": f"{k}" * 100_000}], 1)
+        self.assertLessEqual(sum(map(len, self.n.held)), big.MAX_TF_BYTES)
+        self.assertGreater(self.n.left_out, 0)
 
     def test_los_avisos_tienen_tope(self):
         for k in range(50):
@@ -462,7 +652,7 @@ class TestNamedFrames(unittest.TestCase):
         cadena = [("odom", "c0")] + [(f"c{k}", f"c{k + 1}") for k in range(LIST_MAX - 1)]
         filas = wire_row(tf(*reversed(cadena)))["transforms"]
         t0 = time.monotonic()
-        self.assertEqual(len(self.n.accept(filas, self.tree, 0, self.fail)), LIST_MAX)
+        self.assertEqual(len(self.n.accept(filas, self.tree, 0, lambda k, t: t and self.fail(t))), LIST_MAX)
         self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_un_ciclo_no_borra_lo_que_se_sabia(self):
@@ -519,7 +709,7 @@ class TestExportGrandes(_Export):
         marcos = {x["child_frame_id"]: x for _, m in datos["/tf"] for x in m["transforms"]}
         self.assertEqual(set(marcos), {"imu", "camara", "camara_optical", "caja", "tapa"})
         self.assertEqual(marcos["imu"]["translation"]["x"], 0.05, "gana robot.toml")
-        self.assertEqual(err.count("⚠"), 1)
+        self.assertEqual((err.count("⚠"), err.count("se mide en el marco"), err.count("no completos: 1")), (6, 4, 1), err)
         self.assertIn("/tf trae el marco 'imu', que ya está en robot.toml", err)
 
     def test_solo_el_tf(self):
@@ -532,7 +722,61 @@ class TestExportGrandes(_Export):
 
     def test_sin_frames_y_sin_mensajes(self):
         _, tipos, datos, err = self.exportar(self.grabar([(0, "/tf", tf(("mundo", "caja")))]))
-        self.assertEqual((tipos, len(datos["/tf"]), err), ({"/tf": ["foxglove.FrameTransforms"]}, 1, ""))
+        self.assertEqual((tipos, len(datos["/tf"])), ({"/tf": ["foxglove.FrameTransforms"]}, 1))
+        self.assertEqual((err.count("\n"), err.count("sin revisar de qué cuelgan: no ha llegado /frames")), (1, 1))
+
+    def test_los_avisos_de_en_vivo_tambien(self):
+        c = camino()
+        c.poses[1].orientation = Q(0, 0, 0, 0)
+        a = dos_ruedas()
+        ms = [(0, "/frames", a), (1, "/laser", laser(intensities=[1.0, math.nan], timestamp=0, frame_id="camra")),
+              (2, "/camino", c), (3, "/tf_static", tf(("odom", "x"))), (4, "/objetos", tf(("odom", "x"))),
+              (5, "/nube", nube(frame_id="")), (6, "/mapa", mapa(frame_id="caja")), (7, "/tf", tf(("odom", "caja"))),
+              (8, "/tf", tf(("odom", "caja")), 2), (9, "/tf", tf(("odom", "caja"))), (11_000, "/frames", a)]
+        n, tipos, datos, err = self.exportar(self.grabar(ms))
+        self.assertEqual((n, tipos["/tf_static"], tipos["/objetos"], tipos["/camino"]),
+                         (7, ["FrameTransforms"], ["FrameTransforms"], ["foxglove.PosesInFrame"]))
+        self.assertNotIn("/camino", datos)
+        self.assertEqual(datos["/laser"][0][1]["intensities"], [])
+        for texto in ("'/laser': 1 lectura mala (NaN) se ve", "'/laser': sus intensities", "'/laser': su timestamp es 0",
+                      "'/laser' se mide en el marco 'camra', que no está en /frames ni en /tf", "¿Quisiste decir 'camara'?",
+                      "'/camino': 1 de sus 3 poses no sirven; la primera es poses[1]", "'/tf_static' (FrameTransforms) como datos",
+                      "'/objetos' (FrameTransforms) como datos", "'/nube' llega con frame_id vacío",
+                      "dos nodos publican el marco 'caja'", "'caja' de /tf lleva más de 10 s", "no se escribieron, o no completos: 2"):
+            self.assertEqual(err.count(texto), 1, (texto, err))
+        self.assertEqual(err.count("⚠"), 11, err)
+
+
+class TestAvisos(unittest.TestCase):
+    """Una vez por motivo; otra, si se arregló y volvió a pasar tras 60 s."""
+
+    def setUp(self):
+        self.ahora, self.dicho = 0, []
+        self.n = fox.Notices(self.dicho.append, lambda: self.ahora)
+
+    def pasa(self, seg, found):
+        self.ahora = seg * 10**9
+        self.n.message("/x", found)
+
+    def test_otra_vez_solo_si_se_arreglo_y_volvio_tras_60_s(self):
+        for seg in range(0, 200, 10):                      # sin parar: una vez
+            self.pasa(seg, {"pose": "mal"})
+        self.assertEqual(self.dicho, ["mal"])
+        self.pasa(200, {})
+        self.pasa(249, {"pose": "a los 59 s"})             # la última fue a los 190
+        self.pasa(250, {})
+        self.assertEqual(self.dicho, ["mal"])
+        self.pasa(309, {"pose": "otra vez"})
+        self.assertEqual(self.dicho, ["mal", "otra vez"])
+        self.pasa(310, {"pose": "otra vez", "otro": "otro motivo"})
+        self.assertEqual(self.dicho, ["mal", "otra vez", "otro motivo"])
+        self.assertEqual((self.n.total, self.n.texts), (24, ["mal", "otro motivo"]), "cuenta todas; a quien llega, sin repetir")
+
+    def test_las_repeticiones_no_gastan_el_tope(self):
+        for k in range(3 * fox.MAX_NOTICES):
+            self.pasa(k * 100, {"pose": "mal"})
+            self.pasa(k * 100 + 1, {})
+        self.assertEqual((len(self.dicho), len(self.n.texts), len(self.n.keys)), (3 * fox.MAX_NOTICES, 1, 1))
 
 
 for _nombre in [n for n in dir(_Export) if n.startswith("test_")]:

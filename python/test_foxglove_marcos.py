@@ -358,9 +358,11 @@ class TestMensajesChicos(Caso):
         for _ in range(5):
             self.mandar("/odom", msgs.Odometry(msgs.Pose(V(1, nan, 0), Q()), V(), V()))
             self.mandar("/odom", msgs.Odometry(msgs.Pose(V(1, 0, 0), Q(0, 0, 0, 1.01)), V(), V()))
-        self.assertEqual(len(f.mensajes("/odom")), 5, "el cuaternión no mide 1, pero son números: Odometry pasa")
+        self.assertEqual(f.mensajes("/odom"), [], "la misma regla que en /tf: un cuaternión que no mide 1 no se manda")
+        self.assertEqual(self.b.info()["dropped"], 20, "10 en /odom y 10 en /tf")
         self.assertEqual([x for x in f.mensajes("/tf") if "base_link" == x[1]["transforms"][0]["child_frame_id"]], [])
-        self.assertEqual(len(self.avisos("trae NaN o infinito en una pose")), 1)
+        (aviso,) = self.avisos("'/odom': su pose no sirve (")
+        self.assertIn("lo que ahí se ve es el último bueno", aviso)
         self.assertEqual(len(self.avisos("el marco 'base_link' no se manda")), 1)
 
     def test_sin_arbol_como_hoy_y_se_dice_una_vez(self):
@@ -1096,7 +1098,7 @@ class TestContraNumPy(unittest.TestCase):
             self.assertEqual(tree.problems, [])
             Estado = msgs.JointState[n]
             payload = Estado(position=[float(q32[i]) for i in orden]).encode_payload()
-            items = fox.joint_transforms("/e", tree, Estado.LAYOUT, payload, T0, self.fail)
+            items = fox.joint_transforms("/e", tree, Estado.LAYOUT, payload, T0, lambda k, texto: texto and self.fail(texto))
             datos = json_estricto(ff.transforms_json(items))
             self.assertEqual(errores(datos, oficial("FrameTransforms")), [])
             got = {x["child_frame_id"]: self.pose(self.matriz(list(x["rotation"].values())),
@@ -1269,7 +1271,7 @@ class TestExport(unittest.TestCase):
         self.assertEqual(n, 5, "las poses con infinito no se escriben")
         self.assertNotIn("/meta", datos)
         for aviso in ("no uso el marco 'imu': cuelga de 'nada', que no está", "'izquierda' llega sin posición",
-                      "'/meta' trae NaN o infinito"):
+                      "'/meta': su pose no sirve (trae NaN o infinito)", "mensajes que no se escribieron, o no completos: 4"):
             self.assertEqual(err.count(aviso), 1, err)
         self.assertNotIn("rueda", json.dumps(datos["/tf"]))
 

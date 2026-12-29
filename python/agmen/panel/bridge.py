@@ -416,7 +416,8 @@ class Bridge:
     def info(self) -> dict:
         with self.lock:
             return {"clients": len(self.agmen), "foxglove": len(self.fox),
-                    "dropped": self.total_dropped + self.foxglove.skipped + sum(c.ws.dropped for c in self.agmen + self.fox)}
+                    "dropped": self.total_dropped + self.foxglove.skipped + sum(c.ws.dropped for c in self.agmen + self.fox),
+                    "foxglove_notices": self.foxglove.notices.total}      # cuántas veces, no cuántos avisos
 
     def ticker(self, stop: threading.Event) -> None:
         _, log_idx = self.panel.logs.since(10**18)

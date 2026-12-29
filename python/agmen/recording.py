@@ -535,6 +535,11 @@ class Recording:
         su nombre y los marcos en /tf, RFC 0013 §3.10). Los marcos de robot.toml
         se escriben en /tf si se exporta /frames; los que un nodo publicó en
         /tf, si se exporta /tf. Lleva los metadatos y los adjuntos de la grabación.
+
+        En un LaserScan, un rayo sin eco (infinito) o con una lectura mala (NaN)
+        se escribe como 1e999: es JSON válido y Foxglove lo lee como infinito y
+        no lo dibuja, pero un lector estricto puede rechazarlo. La grabación de
+        Agmen conserva el original. Los avisos salen por stderr.
         Devuelve cuántos mensajes de la grabación escribió (sin contar /tf)."""
         from .panel.foxglove import FRAME_TREE, FRAMES_TOPIC, Exporter
 
@@ -550,7 +555,7 @@ class Recording:
                            lambda text: print(f"[agmen] ⚠ {text}", file=sys.stderr, flush=True))
             for m in self._r.messages(names):
                 exp.message(m.channel.topic, m.log_time, *wire.parse(m.data))
-            exp.flush()
+            exp.finish()
             for name, values in self._r.metadata:
                 w.add_metadata(name, values)
             for a in self._r.attachments:
