@@ -657,6 +657,30 @@ def main():
               f"código {code}\n{cruzados.out}")
         toml.write_text(original, encoding="utf-8")
 
+        # --- la entrada de un [[mux]] con otro topic en cada computadora (RFC 0013 §5.1). La entrada hereda los names y
+        # require_names del command: si no es la misma en los dos, la laptop no sabe que ese topic los exige.
+        mux = ('\n[[joints]]\nname = "brazo"\ncommand = "/brazo/cmd"\nnames = ["base", "hombro", "codo"]\n'
+               'require_names = true\n\n[[mux]]\nname = "brazo"\noutput = "/brazo/cmd"\n'
+               '\n[[mux.input]]\nname = "ia"\ntopic = "{}"\npriority = 1\n')
+        de_la_laptop.write_text(original + mux.format("/cmd/ia"), encoding="utf-8")
+        toml.write_text(original + mux.format("/cmd/ia_del_robot"), encoding="utf-8")
+        n0, b0, h0, l0 = arranques(), befores_del_robot(), hubs_del_robot(), len(agente.lines)
+        otro_mux = lanzar("laptop", "run_mux", ["run", str(de_la_laptop), "--no-browser", "--no-web"])
+        wait_for(lambda: not otro_mux.vivo(), 60)
+        code = otro_mux.p.poll()
+        if code is None:
+            code = otro_mux.detener()
+        del_robot = "".join(agente.lines[l0:])
+        check("con la entrada de un [[mux]] en otro topic en cada computadora, agmen run no arranca ningún nodo en "
+              "ninguna, sale con 2 y nombra el mux y la entrada",
+              code == 2 and not otro_mux.dijo("todo arrancado") and not otro_mux.dijo("▶ iniciado")
+              and "▶ iniciado" not in del_robot and arranques() == n0
+              and befores_del_robot() == b0 and hubs_del_robot() == h0
+              and otro_mux.dijo("la entrada 'ia' del [[mux]] 'brazo' escucha '/cmd/ia_del_robot' en su robot.toml y "
+                                "'/cmd/ia' en el tuyo"),
+              f"código {code}\n{otro_mux.out}\n--- agmen agent ---\n{del_robot}")
+        toml.write_text(original, encoding="utf-8")
+
         # --- 6. el firewall
         if not aislado:
             no_probado("con la entrada UDP bloqueada en el robot, agmen run no arranca nada",
