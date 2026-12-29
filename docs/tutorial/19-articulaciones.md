@@ -336,14 +336,14 @@ driver    │ agmen.joints.GainsError: ganancias de '/patas/cmd': no hay kp ni k
 driver    │ ✖ falló (código 1)
 ```
 
-⚠ **Si la laptop y el robot tienen `kp`, `kd` o `names` distintos en `[[joints]]`,
-`agmen run` no arranca.** Lo explica la sección de abajo.
+⚠ **Si la laptop y el robot tienen `kp`, `kd`, `names` o `require_names` distintos en
+`[[joints]]`, o un `[[mux]]` distinto, `agmen run` no arranca.** Lo explica la sección de abajo.
 
 ### Dos computadoras con `robot.toml` distintos
 
 Cuando la laptop y el robot corren el mismo perfil, las dos se comparan al
-conectarse. Si un `kp` o un `kd` de `[[joints]]` no es igual en las dos, `agmen run`
-**no arranca nada**. Se prueba aquí con el agente y `agmen run` en 127.0.0.1 (una sola
+conectarse. Si un `kp` o un `kd` de `[[joints]]`, sus `names` o un `[[mux]]` no es igual en las
+dos, `agmen run` **no arranca nada**. Los `[[mux]]` van más abajo. Se prueba aquí con el agente y `agmen run` en 127.0.0.1 (una sola
 computadora), con `kp = 25` en el robot y `kp = 20` en la laptop. Salida real, recortada:
 
 ```
@@ -389,10 +389,41 @@ llegarían al motor. Por eso `agmen run` tampoco arranca:
 error: robot: '/patas/cmd' exige la lista de nombres (require_names = true) en su robot.toml y no en el tuyo. Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
 ```
 
+**Los `[[mux]]`.** Un `[[mux]]` del perfil activo también se compara. Tienen que ser iguales
+su salida (`output`), su `hold_ms`, su `machine` y cada entrada, con su `name`, su topic
+y su `priority`. El orden de los `[[mux]]` y de sus entradas no importa. Si no son iguales,
+`agmen run` no arranca.
+
+Por qué importa: si la entrada `politica` del mux `mando` escucha `/cmd/pol` en la laptop y
+`/cmd/politica` en el robot, la política de la laptop escribe donde el mux no la oye. Sus
+comandos nunca llegan al robot. Así están los dos archivos, con el mux de la sección 11:
+
+```toml
+# En la laptop (el tuyo)                 # En el robot (su robot.toml)
+[[mux.input]]                            [[mux.input]]
+name = "politica"                        name = "politica"
+topic = "/cmd/pol"                       topic = "/cmd/politica"
+priority = 1                             priority = 1
+```
+
+El error que da el agente con esos dos archivos es:
+
+```
+error: robot: la entrada 'politica' del [[mux]] 'mando' escucha '/cmd/politica' en su robot.toml y '/cmd/pol' en el tuyo. Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
+```
+
+Léelo igual que los demás: "su robot.toml" es la otra computadora, y "el tuyo" es la tuya.
+Si cambió una prioridad, o la salida, o `hold_ms`, el texto lo dice con los dos valores.
+
+**Qué hacer:** lo mismo que con las ganancias. Haz `git pull` en las dos computadoras, o
+copia el mismo `robot.toml`, y vuelve a correr `agmen run`.
+
 **Si una computadora tiene un Agmen anterior.** Nada se rompe. La computadora con la
-versión nueva abre la sesión y avisa **una sola vez**, en una línea para los nombres y
-las ganancias juntos. La línea dice qué no se pudo comparar (los nombres, las ganancias
-o las dos), qué puede pasar si no son iguales, y qué actualizar y en qué computadora.
+versión nueva abre la sesión y avisa **una sola vez**, en una línea para todo lo que no
+pudo comparar: los nombres, las ganancias, los `[[mux]]`, o varios juntos. La línea dice
+qué no se pudo comparar, qué puede pasar si no son iguales, y qué actualizar y en qué
+computadora.
+
 Mientras las dos no estén al día, cada computadora usa su propio `robot.toml`, y la
 comparación no protege.
 

@@ -820,9 +820,26 @@ JSON sea un objeto con `"op"`. Si algo falla, cierra la conexión.
   - `nombres_exigidos` (lista de textos, desde 0.15.0; va siempre junto con `nombres`): los
     topics con `require_names = true`, o sea el `command` de cada `[[joints]]` del perfil
     activo que lo declara, y `[]` si ninguno. Todos tienen que estar en `nombres`.
+  - `muxes` (lista, desde 0.15.0; siempre va, y es `[]` si el perfil activo no tiene
+    ningún `[[mux]]`): cada `[[mux]]` del perfil activo, corra en la computadora que corra,
+    para que el agente lo compare con los suyos. Cada uno es un objeto con estas claves, y
+    ninguna más:
+    - `name` (texto): el nombre del `[[mux]]`.
+    - `output` (texto): su salida, un topic o una dirección.
+    - `hold_ms` (número): los milisegundos, con 300 si no se escribió. Va como lo escribe el
+      JSON de Python: `300.0`, o `NaN` e `Infinity` si el robot.toml trae `nan` o `inf`.
+    - `machine` (texto): su `machine`, o `""` si no lo tiene (corre donde corre `agmen run`).
+    - `input` (lista): sus entradas. Cada una es un objeto con `name` (texto), `listen`
+      (texto: el topic, o la dirección si la entrada es `listen`; un `topic = "…"` de
+      robot.toml va aquí) y `priority` (entero).
+
+    El orden de los `[[mux]]` y el de sus entradas no importa. Los `[[mux]]` que no son del
+    perfil activo no van. Ver [Los `[[mux]]` en `muxes`](#los-mux-en-muxes-desde-0150).
   - `nodos`: objeto de nombre → lo escrito de ese nodo, con las claves `cmd`,
     `env`, `cwd`, `restart`, `autostart` y `profile`. Una clave que no está
-    escrita no aparece.
+    escrita no aparece. Un nombre tiene como mucho 1 024 caracteres y no lleva U+0000; si no,
+    el agente rechaza la sesión con `protocolo` (ver [Límites](#límites)). Un `[[mux]]` con
+    `machine` también viaja aquí, como nodo.
   - `no_arrancar`: lista de nombres de `nodos` que el agente **no** arranca solo.
     La laptop los arranca después, cuando todas las computadoras aceptaron.
 - `arrancar`, `detener`, `reiniciar`: `nodo` (el nombre).
@@ -868,6 +885,13 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
 "nombres":{"/brazo/estado":"base,hombro,codo","/brazo/cmd":"base,hombro,codo"},"nombres_exigidos":["/brazo/cmd"]
 ```
 
+y los `[[mux]]` del perfil (aquí, uno con dos entradas, sin `machine` y con `hold_ms` por
+defecto):
+
+```
+"muxes":[{"name":"mando","output":"/patas/cmd","hold_ms":300.0,"machine":"","input":[{"name":"politica","listen":"/cmd/politica","priority":1},{"name":"teleop","listen":"/cmd/teleop","priority":10}]}]
+```
+
 ### Mensajes del agente a la laptop
 
 - `sesion_ok`: `maquina`, `agmen` (la versión del agente), `nodos` (la lista de
@@ -890,6 +914,9 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
     comparó y son iguales. Si la laptop no las mandó, el campo no va. Si no lo dice, es un
     agente anterior y nadie las comparó. Lo mismo `nombres: 1`, con sus `nombres` y
     `nombres_exigidos`: cubre los dos.
+  - Desde 0.15.0, además: `muxes: 1` si el agente comparó los `muxes` de la laptop y son
+    iguales. Si no lo dice, es un agente anterior y nadie los comparó (ver
+    [Los `[[mux]]` en `muxes`](#los-mux-en-muxes-desde-0150)).
 - `sesion_error`: `codigo` y `texto`. El agente cierra después de mandarlo.
   - `ocupado`: ya hay otra laptop conectada (el texto dice desde qué IP). Si esa
     laptop se cortó y el agente la tiene en gracia, el texto dice cuántos segundos
@@ -898,10 +925,11 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
     sesión en gracia. El texto dice que la sesión ya terminó y que sus nodos están
     detenidos: la laptop abre una sesión nueva.
   - `maquina`: el nombre de `maquina` no es el de este agente.
-  - `distinto`: un nodo, el reloj o (desde 0.15.0) los nombres o las ganancias de
-    `[[joints]]` no coinciden con el robot.toml del agente. El texto trae juntas las
-    diferencias: primero los nombres (y `require_names`) y luego las ganancias (hasta 6 de
-    cada cosa y cuántas más), luego el reloj y luego los nodos. Si no caben
+  - `distinto`: un nodo, el reloj o (desde 0.15.0) los nombres, los `[[mux]]` o las
+    ganancias de `[[joints]]` no coinciden con el robot.toml del agente. El texto trae juntas
+    las diferencias, en este orden: primero los nombres (y `require_names`), luego los
+    `[[mux]]`, luego las ganancias (hasta 6 de cada cosa y cuántas más), luego el reloj y
+    luego los nodos. Si no caben
     en el tope del texto (ver [Límites](#límites)), trae las que quepan y `y N diferencias
     más`. El nombre de la computadora y qué hacer van siempre.
   - `perfil`: el agente no tiene ese perfil, o el perfil dice `local = true`.
@@ -912,8 +940,10 @@ y los nombres (aquí, los de un grupo de 3 articulaciones):
   - `sonda`: la laptop dejó de contestar mientras el agente esperaba su `sigue` (la
     prueba de red). No se preparó nada, y el agente queda libre. Desde la 4c.
   - `protocolo`: campos inválidos (también `ganancias`, `nombres` o `nombres_exigidos` mal
-    escritos, o uno de los dos últimos sin el otro), lo primero no fue
-    `sesion`, o `no_arrancar` nombra nodos que no son del agente.
+    escritos, o uno de los dos últimos sin el otro; y `muxes` con una clave que el agente no
+    conoce, o con un valor que no vale), lo primero no fue `sesion`, `no_arrancar` nombra
+    nodos que no son del agente, o un nombre de `nodos` mide más de 1 024 caracteres o trae
+    U+0000. El texto dice cuál es y el nombre de la computadora.
   - `interno`: falló algo inesperado en el agente.
 - `estado`: `nodo`, `estado` (`corriendo`, `detenido`, `falló`, `reiniciando` o
   `terminó`), `pid` y `codigo`. Solo llega después de `sesion_ok`, en cada cambio.
@@ -1349,6 +1379,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 | Órdenes pendientes por sesión | 64 |
 | Línea firmada | 64 KiB |
 | Línea de log | 8 KiB |
+| Nombre de un nodo en `nodos` de `sesion` | 1 024 caracteres, sin U+0000 (`NODE_NAME_MAX`). Si no, `sesion_error` `protocolo`. Se compara tal cual: no se corta ni se limpia |
 | Texto de un `sesion_error` | 8 000 bytes (`ERROR_TEXT_MAX`). El de `distinto`, a una laptop que no manda `nombres` ni `ganancias` (anterior a 0.15.0): 2 000, porque esa laptop corta ahí |
 | Cola de salida del agente, para los `log` | 5 000 mensajes o 4 MiB. Lo que no cabe se descarta y su `n` sigue subiendo |
 | Respuestas (`pong`, `error`) sin leer por la laptop | 1 000. Si pasan 6 s sin que las lea, el agente cierra la sesión |
@@ -1409,13 +1440,57 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 **Compatibilidad.** Los dos campos son opcionales en los dos sentidos: con una versión
 anterior la sesión abre como antes, y el lado nuevo avisa una vez, si su robot.toml declara
 algún `[[joints]]`, qué no se comparó y en qué computadora hay que actualizar Agmen. Es un
-solo aviso para los dos campos.
+solo aviso para los tres (nombres, ganancias y `[[mux]]`, ver [más abajo](#los-mux-en-muxes-desde-0150)),
+y dice solo lo que hay en el robot.toml de ese lado.
 
 | Laptop | Agente | Qué pasa |
 |---|---|---|
 | Los manda | Desde 0.15.0 | Se comparan: `nombres: 1` y `ganancias: 1` en `sesion_ok`, o `distinto` |
 | Los manda | Anterior | El agente ignora los campos. Avisa la laptop |
 | Anterior | Desde 0.15.0 | Avisa el agente, en su terminal y en la de la laptop (un `log`) |
+
+### Los `[[mux]]` en `muxes` (desde 0.15.0)
+
+> [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §5.1 (decidido el 2026-12-29). Si un
+> `[[mux]]` del perfil activo no es igual en la laptop y en el robot, `agmen run` no arranca:
+> otra salida o entrada cambia a dónde llega cada comando, y otra prioridad cambia quién manda.
+
+- El agente compara al abrir la sesión, antes de preparar nada, con los `[[mux]]` del perfil
+  activo de su robot.toml. Compara **por `name`**: el orden de los `[[mux]]` no importa, ni el
+  de sus entradas (el mux las ordena por prioridad).
+- Por cada `[[mux]]` se comparan `output`, `hold_ms` y `machine`. Un `hold_ms` se compara como
+  número: `300` y `300.0` son iguales, y `nan` es igual a `nan`.
+- Por cada entrada se comparan su `name`, su `listen` y su `priority`.
+- Un `[[mux]]` que está solo en un lado es una diferencia, y una entrada que está solo en un
+  lado también. Si la entrada de aquí tiene el mismo `listen` que una de allá con otro nombre,
+  el texto lo dice así (`… se llama 'politica' en su robot.toml y 'ia' en el tuyo`), y no como
+  una entrada de más y otra de menos.
+- Si algo difiere, `sesion_error` `distinto`, con una frase por diferencia (hasta 6, y cuántas
+  más). Las frases van después de los nombres y antes de las ganancias. Ejemplo, con la
+  entrada `politica` que escucha otro topic en cada lado:
+
+  ```
+  error: robot: la entrada 'politica' del [[mux]] 'mando' escucha '/cmd/politica' en su robot.toml y '/cmd/pol' en el tuyo. Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
+  ```
+
+- **Límites.** No hay un tope propio para los `[[mux]]`: cuenta el de la línea firmada (64 KiB),
+  y si `sesion` no cabe, el texto dice cuánto ocupan `muxes` y los demás campos.
+
+**Compatibilidad.** El campo es opcional, con la misma regla que `nombres` y `ganancias`:
+
+| Laptop | Agente | Qué pasa |
+|---|---|---|
+| Lo manda (desde 0.15.0) | Desde 0.15.0 | Se compara: `muxes: 1` en `sesion_ok`, o `distinto` |
+| Lo manda | Anterior | El agente ignora el campo. Avisa la laptop, una vez, solo si su robot.toml tiene `[[mux]]` |
+| Anterior | Desde 0.15.0 | Avisa el agente, una vez, solo si su robot.toml tiene `[[mux]]` |
+
+Un aviso solo sale del lado que tiene `[[mux]]` en su robot.toml: si solo el lado anterior los
+tiene, nadie avisa, porque el lado nuevo no tiene nada que comparar.
+
+**Versiones futuras.** Una clave nueva de `[[mux]]` la rechaza una versión que no la conoce
+(`protocolo`, `trae 'clave', que esta versión no conoce`). Por eso, en un cambio futuro, la clave
+nueva solo se manda cuando está escrita en robot.toml; si no, no va, y una 0.15.0 sigue abriendo
+la sesión. Si hace falta mandarla siempre, va en otro campo.
 
 ### La diferencia de relojes (`relojes`, desde 0.14.0)
 

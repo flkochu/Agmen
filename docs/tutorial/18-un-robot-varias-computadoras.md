@@ -333,7 +333,8 @@ con código 2, sin arrancar nada.
 
    Qué hacer: haz `git pull` en las dos, o copia el mismo archivo.
 
-   Pasa lo mismo si `kp`, `kd` o los `names` de `[[joints]]` no son iguales: está en el
+   Pasa lo mismo si `kp`, `kd`, `names` o `require_names` de `[[joints]]` no son iguales,
+   o si un `[[mux]]` no es igual (su salida, `hold_ms`, `machine` o sus entradas): está en el
    [capítulo 19](19-articulaciones.md).
 
 Si `agmen run` sale con un mensaje que empieza con `la prueba de red con '...' no pasó`,
