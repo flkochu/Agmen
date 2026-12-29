@@ -1300,7 +1300,9 @@ Python y JavaScript donde aplique) y la revisión ciega.
    cuentas y los mismos vectores de prueba (`agmen.frames` en Python,
    `<agmen/frames.hpp>` en C++ y el módulo de JavaScript del panel): historial, interpolación,
    motivos, `hold_ms`, `@frames.on`, marcos por articulación, `/tf`,
-   `Frames.from_recording`.
+   `Frames.from_recording`. (Dos partes van después, en su propio cambio: los marcos
+   de `/tf`, porque su mensaje, `FrameTransforms`, llega con el bloque 5, y el aviso de
+   relojes de dos computadoras de §3.9. Lo ordenó así el orquestador; Adán puede cambiarlo.)
 5. **Mensajes grandes**: `LaserScan`, `PointCloud`, `Grid`, `PosesInFrame`,
    `FrameTransforms` y `JointTrajectory`; `as_array()` y `from_array()`;
    el inspector del panel; Foxglove.

@@ -15,7 +15,8 @@ aviso de hub anterior (con el capítulo 19
 del tutorial). Del bloque 3 están hechos los marcos en `robot.toml`, `/frames`, `/tf` en
 Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Del bloque 4
 están hechas las consultas de marcos en el tiempo, en Python, C++ y JavaScript (con el
-capítulo 22 del tutorial). Faltan los bloques 5 a 7. El mapeo de los mensajes chicos a Foxglove
+capítulo 22 del tutorial). Faltan los bloques 5 a 7 y, del bloque 4, consultar los marcos
+que llegan por `/tf` y avisar cuando los relojes de dos computadoras no coinciden. El mapeo de los mensajes chicos a Foxglove
 pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
 1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
 
