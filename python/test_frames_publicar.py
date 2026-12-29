@@ -1139,6 +1139,22 @@ class TestReproduccion(ConHub):
         self.assertIn("solo en la grabación: los marcos pie", linea)
         self.assertIn("agrega --play-topic /frames", linea)
 
+    def test_lo_que_falta_es_de_otro_perfil(self):
+        """El capítulo 20: [[topic]] /camara es del perfil sim y se reproduce con replay. Dice que por eso falta."""
+        sim = 'profile = "sim"\n'
+        path = self.grabar([arbol()])
+        aviso = "⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: solo en la grabación: "
+        self.assertEqual(self.plan(path, [TABLAS[0], TABLAS[1] + sim, *TABLAS[2:]])[1],
+                         [aviso + "el frame de /camara (ese [[topic]] es del perfil 'sim', y aquí corre el perfil 'replay')"])
+        varios = [TABLAS[0], TABLAS[1] + sim, *TABLAS[2:7], TABLAS[7] + sim, TABLAS[8] + sim, *TABLAS[9:]]
+        self.assertIn("solo en la grabación: los marcos camara, camara_optical (esos [[frame]] son del perfil 'sim', y aquí "
+                      "corre el perfil 'replay')", self.plan(path, varios)[1][0])
+        # Uno es de otro perfil y el otro ya no está: solo se explica el primero
+        self.assertIn("los marcos muslo, pie (el [[frame]] muslo es del perfil 'sim', y aquí corre el perfil 'replay')",
+                      self.plan(path, [*TABLAS[:9], TABLAS[9] + sim])[1][0])
+        # Ya no está en ningún perfil: no hay nada que explicar
+        self.assertEqual(self.plan(path, [TABLAS[0], *TABLAS[2:]])[1], [aviso + "el frame de /camara"])
+
     def test_robot_toml_sin_marcos(self):
         tree, lines, _ = self.plan(self.grabar([arbol()]), [])
         self.assertIsNone(tree)
@@ -1489,6 +1505,60 @@ class TestComandos(ConHub):
             self.assertIn("no declara marcos", err)
             self.assertEqual(self.correr("list", os.path.join(d, "no.toml"))[0], 2)
 
+    def test_un_archivo_sin_nodos(self):
+        """Para ver o publicar el árbol no hacen falta nodos; para agmen run, sí."""
+        from agmen.cli import main
+
+        texto = '[robot]\nname = "r"\n' + "".join(TABLAS[4:6])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(texto, encoding="utf-8")
+            code, out, err = self.correr("list", path)
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("└─ base_link", out)
+            vistos = []
+            with mock.patch("agmen.cli._wait_for_ctrl_c", lambda stop: vistos.append(esperar(lambda: "/frames" in {
+                    e.topic for e in list(self.hub.endpoints.values())}))):
+                code, out, err = self.correr("publish", path)
+            self.assertEqual((code, err, vistos), (0, "", [True]))
+            self.assertIn("# publico /frames: robot 'r'", out)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(main(["run", path, "--no-web"]), 2)
+            self.assertTrue(err.getvalue().startswith(f"error en {path}: no declara ningún nodo. "), err.getvalue())
+            Path(path).write_text("node = 3\n" + texto, encoding="utf-8")      # mal escrito sí es un error, también aquí
+            self.assertEqual(self.correr("list", path)[0], 2)
+
+    def test_los_errores_dicen_el_archivo_una_vez(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + TABLAS[6], encoding="utf-8")
+            code, _, err = self.correr("list", path)
+            self.assertEqual(code, 2)
+            self.assertTrue(err.startswith(f"error en {path}:8: el marco 'imu' cuelga de 'base_link', que no existe"), err)
+            self.assertEqual(err.count("robot.toml:"), 1, err)
+            Path(path).write_text(MINIMO + "".join(f'\n[[frame]]\nname = "m{i}"\n' for i in range(2001)), encoding="utf-8")
+            code, _, err = self.correr("list", path)
+        self.assertEqual((code, err),
+                         (1, f"error: el árbol de {path} trae 2001 marcos y el máximo es 2000. Con más, /frames no se publica: "
+                             f"nadie podría preguntar por un marco, ni verlos en Foxglove. Quita los que nadie usa, de "
+                             f"robot.toml o del modelo\n"))
+
+    def test_skip_no_se_confunde_con_autostart(self):
+        """Los dos dejan el nodo sin arrancar, y el aviso dice cuál de los dos fue."""
+        from agmen.run import Launcher
+
+        cfg = cargar(MINIMO + '\n[[node]]\nname = "vision"\ncmd = "./vision"\nautostart = false\n')
+        motor, vision = cfg.nodes
+        motor.autostart, motor.by_skip = False, True                 # lo que hace agmen run --skip motor
+        self.assertFalse(vision.by_skip)
+        salida, dicho = io.StringIO(), []
+        lanzador = Launcher(cfg, salida)
+        with mock.patch.object(lanzador, "say", dicho.append):
+            lanzador.start_all()
+        self.assertEqual(dicho[:2], ["'motor' no arranca: lo pediste con --skip; si lo quieres, inícialo desde el panel",
+                                     "'vision' no arranca solo (autostart = false); inícialo desde el panel"])
+
     def test_topic_list(self):
         """/frames es de Agmen: con [[topic]] declarados no se marca como ajeno a robot.toml; los demás, sí."""
         from agmen.cli import main
@@ -1798,6 +1868,24 @@ class TestComandos(ConHub):
         code, out, _ = self.correr("echo", "camara_optical", "camara")
         self.assertEqual(code, 0)
         self.assertRegex(out, r"^xyz \( +0\.0000, +0\.0000, +0\.0000\) m · giro \( -90\.00, +0\.00, +-90\.00\)° · todo el")
+
+    def test_count_sin_datos(self):
+        """Con --count es un comando que termina: si no sale ninguna pose, lo dice y sale con 1."""
+        self.assertEqual(frames_cmd.COUNT_WAIT_S, 10.0)
+        self.publicar()
+        with mock.patch.object(frames_cmd, "COUNT_WAIT_S", 2.0):
+            code, out, err = self.correr("echo", "camara", "odom", "--count", "3")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("NO_DATA: nadie publica /odom, de donde sale base_link\n", err)
+            self.assertTrue(err.endswith("\nNO_DATA: en 2 s no salió ninguna pose (llevo 0 de 3): de /odom no ha llegado nada "
+                                         "que sirva, y de ahí sale base_link. Sin --count, espero hasta Ctrl+C\n"), err)
+            # Sin --count sigue esperando
+            _, say = self.eco("camara", "odom", hasta="no salió ninguna", segundos=3.0, falla=False)
+            self.assertFalse(any("no salió ninguna" in x for x in say), say)
+            # Y si salen, llega hasta el final aunque en total tarde más que eso
+            self.emitir("/odom", msgs.Odometry, msgs.Odometry())
+            code, out, err = self.correr("echo", "camara", "odom", "--count", "7", "--max-hz", "2")
+        self.assertEqual((code, len(out.splitlines())), (0, 7), err)
 
     def test_echo_en_vivo(self):
         """pie → odom: un topic, una articulación que gira y una que se desliza, contra la cuenta a mano."""

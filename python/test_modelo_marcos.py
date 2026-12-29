@@ -28,6 +28,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from agmen import frames_config  # noqa: E402
 from agmen import frames_math as fm  # noqa: E402
 from agmen import model as agmen_model  # noqa: E402
 from agmen.cli import main  # noqa: E402
@@ -280,10 +281,20 @@ class TestTutorial(Caso):
         ruedas, libre, loca = cfg.warnings
         self.assertIn("rueda_izq, rueda_der", ruedas)
         self.assertIn("[[joints]] con state", ruedas)
-        self.assertIn("se mueve libre robot", libre)
+        self.assertTrue(libre.startswith("del modelo, 'robot' se mueve libre, y ningún [[frame]] dice con qué topic: queda "
+                                         "como otra raíz, sin camino hasta 'world'. Para decirlo: "), libre)
         self.assertIn('name = "robot", parent (ej. "world") y topic (ej. "/odom")', libre)
         self.assertRegex(loca, r"robot\.xml:\d+: el marco 'rueda_loca' del modelo queda fuera de /frames: .* de bola")
         self.assertIn('[[frame]] con name = "rueda_loca", parent = "robot"', loca)
+
+    @con_mujoco
+    def test_dos_que_se_mueven_libres(self):
+        modelo = ("<mujoco><worldbody>" + "".join(f'<body name="{n}"><freejoint/><geom size="0.1"/></body>' for n in "ab")
+                  + "</worldbody></mujoco>")
+        aviso, = self.cargar(modelo, nombre="dos.xml").warnings
+        self.assertEqual(aviso, "del modelo, 'a', 'b' se mueven libres, y ningún [[frame]] dice con qué topic: quedan como "
+                                "otras raíces, sin camino hasta 'world'. Para decirlo: [[frame]] con name = \"a\", parent "
+                                "(ej. \"world\") y topic (ej. \"/odom\")")
 
     def test_completo(self):
         """Con las ruedas en [[joints]] y /odom, solo queda el aviso de la rueda loca; y si tiene su topic, ninguno."""
@@ -1043,6 +1054,44 @@ class TestErrores(Caso):
         toml = self.dir / "robot" / "robot.toml"
         toml.write_text(ROBOT.format("../sim/b.urdf"), encoding="utf-8")
         self.assertEqual(len(load_config(toml).frames), 5)
+
+    def test_la_ruta_del_modelo_en_los_mensajes(self):
+        """Sin "carpeta/..", y vista desde la carpeta actual si así es más corta. Nunca otro archivo."""
+        base = Path(os.path.realpath(self.dir))
+        (base / "sim").mkdir()
+        (base / "robot").mkdir()
+        malo = base / "sim" / "malo.urdf"
+        malo.write_text("<robot>\n<link name='a'/>\n<link name='a/b'/></robot>", encoding="utf-8")
+        toml = base / "robot" / "robot.toml"
+        toml.write_text(ROBOT.format("../sim/malo.urdf"), encoding="utf-8")
+        antes = os.getcwd()
+        self.addCleanup(os.chdir, antes)
+        os.chdir(base)
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(toml)
+        self.assertIn(f"[robot] model: {os.path.join('sim', 'malo.urdf')}:3: ", str(ctx.exception))
+        os.chdir(antes)
+
+        torcida = os.path.join(str(base), "robot", "..", "sim", "malo.urdf")
+        corta = frames_config._short_from
+        self.assertEqual(corta(torcida, str(base)), os.path.join("sim", "malo.urdf"))
+        self.assertEqual(corta(torcida, os.path.join(str(base), *"abcdefghij" * 8)), str(malo))      # la relativa es más larga
+        self.assertEqual(frames_config.short_path("malo.urdf"), "malo.urdf")
+        with mock.patch("os.path.relpath", side_effect=ValueError("otra unidad")):                    # Windows: D: desde C:
+            self.assertEqual(corta(torcida, str(base / "otra")), torcida)
+        with mock.patch("os.getcwd", side_effect=FileNotFoundError):                                  # la borraron
+            self.assertEqual(frames_config.short_path(torcida), torcida)
+        # "enlace/.." es la carpeta de adonde lleva el enlace: quitarlo daría el nombre de otro archivo
+        (base / "lejos" / "dentro").mkdir(parents=True)
+        (base / "lejos" / "m.urdf").write_text("el de verdad", encoding="utf-8")
+        (base / "m.urdf").write_text("otro", encoding="utf-8")
+        try:
+            os.symlink(base / "lejos" / "dentro", base / "enlace", target_is_directory=True)
+        except OSError:
+            return                                                   # Windows sin permiso para crear enlaces
+        por_enlace = os.path.join(str(base), "enlace", "..", "m.urdf")
+        if Path(por_enlace).read_text(encoding="utf-8") == "el de verdad":           # Windows quita el ".." antes de abrir
+            self.assertEqual(corta(por_enlace, str(base)), por_enlace)
 
     def test_modelo_roto(self):
         self.error("", "brazo.urdf:3: ", modelo="<robot>\n<link name='a'/>\n<link name='a/b'/></robot>", linea=3)
