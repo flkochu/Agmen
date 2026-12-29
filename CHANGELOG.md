@@ -228,8 +228,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   tapado**: en `Imagen.from_array()`, en cualquier lista, `bytes` o `tensor` de un mensaje
   (`Imagen(data=…)`, un `f64[]` tuyo) y en `gains(...).fill(cmd)`. También un `bool` tapado,
   que antes salía como `False`. La máscara no viaja; el error dice con qué llenar esos
-  lugares, por ejemplo `arreglo.filled(np.nan)`. En un campo de tamaño fijo con decimales
-  (`JointState[N]`, `Twist`) no cambia nada: lo tapado sale como `nan`.
+  lugares, por ejemplo `arreglo.filled(np.nan)`. En un mensaje chico (`compact`, como
+  `JointState[N]` o `Twist`), un decimal tapado sigue saliendo como `nan`; en uno `arrow`,
+  un arreglo de tamaño fijo (`f32[3]`) con máscara también es error.
 - **Un cliente WebSocket propio que no contesta los pings ya no recibe mensajes de 64 KiB o
   más** (una imagen, una nube), ni en el panel ni en Foxglove. El panel usa esos pings para
   medir la red, y a los 5 s le dice por qué. Qué hacer: contesta cada ping con un pong que

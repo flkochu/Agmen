@@ -385,7 +385,8 @@ El panel no manda a tu navegador una nube de 100 000 puntos: sería demasiado. P
 un mensaje grande manda un **resumen**, y el inspector lo muestra. Así se ve un
 láser con cinco rayos, uno sin eco (`+inf`), uno demasiado cerca (`-inf`) y uno
 con lectura mala (`nan`). El resumen solo sale en vivo: si abres una grabación en el panel,
-el inspector enseña los campos del mensaje.
+el inspector enseña los campos del mensaje, recortados (un láser de 360 rayos sale como
+`[360 números]`).
 
 <!-- tutorial_check: resumen-laser -->
 ```
@@ -451,7 +452,7 @@ Hay mensajes que no se mandan, y el panel dice por qué en los logs:
 ⚠️ **Que en Foxglove no se vea nada enfrente no quiere decir que esté libre.** Un rayo sin
 eco (`+inf`), uno con algo demasiado cerca (`-inf`) y una lectura mala (`nan`) se ven igual:
 Foxglove no dibuja ninguno. El aviso cuenta solo las lecturas malas. Para saber cuántos
-hay de cada uno, mira el inspector del panel.
+hay de cada uno, mira el inspector del panel en vivo.
 
 Tres detalles que parecen raros:
 
@@ -568,7 +569,7 @@ código de antes. Cada error dice cómo arreglarlo.
 **`Imagen.from_array()` no acepta un `timestamp` con decimales.**
 
 **Un arreglo con máscara (`np.ma`) es un error donde antes se publicaba lo tapado:** en
-`Imagen.from_array()`, en cualquier lista, `bytes` o `tensor` de un mensaje (como
+`Imagen.from_array()`, en cualquier lista, arreglo, `bytes` o `tensor` de un mensaje `arrow` (como
 `Imagen(data=...)` o un `f64[]` tuyo) y en `gains(...).fill(cmd)` (capítulo 19). También un
 `bool` tapado, que antes salía como `False`.
 
