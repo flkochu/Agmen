@@ -343,8 +343,8 @@ driver    │ ✖ falló (código 1)
 
 Cuando la laptop y el robot corren el mismo perfil, las dos se comparan al
 conectarse. Si un `kp` o un `kd` de `[[joints]]`, sus `names` o un `[[mux]]` no es igual en las
-dos, `agmen run` **no arranca nada**. Los `[[mux]]` van más abajo. Se prueba aquí con el agente y `agmen run` en 127.0.0.1 (una sola
-computadora), con `kp = 25` en el robot y `kp = 20` en la laptop. Salida real, recortada:
+dos, `agmen run` **no arranca nada**. Los `[[mux]]` van más abajo. Se prueba aquí con el
+agente y `agmen run` en 127.0.0.1 (una sola computadora), con `kp = 25` en el robot y `kp = 20` en la laptop. Salida real, recortada:
 
 ```
 error: robot: la ganancia kp de '/patas/cmd' es distinta (25 en su robot.toml, 20 en el tuyo). Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo
@@ -394,9 +394,11 @@ su salida (`output`), su `hold_ms`, su `machine` y cada entrada, con su `name`, 
 y su `priority`. El orden de los `[[mux]]` y de sus entradas no importa. Si no son iguales,
 `agmen run` no arranca.
 
-Por qué importa: si la entrada `politica` del mux `mando` escucha `/cmd/pol` en la laptop y
-`/cmd/politica` en el robot, la política de la laptop escribe donde el mux no la oye. Sus
-comandos nunca llegan al robot. Así están los dos archivos, con el mux de la sección 11:
+Por qué importa: supón que el mux `mando` corre en el robot (`machine = "robot"`), y que su
+entrada `politica` escucha `/cmd/politica` en el `robot.toml` del robot y `/cmd/pol` en el de
+la laptop. La laptop no sabe que `/cmd/politica` lleva la lista de `names`. Un nodo de la
+laptop que publique ahí sin `names` podría mover el robot, aunque los dos archivos digan
+`require_names = true`. Así están los dos archivos:
 
 ```toml
 # En la laptop (el tuyo)                 # En el robot (su robot.toml)

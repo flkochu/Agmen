@@ -105,7 +105,7 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `robot.toml`: salida, `hold_ms`, `machine` y cada entrada (nombre, topic y prioridad). Si
   no son iguales, `agmen run` no arranca y dice qué `[[mux]]` difiere. Quien viene de la
   0.14.0 no los manda ni los compara: la sesión abre, y la computadora nueva avisa una vez,
-  solo si su robot.toml tiene `[[mux]]`. Con su sección en el capítulo 19.
+  solo si su `robot.toml` tiene `[[mux]]`. Con su sección en el capítulo 19.
 - **Avisos al reconectar**: si el agente del robot vuelve con un `robot.toml` distinto y
   rechaza la sesión, la laptop lo dice otra vez solo cuando el motivo cambia, y reintenta
   cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
@@ -138,9 +138,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
 
 ### Corregido
 - **Un nodo del robot con un nombre de más de 64 caracteres, o con un carácter que no se
-  ve, nunca arrancaba en un robot de dos computadoras.** La laptop cortaba a 64 caracteres
-  el nombre que manda al agente y le quitaba los caracteres que no se ven, así que no
-  coincidía con el del robot.toml de esa computadora, y la sesión se rechazaba siempre.
+  ve, nunca arrancaba en un robot de dos computadoras.** El agente cortaba a 64 caracteres
+  el nombre que le mandaba la laptop y le cambiaba los caracteres que no se ven, así que no
+  coincidía con el de su robot.toml, y rechazaba siempre la sesión.
   Ahora los nombres se comparan tal cual. El tope es de 1 024 caracteres y no se admite
   U+0000: un nombre así se rechaza con un error que dice cuál es.
 - **El `[[mux]]` ya no se queda sordo en un robot de dos computadoras.** Antes, 1 o 2 s

@@ -1437,7 +1437,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
   arranca, dice cuánto ocupa cada parte y cómo acortarla (`lo que hay que mandarle para abrir
   la sesión no cabe en un mensaje de 65536 bytes…`).
 
-**Compatibilidad.** Los dos campos son opcionales en los dos sentidos: con una versión
+**Compatibilidad.** Estos campos son opcionales en los dos sentidos: con una versión
 anterior la sesión abre como antes, y el lado nuevo avisa una vez, si su robot.toml declara
 algún `[[joints]]`, qué no se comparó y en qué computadora hay que actualizar Agmen. Es un
 solo aviso para los tres (nombres, ganancias y `[[mux]]`, ver [más abajo](#los-mux-en-muxes-desde-0150)),
