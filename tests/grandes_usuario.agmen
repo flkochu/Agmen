@@ -1,6 +1,7 @@
 # Tensores sin llenar (RFC 0013 §3.5): en C++ nacen vacíos con su forma en cero,
 # como en Python, así el mensaje se puede publicar. Con 1, 2 y 3 dimensiones,
-# dentro de un struct, en una lista y en un arreglo fijo.
+# dentro de un struct, en una lista y en un arreglo fijo. `malla` y `nombres`, con
+# varias dimensiones, además revisan que el C++ generado compile con -Wshadow.
 # tests/test_grandes.cpp y python/test_msgs_grandes.py comparan los bytes.
 package pruebas_grandes
 import "agmen/msgs.agmen"
@@ -16,5 +17,7 @@ message Red {
     Capa            suelta
     Capa[]          capas
     Capa[2]         par
+    Capa[2][2]      malla
+    string[2][3][2] nombres
     JointTrajectory plan
 }

@@ -249,8 +249,11 @@ void check_tensores_sin_llenar() {
     r.capas.resize(2);                                     // los que nacen dentro de una lista también
     CHECK(r.capas[1].pesos.shape.size() == 3);
     r.capas[0].nombre = "a";
+    r.malla[1][0].nombre = "m10";
+    r.nombres[1][2][0] = "n120";
     const Bytes b = bytes_of(r);
-    CHECK(u::Red::decode_payload(b) == r);
+    const u::Red otra = u::Red::decode_payload(b);
+    CHECK(otra == r && otra.malla[1][0].nombre == "m10" && otra.nombres[1][2][0] == "n120");
     // El codificador sigue estricto: sin forma no se publica, y el error dice cómo dejarlo vacío.
     r.capas[1].pesos = {};
     CHECK(error_of([&] { (void)bytes_of(r); }).find("'capas[].pesos[1]' es tensor<f32,3> y llegó con 0 dimensiones: para "
