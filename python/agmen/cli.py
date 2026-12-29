@@ -7,6 +7,7 @@
     agmen echo IP:PUERTO       muestra cualquier mensaje que llegue (sin código del tipo)
     agmen hub                  el directorio de topics (agmen run lo arranca solo)
     agmen topic list|info|echo|hz      ver los topics por dentro
+    agmen frame list|echo|publish      los marcos de referencia (RFC 0013)
     agmen record [TOPIC...]    graba topics en un .mcap (RFC 0010)
     agmen info ARCHIVO.mcap    resume una grabación (--reparar si quedó cortada)
     agmen play ARCHIVO.mcap    la reproduce con su tiempo original
@@ -359,6 +360,11 @@ def _run(args) -> int:
                 launcher.printer.close()
                 print(f"error: --play: {e}", file=sys.stderr)
                 return _cancelled_or(2)
+        try:
+            with ctrl_c.interruptible():       # si la grabación trae /frames, se recorre
+                tree = _frames_for(config, launcher, player)
+        except KeyboardInterrupt:
+            return cancel_before_nodes("mientras leía los marcos de la grabación")
         if config.clock.mode == "sim":
             launcher.say("⚠ --play usa el tiempo de la grabación: no aplica [clock] mode = \"sim\"")
         player.start()
@@ -366,6 +372,7 @@ def _run(args) -> int:
         launcher.say(f"reloj: reproducción de {args.play} ({', '.join(player.topics)}; {player.duration / 1e9:.1f} s), "
                      f"lo manda agmen run en /clock (pausa y velocidad en el panel)")
     else:
+        tree = _frames_for(config, launcher)
         clock_server, clock_note = _setup_clock(config.clock)
         if clock_note:
             launcher.say(clock_note)
@@ -450,9 +457,16 @@ def _run(args) -> int:
         if recording.rec is not None:
             recording.stop()
 
+    frames = None
     try:
+        if tree is not None and not stop.is_set():
+            from .frames_pub import FramesPublisher
+
+            frames = FramesPublisher(tree, launcher.say).start()
         _wait_for_ctrl_c(stop)
     finally:
+        if frames is not None:
+            frames.close()
         if bridge is not None:
             bridge.close()   # sin `red` ni latidos: los hubs vuelven solos a modo local
         launcher.stop_all(then=close_recording)
@@ -465,6 +479,19 @@ def _run(args) -> int:
     if ctrl_c.pressed:   # antes de "todo arrancado": lo que alcanzó a arrancar ya se detuvo arriba
         return _cancelled("mientras arrancaba", "detuve todo lo que alcanzó a arrancar")
     return 1 if lost else 0
+
+
+def _frames_for(config, launcher, player=None):
+    """El árbol que agmen run publica en /frames (RFC 0013 §3.7), o None si no publica ninguno; y dice lo que haya que
+    decir. Sin marcos ni articulaciones (tampoco en la grabación), nada: ni una línea."""
+    if not (config.frames or config.joints or (player is not None and player.has_topic("/frames"))):
+        return None                          # (un [[topic]] con frame necesita un [[frame]])
+    from .frames_pub import plan
+
+    tree, lines = plan(config, player)
+    for line in lines:
+        launcher.say(line)
+    return tree
 
 
 def _forget_key(config, name: str, archivo: str) -> int:
@@ -1160,6 +1187,9 @@ def main(argv: list[str] | None = None) -> int:
                         "rechaza a quien declare otra lista")
     p.add_argument("--require-names", action="append", metavar="TOPIC",
                    help="quien publique en TOPIC debe declarar su lista de nombres (require_names de [[joints]])")
+    p.add_argument("--frame-topic", action="append", metavar="TOPIC=MARCO",
+                   help="topic que mueve un marco (de [[frame]] en robot.toml): avisa si llega con un tipo que no trae "
+                        "una pose")
     p.add_argument("--robot", default="", metavar="NOMBRE",
                    help="el robot al que pertenece (lo pone agmen run: así otro agmen run sabe de quién es)")
     p.set_defaults(func=cmd_hub)
@@ -1167,6 +1197,10 @@ def main(argv: list[str] | None = None) -> int:
     from .topic import add_parsers as add_topic_parsers
 
     add_topic_parsers(sub)
+
+    from .frames_cmd import add_parser as add_frame_parser
+
+    add_frame_parser(sub)
 
     from .record import add_parsers as add_record_parsers
 
@@ -1195,7 +1229,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-    if args.cmd in ("run", "record", "play", "topic", "node", "web", "echo", "mux"):
+    if args.cmd in ("run", "record", "play", "topic", "node", "frame", "web", "echo", "mux"):
         # Su nombre para el hub ("▶ 'agmen play' publica /imu"), si no trae AGMEN_NODE.
         from .pubsub import set_default_node_name
 

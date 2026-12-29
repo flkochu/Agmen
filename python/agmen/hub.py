@@ -19,6 +19,12 @@ Los nombres de las articulaciones (de robot.toml, [[joints]]; RFC 0013 §3.4, D6
 Quien trae su propia lista la declara al registrarse (`names=`); el hub la compara
 con la de robot.toml y con la de los demás endpoints del topic, y rechaza la que
 no coincide. Ver Hub._check_names.
+
+Los topics que mueven un marco (de robot.toml, [[frame]] topic; RFC 0013 §3.6):
+
+    agmen hub --frame-topic /odom=base_link
+
+Cuando alguien los anuncia, el hub avisa si su tipo no trae una pose. Ver Hub._check_frame_topic.
 """
 
 from __future__ import annotations
@@ -47,16 +53,22 @@ BURST_BYTES = 96 * 1024                 # de las partes, lo que sale de golpe; l
 BURST_S = 0.002                         # al hub: entre tanda y tanda atiende lo que llegue)
 OUTBOX_MAX = 16 * 1024 * 1024           # partes pendientes de salir, como mucho (lo demás no sale y se dice)
 OUTBOX_ADDR_MAX = 4 * 1024 * 1024       # y por dirección (§10.3: un cliente que no lee no deja sin lista a otros)
-BUILTIN_TOPICS = {"/clock": "Clock"}   # el tiempo de la simulación (RFC 0006)
+# El tiempo de la simulación (RFC 0006); el árbol de marcos y los marcos que no se conocen de antemano (RFC 0013 §3.7).
+BUILTIN_TOPICS = {"/clock": "Clock", "/frames": "FrameTree", "/tf": "FrameTransforms"}
 BUILTIN_PREFIXES = {"/mux/": "MuxEstado"}   # quién manda en cada [[mux]] (RFC 0012)
 
 
 def builtin_type(topic: str) -> str | None:
-    """El tipo de un topic de Agmen (/clock, /mux/<nombre>), o None si es de tu robot."""
+    """El tipo de un topic de Agmen (/clock, /frames, /mux/<nombre>), o None si es de tu robot."""
     if topic in BUILTIN_TOPICS:
         return BUILTIN_TOPICS[topic]
     return next((t for p, t in BUILTIN_PREFIXES.items() if topic.startswith(p)), None)
 
+
+# schema_id de los tipos de agmen.msgs que el hub reconoce (los revisa test_frames_publicar.py). Van aquí escritos para
+# que el hub no tenga que cargar los mensajes.
+FRAME_TREE_SCHEMA = "d97346b4541ac88e"
+POSE_SCHEMAS = {"Odometry": "284dc2a8b388e10f", "Pose": "0ddd001323c61ac4", "Transform": "6d70abe3cd89424f"}
 
 SHAPE_MAX = 80   # caracteres por lado en el aviso de dos esquemas distintos (que no salga una línea enorme)
 
@@ -269,7 +281,8 @@ def _names_hint(names: tuple[str, ...]) -> str:
 
 class Hub:
     def __init__(self, listen: str = hp.DEFAULT_HUB, expected: list[Expected] | None = None,
-                 log=print, grace_s: float = 5.0, robot: str = "", joints: list[JointNames] | None = None) -> None:
+                 log=print, grace_s: float = 5.0, robot: str = "", joints: list[JointNames] | None = None,
+                 frames: dict[str, str] | None = None) -> None:
         host, port = listen.rsplit(":", 1)
         # Con AGMEN_NET_IP (solo pruebas), esa IP también es "esta computadora" (§7). Antes del socket.
         self.net_ip = net_ip_from_env()
@@ -299,6 +312,7 @@ class Hub:
         # RFC 0013 D6 = d: topic → la lista de [[joints]]. Aparte de `expected`: no enciende el aviso de "no
         # declarado" de los demás topics.
         self.joints = {j.topic: j for j in (joints or [])}
+        self.frames = dict(frames or {})   # topic → el [[frame]] que mueve (RFC 0013 §3.6). Tampoco enciende ese aviso
         self.grace_s = grace_s
         self.started = time.monotonic()
         self._warned: set = set()
@@ -542,6 +556,23 @@ class Hub:
             self._warn_once(("tipo", e.topic, e.type),
                             f"'{e.topic}' debería ser {exp.type} (robot.toml) y {who} usa {e.type}")
 
+    def _check_frame_topic(self, e: Endpoint) -> None:
+        """El tipo de un topic que mueve un marco (RFC 0013 §3.6): Odometry, Pose o Transform de agmen.msgs. Es un aviso,
+        como el del tipo de un [[topic]]."""
+        frame = self.frames.get(e.topic)
+        exp = self.expected.get(e.topic)
+        if frame is None or e.schema == "*" or e.schema in POSE_SCHEMAS.values():
+            return
+        if exp is not None and exp.type and e.type != exp.type:
+            return                       # ya lo dijo _check_expected, con el tipo de su [[topic]]
+        *rest, last = POSE_SCHEMAS
+        kind = _cut(_clean(e.type), NODE_SHOWN) or e.schema
+        what = f"un {kind} con otra forma" if e.type in POSE_SCHEMAS else kind
+        self._warn_once(("marco", e.topic, e.type, e.schema),
+                        f"'{e.topic}' mueve al marco '{_cut(_clean(frame), NODE_SHOWN)}' ([[frame]] de robot.toml), y ahí "
+                        f"va {', '.join(rest)} o {last} de agmen.msgs; {self._who(e.node, e.machine)} usa {what}: así no se "
+                        f"sabe dónde está ese marco. Usa uno de esos tipos, u otro topic en uno de los dos")
+
     def check_required(self, now: float) -> None:
         if now - self.started < self.grace_s:
             return
@@ -680,6 +711,13 @@ class Hub:
         machine = self._check_machine_fields(kind, f, addr)
         solo = self._solo(f)
         node = f.get("node", "?")
+        if topic == "/frames" and schema not in ("*", FRAME_TREE_SCHEMA):
+            # Con otro tipo, agmen run ya no podría publicar el árbol (un topic, un tipo): se rechaza al que llega.
+            theirs = _cut(_clean(f.get("type", "")), NODE_SHOWN) or schema
+            shape = " con otra forma (¿de otra versión de Agmen?)" if theirs == "FrameTree" else ""
+            raise hp.ProtocolError(f"'/frames' es de Agmen y es de tipo FrameTree (el árbol de marcos del robot); "
+                                   f"{self._who(node, machine)} quiere usarlo con {theirs}{shape}. Usa otro nombre de "
+                                   f"topic, o agmen.msgs.FrameTree")
         if schema != "*" and topic != "*":
             have = self._typed_endpoint(topic, exclude=eid)
             if have is not None and have.schema != schema:
@@ -725,6 +763,7 @@ class Hub:
             tipo = f" ({e.type})" if e.type else ""
             self.log(f"▶ {self._who(e.node, e.machine)} {'publica' if kind == 'pub' else 'escucha'} {what}{tipo}")
             self._check_expected(e)
+            self._check_frame_topic(e)
         else:
             e.addr, e.topic, e.schema, e.tcp = addr, topic, schema, tcp
             e.type, e.text = f.get("type", e.type), f.get("text", e.text)
@@ -1254,6 +1293,18 @@ def parse_names_args(names: list[str], require: list[str]) -> list[JointNames]:
     return list(out.values())
 
 
+def parse_frame_topics(items: list[str]) -> dict[str, str]:
+    """--frame-topic TOPIC=MARCO (una vez por topic) → {topic: marco}, para Hub(frames=...)."""
+    out = {}
+    for item in items:
+        topic, sep, frame = item.partition("=")
+        if not sep or not frame:
+            raise hp.ProtocolError(f"--frame-topic {item}: escríbelo como TOPIC=MARCO, ej. --frame-topic /odom=base_link")
+        hp.check_topic(topic)
+        out[topic] = frame
+    return out
+
+
 def main(args) -> int:
     from . import ensure_utf8_output
     from .cli import _wait_for_ctrl_c
@@ -1267,7 +1318,8 @@ def main(args) -> int:
         hub = Hub(args.listen, parse_expected(args.expect or [], args.require or []), log,
                   robot=getattr(args, "robot", "") or "",
                   joints=parse_names_args(getattr(args, "names", None) or [], getattr(args, "require_names", None)
-                                          or []))
+                                          or []),
+                  frames=parse_frame_topics(getattr(args, "frame_topic", None) or []))
     except (OSError, hp.ProtocolError) as e:
         print(f"[hub] error: {e}", file=sys.stderr)
         return 2

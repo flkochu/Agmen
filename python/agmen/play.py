@@ -141,6 +141,8 @@ class Player:
         de esos topics, el publicador declara la lista al hub, como el nodo que se grabó. `from_run`: lo lanzó
         agmen run --play (entonces, si el hub rechaza un topic, no sugiere reproducir con agmen run --play)."""
         self.names: dict[str, tuple[str, ...]] = dict(names or {})
+        # Los topics cuya lista sí trae la grabación, en su /frames: agmen run ya la comparó (frames_pub.plan, B4).
+        self.checked_names: set[str] = set()
         self.from_run = bool(from_run)
         if rate <= 0:
             raise ValueError("--rate debe ser mayor que 0 (2 = el doble de rápido)")
@@ -201,6 +203,10 @@ class Player:
         self._hub_deadline: float | None = None      # plazo común de la espera del principio (ver _ESPERA_HUB)
         self._waited = 0.0                           # lo que ya se gastó del presupuesto al principio
 
+    def has_topic(self, topic: str) -> bool:
+        """¿La grabación trae este topic? (Aunque no se vaya a reproducir.)"""
+        return any(c.topic == topic for c in self.reader.channels.values())
+
     # --- controles (como el reloj de simulación; el panel los usa) ---
     def pause(self) -> None:
         self.clock.pause()
@@ -223,8 +229,8 @@ class Player:
 
     # --- correr ---
     def start(self) -> "Player":
-        # La grabación no guarda la lista con que se grabó (RFC 0013 D6): se declara la de robot.toml de hoy. Se dice.
-        told = set()
+        # Se declara la lista de robot.toml de hoy (RFC 0013 D6). Si la grabación no trae la suya (en /frames, B4), se dice.
+        told = set(self.checked_names)
         for c in self.reader.channels.values():
             if c.topic in self.topics and c.topic not in told and \
                     declared_names(self.names, c.topic, self._types[c.id].SCHEMA_TEXT) is not None:
