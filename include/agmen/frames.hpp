@@ -111,6 +111,9 @@ public:
     std::string_view reason;
     /// El motivo en palabras, y qué hacer.
     std::string text;
+    /// "" o por qué la hora de un topic del camino no es de fiar: el reloj de la computadora de donde viene no coincide con el
+    /// de esta. No se corrige: la pose y la edad pueden ser de otro instante. Vive lo que vive el resultado (o una copia).
+    std::string_view clock_warning;
 
     [[nodiscard]] explicit operator bool() const { return transform.has_value(); }
 
@@ -129,6 +132,7 @@ public:
 
 private:
     friend struct frames::Access;
+    std::shared_ptr<const std::string> warning_;   // el dueño de clock_warning: copiarlo no reserva memoria
     bool waits_ = false;   // ¿se puede arreglar esperando? NO_TREE, NO_DATA (menos un hueco) y NOT_YET
 };
 

@@ -25,6 +25,9 @@ constexpr std::size_t kErrorsMax = 256;               // caminos que no existen:
 constexpr std::string_view kNoTree = "NO_TREE", kUnknownFrame = "UNKNOWN_FRAME", kNoPath = "NO_PATH", kNoData = "NO_DATA",
                            kOtherClock = "OTHER_CLOCK", kTooOld = "TOO_OLD", kNotYet = "NOT_YET";
 
+constexpr int kRealClock = 0;
+constexpr std::int64_t kClockBadNs = 10'000'000;     // como en relojes.py: el reloj de otra computadora va mal al pasar de 10 ms…
+constexpr std::int64_t kClockGoodNs = 8'000'000;     // …y bien otra vez por debajo de 8
 constexpr std::string_view kCounted = " Los que sigan se cuentan sin repetirlo (frames.topics())";
 constexpr std::string_view kWait = ". Usa @frames.on, que espera lo justo";
 constexpr std::string_view kWaitNew = ". Pregunta otra vez en un momento, o usa @frames.on, que espera";
@@ -33,6 +36,16 @@ constexpr std::string_view kWaitSlow = ". Usa @frames.on, que espera; o si cambi
 using text::seconds;
 
 /// Con cuántos decimales escribir dos instantes que se distinguen en `gap` ns, para que se vean distintos.
+std::int64_t magnitude(std::int64_t t) { return t < 0 ? -t : t; }
+
+/// Una duración sin signo, como relojes.fmt_ms: "2.1 ms", "3.40 s", "2.5 h".
+std::string duration(std::int64_t ns) {
+    const double size = static_cast<double>(magnitude(ns));
+    if (size < 1e9) return text::fixed(size / 1e6, 1) + " ms";
+    if (size < 3600e9) return text::fixed(size / 1e9, 2) + " s";
+    return text::fixed(size / 3.6e12, 1) + " h";
+}
+
 int digits(std::int64_t gap) { return gap >= 1'000'000 ? 3 : gap >= 1000 ? 6 : 9; }
 
 std::string str(std::string_view s) { return std::string(s); }
@@ -247,6 +260,9 @@ void Feed::follow(Feed& was, std::uint64_t next) {
     note = std::move(was.note), detail = std::move(was.detail), wrong = std::move(was.wrong), clock = was.clock;
     last = was.last, owner = was.owner, began = was.began, ahead = std::move(was.ahead);
     received = was.received, used = was.used, discarded = std::move(was.discarded);
+    host = std::move(was.host), early = was.early, early_at = was.early_at;
+    skew = was.skew, skew_err = was.skew_err, skew_who = std::move(was.skew_who), skew_measured = was.skew_measured;
+    warning = std::move(was.warning);
     std::size_t k = 0;
     for (auto& s : sources) {   // los dos en orden de index
         while (k < was.sources.size() && was.sources[k]->index < s->index) ++k;
@@ -364,6 +380,7 @@ struct Buffer::Why {
     const Feed *restarted = nullptr, *ahead = nullptr;   // qué volvió a empezar, y si fue por empezar tarde, antes que cuál
     const Feed* slowest = nullptr;                   // con LATEST, el que decidió el instante…
     std::int64_t slowest_last = 0;                   // …y lo último suyo
+    std::shared_ptr<const std::string> warning;      // lo que haya que decir de los relojes (también si se pudo contestar)
     std::int64_t at = 0, first = 0, last = 0, before = 0, after = 0;
     bool broke = false;
     double hz = 0.0;
@@ -652,7 +669,7 @@ bool Buffer::mine(Feed& feed, std::uint64_t source, std::int64_t now, std::int64
 
 template <class Put>
 bool Buffer::take(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, bool joints, std::int64_t now,
-                  std::int64_t real, Put put) {
+                  std::int64_t real, const Arrival& from, Put put) {
     t = sane(t), now = sane(now), real = sane(real);
     Notices notices;
     const bool entered = [&] {
@@ -680,6 +697,13 @@ bool Buffer::take(std::string_view topic, std::int64_t t, int clock, std::uint64
         back = back || (again && !feed.last);
         feed.clock.reset();
         feed.wrong.clear();
+        const std::int64_t early = from.wall && clock == kRealClock ? t - sane(*from.wall) : 0;
+        if (const bool moved = from.host != feed.host; moved || early > kClockBadNs) {
+            feed.early = early > kClockBadNs ? early : 0;
+            feed.early_at = real;
+            if (moved) feed.host = from.host, feed.warning.reset();
+            if (moved || !feed.warning) judge(feed, notices);
+        }
         if (keep_) {
             if (back) {
                 feed.restarted = order_;
@@ -714,8 +738,8 @@ bool Buffer::take(std::string_view topic, std::int64_t t, int clock, std::uint64
 }
 
 bool Buffer::add(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, const msgs::Vector3& translation,
-                 const msgs::Quaternion& rotation, std::int64_t now, std::int64_t real) {
-    return take(topic, t, clock, source, false, now, real, [&](Feed& feed, std::int64_t when, Notices& notices) {
+                 const msgs::Quaternion& rotation, std::int64_t now, std::int64_t real, const Arrival& from) {
+    return take(topic, t, clock, source, false, now, real, from, [&](Feed& feed, std::int64_t when, Notices& notices) {
         try {
             const auto [p, q] = rigid(translation, rotation);
             const std::array<double, 7> v{p[0], p[1], p[2], q[0], q[1], q[2], q[3]};
@@ -732,8 +756,8 @@ bool Buffer::add(std::string_view topic, std::int64_t t, int clock, std::uint64_
 }
 
 bool Buffer::add(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, std::span<const double> positions,
-                 std::int64_t now, std::int64_t real) {
-    return take(topic, t, clock, source, true, now, real, [&](Feed& feed, std::int64_t when, Notices& notices) {
+                 std::int64_t now, std::int64_t real, const Arrival& from) {
+    return take(topic, t, clock, source, true, now, real, from, [&](Feed& feed, std::int64_t when, Notices& notices) {
         std::vector<std::string> bad;
         const auto position = [&](std::size_t i) {
             return i < positions.size() ? positions[i] : std::numeric_limits<double>::quiet_NaN();
@@ -761,6 +785,84 @@ bool Buffer::add(std::string_view topic, std::int64_t t, int clock, std::uint64_
         ++feed.used;
         return true;
     });
+}
+
+// --- Los relojes de otras computadoras --------------------------------------------------------------------------
+
+bool Buffer::from_elsewhere() const {
+    std::lock_guard lock(mu_);
+    return state_ && std::any_of(state_->feeds.begin(), state_->feeds.end(), [](const auto& f) { return !is_here(f->host); });
+}
+
+/// Su reloj, si la medida alcanza para afirmar algo.
+const MachineClock* Buffer::measured(const std::string& host) const {
+    const auto it = clocks_.find(host);
+    return it != clocks_.end() && it->second.ahead && it->second.err <= kClockBadNs ? &it->second : nullptr;
+}
+
+void Buffer::set_clocks(std::map<std::string, MachineClock, std::less<>> clocks, std::int64_t real) {
+    real = sane(real);
+    Notices notices;
+    {
+        std::lock_guard lock(mu_);
+        clocks_ = std::move(clocks);
+        if (!state_) return;
+        std::set<std::string, std::less<>> skewed;
+        for (const auto& f : state_->feeds) {   // sin medida, como estaba
+            const MachineClock* const r = measured(f->host);
+            const bool was = skewed_.contains(f->host);
+            if (r != nullptr ? magnitude(*r->ahead) > (was ? kClockGoodNs - 1 : kClockBadNs) : was) skewed.insert(f->host);
+        }
+        skewed_ = std::move(skewed);
+        std::set<std::string, std::less<>> wrong = skewed_;
+        for (const auto& [topic, f] : state_->by_topic) {   // en orden: de los topics de una computadora, el aviso nombra el primero
+            if (real - f->early_at > kHistoryNs) f->early = 0;   // ya no queda en el historial
+            judge(*f, notices);
+            if (f->early != 0) wrong.insert(f->host);
+        }
+        std::erase_if(warned_, [&](const auto& host) { return !wrong.contains(host); });   // si vuelve a pasar, se repite
+    }
+    notices.send(say_);
+}
+
+/// ¿Es de fiar la hora de este topic? Deja en el Feed lo que dirán las consultas, y avisa una vez por computadora.
+void Buffer::judge(Feed& feed, Notices& notices) {
+    const MachineClock* const r = measured(feed.host);
+    const bool skewed = r != nullptr && skewed_.contains(feed.host);
+    if (clock_ != kRealClock ||         // en simulación y en reproducción la hora es una para todos
+        (!skewed && feed.early <= kClockBadNs + (r != nullptr ? std::max<std::int64_t>(*r->ahead, 0) + r->err : 0))) {
+        feed.warning.reset();
+        return;
+    }
+    const auto it = clocks_.find(feed.host);
+    const std::string_view who = it != clocks_.end() ? std::string_view(it->second.name) : std::string_view();
+    const std::int64_t skew = skewed ? *r->ahead : feed.early, err = r != nullptr ? r->err : -1;
+    // Quien consulta espera al candado: el texto no se vuelve a armar si dice lo mismo.
+    if (feed.warning && feed.skew == skew && feed.skew_err == err && feed.skew_who == who && feed.skew_measured == skewed) return;
+    feed.skew = skew, feed.skew_err = err, feed.skew_who = who, feed.skew_measured = skewed;
+    const std::string wrong = "las poses que salen de " + feed.topic + " no son del instante que dicen";
+    const std::string check = "evisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)";
+    std::string what;
+    if (skewed) {
+        what = feed.topic + " viene de " + r->name + ", y su reloj va " + duration(feed.skew) +
+               (feed.skew > 0 ? " adelantado" : " atrasado") + " respecto al de esta computadora (±" + duration(r->err) + "): " + wrong +
+               ". No se sabe cuál de los dos relojes está mal: r" + check;
+    } else {
+        const std::string then = "revisa su t_data, que es la hora de Agmen a la que se midió";
+        what = feed.topic + " llega " + duration(feed.early) + " antes de la hora que trae, y nada se mide antes de que pase: " + wrong + ". ";
+        if (r != nullptr) {
+            what += "Lo publica un nodo de " + r->name + ", y su reloj sí coincide con el de aquí: " + then;
+        } else if (is_here(feed.host)) {
+            what += "Lo publica un nodo de esta computadora: " + then;
+        } else {
+            what += "Viene de " + (who.empty() ? feed.host : feed.skew_who) +
+                    ": su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. Primero r" + check;
+        }
+    }
+    if (warned_.insert(feed.host).second) {
+        notices.list.emplace_back("relojes\n" + feed.host + "\n" + std::to_string(++warnings_), "⚠ " + what);
+    }
+    feed.warning = std::make_shared<const std::string>(std::move(what));
 }
 
 void Buffer::wrong_type(std::string_view topic, const std::string& name, std::optional<std::uint64_t> source,
@@ -859,6 +961,12 @@ bool Buffer::ask(std::span<Leg> legs, std::optional<std::int64_t> now, std::int6
 bool Buffer::locate(std::span<Leg> legs, std::optional<std::int64_t> now, std::int64_t real, Why& why) const {
     std::uint64_t restart = 0;   // desde qué orden vale lo de los demás
     why.ours = clock_;
+    std::int64_t skew = 0;
+    for (const Leg& leg : legs) {
+        for (const Feed* feed : leg.plan->feeds) {   // del topic que más difiere
+            if (feed->warning && magnitude(feed->skew) > skew) skew = magnitude(feed->skew), why.warning = feed->warning;
+        }
+    }
     for (const Leg& leg : legs) {
         for (const Feed* feed : leg.plan->feeds) {
             if (keep_ && feed->owner.doubt) {
@@ -993,16 +1101,19 @@ Rigid climb(const std::vector<Step>& steps, const Snap*& next) {
     return total;
 }
 
-FrameResult answer(const Rigid& t, double age, bool held) {
+FrameResult answer(const Rigid& t, double age, bool held, std::shared_ptr<const std::string> warning) {
+    FrameResult r;
     if (!std::all_of(t.translation.begin(), t.translation.end(), [](double x) { return std::isfinite(x); })) {
-        return failed(kNoData, "las posiciones del camino son tan grandes que la cuenta no da un número. Revisa que sus "
+        r = failed(kNoData, "las posiciones del camino son tan grandes que la cuenta no da un número. Revisa que sus "
                                "topics las manden en metros");
+        Access::warning(r, std::move(warning));
+        return r;
     }
     const Rotation q = unit(t.rotation);   // miles de productos: que siga midiendo 1
-    FrameResult r;
     r.transform = msgs::Transform{{t.translation[0], t.translation[1], t.translation[2]}, {q[0], q[1], q[2], q[3]}};
     r.age = age;
     r.held = held;
+    Access::warning(r, std::move(warning));
     return r;
 }
 
@@ -1017,7 +1128,7 @@ FrameResult Buffer::lookup(std::string_view source, std::string_view target, Ins
     const Snap* next = snaps().data();
     const Rigid up = climb(leg.plan->up, next);
     const bool alone = leg.plan->down.empty();
-    return answer(alone ? up : compose(inverse(climb(leg.plan->down, next)), up), leg.age, leg.held);
+    return answer(alone ? up : compose(inverse(climb(leg.plan->down, next)), up), leg.age, leg.held, std::move(why.warning));
 }
 
 FrameResult Buffer::lookup_two(std::string_view source, Instant source_at, std::string_view target, Instant target_at,
@@ -1035,7 +1146,7 @@ FrameResult Buffer::lookup_two(std::string_view source, Instant source_at, std::
     }
     const double a = legs[0].age, b = legs[1].age;
     return answer(compose(parts[1], parts[0]), std::isnan(a) ? a : std::isnan(b) ? b : std::max(a, b),
-                  legs[0].held || legs[1].held);
+                  legs[0].held || legs[1].held, std::move(why.warning));
 }
 
 bool Buffer::decided(std::string_view source, std::string_view target, Instant at) {
@@ -1073,6 +1184,7 @@ FrameResult Buffer::explain(const Why& why, std::optional<std::int64_t> now) con
         case Why::Kind::NotYet: r = not_yet(why, now); break;
     }
     Access::waits(r, why.waits());
+    Access::warning(r, why.warning);
     return r;
 }
 

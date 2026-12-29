@@ -72,16 +72,26 @@ struct Simple {
 };
 static_assert(!agmen::frames::HasFrameId<Simple> && !agmen::frames::HasTimestamp<Simple>);
 
-/// Un hub de mentira: a cada publicador le dice a quién mandarle.
+void set_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());   // vacía: la quita
+#else
+    if (value.empty()) {
+        unsetenv(name);
+    } else {
+        setenv(name, value.c_str(), 1);
+    }
+#endif
+}
+
+/// Un hub de mentira: a cada publicador le dice a quién mandarle. En modo red, con `peers` (IP de otras computadoras) y `clocks`
+/// (las líneas maq de su respuesta a query); esta es entonces 127.0.0.3.
 class FakeHub {
 public:
-    FakeHub() : sock_(agmen::net::UdpSocket::bind("127.0.0.1:0")) {
-        const std::string addr = "127.0.0.1:" + std::to_string(sock_.local_port());
-#ifdef _WIN32
-        _putenv_s("AGMEN_HUB", addr.c_str());
-#else
-        setenv("AGMEN_HUB", addr.c_str(), 1);
-#endif
+    explicit FakeHub(std::string peers = {}, std::string clocks = {})
+        : peers_(std::move(peers)), clocks_(std::move(clocks)), here_(peers_.empty() ? "127.0.0.1:" : "127.0.0.3:"),
+          sock_(agmen::net::UdpSocket::bind("127.0.0.1:0")), stranger_(agmen::net::UdpSocket::bind("127.0.0.1:0")) {
+        set_env("AGMEN_HUB", "127.0.0.1:" + std::to_string(sock_.local_port()));
         thread_ = std::thread([this] { loop(); });
     }
     ~FakeHub() {
@@ -93,11 +103,20 @@ public:
         return std::any_of(subs_.begin(), subs_.end(), [&](const auto& s) { return s.second.get("topic") == topic; });
     }
 
+    /// Manda un paquete desde otra computadora, `from`.
+    void send_from(agmen::net::UdpSocket& from, const std::string& topic, const wire::Bytes& packet) {
+        std::lock_guard lock(mu_);
+        for (const auto& [id, s] : subs_) {
+            if (s.get("topic") == topic) (void)from.send_to(packet, agmen::net::Address::resolve(here_ + s.get("port")));
+        }
+    }
+    int asked() const { return asked_; }
+
     /// Manda un paquete tal cual a quien escuche `topic`.
     void send(const std::string& topic, const wire::Bytes& packet) {
         std::lock_guard lock(mu_);
         for (const auto& [id, s] : subs_) {
-            if (s.get("topic") == topic) (void)sock_.send_to(packet, agmen::net::Address::resolve("127.0.0.1:" + s.get("port")));
+            if (s.get("topic") == topic) (void)sock_.send_to(packet, agmen::net::Address::resolve(here_ + s.get("port")));
         }
     }
 
@@ -115,26 +134,35 @@ private:
                 } else if (l.op == "sub") {
                     std::lock_guard lock(mu_);
                     subs_.insert_or_assign(l.get("id"), l);
-                    reply = hub::line("ok", {{"id", l.get("id")}});
+                    reply = peers_.empty() ? hub::line("ok", {{"id", l.get("id")}}) : hub::line("ok", {{"id", l.get("id")}, {"peers", peers_}});
+                } else if (l.op == "query") {
+                    ++asked_;
+                    reply = hub::line("state", {{"version", "0"}}) + "\n" + clocks_;
                 } else if (l.op == "pub") {
                     std::string to, tcp;
                     std::lock_guard lock(mu_);
                     for (const auto& [id, s] : subs_) {
                         if (s.get("topic") != l.get("topic")) continue;
-                        to += (to.empty() ? "" : ",") + ("127.0.0.1:" + s.get("port"));
-                        if (!s.get("tcp").empty()) tcp += (tcp.empty() ? "" : ",") + ("127.0.0.1:" + s.get("tcp"));
+                        to += (to.empty() ? "" : ",") + (here_ + s.get("port"));
+                        if (!s.get("tcp").empty()) tcp += (tcp.empty() ? "" : ",") + (here_ + s.get("tcp"));
                     }
                     reply = hub::line("subs", {{"id", l.get("id")}, {"to", to}, {"tcp", tcp}});
                 }
                 if (reply.empty()) continue;
-                (void)sock_.send_to(wire::ByteView(reinterpret_cast<const std::uint8_t*>(reply.data()), reply.size()),
-                                    agmen::net::Address::resolve(rx->from));
+                const auto answer = [&](agmen::net::UdpSocket& from, const std::string& text) {
+                    (void)from.send_to(wire::ByteView(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()),
+                                       agmen::net::Address::resolve(rx->from));
+                };
+                answer(sock_, reply);
+                if (l.op == "query") answer(stranger_, "agmen-hub/1 maq name=falso ip=127.0.0.2 reloj=99000000 err=1 edad=0.1");
             }
         }
     }
 
-    agmen::net::UdpSocket sock_;
+    const std::string peers_, clocks_, here_;
+    agmen::net::UdpSocket sock_, stranger_;   // `stranger_`: otro programa de esta computadora, que no es el hub
     std::atomic<bool> stop_{false};
+    std::atomic<int> asked_{0};
     std::mutex mu_;
     std::map<std::string, hub::Line> subs_;
     std::thread thread_;
@@ -656,6 +684,102 @@ m::FrameTree arm() {
     return t;
 }
 
+/// RFC 0013 §3.9: la odometría sale de otra computadora (127.0.0.2) con otra hora, y esta es 127.0.0.3 (AGMEN_NET_IP).
+void test_the_clock_of_another_computer() {
+    set_env("AGMEN_NET_IP", "127.0.0.3");
+    {
+        const auto start = std::chrono::steady_clock::now();
+        Logs logs;
+        FakeHub h("127.0.0.2", "agmen-hub/1 maq name=%ZZ ip=127.0.0.9 reloj=1 err=1\n"
+                               "agmen-hub/1 maq name=robot ip=127.0.0.2 reloj=30000000 err=600000 edad=0.4");
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        auto robot_side = agmen::net::UdpSocket::bind("127.0.0.2:0");
+        FrameResult r;
+        const auto ask = [&](const char* target) { return frames.lookup({.source = "laser", .target = target, .at = LATEST}); };
+        const auto move = [&] {
+            (void)tree.publish(robot());
+            const std::int64_t t = agmen::clock::now_ns();
+            h.send_from(robot_side, "/odom",
+                        wire::encode(odometry(1.0), {.topic_id = wire::topic_id("/odom"), .source_id = 7, .t_data = t, .t_pub = t}));
+        };
+        CHECK(until([&] { return !(r = ask("odom")).clock_warning.empty(); }, move));
+        CHECK(r && r.clock_warning.find("/odom viene de robot, y su reloj va 30.0 ms adelantado") == 0);
+        CHECK(ask("base") && ask("base").clock_warning.empty());   // ese camino no usa nada del robot
+        const FrameResult copy = r;
+        r = {};
+        CHECK(copy.clock_warning.find("/odom viene de robot") == 0);   // el texto vive lo que vive la copia
+        CHECK(until([&] { return logs.count("⚠ /odom viene de robot") > 0; }, move));
+        for (int i = 0; i < 100; ++i) {
+            move();
+            const std::size_t before = allocations_here();
+            const FrameResult again = ask("odom");
+            if (again) CHECK(allocations_here() == before && !again.clock_warning.empty());
+        }
+        CHECK(logs.count("⚠ /odom viene de robot") == 1);
+        std::this_thread::sleep_for(300ms);
+        CHECK(logs.count("falso") == 0 && ask("odom").clock_warning.find("falso") == std::string_view::npos);
+        const auto lived = std::chrono::steady_clock::now() - start;
+        CHECK(h.asked() > 0 && h.asked() <= 1 + lived / 4s);   // cada 4 s, no en cada vuelta
+    }
+    set_env("AGMEN_NET_IP", "");
+}
+
+/// Lo que dice el hub y no alcanza para afirmar nada.
+void test_a_clock_that_is_not_known() {
+    std::string many;
+    for (int i = 0; i < 256; ++i) {
+        many += "agmen-hub/1 maq name=m ip=10.0.0." + std::to_string(i) + " reloj=1 err=1 edad=0.1\n";
+    }
+    const std::string robot_is = "agmen-hub/1 maq name=robot ip=127.0.0.2 ";
+    set_env("AGMEN_NET_IP", "127.0.0.3");
+    for (const std::string& clocks : {robot_is + "reloj=30000000 err=600000 edad=10.5",   // una medición vieja
+                                      robot_is + "reloj=30000000 err=-600000 edad=0.4", robot_is + "sin=anterior",
+                                      many + robot_is + "reloj=30000000 err=600000 edad=0.4"}) {   // ya son 256
+        Logs logs;
+        FakeHub h("127.0.0.2", clocks);
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        auto robot_side = agmen::net::UdpSocket::bind("127.0.0.2:0");
+        FrameResult r;
+        const auto move = [&] {
+            (void)tree.publish(robot());
+            const std::int64_t t = agmen::clock::now_ns();
+            h.send_from(robot_side, "/odom",
+                        wire::encode(odometry(1.0), {.topic_id = wire::topic_id("/odom"), .source_id = 7, .t_data = t, .t_pub = t}));
+            r = frames.lookup({.source = "laser", .target = "odom", .at = LATEST});
+        };
+        CHECK(until([&] { return r && h.asked() > 0; }, move));
+        for (int i = 0; i < 60; ++i, std::this_thread::sleep_for(5ms)) move();
+        CHECK(r && r.clock_warning.empty());
+        CHECK(logs.count("adelantado") == 0);
+    }
+    set_env("AGMEN_NET_IP", "");
+}
+
+/// Sin modo red: una muestra que llega antes de su hora. Y si todo es de aquí, al hub no se le pregunta nada.
+void test_a_time_in_the_future() {
+    for (const std::int64_t ahead : {std::int64_t{0}, std::int64_t{2'000'000'000}}) {
+        Logs logs;
+        FakeHub h;
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        agmen::Publisher<m::Odometry> odom("/odom");
+        FrameResult r;
+        CHECK(until([&] { return static_cast<bool>(r = frames.lookup({.source = "laser", .target = "odom", .at = LATEST})); }, [&] {
+            (void)tree.publish(robot());
+            (void)odom.publish(odometry(1.0), agmen::clock::now_ns() + ahead);
+        }));
+        std::this_thread::sleep_for(200ms);
+        CHECK((r.clock_warning.find("Lo publica un nodo de esta computadora") != std::string_view::npos) == (ahead != 0));
+        CHECK(logs.count("⚠ /odom llega") == (ahead != 0 ? 1U : 0U));
+        CHECK(h.asked() == 0);
+    }
+}
+
 /// Un lazo de control: 13 marcos por la red a 1 kHz, y lookup en el hilo del lazo.
 void test_control_loop() {
     FakeHub h;
@@ -726,6 +850,7 @@ void test_threads() {
                     continue;
                 }
                 ++answered;
+                if (!r.clock_warning.empty()) CHECK(r.clock_warning.starts_with("/odom ") && r.clock_warning.ends_with(')'));
                 // Todas las articulaciones y la pose van con la misma hora: x nunca mezcla dos
                 const double x = static_cast<double>(t) / 1e9;
                 if (i < 2) CHECK(std::abs(r.transform->translation.x - (x + 0.1 * 12)) < 1e-6);
@@ -745,7 +870,9 @@ void test_threads() {
     for (int i = 0; i < 4000 || answered < 100; ++i) {
         const std::int64_t t = now + 5'000'000;
         (void)b.add("/estado", t, 0, 1, straight, t, t);
-        (void)b.add("/odom", t, 0, 1, {static_cast<double>(t) / 1e9, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}, t, t);
+        (void)b.add("/odom", t, 0, 1, {static_cast<double>(t) / 1e9, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}, t, t,
+                    {i % 3000 < 1500 ? "10.0.0.2" : "10.0.0.3", t - i % 3 * 10'000'000});
+        if (i % 10 == 0) b.set_clocks({{"10.0.0.2", {"robot", 30'000'000 + i, 600'000}}}, t);
         now = t;
         if (i % 500 == 499) b.set_tree(arm());   // el mismo: el historial sigue
         if (i > 100'000) break;
@@ -770,6 +897,9 @@ int main(int argc, char** argv) {
     test_the_one_in_use_goes_first();
     test_one_history_per_topic();
     test_who_publishes_the_tree();
+    test_the_clock_of_another_computer();
+    test_a_clock_that_is_not_known();
+    test_a_time_in_the_future();
     test_control_loop();
     test_threads();
     if (g_failures > 0) {

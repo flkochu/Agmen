@@ -20,6 +20,7 @@ import math
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -35,11 +36,12 @@ sys.path.insert(0, str(HERE))
 
 import agmen  # noqa: E402
 from agmen import clock, frames as fr, frames_buffer as fb, frames_cmd as fc, frames_math as fm  # noqa: E402
-from agmen import _mcap, frames_pub, msgs, pubsub, wire  # noqa: E402
+from agmen import _mcap, frames_pub, hubproto as hp, msgs, pubsub, relojes, wire  # noqa: E402
 from agmen import hub as hubmod  # noqa: E402
 from agmen.clock import Clock  # noqa: E402
 from agmen.frames import LATEST, FrameError, Frames  # noqa: E402
 from agmen.record import Recorder  # noqa: E402
+from agmen.relojes import Reloj  # noqa: E402
 
 try:
     import numpy as np
@@ -145,7 +147,11 @@ class TestVectores(Comparar):
                 for k in range(p.get("repeat", 1)):
                     mas = k * int(p.get("every", 0))
                     b.add(p["sample"], int(p["t"]) + mas, p["clock"], p["source"],
-                          pose(valor) if "pose" in p else estado(valor), now + mas, int(p.get("real", now)) + mas)
+                          pose(valor) if "pose" in p else estado(valor), now + mas, int(p.get("real", now)) + mas,
+                          p.get("host", ""), int(p["wall"]) + mas if "wall" in p else None)
+            elif "clocks" in p:
+                b.set_clocks({ip: Reloj(n, None if d is None else int(d), int(e)) for ip, (n, d, e) in p["clocks"].items()},
+                             int(p["real"]))
             elif "on" in p:
                 on = p["on"]
                 lista = fb.Waiting(int(on["max_wait"]), on["queue"],
@@ -165,6 +171,7 @@ class TestVectores(Comparar):
             else:
                 r = self.preguntar(b, **p["lookup"])
                 motivos.add(r.reason)
+                self.assertEqual(r.clock_warning, p.get("clock_warning", ""), donde)
                 if "reason" in p:
                     self.assertEqual((bool(r), r.reason), (False, p["reason"]), f"{donde}\n{r}")
                     self.assertTrue(math.isnan(r.age) and r.transform is None and not r.held, donde)
@@ -902,6 +909,152 @@ while p.poll() is None:
 print(json.dumps(vistos))
 f.close(); node.close(); publica.close()
 """
+
+
+class TestRelojDeOtraComputadora(EnVivo):
+    """RFC 0013 §3.9: la odometría sale de otra computadora (127.0.0.2), y esta es 127.0.0.3 (AGMEN_NET_IP)."""
+
+    def setUp(self):
+        entorno = mock.patch.dict(os.environ, {"AGMEN_NET_IP": "127.0.0.3"})
+        entorno.start()
+        self.addCleanup(entorno.stop)
+        super().setUp()
+        pregunta = mock.patch.object(relojes, "RELOJ_PREGUNTA_S", 0.1)
+        pregunta.start()
+        self.addCleanup(pregunta.stop)
+        self.puente = self.abrir(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.robot = self.abrir(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.robot.bind(("127.0.0.2", 0))
+
+    def red(self, **campos):
+        self.puente.sendto(hp.encode("red", peers="robot@127.0.0.2", modo="real", **campos), self.hub.sock.getsockname())
+
+    def mover(self, adelanto=0):
+        """Una odometría del robot, con su hora."""
+        t = clock.now_ns() + adelanto
+        for e in list(self.hub.endpoints.values()):
+            if e.kind == "sub" and e.topic == "/odom":
+                self.robot.sendto(paquete(msgs.Odometry(pose=pose([1.0, 0, 0, 0, 0, 0, 1])), "/odom", t), e.addr)
+
+    def test_la_diferencia_que_midio_agmen_run(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+
+        def pide(que, source="laser", target="odom", **campos):
+            def listo():
+                self.red(**campos)
+                self.mover()
+                r = frames.lookup(source=source, target=target, at=LATEST)
+                return r and que(r.clock_warning)
+            return esperar(listo, 10)
+
+        self.assertTrue(pide(lambda x: x == ""), self.err.getvalue())
+        self.assertTrue(pide(lambda x: "robot, y su reloj va 30.0 ms adelantado" in x, relojes="robot:30000000:600000:0"),
+                        self.err.getvalue())
+        self.assertTrue(pide(lambda x: x == "", "laser", "base_link"))             # ese camino no usa nada del robot
+        self.assertTrue(pide(lambda x: "va 31.0 ms adelantado" in x, relojes="robot:31000000:600000:0"))
+        self.assertEqual(self.err.getvalue().count("⚠ /odom viene de robot"), 1, self.err.getvalue())
+        self.assertTrue(pide(lambda x: x == "", relojes="robot:2000000:600000:0"))
+
+    def test_sin_medida(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+
+        def listo():
+            self.red(relojes="robot:-:anterior:-")
+            self.mover(2 * SEC)
+            r = frames.lookup(source="laser", target="odom", at=LATEST)
+            return r and "Viene de robot: su reloj va adelantado" in r.clock_warning
+        self.assertTrue(esperar(listo, 10), self.err.getvalue())
+        self.assertRegex(self.err.getvalue(), r"⚠ /odom llega (2\.00|1\.9\d) s antes de la hora que trae")
+
+    def test_en_simulacion_no_se_le_pregunta(self):
+        self.reloj("sim")
+        clock.update(Clock(t=50 * SEC))
+        self.publicar_arbol()
+        _, frames = self.nodo()
+
+        def listo():
+            self.red(relojes="robot:30000000:600000:0")
+            t = clock.now_ns() + 2 * SEC
+            for e in list(self.hub.endpoints.values()):
+                if e.kind == "sub" and e.topic == "/odom":
+                    self.robot.sendto(paquete(msgs.Odometry(pose=pose([1.0, 0, 0, 0, 0, 0, 1])), "/odom", t, wire.CLOCK_SIM), e.addr)
+            self.r = frames.lookup(source="laser", target="odom", at=LATEST)
+            return self.r
+        self.assertTrue(esperar(listo, 10), self.err.getvalue())
+        time.sleep(0.3)
+        self.assertEqual((frames.lookup(source="laser", target="odom", at=LATEST).clock_warning, frames._hub), ("", None))
+
+    def test_muchas_computadoras(self):
+        """La lista llega en varias partes, y se recuerdan 256."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as otro:
+            otro.bind(("127.0.0.1", 0))
+            otro.settimeout(5)
+            hub = relojes.DelHub(otro.getsockname())
+            self.addCleanup(hub.cerrar)
+            hub.preguntar()
+            de = otro.recvfrom(100)[1]
+            for i in range(300):
+                otro.sendto(hp.encode("maq", name=f"m{i}", ip=f"10.0.{i // 256}.{i % 256}", reloj=i, err=3, edad="0.1"), de)
+                hub.leer(1.0)
+            self.assertTrue(esperar(lambda: hub.leer(1.0) or len(hub.relojes(1.0)) == 256))
+            self.assertEqual(hub.relojes(1.0)["10.0.0.255"], Reloj("m255", 255, 3))
+
+    def test_un_hub_que_ya_no_esta(self):
+        """Preguntarle no detiene a nadie, y lo que dijo caduca."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as otro:
+            otro.bind(("127.0.0.1", 0))
+            hub = relojes.DelHub(otro.getsockname())
+            hub.preguntar()
+            otro.settimeout(5)
+            de = otro.recvfrom(100)
+            self.assertEqual(de[0], hp.encode("query"))
+            lineas = [hp.line("parte", i=1, de=1, n=1), hp.line("maq", name="robot", ip="10.0.0.2", reloj=5, err=3, edad="4.0"),
+                      hp.line("maq", name="otra", ip="10.0.0.3", sin="vieja", edad="12.3"), hp.line("maq", name="lejos", sin="vieja"),
+                      "agmen-hub/1 maq name=%ZZ ip=10.0.0.4", hp.line("maq", name="mala", ip="10.0.0.5", reloj="x", err=3)]
+            otro.sendto("\n".join(lineas).encode(), de[1])
+            self.assertTrue(esperar(lambda: hub.leer(100.0) or hub.relojes(100.0)))
+        self.assertEqual(len(hub.relojes(100.0)), 3)
+        hub.preguntar()                                      # nadie en ese puerto: el sistema lo dice en la siguiente lectura
+        time.sleep(0.05)
+        hub.leer(106.0)
+        self.assertEqual(hub.relojes(106.0), {"10.0.0.2": Reloj("robot", 5, 3), "10.0.0.3": Reloj("otra"), "10.0.0.5": Reloj("mala")})
+        self.assertEqual(hub.relojes(106.1)["10.0.0.2"], Reloj("robot"))
+        self.assertEqual(hub.relojes(110.1), {})
+        hub.cerrar()
+
+
+class TestHoraEnElFuturo(EnVivo):
+    """Todo en una computadora, sin modo red: nadie mide nada."""
+
+    def mover(self, topic, adelanto):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        odom = self.abrir(agmen.Publisher(msgs.Odometry, topic))
+
+        def listo():
+            odom.publish(msgs.Odometry(pose=pose([1.0, 0, 0, 0, 0, 0, 1])), t_data=clock.now_ns() + adelanto)
+            self.r = frames.lookup(source="laser", target="odom", at=LATEST)
+            return self.r
+        self.assertTrue(esperar(listo, 10), self.err.getvalue())
+        for _ in range(20):
+            listo()
+            time.sleep(0.01)
+        self.assertIsNone(frames._hub)                       # no hay nada que preguntarle
+        return self.r.clock_warning
+
+    def test_dos_segundos(self):
+        self.assertIn("Lo publica un nodo de esta computadora", self.mover("/odom", 2 * SEC))
+        self.assertEqual(self.err.getvalue().count("⚠ /odom llega"), 1, self.err.getvalue())
+
+    def test_a_tiempo(self):
+        self.assertEqual((self.mover("/odom", 0), self.err.getvalue().count("⚠")), ("", 0))
+
+    def test_en_simulacion_no_se_compara(self):
+        self.reloj("sim")
+        clock.update(Clock(t=50 * SEC, speed=0.1))      # cámara lenta: los datos pueden ir por delante
+        self.assertEqual((self.mover("/odom", 2 * SEC), self.err.getvalue().count("⚠")), ("", 0))
 
 
 class TestReinicioDelSimulador(EnVivo):

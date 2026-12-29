@@ -239,12 +239,19 @@ void run(const json::Value& c, double tolerance, std::set<std::string>& reasons)
             const auto values = numbers(p.has("pose") ? p["pose"] : p["position"]);
             for (std::int64_t k = 0; k < repeat; ++k) {
                 const std::int64_t more = k * every;
+                const auto wall = maybe_ns(p.find("wall"));
+                const std::string host = p.has("host") ? p["host"].text : "";
+                const fr::Arrival from{host, wall ? std::optional(*wall + more) : std::nullopt};
                 if (p.has("pose")) {
-                    b.add(p["sample"].text, t + more, clock, source, vector3(values), quaternion(values, 3), now + more, real + more);
+                    b.add(p["sample"].text, t + more, clock, source, vector3(values), quaternion(values, 3), now + more, real + more, from);
                 } else {
-                    b.add(p["sample"].text, t + more, clock, source, values, now + more, real + more);
+                    b.add(p["sample"].text, t + more, clock, source, values, now + more, real + more, from);
                 }
             }
+        } else if (p.has("clocks")) {
+            std::map<std::string, fr::MachineClock, std::less<>> clocks;
+            for (const auto& [ip, v] : p["clocks"].fields) clocks[ip] = {v.items[0].text, maybe_ns(&v.items[1]), ns(v.items[2])};
+            b.set_clocks(std::move(clocks), ns(p["real"]));
         } else if (p.has("on")) {
             const json::Value& on = p["on"];
             waiting.emplace(ns(on["max_wait"]), static_cast<std::size_t>(on["queue"].number), [&b, &on](const Waiting::Held& held) {
@@ -281,6 +288,7 @@ void run(const json::Value& c, double tolerance, std::set<std::string>& reasons)
         } else {
             const auto r = ask(b, p["lookup"]);
             reasons.insert(std::string(r.reason));
+            equal(where + " (clock_warning)", std::string(r.clock_warning), p.has("clock_warning") ? p["clock_warning"].text : "");
             check_answer(where, r, p, tolerance);
         }
     }

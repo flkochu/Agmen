@@ -22,6 +22,7 @@ Signo: la diferencia de una computadora X es (reloj de X) − (reloj de aquí); 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
@@ -29,16 +30,17 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, NamedTuple
 
-from . import wire
-from .hubproto import check_machine
+from . import _tcp, wire
+from .hubproto import ProtocolError, check_machine, encode, parse
 
 RELOJ_VENTANA = 8                    # de las últimas N mediciones se usa la de menor ida y vuelta
 RELOJ_VIGENTE_S = 10.0               # una medición más vieja ya no cuenta: "sin medir"
 RELOJ_UMBRAL_NS = 10_000_000         # |diferencia| > 10 ms: aviso (sesión real)
 RELOJ_BIEN_NS = 8_000_000            # … y vuelve a "bien" por debajo de 8 ms
 RELOJ_RECORDATORIO_S = 600.0         # mientras siga mal, un recordatorio cada 10 min
+RELOJ_PREGUNTA_S = 4.0               # cada cuánto pregunta al hub quien vigila la diferencia (agmen.frames)
 RELOJ_IDA_VUELTA_MAX_NS = 2_000_000_000   # una medición con más ida y vuelta (o negativa) se descarta
 MARCA_MAX = 2 ** 63                  # una marca es un entero de 0 a 2**63 − 1 (ns desde 1970)
 _PENDIENTES_MAX = 16                 # pings sin pong que se recuerdan (los demás ya no cuentan)
@@ -497,6 +499,59 @@ def leer_maq(f: dict) -> Estado:
 def maquinas_del_hub(msgs) -> dict[str, Estado]:
     """Las líneas `maq` de una respuesta del hub (hubmod.query) → {computadora: Estado}. Vacío sin modo red."""
     return {f["name"]: leer_maq(f) for op, f in msgs if op == "maq" and f.get("name")}
+
+
+class Reloj(NamedTuple):
+    """El reloj de otra computadora: cómo se llama, y su diferencia con el de aquí (None: sin medir)."""
+    nombre: str
+    dif_ns: int | None = None
+    err_ns: int = 0
+
+
+class DelHub:
+    """La diferencia de reloj de cada computadora, por su IP, para quien no puede esperar al hub (agmen.frames; en C++, lo
+    mismo en src/frames.cpp). `preguntar` y `leer` no esperan nunca. De la respuesta solo cuentan las líneas `maq`, enteras en
+    cualquiera de sus partes, así que no hace falta juntarlas; una respuesta que se pierde se vuelve a pedir."""
+
+    MAX = 256                        # computadoras que se recuerdan
+
+    def __init__(self, hub: tuple[str, int]) -> None:
+        self._s = _tcp.bind_libre(_tcp.propio(wire.udp_socket()), "127.0.0.1" if hub[0] == "127.0.0.1" else "0.0.0.0")
+        self._s.setblocking(False)
+        self._s.connect(hub)                     # así solo llega lo del hub
+        self._vistas: dict[str, tuple[str, Estado, float]] = {}
+
+    def preguntar(self) -> None:
+        with contextlib.suppress(OSError):       # no hay hub ahora: la siguiente vez
+            self._s.send(encode("query"))
+
+    def fileno(self) -> int:
+        return self._s.fileno()
+
+    def leer(self, ahora: float) -> None:
+        for _ in range(64):
+            try:
+                data = self._s.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:                      # no hay hub (ICMP): no es un mensaje
+                continue
+            for linea in data.split(b"\n"):
+                if not linea.startswith(b"agmen-hub/1 maq "):
+                    continue
+                with contextlib.suppress(ProtocolError):
+                    f = parse(linea)[0][1]
+                    if f.get("name") and f.get("ip") and (f["ip"] in self._vistas or len(self._vistas) < self.MAX):
+                        self._vistas[f["ip"]] = f["name"], leer_maq(f), ahora
+
+    def relojes(self, ahora: float) -> dict[str, Reloj]:
+        """{ip: Reloj}. Una medición de hace más de RELOJ_VIGENTE_S ya no cuenta."""
+        self._vistas = {ip: v for ip, v in self._vistas.items() if ahora - v[2] <= RELOJ_VIGENTE_S}
+        return {ip: Reloj(nombre, e.dif_ns, e.err_ns) if e.medido and (e.edad_s or 0.0) + ahora - visto <= RELOJ_VIGENTE_S
+                else Reloj(nombre) for ip, (nombre, e, visto) in self._vistas.items()}
+
+    def cerrar(self) -> None:
+        self._s.close()
 
 
 def lenta(e: Estado) -> bool:

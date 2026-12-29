@@ -24,6 +24,8 @@
 - Si la hora de un topic retrocede (su nodo, o la simulación, volvió a empezar), lo que los demás mandaron antes no se junta
   con lo nuevo: NO_DATA hasta que manden otra vez. Un marco que se publica una sola vez va fijo en robot.toml, o se repite.
 - r.apply() es para puntos; r.apply_vector() para velocidades y normales; r.apply_pose() para una Pose.
+- Si un topic del camino viene de una computadora con otra hora (más de 10 ms), r.clock_warning lo dice, y sale un aviso. No se
+  corrige: r puede ser la pose de otro instante.
 - Lo que se tira se cuenta (frames.subscriptions(), frames.topics()) y se dice una vez por motivo.
 - Se cierra con el nodo (node.close()), o con frames.close().
 
@@ -46,15 +48,15 @@ import weakref
 from collections import Counter
 from dataclasses import dataclass, field
 
-from . import _mcap, _tcp, clock, msgs, schema, wire
+from . import _mcap, _tcp, clock, msgs, relojes, schema, wire
 from . import hubproto as hp
 from .frames_buffer import (FOREVER_NS, LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, TOO_OLD, TREE_SILENCE_NS,
-                            UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts,
+                            THIS_HOST, UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts,
                             waits, without_wait)
 from .frames_math import FrameError
 from .frames_tree import BadTree, checked_tree, tree_diff, tree_version
 from .node import Group
-from .pubsub import Publisher, RawSubscriber, Sample, _heredar
+from .pubsub import Publisher, RawSubscriber, Sample, _addr, _heredar, _hub_from, hub_address
 
 __all__ = ["LATEST", "FrameError", "FrameResult", "Frames", "OnStats", "TopicStats"]
 
@@ -139,9 +141,10 @@ def _pose_types() -> dict[int, type]:
     return {t.SCHEMA_ID: t for t in (msgs.Odometry, msgs.Pose, msgs.Transform)}
 
 
-def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int, real: int | None = None) -> None:
+def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int, real: int | None = None, host: str = "",
+          wall: int | None = None) -> None:
     """Un paquete de un topic que mueve marcos → el historial. `names`: schema_id → el nombre del tipo, de los
-    anuncios. `now` y `real`: cuándo llegó, como en Buffer.add."""
+    anuncios. `now`, `real`, `host` y `wall`: cuándo y de dónde llegó, como en Buffer.add."""
     try:
         env, payload = wire.parse(data)
         if env.encoding == wire.ENC_SCHEMA:
@@ -166,7 +169,7 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int, rea
     except (wire.WireError, schema.SchemaError, UnicodeDecodeError) as e:
         buffer.unreadable(feed.topic, str(e).splitlines()[0])
         return
-    buffer.add(feed.topic, env.t_data, env.clock, env.source_id, message, now, real)
+    buffer.add(feed.topic, env.t_data, env.clock, env.source_id, message, now, real, host, wall)
 
 
 def _frame_id(s: Sample) -> str:
@@ -210,6 +213,8 @@ class Frames:
         self._subs: dict[str, RawSubscriber | None] = {}       # topic → None si no se pudo
         self._since: dict[str, float] = {}                     # topic → desde cuándo se escucha (reloj de pared)
         self._names: dict[int, str] = {}
+        self._hub: relojes.DelHub | None = None                # solo si llega algo de otra computadora
+        self._ask_at = 0.0                                     # cuándo se le vuelve a preguntar
         self._stop = threading.Event()
         self._tree = TreeFeed(lambda text: self._say_once(text, text))
         self._bell_in, self._bell = (_tcp.propio(s) for s in socket.socketpair())
@@ -469,6 +474,8 @@ class Frames:
                     more = self._read_topics(ready, everything)
                     if everything or more is None:
                         self._notes(now - started)
+                    if everything or self._hub in ready:
+                        self._look_at_clocks(now)
                     self._serve()
                     ready = self._wait(0.0 if more else self._patience())
                 except (wire.WireError, hp.ProtocolError, OSError, ValueError) as e:
@@ -483,6 +490,8 @@ class Frames:
             raise
         finally:
             self._tree.close()
+            if self._hub is not None:
+                self._hub.cerrar()
             for sub in self._subs.values():
                 if sub is not None:
                     sub.close()
@@ -492,6 +501,8 @@ class Frames:
         for sub in self._subs.values():
             if sub is not None:
                 fds += sub.filenos()
+        if self._hub is not None:
+            fds.append(self._hub)                              # su lista puede venir en muchas partes: se lee como llega
         ready, _, _ = select.select(fds, [], [], timeout)
         if self._bell_in in ready:
             try:
@@ -548,7 +559,8 @@ class Frames:
                     break
                 if got is None:
                     break
-                _take(self._buffer, feed, got[0], self._names, clock.mono_ns(), time.monotonic_ns())
+                _take(self._buffer, feed, got[0], self._names, clock.mono_ns(), time.monotonic_ns(), got[1].rpartition(":")[0],
+                      wire.wall_ns())
         return None if changed else more
 
     def _listen(self, topic: str) -> RawSubscriber | None:
@@ -575,6 +587,19 @@ class Frames:
         for feed in self._buffer.feeds():
             if feed.note == "new" and now - self._since.get(feed.topic, now) > SILENT_S:
                 feed.note = "nobody"
+
+    def _look_at_clocks(self, now: float) -> None:
+        """La diferencia de reloj con las computadoras de donde llegan marcos: la mide agmen run y la sabe el hub (RFC 0011
+        §3.6). Si todo es de aquí, o el reloj no es el real, no se le pregunta."""
+        if clock.domain() == wire.CLOCK_REAL and any(f.host not in THIS_HOST for f in self._buffer.feeds()):
+            if self._hub is None:
+                self._hub = relojes.DelHub(_hub_from(_addr(hub_address())))
+            if now >= self._ask_at:
+                self._ask_at = now + relojes.RELOJ_PREGUNTA_S
+                self._hub.preguntar()
+        if self._hub is not None:
+            self._hub.leer(now)
+        self._buffer.set_clocks(self._hub.relojes(now) if self._hub is not None else {}, time.monotonic_ns())
 
     # --- los mensajes guardados, vistos desde el hilo que recibe ---
     def _patience(self) -> float:

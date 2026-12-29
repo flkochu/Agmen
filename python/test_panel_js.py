@@ -36,7 +36,7 @@ sys.path.insert(0, str(HERE))
 
 from agmen import frames_buffer as fb  # noqa: E402
 from agmen import frames_math as fm  # noqa: E402
-from agmen import frames_config, frames_tree, hub, hubproto, joints, msgs, schema, wire  # noqa: E402
+from agmen import frames_config, frames_tree, hub, hubproto, joints, msgs, relojes, schema, wire  # noqa: E402
 
 PANEL = HERE / "agmen" / "panel"
 INDEX = PANEL / "index.html"
@@ -545,6 +545,7 @@ const pose = (p) => ({ position: v(p), orientation: q(p.slice(3)) });
 const plain = (p) => [...Object.values(p.position), ...Object.values(p.orientation)];
 const instants = ["at", "source_time", "target_time", "now", "real"];
 const said = (r) => ({ ok: r.ok, reason: r.reason, text: r.text, age: Number.isNaN(r.age) ? null : r.age, held: r.held,
+  clock_warning: r.clock_warning,
   transform: r.transform && [...Object.values(r.transform.translation), ...Object.values(r.transform.rotation)] });
 function run(c) {
   const told = new Map();
@@ -563,10 +564,13 @@ function run(c) {
       let last;
       for (let k = 0n; k < BigInt(p.repeat || 1); k++) {
         const more = k * BigInt(p.every || 0);
-        last = b.add(p.sample, BigInt(p.t) + more, p.clock, p.source, message, now + more, real + more);
+        last = b.add(p.sample, BigInt(p.t) + more, p.clock, p.source, message, now + more, real + more, p.host, p.wall && BigInt(p.wall) + more);
       }
       return last;
     }
+    if (p.clocks)
+      return b.set_clocks(new Map(Object.entries(p.clocks).map(([ip, [name, ahead, err]]) => [ip, { name, ahead: big(ahead), err: big(err) }])),
+        BigInt(p.real)), null;
     if (p.on) {
       const { source, target, max_wait, queue } = p.on;
       list = new F.Waiting(BigInt(max_wait), queue, (held) => b.lookup({ source, target, at: held.at }));
@@ -638,6 +642,8 @@ class TestFramesJs(unittest.TestCase):
                 self.assertIsInstance(salen, list, salen)
                 for i, (p, r) in enumerate(zip(caso["pasos"], salen, strict=True)):
                     donde = f"{caso['nombre']}, paso {i}: {json.dumps(p, ensure_ascii=False)[:300]}\n{r}"
+                    if "lookup" in p:
+                        self.assertEqual(r["clock_warning"], p.get("clock_warning", ""), donde)
                     if "out" in p:
                         self.assertEqual([{k: x[k] for k in y} for x, y in zip(r, p["out"])] + r[len(p["out"]):], p["out"], donde)
                     elif "counts" in p:
@@ -658,7 +664,7 @@ class TestFramesJs(unittest.TestCase):
                             sale = {**r, "transform": r["apply_pose"], "age": 0.0, "held": False}
                             self.igual(sale, p["apply_pose"][1][:3], p["apply_pose"][1][3:], 0.0, False, donde, tol)
                     else:
-                        self.assertTrue({"tree", "tree_note", "note", "wrong_type", "sample", "on", "lookup"} & set(p), donde)
+                        self.assertTrue({"tree", "tree_note", "note", "wrong_type", "sample", "on", "lookup", "clocks"} & set(p), donde)
                         continue
                     revisados += 1
                     if "lookup" in p:
@@ -712,6 +718,9 @@ class TestFramesJs(unittest.TestCase):
                 return {"lookup": {"source": a, "source_time": ats[0], "target": b, "target_time": ats[1], "fixed": rng.choice(nombres), **hora}}
             return {"lookup": {"source": a, "target": b, "at": ats[0], **hora}}
 
+        con_relojes, casas = rng.random() < 0.5, ("127.0.0.1", "10.0.0.2", "10.0.0.3")
+        casa = {k: rng.choice(casas) for k in t}
+        cerca = (0, 7_999_999, 8_000_000, 9_000_000, 10_000_000, 10_000_001, 14_000_000, 2_250_000_000, 7200 * sec, rng.randrange(sec))
         pasos += [pregunta() for _ in range(12)]
         for vuelta in range(400):
             k = rng.choice(list(t))
@@ -730,6 +739,11 @@ class TestFramesJs(unittest.TestCase):
             pasos.append({"sample": k, "t": str(t[k] - (rng.randrange(1, 300_000_000) if rng.random() < 0.05 else 0)
                                                 - (3 * sec if otro and rng.random() < 0.5 else 0)),
                           "clock": 1 if rng.random() < 0.02 else 0, "source": 99 if otro else duenio[k], "now": str(t[k]), "real": str(real), **valor})
+            if con_relojes:
+                pasos[-1] |= {"host": casa[k] if rng.random() < 0.98 else rng.choice(casas), "wall": str(t[k] - rng.choice(cerca))}
+                if rng.random() < 0.05:          # …y los relojes de las otras computadoras
+                    pasos.append({"real": str(real), "clocks": {ip: [f"c{ip[-1]}", None if rng.random() < 0.2 else str(rng.choice(cerca) * rng.choice(
+                        (-1, 1))), str(rng.choice((0, 600_000, 10_000_000, 10_000_001)))] for ip in casas[1:] if rng.random() < 0.8}})
             if rng.random() < 0.01:
                 pasos.append({"wrong_type": "Imu", "topic": k, "source": rng.choice((duenio[k], 99)), "now": str(t[k]), "real": str(real)})
             if rng.random() < 0.004:             # otro árbol, a veces casi igual: se conserva lo que no cambió
@@ -757,7 +771,11 @@ class TestFramesJs(unittest.TestCase):
                 valor = [math.nan if x is None else float(x) for x in p.get("pose", p.get("position"))]
                 f = b.feed(p["sample"])
                 m = pose(valor) if "pose" in p else estado(valor) if valor else None
-                out.append(f is not None and b.add(p["sample"], int(p["t"]), p["clock"], p["source"], m, int(p["now"]), int(p["real"])))
+                out.append(f is not None and b.add(p["sample"], int(p["t"]), p["clock"], p["source"], m, int(p["now"]), int(p["real"]),
+                                                       p.get("host", ""), int(p["wall"]) if "wall" in p else None))
+            elif "clocks" in p:
+                out.append(b.set_clocks({ip: relojes.Reloj(n, None if d is None else int(d), int(e)) for ip, (n, d, e) in p["clocks"].items()},
+                                        int(p["real"])))
             elif "said" in p:
                 out.append(list(dicho.values()))
             else:
@@ -765,7 +783,7 @@ class TestFramesJs(unittest.TestCase):
                     b.lookup_two(*TestFramesJs.dos(p["lookup"]))
                 t = None if r.transform is None else [*vars(r.transform.translation).values(), *vars(r.transform.rotation).values()]
                 out.append({"ok": bool(r), "reason": r.reason, "text": r.text, "age": None if math.isnan(r.age) else r.age, "held": r.held,
-                            "transform": t})
+                            "transform": t, "clock_warning": r.clock_warning})
         return out
 
     @staticmethod
@@ -787,7 +805,9 @@ class TestFramesJs(unittest.TestCase):
                 else:
                     motivos[e["reason"]] = motivos.get(e["reason"], 0) + 1
                     self.assertEqual((r["ok"], r["reason"], texto(r["text"]), r["held"]), (e["ok"], e["reason"], texto(e["text"]), e["held"]), donde)
-                    self.assertEqual(r["age"], e["age"], donde)
+                    self.assertEqual((r["age"], r["clock_warning"]), (e["age"], e["clock_warning"]), donde)
+                    if e["clock_warning"]:
+                        motivos["reloj"] = motivos.get("reloj", 0) + 1
                     if e["ok"]:
                         self.cerca(r["transform"], e["transform"], donde)
         return motivos
@@ -796,7 +816,7 @@ class TestFramesJs(unittest.TestCase):
         rng = random.Random(13)
         motivos = self.comparar([self.al_azar(rng, 0) for _ in range(40)])
         self.assertGreater(motivos[""], 2500)
-        self.assertGreater(min(motivos[k] for k in ("NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "OTHER_CLOCK")), 20, motivos)
+        self.assertGreater(min(motivos[k] for k in ("NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "OTHER_CLOCK", "reloj")), 20, motivos)
 
     @staticmethod
     def odom(hold: int, muestras, preguntas, grabacion: bool) -> dict:

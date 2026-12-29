@@ -47,7 +47,28 @@ inline constexpr std::string_view kPublishTree = "arranca con agmen run, o corre
 struct Access {
     [[nodiscard]] static bool waits(const FrameResult& r) { return r.waits_; }
     static void waits(FrameResult& r, bool value) { r.waits_ = value; }
+    static void warning(FrameResult& r, std::shared_ptr<const std::string> text) {
+        r.warning_ = std::move(text);
+        r.clock_warning = r.warning_ ? std::string_view(*r.warning_) : std::string_view();
+    }
 };
+
+/// El reloj de otra computadora: cómo se llama, y su diferencia con el de aquí (vacía: sin medir) ± err, en ns.
+struct MachineClock {
+    std::string name;
+    std::optional<std::int64_t> ahead;
+    std::int64_t err = 0;
+};
+
+/// De dónde llegó una muestra: su IP ("" = no se sabe), y la hora de esta computadora al llegar, para comparar con su t_data
+/// (vacía: no se compara).
+struct Arrival {
+    std::string_view host{};
+    std::optional<std::int64_t> wall{};
+};
+
+/// ¿Es de aquí mismo (o no se sabe de dónde)?
+[[nodiscard]] inline bool is_here(std::string_view host) { return host.empty() || host == "127.0.0.1"; }
 
 /// Un resultado falso. `reason` tiene que vivir siempre (un texto fijo): FrameResult::reason no es dueño del suyo.
 [[nodiscard]] FrameResult failed(std::string_view reason, std::string text, bool waits = false);
@@ -240,6 +261,12 @@ struct Feed {
     std::set<std::string> ahead;  // los topics que entonces ya iban por una hora de más de kRestartNs después
     std::uint64_t received = 0, used = 0;
     std::map<std::string, std::uint64_t> discarded;
+    std::string host;             // de qué IP llega lo del dueño ("" = no se sabe)
+    std::int64_t early = 0, early_at = 0;            // la última muestra que llegó antes de su t_data: por cuánto, y cuándo
+    std::int64_t skew = 0, skew_err = 0;             // cuánto difiere el reloj de donde viene, y ±…
+    std::string skew_who;         // …y de quién es ("" = no se sabe, o es de aquí)
+    bool skew_measured = false;   // ¿lo dice la medida?
+    std::shared_ptr<const std::string> warning;      // …y lo que dirán las consultas (vacío = nada)
 
     [[nodiscard]] std::string moves() const;
     /// Sigue donde iba el del árbol anterior. `next`: el orden de lo que llegue desde ahora.
@@ -282,9 +309,14 @@ public:
     /// Una muestra. `t`: su t_data; `now`: la hora de aquí a la que llegó; `real`: lo mismo en tiempo real, que no se
     /// detiene. true si entró.
     bool add(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, const msgs::Vector3& translation,
-             const msgs::Quaternion& rotation, std::int64_t now, std::int64_t real);
+             const msgs::Quaternion& rotation, std::int64_t now, std::int64_t real, const Arrival& from = {});
     bool add(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, std::span<const double> positions,
-             std::int64_t now, std::int64_t real);
+             std::int64_t now, std::int64_t real, const Arrival& from = {});
+    /// Lo que se sabe del reloj de cada computadora, por su IP. Se llama cada rato, aunque no haya nada nuevo: también caduca
+    /// lo que se vio en las muestras.
+    void set_clocks(std::map<std::string, MachineClock, std::less<>> clocks, std::int64_t real);
+    /// ¿Llega algo de otra computadora?
+    [[nodiscard]] bool from_elsewhere() const;
     /// Llegó un mensaje de otro tipo, `name`.
     void wrong_type(std::string_view topic, const std::string& name, std::optional<std::uint64_t> source,
                     std::int64_t now, std::int64_t real);
@@ -311,7 +343,10 @@ private:
 
     template <class Put>
     bool take(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, bool joints, std::int64_t now,
-              std::int64_t real, Put put);
+              std::int64_t real, const Arrival& from, Put put);
+    // Los relojes, con el candado.
+    [[nodiscard]] const MachineClock* measured(const std::string& host) const;
+    void judge(Feed& feed, Notices& notices);
     [[nodiscard]] Feed* find(std::string_view topic) const;
     bool mine(Feed& feed, std::uint64_t source, std::int64_t now, std::int64_t real, bool back, Notices& notices);
     template <class Text>
@@ -348,6 +383,10 @@ private:
     std::shared_ptr<State> state_;
     std::set<Pair> pairs_;   // los caminos que alguien consultó
     std::uint64_t order_ = 0;                        // cuántas muestras han llegado, de todos los topics
+    std::map<std::string, MachineClock, std::less<>> clocks_;   // IP → el reloj de esa computadora
+    std::set<std::string, std::less<>> skewed_;      // las IP con el reloj mal, según esa medida
+    std::set<std::string, std::less<>> warned_;      // las IP de las que ya se avisó, y siguen mal
+    std::uint64_t warnings_ = 0;                     // cuántos de esos avisos van
     Told told_{1024};                                // no se vuelve a armar el texto de lo ya dicho
 };
 

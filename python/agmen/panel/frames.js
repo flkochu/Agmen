@@ -30,6 +30,9 @@
 // - Quién publica /frames, si son dos: Owner se queda con el primero mientras siga hablando. Pasarle a set_tree los dos lo
 //   cambia todo una y otra vez. Va `real` en los dos lugares: la hora de Agmen se detiene al reiniciar el simulador, y con
 //   ella el que ya no está parecería seguir hablando. (Los datos traen su dueño: de esos se encarga add.)
+// - Los relojes de otras computadoras, si lo que llega no es todo de una: `host` (la IP de donde llegó) y `wall` (la hora de esta
+//   computadora) en add, y cada pocos segundos b.set_clocks con lo que midió agmen run. Si pasan de 10 ms, la respuesta lo dice en
+//   r.clock_warning. Sin eso no se sabe, y no se dice nada.
 // - Decir por qué no hay árbol o datos, si lo sabe: b.tree_note = "nobody" y b.feed(topic).note = "nobody", "silent"…
 //
 // El panel no lo carga al abrir: lo carga quien lo necesite. Sin dependencias. Funciona en el navegador (global
@@ -47,6 +50,7 @@
   const MAX_SAMPLES = 20000;
   const SILENCE_NS = SEC, SILENCE_MAX_NS = 3n * SEC, DOUBT_NS = 100n * MS, SETTLE_NS = 5n * SEC;
   const SOURCE_GONE_NS = 3n * SEC;        // /frames sale cada segundo: con cuánto silencio se pierde a su dueño (hub.py)
+  const CLOCK_BAD_NS = 10n * MS, CLOCK_GOOD_NS = 8n * MS;                // como en relojes.py: mal al pasar de 10 ms, y bien por debajo de 8
   const PERIODS = 8, RATE_SAMPLES = 50, SLOW_HZ = 5;
   const MAX_BYTES = 512 * 1024 * 1024;    // solo aquí: lo más que guarda una grabación entera (keep: null)
   const FIXED = 0, TOPIC = 1, JOINT = 2, PRISMATIC = 1;
@@ -63,6 +67,7 @@
   const WAIT = ". Usa @frames.on, que espera lo justo", WAIT_NEW = ". Pregunta otra vez en un momento, o usa @frames.on, que espera";
   const WAIT_SLOW = ". Usa @frames.on, que espera; o si cambia despacio, ponle hold_ms en su [[frame]]";
   const PUBLISH_TREE = "arranca con agmen run, o corre agmen frame publish robot.toml";
+  const THIS_HOST = ["", "127.0.0.1"];     // lo que llega de aquí mismo (o no se sabe de dónde)
   const LATEST = Symbol("LATEST");        // at: LATEST — lo último que haya; el resultado dice de cuándo es (r.age)
 
   /** Una consulta que no se puede contestar: `reason` es el motivo y `text` dice qué hacer. */
@@ -116,6 +121,12 @@
     else { const s = size.toString(); parts = [s.slice(0, -9), s.slice(-9)]; }
     const s = round(parts[0], parts[1], digits), at = s.length - digits;
     return `${t < 0n ? "-" : ""}${s.slice(0, at)}.${s.slice(at)} s`;
+  }
+  /** Una duración sin signo, como relojes.fmt_ms: "2.1 ms", "3.40 s", "2.5 h". */
+  function duration(t) {
+    const size = abs(t), [per, digits, unit] = size < SEC ? [1e6, 1, "ms"] : size < 3600n * SEC ? [1e9, 2, "s"] : [3.6e12, 1, "h"];
+    const s = round(...(Number(size) / per).toFixed(70).split("."), digits), at = s.length - digits;
+    return `${s.slice(0, at)}.${s.slice(at)} ${unit}`;
   }
   const digitsFor = (gap) => (gap >= 1000000n ? 3 : gap >= 1000n ? 6 : 9);
 
@@ -679,6 +690,7 @@
   class FrameResult {
     constructor(t, age = NaN, held = false, reason = "", text = "", gap = false) {
       this.ok = t !== null; this.age = age; this.held = held; this.reason = reason; this.text = text;
+      this.clock_warning = "";            // o por qué la hora de un topic del camino no es de fiar (ver Buffer.set_clocks)
       this.transform = t && { translation: vector(t.translation), rotation: quaternion(t.rotation) };
       this._rigid = t; this._gap = gap;
     }
@@ -923,6 +935,9 @@
       this.wrong = ""; this.clock = null; this.last = null;
       this.owner = new Owner();
       this.restarted = 0; this.began = 0; this.ahead = new Set();
+      this.host = "";                                        // de qué IP llega lo del dueño ("" = no se sabe)
+      this.early = [0n, 0n];                                 // la última muestra que llegó antes de su t_data: por cuánto, y cuándo
+      this.skew = [0n, ""];                                  // cuánto difiere el reloj de donde viene, y qué decir ("" = nada)
       this.received = 0; this.used = 0; this.discarded = {};
     }
     get moves() { return this.tracks.slice(0, 4).map((t) => t.frame.name).join(", ") + (this.tracks.length > 4 ? "…" : ""); }
@@ -956,6 +971,10 @@
       this._state = null;
       this._received = null;              // el último árbol que se usó, como llegó (en un texto)
       this._order = 0;                    // cuántas muestras han llegado, de todos los topics
+      this._clocks = new Map();           // IP → el reloj de esa computadora (set_clocks)
+      this._skewed = new Set();           // las IP con el reloj mal, según esa medida
+      this._warned = new Set();           // las IP de las que ya se avisó, y siguen mal
+      this._warnings = 0;                 // cuántos de esos avisos van
       this._room = (more) => this._check_room(more);
     }
 
@@ -1068,12 +1087,15 @@
 
     /** Una muestra de `topic`: un Odometry, Pose, Transform o JointState, como lo decodifica agmen.js. `t`: su t_data;
      *  `now`: la hora de aquí a la que llegó (si no se da, `t`); `real`: lo mismo en tiempo real, que no se detiene (si no se
-     *  da, `now`). `clock` y `source`: env.clock y env.sourceId. true si entró. Si el topic trae otro tipo, va por wrong_type. */
-    add(topic, t, clock, source, message, now = null, real = null) {
+     *  da, `now`). `clock` y `source`: env.clock y env.sourceId. `host`: la IP de donde llegó; `wall`: la hora de esta computadora
+     *  al llegar, para comparar con `t` (si no se da, no se compara). true si entró. Si el topic trae otro tipo, va por wrong_type. */
+    add(topic, t, clock, source, message, now = null, real = null, host = "", wall = null) {
       const feed = this.feed(topic);
       if (!feed) return false;
       t = ns(t, "t"); source = sourceId(source); clock = clockNumber(clock, "add: clock");
       now = now === null ? t : ns(now, "now"); real = real === null ? now : ns(real, "real");
+      if (typeof host !== "string") throw new TypeError(`add: host es una IP; llegó ${tell(host)}`);
+      wall = nsOrNull(wall, "wall");
       const value = feed.count ? positions(feed, message) : poseNumbers(message);
       feed.received++; this._order++;
       if (clock !== this.clock) {
@@ -1091,6 +1113,11 @@
       if (!this._mine(feed, source, now, real, back)) return false;
       back = back || (again && feed.last === null);
       feed.clock = null; feed.wrong = "";
+      const early = wall !== null && clock === 0 ? t - wall : 0n;
+      if (early > CLOCK_BAD_NS || host !== feed.host) {
+        feed.early = early > CLOCK_BAD_NS ? [early, real] : [0n, 0n];
+        if (host !== feed.host || !feed.skew[1]) { feed.host = host; this._judge(feed); }
+      }
       if (this.keep !== null) {
         if (back) feed.restarted = this._order;
         else if (!feed.began) {
@@ -1188,6 +1215,64 @@
       return true;
     }
 
+    // --- los relojes de otras computadoras ---
+    /** Lo que se sabe del reloj de cada computadora: un Map de su IP a { name, ahead, err }, en ns (ahead: cuánto va adelantado
+     *  respecto al de aquí, null si no se sabe; err: ± cuánto). Se llama cada rato, aunque no haya nada nuevo: también caduca lo
+     *  que se vio en las muestras. `real`: como en add. */
+    set_clocks(clocks, real) {
+      if (!(clocks instanceof Map)) throw new TypeError(`set_clocks va con un Map de IP a { name, ahead, err }; llegó ${tell(clocks)}`);
+      real = ns(real, "set_clocks: real");
+      const own = new Map();
+      for (const [host, { name, ahead = null, err = 0n }] of clocks)
+        own.set(host, { name: String(name), ahead: nsOrNull(ahead, "set_clocks: ahead"), err: ns(err, "set_clocks: err") });
+      this._clocks = own;
+      const feeds = this.feeds().sort((a, b) => (a.topic < b.topic ? -1 : 1));       // el aviso nombra el primero de sus topics
+      this._skewed = new Set(feeds.map((f) => f.host).filter((host) => this._is_skewed(host)));
+      for (const feed of feeds) {
+        if (feed.early[0] && real - feed.early[1] > HISTORY_NS) feed.early = [0n, 0n];     // ya no queda en el historial
+        this._judge(feed);
+      }
+      for (const host of this._warned)    // si se arregla y vuelve a pasar, se repite
+        if (!this._skewed.has(host) && !feeds.some((f) => f.host === host && f.early[0])) this._warned.delete(host);
+    }
+
+    /** Su reloj, si la medida alcanza para afirmar algo. */
+    _measured(host) {
+      const r = this._clocks.get(host);
+      return r && r.ahead !== null && r.err <= CLOCK_BAD_NS ? r : null;
+    }
+
+    _is_skewed(host) {
+      const r = this._measured(host), was = this._skewed.has(host);
+      return r ? abs(r.ahead) > (was ? CLOCK_GOOD_NS - 1n : CLOCK_BAD_NS) : was;
+    }
+
+    /** ¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora. */
+    _judge(feed) {
+      const { topic, host } = feed, r = this._measured(host), early = feed.early[0];
+      const wrong = `las poses que salen de ${topic} no son del instante que dicen`;
+      const check = "evisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)";
+      let skew = 0n, text = "";
+      if (this.clock !== 0) ;             // en simulación y en reproducción la hora es una para todos
+      else if (r && this._skewed.has(host)) {
+        skew = r.ahead;
+        text = `${topic} viene de ${r.name}, y su reloj va ${duration(skew)} ${skew > 0n ? "adelantado" : "atrasado"} respecto al de esta `
+          + `computadora (±${duration(r.err)}): ${wrong}. No se sabe cuál de los dos relojes está mal: r${check}`;
+      } else if (early > CLOCK_BAD_NS + (r ? max(r.ahead, 0n) + r.err : 0n)) {
+        skew = early;
+        const known = this._clocks.get(host), then = "revisa su t_data, que es la hora de Agmen a la que se midió";
+        text = `${topic} llega ${duration(early)} antes de la hora que trae, y nada se mide antes de que pase: ${wrong}. `
+          + (r ? `Lo publica un nodo de ${r.name}, y su reloj sí coincide con el de aquí: ${then}`
+            : THIS_HOST.includes(host) ? `Lo publica un nodo de esta computadora: ${then}`
+              : `Viene de ${known ? known.name : host}: su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. `
+                + `Primero r${check}`);
+      }
+      feed.skew = [skew, text];
+      if (!text || this._warned.has(host)) return;
+      this._warned.add(host);
+      this._say(`relojes ${host} ${++this._warnings}`, `⚠ ${text}`);
+    }
+
     // --- consultar ---
     /** Lo que lleva los puntos de `source` a `target` en el instante `at` (ns en BigInt, o LATEST). Contesta ya, con lo que
      *  hay; si no se puede, r.ok es false y trae `reason` y `text`.
@@ -1206,27 +1291,37 @@
       if (source_time === null && target_time === null && fixed === null) {
         if (at === null) throw new TypeError("lookup necesita at: el instante en ns (ej. env.tData), o at: LATEST para lo último que haya");
         at = instant("at", at);
-        return this._answer(() => {
-          const plan = this._plan(source, target), [moved, age, held] = this._moved(this._views(plan)[0], at, now, real);
+        return this._answer((plans) => {
+          const plan = this._plan(source, target);
+          plans.push(plan);
+          const [moved, age, held] = this._moved(this._views(plan)[0], at, now, real);
           return new FrameResult(plan.path.resolve(moved), age, held);
         });
       }
       if (at !== null || source_time === null || target_time === null || fixed === null)
         throw new TypeError("lookup con dos instantes lleva source_time, target_time y fixed (los tres, y sin at)");
       const first_at = instant("source_time", source_time), second_at = instant("target_time", target_time);
-      return this._answer(() => {
-        const first = this._plan(source, fixed), second = this._plan(fixed, target), [a, b] = this._views(first, second);
+      return this._answer((plans) => {
+        const first = this._plan(source, fixed), second = this._plan(fixed, target);
+        plans.push(first, second);
+        const [a, b] = this._views(first, second);
         const [moved_a, age_a, held_a] = this._moved(a, first_at, now, real), [moved_b, age_b, held_b] = this._moved(b, second_at, now, real);
         const t = finite(compose(second.path.resolve(moved_b), first.path.resolve(moved_a)));
         return new FrameResult(t, Math.max(age_a, age_b), held_a || held_b);               // (NaN si una es NaN)
       });
     }
 
+    /** La respuesta, o por qué no; y lo que haya que decir de los relojes, del topic que más difiere. */
     _answer(ask) {
-      try { return ask(); } catch (e) {
+      const plans = [];
+      let r, worst = 0n;
+      try { r = ask(plans); } catch (e) {
         if (!(e instanceof FrameError)) throw e;
-        return new FrameResult(null, NaN, false, e.reason, e.text, e._gap);
+        r = new FrameResult(null, NaN, false, e.reason, e.text, e._gap);
       }
+      for (const { feeds } of plans)
+        for (const { skew: [by, text] } of feeds) if (text && abs(by) > worst) { worst = abs(by); r.clock_warning = text; }
+      return r;
     }
 
     /** De cada marco que se mueve, en cada camino: su Track y desde qué muestra vale. Si uno de sus topics volvió a empezar,

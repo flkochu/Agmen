@@ -26,6 +26,10 @@ Reglas del historial, por topic (todo con el t_data de los mensajes, en ns):
 - Se interpola entre dos muestras seguidas del mismo dueño, si no hay entre ellas un hueco mayor que `GAP_NS` (o que el
   hold_ms del marco, si es mayor). Donde no se interpola, la muestra anterior vale hasta su hold_ms, igual que cuando era la
   última: la misma pregunta contesta lo mismo en vivo, más tarde y en una grabación. En una muestra exacta siempre se contesta.
+- Los relojes de dos computadoras (§3.9) no se corrigen: si pasan de RELOJ_UMBRAL_NS (10 ms), la respuesta lo dice en
+  `clock_warning`, y sale un aviso por computadora mientras siga así. Se sabe de dos formas: por la diferencia que midió
+  agmen run (set_clocks), según de qué computadora llegó lo del dueño (`host`); o porque una muestra llega antes de su t_data,
+  y nada se mide antes de que pase. Solo con el reloj real: en simulación y en reproducción la hora es una para todos.
 - Con una grabación (`keep` = None) no se tira lo anterior cuando cambia el dueño: queda una marca que no se interpola.
 
 Un hilo mete muestras (add, set_tree) y cualquiera consulta. Consultar no toma ningún candado, salvo la primera vez que se
@@ -51,6 +55,7 @@ from . import frames_math as fm
 from . import wire
 from .frames_math import FrameError
 from .msgs import Pose, Quaternion, Transform, Vector3
+from .relojes import RELOJ_BIEN_NS, RELOJ_UMBRAL_NS, Reloj, _hacia, fmt_ms, que_hacer_corto
 
 SEC = 1_000_000_000
 HISTORY_NS = 10 * SEC             # cuánto se guarda de cada marco (como tf2)
@@ -92,6 +97,7 @@ class _Latest:
 
 
 LATEST = _Latest()
+THIS_HOST = ("", "127.0.0.1")     # lo que llega de aquí mismo (o no se sabe de dónde)
 
 
 def seconds(ns: int, digits: int = 3) -> str:
@@ -140,13 +146,16 @@ class FrameResult:
         held             True si un marco con hold_ms usó una muestra anterior al instante, sin interpolar
         reason           "" o el motivo: NOT_YET, TOO_OLD, NO_DATA, NO_PATH, UNKNOWN_FRAME, NO_TREE, OTHER_CLOCK
         text             el motivo en palabras, y qué hacer
+        clock_warning    "" o por qué la hora de un topic del camino no es de fiar: el reloj de la computadora de donde viene no
+                         coincide con el de esta. No se corrige: la pose y la edad pueden ser de otro instante
     """
 
-    __slots__ = ("transform", "age", "held", "reason", "text", "_rigid", "_gap")
+    __slots__ = ("transform", "age", "held", "reason", "text", "clock_warning", "_rigid", "_gap")
 
     def __init__(self, rigid: fm.Rigid | None = None, age: float = math.nan, held: bool = False, reason: str = "",
                  text: str = "", gap: bool = False) -> None:
         self._rigid, self.age, self.held, self.reason, self.text, self._gap = rigid, age, held, reason, text, gap
+        self.clock_warning = ""
         self.transform = None if rigid is None else Transform(Vector3(*rigid.translation), Quaternion(*rigid.rotation))
 
     def __bool__(self) -> bool:
@@ -388,6 +397,9 @@ class Feed:
     owner: Owner = field(default_factory=Owner)
     restarted: int = 0            # el orden de llegada de la muestra con la que volvió a empezar (0: nunca)
     began: int = 0                # el de la primera de todas
+    host: str = ""                # de qué IP llega lo del dueño ("" = no se sabe)
+    early: tuple = (0, 0)         # la última muestra que llegó antes de su t_data: por cuánto, y cuándo (tiempo real)
+    skew: tuple = (0, "")         # cuánto difiere el reloj de donde viene, y el texto de clock_warning ("" = nada que decir)
     ahead: dict = field(default_factory=dict)     # los topics que entonces ya iban por una hora de más de RESTART_NS después
     received: int = 0
     used: int = 0
@@ -455,6 +467,10 @@ class Buffer:
         self._pairs: set[tuple[str, str]] = set()        # los caminos que alguien consultó
         self._state: _State | None = None
         self._order = 0                                  # cuántas muestras han llegado, de todos los topics
+        self._clocks: dict[str, Reloj] = {}              # IP → el reloj de esa computadora (set_clocks)
+        self._skewed: set[str] = set()                   # las IP con el reloj mal, según esa medida
+        self._warned: set[str] = set()                   # las IP de las que ya se avisó, y siguen mal
+        self._warnings = 0                               # cuántos de esos avisos van
 
     # --- el árbol ---
     def set_tree(self, message) -> None:
@@ -544,7 +560,7 @@ class Buffer:
         feed = Feed(topic, count)
         if old is not None and old.count == count:       # sus cuentas siguen
             feed = Feed(topic, count, [], old.note, old.detail, old.wrong, old.clock, old.last, old.owner, old.restarted,
-                        old.began, old.ahead, old.received, old.used, old.discarded)
+                        old.began, old.host, old.early, old.skew, old.ahead, old.received, old.used, old.discarded)
         elif old is not None:                            # lo de los demás topics sigue siendo de antes de eso
             feed.restarted = old.restarted
         histories = {(t.frame.name, t.key): t for t in old.tracks} if old is not None and old.count == count else {}
@@ -571,10 +587,11 @@ class Buffer:
         return state.feeds.get(topic) if state is not None else None
 
     def add(self, topic: str, t: int, clock: int, source: int, message, now: int | None = None,
-            real: int | None = None) -> bool:
+            real: int | None = None, host: str = "", wall: int | None = None) -> bool:
         """Una muestra de `topic`: un Odometry, Pose, Transform o JointState (Feed.needs). `t`: su t_data; `now`: la hora de
-        aquí a la que llegó (si no se da, `t`); `real`: lo mismo en tiempo real, que no se detiene (si no se da, `now`). True
-        si entró."""
+        aquí a la que llegó (si no se da, `t`); `real`: lo mismo en tiempo real, que no se detiene (si no se da, `now`). `host`:
+        la IP de donde llegó; `wall`: la hora de esta computadora al llegar, para comparar con `t` (si no se da, no se compara).
+        True si entró."""
         feed = self.feed(topic)
         if feed is None:
             return False
@@ -597,6 +614,12 @@ class Buffer:
             return False
         back = back or bool(again and feed.last is None)
         feed.clock, feed.wrong = None, ""
+        early = t - wall if wall is not None and clock == wire.CLOCK_REAL else 0
+        if early > RELOJ_UMBRAL_NS or host != feed.host:
+            feed.early = (early, real) if early > RELOJ_UMBRAL_NS else (0, 0)
+            if host != feed.host or not feed.skew[1]:
+                feed.host = host
+                self._judge(feed)
         if self.keep is not None:                        # antes que la muestra: quien consulta ve las dos cosas, o solo esta
             if back:
                 feed.restarted = self._order
@@ -693,30 +716,98 @@ class Buffer:
                                       f"topic.{COUNTED}")
         return True
 
+    # --- los relojes de otras computadoras ---
+    def set_clocks(self, clocks: dict[str, Reloj], real: int) -> None:
+        """Lo que se sabe del reloj de cada computadora, por su IP. Se llama cada rato, aunque no haya nada nuevo: también
+        caduca lo que se vio en las muestras. `real`: como en add."""
+        self._clocks = clocks
+        feeds = sorted(self.feeds(), key=lambda f: f.topic)      # de los topics de una computadora, el aviso nombra el primero
+        self._skewed = {host for host in {f.host for f in feeds} if self._is_skewed(host)}
+        for feed in feeds:
+            if feed.early[0] and real - feed.early[1] > HISTORY_NS:
+                feed.early = 0, 0                        # ya no queda en el historial
+            self._judge(feed)
+        self._warned &= self._skewed | {f.host for f in feeds if f.early[0]}      # si se arregla y vuelve a pasar, se repite
+
+    def _measured(self, host: str) -> Reloj | None:
+        """Su reloj, si la medida alcanza para afirmar algo."""
+        r = self._clocks.get(host)
+        return r if r is not None and r.dif_ns is not None and r.err_ns <= RELOJ_UMBRAL_NS else None
+
+    def _is_skewed(self, host: str) -> bool:
+        """Con los dos umbrales de agmen run: mal al pasar de 10 ms, y bien otra vez por debajo de 8. Sin medida, como estaba."""
+        r, was = self._measured(host), host in self._skewed
+        return was if r is None else abs(r.dif_ns) > (RELOJ_BIEN_NS - 1 if was else RELOJ_UMBRAL_NS)
+
+    def _judge(self, feed: Feed) -> None:
+        """¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora."""
+        r, host, early = self._measured(feed.host), feed.host, feed.early[0]
+        wrong = f"las poses que salen de {feed.topic} no son del instante que dicen"
+        skew, text = 0, ""
+        if self.clock != wire.CLOCK_REAL:
+            pass
+        elif r is not None and host in self._skewed:
+            skew = r.dif_ns
+            text = (f"{feed.topic} viene de {r.nombre}, y su reloj va {fmt_ms(skew)} {_hacia(skew)} respecto al de esta "
+                    f"computadora (±{fmt_ms(r.err_ns)}): {wrong}. No se sabe cuál de los dos relojes está mal: "
+                    f"{que_hacer_corto()}")
+        elif early > RELOJ_UMBRAL_NS + (max(r.dif_ns, 0) + r.err_ns if r else 0):
+            skew = early
+            text = f"{feed.topic} llega {fmt_ms(early)} antes de la hora que trae, y nada se mide antes de que pase: {wrong}. "
+            if r is not None:
+                text += (f"Lo publica un nodo de {r.nombre}, y su reloj sí coincide con el de aquí: revisa su t_data, que es la "
+                         f"hora de Agmen a la que se midió")
+            elif host in THIS_HOST:
+                text += ("Lo publica un nodo de esta computadora: revisa su t_data, que es la hora de Agmen a la que se midió")
+            else:
+                name = self._clocks[host].nombre if host in self._clocks else host
+                text += (f"Viene de {name}: su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. Primero "
+                         f"{que_hacer_corto()}")
+        feed.skew = skew, text
+        if text and host not in self._warned:
+            self._warned.add(host)
+            self._warnings += 1
+            self._say(("relojes", host, self._warnings), f"⚠ {text}")
+
+    @staticmethod
+    def _with_clocks(r: FrameResult, *plans: _Plan) -> FrameResult:
+        """La respuesta, con lo que haya que decir de los relojes: del topic que más difiere."""
+        worst = 0
+        for plan in plans:
+            for feed in plan.feeds:
+                skew, text = feed.skew
+                if text and abs(skew) > worst:
+                    worst, r.clock_warning = abs(skew), text
+        return r
+
     # --- consultar ---
     def lookup(self, source: str, target: str, at, now: int | None = None, real: int | None = None) -> FrameResult:
         """Los puntos de `source`, vistos desde `target`, en el instante `at` (ns, o LATEST). `now`: la hora de Agmen, para
         la edad y los textos; None si no se sabe. `real`: el tiempo real, como en add (si no se da, `now`)."""
+        plans: tuple = ()
         try:
-            plan = self._plan(source, target)
+            plans = plan, = (self._plan(source, target),)
             moved, age, held = self._moved(self._views(plan)[0], at, now, real)
-            return FrameResult(_finite(plan.path.resolve(moved)), age, held)
+            r = FrameResult(_finite(plan.path.resolve(moved)), age, held)
         except FrameError as e:
-            return FrameResult._failed(e)
+            r = FrameResult._failed(e)
+        return self._with_clocks(r, *plans)
 
     def lookup_two(self, source: str, source_at, target: str, target_at, fixed: str, now: int | None = None,
                    real: int | None = None) -> FrameResult:
         """`source` en `source_at`, visto desde `target` en `target_at`, suponiendo que `fixed` no se movió entre los dos."""
+        plans: tuple = ()
         try:
-            first, second = self._plan(source, fixed), self._plan(fixed, target)
+            plans = first, second = self._plan(source, fixed), self._plan(fixed, target)
             a, b = self._views(first, second)
             a, age_a, held_a = self._moved(a, source_at, now, real)
             b, age_b, held_b = self._moved(b, target_at, now, real)
             t = _finite(fm.compose(second.path.resolve(b), first.path.resolve(a)))
             age = math.nan if age_a != age_a or age_b != age_b else max(age_a, age_b)
-            return FrameResult(fm.Rigid(t.translation, fm.unit(t.rotation)), age, held_a or held_b)
+            r = FrameResult(fm.Rigid(t.translation, fm.unit(t.rotation)), age, held_a or held_b)
         except FrameError as e:
-            return FrameResult._failed(e)
+            r = FrameResult._failed(e)
+        return self._with_clocks(r, *plans)
 
     def check(self, source: str, target: str, at, now: int | None = None) -> None:
         """Como lookup, sin hacer la cuenta: FrameError si no se podría contestar."""
