@@ -1008,6 +1008,23 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
   nombraría con la lista vieja. La salida es `--play-topic` sin `/frames`: así vale el árbol
   de `robot.toml`.
 
+**Conectar el modelo con `robot.toml`: lo votó el mismo consejo, 3 votos de 3 en todo.**
+
+- Una articulación del modelo que no está en ningún `[[joints]]` se queda en el árbol, con un
+  aviso al arrancar; una consulta que pase por ella responde `NO_DATA`.
+- Un cuerpo libre sin `[[frame]]` queda como otra raíz, con un aviso que dice qué escribir.
+  Para declararlo no hace falta `override`, pero sí `topic`: sin él quedaría fijo en un lugar
+  falso. Dejarlo fijo a propósito pide `override = true`.
+- Darle `parent` a la raíz de un modelo (`odom → base_link`) tampoco pide `override`: el
+  modelo no dice dónde está su raíz, así que no lo contradice. Un marco que ya tiene padre en
+  el modelo sí lo pide.
+- `world` no se une solo con `map` ni con `odom`: sería adivinar. Si una consulta cruza dos
+  raíces, `NO_PATH` nombra las dos y dice qué `[[frame]]` las une.
+- **Los nombres de articulación aceptan `:`** (`robot0:slide0`: lo usan 12 de 165 modelos
+  públicos que se probaron). Amplía qué nombres acepta el campo `names` de `agmen-hub/1`, que
+  todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Después de la
+  0.15.0, un hub anterior los rechazaría.
+
 **Foxglove (§3.10): detalles que votó el mismo consejo, 3 votos de 3 en todos.**
 
 - Los avisos salen una vez, en los logs del panel y en la lista de problemas de Foxglove;
