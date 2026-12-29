@@ -893,7 +893,9 @@ class Cap20(Capitulo):
         mcap = grabadas[0].relative_to(self.work).as_posix()
 
         def sin_camara(texto: str) -> str:   # donde MuJoCo sí puede dibujar, /camara también está en la grabación
-            return texto.replace(".mcap (/camara, ", ".mcap (").replace("--play-topic /camara ", "")
+            texto = texto.replace(".mcap (/camara, ", ".mcap (").replace("--play-topic /camara ", "")
+            aviso = "[hub] ⚠ 'agmen run' publica '/camara', que no está declarado en robot.toml."   # si alcanza a salir
+            return "\n".join(x for x in texto.split("\n") if x.partition("│ ")[2].strip() != aviso)
 
         esperado = self.b["salida-play"]
         salida = sin_camara(self.agmen_run(self.work, lambda s: not faltan(esperado, sin_camara(s)), 30, None, self.ROBOT,
