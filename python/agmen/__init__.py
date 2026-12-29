@@ -24,6 +24,9 @@ Una grabación (`agmen record`, RFC 0010) se lee con `agmen.Recording`: sus
 mensajes, o una tabla de pyarrow por topic.
 """
 
+import io
+import os
+import stat
 import sys
 
 from . import clock, schema, wire
@@ -58,6 +61,33 @@ def load(path, numpy: bool = False):
     from .gen import load as _load
 
     return _load(path, numpy=numpy)
+
+
+def _write_whole_lines() -> None:
+    """En un nodo de agmen run, cada línea sale en una sola escritura.
+
+    El lanzador junta stdout y stderr en un mismo tubo, y pone PYTHONUNBUFFERED para ver cada línea en cuanto sale. Pero
+    así print() escribe el texto y su salto por separado: si dos hilos avisan a la vez, sus líneas salen pegadas. Con
+    line_buffering la línea sale entera, igual de pronto.
+
+    Solo si la salida de verdad es la del lanzador: a un programa que corre el nodo, con su propio tubo, no lo cambia."""
+    if not os.environ.get("AGMEN_RUN_OUTPUT"):
+        return
+    try:
+        out, err = os.fstat(1), os.fstat(2)
+        if not (stat.S_ISFIFO(out.st_mode) and os.path.samestat(out, err)):
+            return
+    except OSError:                                    # sin stdout o sin stderr
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:                                           # tu programa pudo cambiarlos, cerrarlos o quitarlos (None)
+            if isinstance(stream, io.TextIOWrapper) and stream.fileno() in (1, 2):
+                stream.reconfigure(line_buffering=True, write_through=False)
+        except Exception:                              # nunca impide importar agmen
+            pass
+
+
+_write_whole_lines()
 
 
 def ensure_utf8_output() -> None:

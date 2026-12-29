@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace agmen::log {
 namespace {
@@ -29,8 +30,12 @@ void write(std::string_view line) {
         (*fn)(line);
         return;
     }
-    std::fwrite(line.data(), 1, line.size(), stderr);
-    std::fputc('\n', stderr);
+    // La línea y su salto en una sola escritura: con agmen run, stdout y stderr van al mismo tubo, y lo que escriba
+    // otro hilo entre las dos quedaría pegado a esta línea.
+    std::string whole;
+    whole.reserve(line.size() + 1);
+    whole.append(line).push_back('\n');
+    std::fwrite(whole.data(), 1, whole.size(), stderr);
     std::fflush(stderr);
 }
 

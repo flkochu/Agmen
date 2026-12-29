@@ -1113,8 +1113,8 @@ void set_log_sink(nb::object fn) {
         });
         if (!sent) {
             // Cerrando (o ya sin intérprete): directo a stderr, sin tomar el GIL.
-            std::fwrite(line.data(), 1, line.size(), stderr);
-            std::fputc('\n', stderr);
+            const std::string whole = std::string(line) + '\n';     // en una sola escritura, como log::write
+            std::fwrite(whole.data(), 1, whole.size(), stderr);
             std::fflush(stderr);
         }
     });

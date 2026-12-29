@@ -318,6 +318,12 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_platform)
     add_test(NAME platform COMMAND test_platform)
 
+    # log::write: cada aviso, entero en una sola escritura.
+    add_executable(test_log tests/test_log.cpp)
+    target_link_libraries(test_log PRIVATE agmen::core)
+    agmen_set_warnings(test_log)
+    add_test(NAME log COMMAND test_log)
+
     # Node y el reloj de Agmen (RFC 0006).
     add_executable(test_node tests/test_node.cpp)
     target_link_libraries(test_node PRIVATE agmen::core)

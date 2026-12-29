@@ -1,4 +1,4 @@
-"""Pruebas del lector de robot.toml (agmen run). Sin procesos ni red.
+"""Pruebas del lector de robot.toml (agmen run). Sin procesos (menos TestSalidaDeUnNodo) ni red.
 
     python -m unittest discover -s python
 """
@@ -7,13 +7,17 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from agmen import run as run_mod
 from agmen.run import ConfigError, Printer, load_config
 from puertos_prueba import puerto_libre
 
@@ -2395,6 +2399,117 @@ class TestVersionesRaras(unittest.TestCase):
         self.assertIsNone(old_hub_text("0.14.0", "x tiene", "y"))
         self.propia("garbage")
         self.assertIsNone(old_hub_text("0.1.0", "x tiene", "y"))           # la propia no se entiende: no se avisa
+
+
+class TestSalidaDeUnNodo(unittest.TestCase):
+    """agmen run junta stdout y stderr de un nodo en un tubo: cada línea debe llegar entera, y lo último también."""
+
+    def corre(self, codigo: str, *args: str) -> tuple[list[str], int]:
+        """Lo que imprimió un nodo de verdad, lanzado como lo lanza agmen run, y con qué código terminó."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "nodo.py").write_text(textwrap.dedent(codigo), encoding="utf-8")
+            env = {"PYTHONPATH": str(Path(run_mod.__file__).resolve().parent.parent)}
+            cfg = run_mod.NodeConfig(name="n", cmd=[sys.executable, "nodo.py", *args], env=env)
+            lineas = []
+            with mock.patch.multiple(run_mod, LOG_RATE=10**9, LOG_BURST=10**9):        # sin omitir ninguna
+                n = run_mod.Node(cfg, Path(d), run_mod.LogBook(), lambda _, texto, kind="out": lineas.append((kind, texto)))
+                n.start()
+                try:
+                    limite = time.monotonic() + 60
+                    while n.state == "corriendo" and time.monotonic() < limite:
+                        time.sleep(0.01)
+                    self.assertNotEqual(n.state, "corriendo", "el nodo no terminó")
+                finally:
+                    n.stop()
+                    if n.proc is not None:
+                        n.proc.stdout.close()
+        return [texto for kind, texto in lineas if kind == "out"], n.exit_code
+
+    def test_dos_hilos_a_la_vez(self):
+        """Un aviso en stderr y otro en stdout: antes salían pegados en una línea, y luego una vacía."""
+        lineas, codigo = self.corre("""
+            import sys, threading
+            import agmen
+            agmen.ensure_utf8_output()                 # cambia otra cosa de la salida: esto se queda
+            def dice(salida, texto):
+                for _ in range(5000):
+                    print(texto, file=salida)
+            hilos = [threading.Thread(target=dice, args=a) for a in ((sys.stdout, "vacié el historial"), (sys.stderr, "NO_DATA: ⚠"),
+                                                                     (sys.stdout, "tercero"))]
+            [h.start() for h in hilos]
+            [h.join() for h in hilos]
+        """)
+        self.assertEqual(codigo, 0, lineas[-5:])
+        rotas = [x for x in lineas if x not in ("vacié el historial", "NO_DATA: ⚠", "tercero")]
+        self.assertEqual((len(rotas), rotas[:3], len(lineas)), (0, [], 15000))
+
+    def test_lo_ultimo_que_dice_no_se_pierde(self):
+        """Termina de golpe, sin que Python vacíe nada: las líneas completas ya salieron. Y sin terminar, también salen."""
+        muere = {"os._exit": "os._exit(3)", "señal": "os.kill(os.getpid(), 9 if os.name == 'posix' else 15); time.sleep(9)",
+                 "excepción": "raise RuntimeError('se rompió')", "termina": "sys.exit(3)"}
+        if os.name == "posix":
+            muere["abort"] = "os.abort()"
+        for nombre, como in muere.items():
+            with self.subTest(nombre):
+                lineas, codigo = self.corre(f"""
+                    import os, sys, time
+                    import agmen
+                    print("uno")
+                    print("dos", "y", "tres")
+                    print("error", file=sys.stderr)
+                    {como}
+                """)
+                self.assertNotEqual(codigo, 0)
+                self.assertEqual(lineas[:3], ["uno", "dos y tres", "error"])
+                if nombre == "excepción":
+                    self.assertEqual(lineas[-1], "RuntimeError: se rompió")
+        self.assertEqual(self.corre("import agmen; print('sin salto', end='')")[0], ["sin salto"])
+
+    def test_cada_linea_llega_en_cuanto_sale(self):
+        """No se guardan para después: se ven aunque el nodo siga corriendo."""
+        with subprocess.Popen([sys.executable, "-c", "import agmen, time; print('ya'); time.sleep(60)"], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, env=self.entorno()) as p:
+            try:
+                reloj = threading.Timer(30, p.kill)
+                reloj.start()
+                self.assertEqual(p.stdout.readline().strip(), b"ya")
+                self.assertIsNone(p.poll())
+            finally:
+                reloj.cancel()
+                p.kill()
+
+    @staticmethod
+    def entorno(**mas) -> dict:
+        ruta = str(Path(run_mod.__file__).resolve().parent.parent)
+        env = {k: v for k, v in os.environ.items() if k != "AGMEN_RUN_OUTPUT"}
+        return {**env, "PYTHONPATH": ruta, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "AGMEN_RUN_OUTPUT": "1", **mas}
+
+    def modo(self, antes="", salida=subprocess.PIPE, error=subprocess.STDOUT, **env) -> str:
+        """write_through de stdout tras importar agmen: False = el arreglo está puesto."""
+        with tempfile.TemporaryDirectory() as d:
+            nota = Path(d) / "nota"
+            codigo = f"import io, sys; {antes}\nimport agmen\nwith open({str(nota)!r}, 'w') as f: f.write(str(getattr(sys.__stdout__, 'write_through', None)))"
+            codigo += "\nimport os; os._exit(0)"              # al cerrar, Python mismo se queja de una salida cerrada
+            env = {k: v for k, v in self.entorno(**env).items() if v is not None}
+            r = subprocess.run([sys.executable, "-c", codigo], stdout=salida, stderr=error, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            return nota.read_text()
+
+    def test_solo_en_la_salida_de_agmen_run(self):
+        self.assertEqual(self.modo(), "False")
+        self.assertEqual(self.modo(AGMEN_RUN_OUTPUT=None, AGMEN_NODE="n"), "True")       # AGMEN_NODE lo ponen otros
+        with tempfile.TemporaryFile() as f:
+            self.assertEqual(self.modo(salida=f), "True")
+        if os.name == "posix":       # un programa que corre el nodo, con su propio tubo: quien lo lee espera lo de siempre
+            self.assertEqual(self.modo(error=subprocess.PIPE), "True")
+            self.assertEqual(self.modo(error=None), "True")
+
+    def test_nunca_impide_importar_agmen(self):
+        for antes in ("sys.stdout = None; sys.stderr = None", "sys.stdout = io.StringIO()", "sys.stdout.close(); sys.stderr.close()",
+                      "sys.stdout = sys.stderr = type('X', (), {'write': lambda s, x: 0, 'reconfigure': 5})()",
+                      "import os; os.close(2); os.close(1)", "sys.stdout.detach()"):
+            with self.subTest(antes):
+                self.modo(antes)
 
 
 if __name__ == "__main__":
