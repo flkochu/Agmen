@@ -1479,6 +1479,9 @@ class RelojDeMentira:
     def monotonic(self) -> float:
         return self.ahora
 
+    def monotonic_ns(self) -> int:
+        return round(self.ahora * 1e9)
+
     def pasa(self, segundos: float) -> None:
         self.ahora += max(segundos, 0.001)
         if self.paron is not None and self.ahora >= self.paron[0]:
