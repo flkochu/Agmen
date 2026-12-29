@@ -86,6 +86,9 @@ jobs:
       - name: Perfiles (agmen run --sim, --profile, --play con perfil replay)
         run: python scripts/perfiles_smoke.py
 
+      - name: Marcos (/frames, agmen frame, y --play con otros marcos)
+        run: python scripts/marcos_smoke.py
+
       - name: Mundo de MuJoCo (agmen run --sim con el robot del tutorial; la cámara es obligatoria solo en ubuntu-latest)
         run: python scripts/sim_smoke.py --required ${{ matrix.os == 'ubuntu-latest' && '--camara-requerida' || '' }}
 
