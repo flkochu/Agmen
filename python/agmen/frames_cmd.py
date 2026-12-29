@@ -11,6 +11,7 @@ DESTINO. Usa lo último que llegó de cada topic (dice de cuándo es) y solo esc
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import select
@@ -40,8 +41,39 @@ def _shown(text: str) -> str:
     return _cut(_clean(text), 96)             # los nombres los pudo mandar cualquiera
 
 
+class _Closed(Exception):
+    """Quien leía la salida ya se fue: agmen frame echo … | head -1."""
+
+
+def _print(text: str, file=None) -> None:
+    try:
+        print(text, file=file or sys.stdout, flush=True)
+    except OSError as e:
+        if e.errno not in (errno.EPIPE, errno.EINVAL):      # EINVAL: lo mismo, en Windows
+            raise
+        raise _Closed from None
+
+
+def _warn(text: str) -> None:
+    _print(text, sys.stderr)
+
+
+def _mute() -> None:
+    """Si nadie lee ya la salida, lo que quedó pendiente se tira: Python no se queja al cerrar."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except OSError:
+            try:
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, stream.fileno())
+                os.close(null)
+            except OSError:                  # (no es un archivo de verdad)
+                pass
+
+
 def _error(text: str) -> int:
-    print(text, file=sys.stderr, flush=True)
+    _warn(text)
     return 1
 
 
@@ -63,8 +95,9 @@ def _no_hub() -> str | None:
 # --- /frames ----------------------------------------------------------------------------------------------------
 
 class TreeFeed:
-    """Lo que llega por /frames. Se queda con el primero que lo publica: si otro manda un árbol distinto, lo dice una
-    vez y no lo usa mientras el primero siga vivo."""
+    """Lo que llega por /frames, ya revisado (frames_tree.checked_tree): self.tree solo trae lo que sirve, y lo que quedó
+    fuera se dice. Se queda con el primero que lo publica: si otro manda un árbol distinto, lo dice una vez y no lo usa
+    mientras el primero siga vivo. Un árbol que no se puede usar no cambia nada: sigue el anterior."""
 
     def __init__(self, say) -> None:
         from .msgs import FrameTree
@@ -75,7 +108,8 @@ class TreeFeed:
         self.tree = None
         self.version = 0
         self.clock = wire.CLOCK_REAL
-        self._source, self._heard, self._told = None, 0.0, set()
+        self.unusable = False                # ¿llegó algo que no sirve? (ya se dijo por qué)
+        self._source, self._heard, self._payload, self._told = None, 0.0, None, set()
 
     def close(self) -> None:
         self.rx.close()
@@ -87,33 +121,39 @@ class TreeFeed:
 
     def poll(self, timeout: float = 0) -> bool:
         """Lee lo que haya. True si hay un árbol nuevo en self.tree."""
-        from .frames_tree import tree_version
+        from .frames_tree import BadTree, checked_tree
 
         new = False
         while (got := self.rx.receive_raw(timeout)) is not None:
             timeout = 0
+            now = time.monotonic()
             try:
                 env, payload = wire.parse(got[0])
                 if env.encoding == wire.ENC_SCHEMA:
                     continue
+                if env.source_id == self._source:
+                    self._heard = now
+                    if payload == self._payload:             # el de siempre, una vez por segundo
+                        continue
+                    self._payload = bytes(payload)
                 if env.schema_id != self.type.SCHEMA_ID:
-                    self._say_once("tipo", "⚠ por /frames llega algo que no es el FrameTree de esta versión de Agmen: no "
-                                           "lo uso. ¿Hay nodos con otra versión?")
-                    continue
-                tree = self.type.decode_payload(payload)
-            except (wire.WireError, schema.SchemaError, ValueError) as e:
-                self._say_once("dañado", f"⚠ llegó un /frames que no se puede leer: {e}")
+                    raise BadTree("no es el FrameTree de esta versión de Agmen. ¿Hay nodos con otra versión?")
+                tree, problems = checked_tree(payload)
+            except (wire.WireError, BadTree) as e:
+                self.unusable = True
+                self._say_once(("malo", got[1]), f"⚠ no uso un /frames que llegó: {e}")
                 continue
-            now, version = time.monotonic(), tree_version(tree)
             if self._source not in (None, env.source_id) and now - self._heard < SOURCE_GONE_S:
-                if version != self.version:
+                if tree.version != self.version:
                     self._say_once(("otro", env.source_id), "⚠ hay dos publicadores de /frames con árboles distintos: uso "
                                                             "el primero que llegó. Mira quiénes son con agmen topic info "
                                                             "/frames y deja uno solo")
                 continue
-            self._source, self._heard = env.source_id, now
-            if self.tree is None or version != self.version:
-                self.tree, self.version, self.clock, new = tree, version, env.clock, True
+            self._source, self._heard, self._payload = env.source_id, now, bytes(payload)
+            if self.tree is None or tree.version != self.version:
+                self.tree, self.version, self.clock, new = tree, tree.version, env.clock, True
+                for problem in problems:
+                    self.say(f"⚠ /frames: {problem}")
         return new
 
     def wait(self, stop: threading.Event | None = None) -> str | None:
@@ -124,6 +164,8 @@ class TreeFeed:
         while time.monotonic() < end and not (stop is not None and stop.is_set()):
             if self.poll(0.1):
                 return None
+        if self.unusable:
+            return "NO_TREE: lo que llega por /frames no sirve (arriba dice por qué). Revisa a quien lo publica"
         try:
             others = publishers()
         except (ConnectionError, OSError, hp.ProtocolError):
@@ -146,10 +188,7 @@ def _what(tree, frame) -> tuple[str, str]:
 
     if frame.kind == fm.TOPIC:
         return "topic", _shown(frame.topic) + (f" · hold_ms {frame.hold_ms}" if frame.hold_ms else "")
-    try:
-        fixed = fm.rigid(frame.translation, frame.rotation)
-    except fm.BadSample as e:
-        return "⚠", f"su parte fija no sirve: {e}"
+    fixed = fm.rigid(frame.translation, frame.rotation)
     parts = []
     if any(fixed.translation):
         parts.append(f"xyz {_numbers(fixed.translation)} m")
@@ -166,7 +205,7 @@ def _what(tree, frame) -> tuple[str, str]:
 
 
 def draw(message) -> list[str]:
-    """El árbol de un FrameTree, dibujado."""
+    """El árbol de un FrameTree ya revisado (frames_tree.checked_tree), dibujado."""
     from . import frames_math as fm
     from .topic import _table
 
@@ -174,28 +213,21 @@ def draw(message) -> list[str]:
     children: dict[str, list] = {}
     for f in tree.frames.values():
         children.setdefault(f.parent, []).append(f)
-    lost = [f for f in tree.frames.values() if f.parent and f.parent not in tree.frames]
-    rows, seen = [], set()
-    stack = [(f, "", "") for f in reversed([*children.get("", []), *lost])]
+    rows = []
+    stack = [(f, "", "") for f in reversed(children.get("", []))]
     while stack:
         f, prefix, branch = stack.pop()
-        seen.add(f.name)
-        note = f"  ⚠ cuelga de '{_shown(f.parent)}', que no está en el árbol" if f in lost else ""
-        rows.append([prefix + branch + _shown(f.name), *(x + (note if i else "") for i, x in enumerate(_what(tree, f)))])
+        rows.append([prefix + branch + _shown(f.name), *_what(tree, f)])
         below = prefix + {"": "", "├─ ": "│  ", "└─ ": "   "}[branch] if len(prefix) < 3 * INDENT_MAX else prefix
         kids = children.get(f.name, [])
         stack.extend((k, below, "└─ " if i == len(kids) - 1 else "├─ ") for i, k in reversed(list(enumerate(kids))))
     out = _table(rows, ["marco", "clase", "de dónde sale su pose"]) if rows else ["(sin marcos)"]
-    loop = [_shown(n) for n in tree.frames if n not in seen]
-    if loop:
-        out.append(f"⚠ cuelgan unos de otros en un ciclo, sin raíz: {fm._some(loop)}")
     if message.joints:
         out += ["", *_table([[_shown(g.name), str(len(g.names)), _shown(g.state) or "—", _shown(g.command) or "—",
                               _shown(fm._some(g.names, 4))] for g in message.joints],
                             ["articulaciones", "cuántas", "estado", "comando", "nombres, en orden"])]
     if message.topics:
-        out += ["", *_table([[_shown(t.topic), _shown(t.frame)
-                              + ("" if t.frame in tree.frames else "  ⚠ no está en el árbol")] for t in message.topics],
+        out += ["", *_table([[_shown(t.topic), _shown(t.frame)] for t in message.topics],
                             ["topic", "sus datos están medidos en"])]
     return out
 
@@ -209,20 +241,24 @@ def _head(message, version: int, origin: str) -> str:
 
 def _load(args):
     """(config, árbol) de un robot.toml, o (None, código de salida)."""
-    from .frames_tree import frame_tree
+    from .frames_tree import BadTree, checked_tree, frame_tree
     from .run import ConfigError, load_config
 
     try:
         config = load_config(args.archivo, args.profile)
     except ConfigError as e:
-        print(f"error en {args.archivo}: {e}", file=sys.stderr)
+        _warn(f"error en {args.archivo}: {e}")
         return None, 2
     for warning in config.warnings:
-        print(f"⚠ {warning}", file=sys.stderr)
+        _warn(f"⚠ {warning}")
     tree = frame_tree(config)
     if tree is None:
         return None, _error(f"error: {args.archivo} no declara marcos ([[frame]]) ni articulaciones ([[joints]]) en el "
                             f"perfil '{config.profile}': no hay ningún árbol")
+    try:
+        checked_tree(tree)
+    except BadTree as e:
+        return None, _error(f"error: el árbol de {args.archivo} {e}: nadie lo usaría")
     return config, tree
 
 
@@ -231,10 +267,10 @@ def cmd_list(args) -> int:
         config, tree = _load(args)
         if config is None:
             return tree
-        print(_head(tree, tree.version, f"de {args.archivo}, no de /frames"))
+        head = _head(tree, tree.version, f"de {args.archivo}, no de /frames")
     else:
         if args.profile:
-            print("error: --profile va con un archivo: agmen frame list robot.toml --profile sim", file=sys.stderr)
+            _warn("error: --profile va con un archivo: agmen frame list robot.toml --profile sim")
             return 2
         from .frames_pub import publishers, who
 
@@ -242,7 +278,7 @@ def cmd_list(args) -> int:
         problem = _no_hub()
         if problem:
             return _error(problem)
-        feed = TreeFeed(lambda text: print(text, file=sys.stderr, flush=True))
+        feed = TreeFeed(_warn)
         try:
             problem = feed.wait()
             if problem:
@@ -258,9 +294,8 @@ def cmd_list(args) -> int:
         finally:
             feed.close()
         tree = feed.tree
-        print(_head(tree, feed.version, "/frames de " + (" y ".join(map(who, sources)) or "alguien que ya se fue")))
-    for line in draw(tree):
-        print(line)
+        head = _head(tree, feed.version, "/frames de " + (" y ".join(map(who, sources)) or "alguien que ya se fue"))
+    _print("\n".join([head, *draw(tree)]))
     return 0
 
 
@@ -270,8 +305,8 @@ class FrameEcho:
     def __init__(self, source: str, target: str, max_hz: float, out=None, say=None) -> None:
         self.source, self.target = source, target
         self.period = 1.0 / max_hz if max_hz > 0 else 0.0
-        self.out = out or (lambda text: print(text, flush=True))
-        self.say = say or (lambda text: print(text, file=sys.stderr, flush=True))
+        self.out = out or _print
+        self.say = say or _warn
         self.feed = TreeFeed(self.say)
         self.rx: dict = {}                    # topic → RawSubscriber: solo los del camino
         self.last: dict[str, tuple] = {}      # topic → (t_data, {marco: lo que lo mueve})
@@ -293,7 +328,7 @@ class FrameEcho:
 
     def _use_tree(self) -> None:
         """Calcula el camino con el árbol nuevo y escucha solo sus topics. FrameError si no hay camino."""
-        from .frames_math import Tree
+        from .frames_math import FrameError, Tree
         from .pubsub import RawSubscriber
 
         self.tree = Tree(self.feed.tree)
@@ -303,7 +338,11 @@ class FrameEcho:
         self.last.clear()                    # con otro árbol, un mismo topic puede mover otro marco
         for topic in self.path.topics:
             if topic not in self.rx:
-                self.rx[topic] = RawSubscriber(topic)
+                try:
+                    self.rx[topic] = RawSubscriber(topic)
+                except OSError as e:         # p. ej. un camino con más topics que sockets
+                    raise FrameError("NO_DATA", f"no puedo escuchar {topic} (topics del camino: "
+                                                f"{len(self.path.topics)}): {e}") from None
                 self.since[topic] = time.monotonic()
 
     def _moved_by(self, topic: str) -> list:
@@ -424,6 +463,7 @@ class FrameEcho:
 
     def _loop(self, stop: threading.Event, count: int) -> int:
         fresh, shown = False, float("-inf")
+        clock_by = time.monotonic() + NO_DATA_S          # hasta cuándo se espera el primer /clock
         while not stop.is_set():
             if self.feed.poll():
                 self.say("# cambió el árbol de /frames")
@@ -441,23 +481,25 @@ class FrameEcho:
                         break
                     fresh = self._take(topic, got[0]) or fresh
             now = time.monotonic()
-            if len(self.last) == len(self.path.topics):
-                if (fresh and now - shown >= self.period) or now - shown >= REPEAT_S:
-                    self.show()
-                    fresh, shown = False, now
-                    if count and self.lines >= count:
-                        return 0
-            else:
+            missing = [t for t in self.path.topics if t not in self.last]
+            no_clock = clock.mode() != clock.REAL and not clock.state().received and now < clock_by
+            due = shown + (self.period if fresh else REPEAT_S)
+            if missing:
                 self._missing()
-            wait = min(0.1, max(0.0, shown + self.period - now)) if fresh else 0.1
-            fds = [f for rx in (self.feed.rx, *self.rx.values()) for f in rx.filenos()]
-            try:
-                if fresh:                     # ya hay algo que mostrar: solo falta que toque
-                    stop.wait(wait)
-                else:
-                    select.select(fds, [], [], wait)
-            except (OSError, ValueError):
-                stop.wait(wait)
+            elif now >= due and not no_clock:
+                self.show()
+                fresh, shown = False, now
+                due = now + self.period
+                if count and self.lines >= count:
+                    return 0
+            if missing or not fresh:         # hasta que llegue algo que sirva: lo demás, cada 0.1 s
+                fds = [f for rx in (self.feed.rx, *(self.rx[t] for t in missing or self.rx)) for f in rx.filenos()]
+                try:
+                    select.select(fds, [], [], 0.1)
+                    continue
+                except (OSError, ValueError):
+                    due = now + 0.1
+            stop.wait(0.02 if no_clock else min(0.1, max(0.0, due - now)))
         return 0
 
 
@@ -474,6 +516,8 @@ def cmd_echo(args) -> int:
     def work() -> None:
         try:
             code[0] = echo.run(stop, args.count)
+        except _Closed:
+            code[0] = 0
         finally:
             stop.set()
 
@@ -502,8 +546,14 @@ def cmd_publish(args) -> int:
         return tree
     if "AGMEN_CLOCK" not in os.environ:
         clock.configure(config.clock.mode, stepped=config.clock.mode != clock.REAL)
-    say = lambda text: print(text, flush=True)  # noqa: E731
     stop, hub_stop = threading.Event(), threading.Event()
+
+    def say(text: str) -> None:              # también desde el hilo del hub y el del publicador
+        try:
+            _print(text)
+        except _Closed:
+            stop.set()
+
     if ping(hub_address()) is None:
         try:
             own_hub = Hub(hub_address(), log=lambda t: say(f"hub: {t}"),
@@ -531,12 +581,16 @@ def cmd_publish(args) -> int:
 def add_parser(sub) -> None:
     from .topic import _guard
 
-    def quiet(fn):                            # Ctrl+C antes de que lo atienda _wait_for_ctrl_c: sin traceback
+    def quiet(fn):                            # Ctrl+C antes de _wait_for_ctrl_c, o … | head -1: sin traceback
         def run(args) -> int:
             try:
                 return _guard(fn)(args)
             except KeyboardInterrupt:
                 return 130
+            except _Closed:
+                return 0
+            finally:
+                _mute()
         return run
 
     p = sub.add_parser("frame", help="marcos de referencia: list, echo, publish")
