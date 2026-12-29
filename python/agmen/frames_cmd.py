@@ -221,6 +221,10 @@ class TreeFeed:
             del self._new[next(s for s in self._new if s != self._source)]
         self._new[source] = env, payload, origin
 
+    def flips(self) -> bool:
+        """¿Cambió varias veces, aunque la revisión haya encontrado el mismo árbol? (p. ej., dos que se alternan)"""
+        return self.changes > 1 and self._source not in self._new
+
     def _due(self):
         """De quién toca revisar algo: primero quien se usa. None si no toca."""
         now = time.monotonic()
@@ -612,7 +616,7 @@ class FrameEcho:
         cambió el camino que se muestra, sin esperar tanto, y con el título nuevo."""
         now, n, moved = time.monotonic(), self.feed.changes, self._path_changed()
         ago = now - self._said
-        if not self._changed or ago < (PATH_SAY_S if moved else self._calm):
+        if not (self._changed or self.feed.flips()) or ago < (PATH_SAY_S if moved else self._calm):
             return
         if n <= 1 or ago == math.inf or self.feed.quiet > 2 * self._calm:      # el primero, o llevaba un rato quieto
             self._calm = CHANGE_SAY_S

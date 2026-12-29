@@ -1903,7 +1903,8 @@ class TestComandos(ConHub):
         self.assertEqual(len(dicho), frames_cmd.NOTICES_MAX + 1)
         self.assertIn("ya no digo más", dicho[-1])
 
-    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5, tope: float = 60.0):
+    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5, tope: float = 60.0,
+                       revisa: float = 0.05):
         """Un FrameEcho de "a" vista desde "r" con el reloj de RelojDeMentira. Devuelve (lo que mostró, [(cuándo, lo que
         avisó)])."""
         odom = [(0.02 * i, msgs.Pose()) for i in range(int(segundos / 0.02))]
@@ -1911,17 +1912,17 @@ class TestComandos(ConHub):
         out, say = [], []
         with mock.patch.object(frames_cmd, "time", reloj), mock.patch.object(frames_cmd, "select", reloj), \
                 mock.patch.object(pubsub, "RawSubscriber", reloj.suscriptor), \
-                mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma), \
+                mock.patch.object(frames_cmd, "TREE_PERIOD_S", revisa), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma), \
                 mock.patch.object(frames_cmd, "CHANGE_SAY_MAX_S", tope):
             eco = frames_cmd.FrameEcho("a", "r", 0, out.append, lambda x: say.append((round(reloj.ahora, 1), x)))
             self.assertEqual(eco.run(reloj), 0)
         return out, say
 
     @staticmethod
-    def cambios(desde: float, hasta: float, cada: float = 0.01):
-        """[(cuándo, árbol)]: un /frames que cambia sin parar, y nunca se repite."""
+    def cambios(desde: float, hasta: float, cada: float = 0.01, distintos: int = 10 ** 9):
+        """[(cuándo, árbol)]: un /frames que cambia sin parar; se repite cada `distintos` árboles (o nunca)."""
         base = [F(name="r"), por_topic("m", "/odom", "r")]
-        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i, 0, 0))]))
+        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i % distintos, 0, 0))]))
                 for i in range(round((hasta - desde) / cada))]
 
     RESUMEN = r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica"
@@ -1945,6 +1946,16 @@ class TestComandos(ConHub):
         _, say = self.eco_de_mentira(self.cambios(0, 7), 7.0, tope=1.5)
         cuando = [t for t, _ in say[1:]]
         self.assertEqual([round(b - a, 1) for a, b in zip(cuando, cuando[1:], strict=False)], [0.5, 1.0, 1.5, 1.5, 1.5], say)
+
+    def test_echo_arboles_que_se_repiten(self):
+        """Cada revisión puede encontrar justo el mismo árbol, y no por eso dejó de cambiar."""
+        for distintos, cada in ((5, 0.01), (2, 0.013), (2, 0.025), (2, 0.05)):
+            with self.subTest(distintos=distintos, cada=cada):
+                _, say = self.eco_de_mentira(self.cambios(0, 5, cada, distintos))
+                self.assertEqual(say[1][1], "# cambió el árbol de /frames", say)
+                self.assertEqual([round(t - say[1][0], 1) for t, _ in say[1:]], [0.0, 0.5, 1.5, 3.5], say)
+        _, say = self.eco_de_mentira(self.cambios(0, 30, 0.013, 2), 30.0, calma=5.0, revisa=0.5)       # como de verdad
+        self.assertEqual(len(say), 4, say)                      # el título, el primero, y a los 5 y a los 15 s
 
     def test_echo_parado_no_es_quieto(self):
         """Este proceso se queda parado (la máquina va cargada) y el árbol nunca dejó de cambiar: sigue el resumen."""

@@ -1189,6 +1189,13 @@ class TestErrores(Caso):
         if not os.path.exists(sin_carpeta):                          # (Windows quita el ".." antes de abrir)
             self.assertEqual(corta(sin_carpeta, str(base)), sin_carpeta)
         self.assertEqual(corta(os.path.join(str(base), "robot", "..", "no.urdf"), str(base)), "no.urdf")   # esta sí se sabe
+        nulo = os.path.join(str(base), "\0", "..", "r.urdf")                                               # ni preguntar se puede
+        self.assertEqual(corta(nulo, str(base)), nulo)
+        toml = base / "robot.toml"
+        for modelo in ("\\u0000/../a.urdf", "x\\u0000/a.urdf", "\\u0000.urdf"):
+            toml.write_text(ROBOT.format(modelo), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, r"robot\.toml:\d+: \[robot\] model: "):              # y no un traceback
+                load_config(toml)
         try:
             os.symlink(base / "lejos" / "dentro", base / "enlace", target_is_directory=True)
         except OSError:

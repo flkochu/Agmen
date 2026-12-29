@@ -128,12 +128,15 @@ def _short_from(file: str, here: str) -> str:
         path = os.path.normpath(file)
         if os.pardir in Path(file).parts and not os.path.samefile(os.path.dirname(file), os.path.dirname(path) or os.curdir):
             return file                                              # "enlace/.." no es la carpeta del enlace
-    except OSError:                                                  # esa carpeta no existe: no se puede comprobar
+    except (OSError, ValueError):                                    # no existe, o trae un \0: no se puede comprobar
         return file
     short = _relative(path, here)
     if short is None or not _inside(short):                          # ¿está dentro, pero con otro nombre de la carpeta?
         folder, name = os.path.split(path)                           # (un enlace, o C:\Users\RUNNER~1 en Windows)
-        real = _relative(os.path.join(os.path.realpath(folder), name), os.path.realpath(here))
+        try:
+            real = _relative(os.path.join(os.path.realpath(folder), name), os.path.realpath(here))
+        except (OSError, ValueError):                                # (ValueError: trae un \0)
+            real = None
         if real is not None and _inside(real):
             return real
     return file if short is None else min(short, path, key=len)
