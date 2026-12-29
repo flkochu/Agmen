@@ -1644,6 +1644,7 @@ class Node:
         self.restarts = 0
         self.exit_code: int | None = None
         self.wanted = False              # ¿el usuario quiere que esté corriendo?
+        self.closed = False              # agmen run se está cerrando: ya no arranca, lo pida quien lo pida
         self._generation = 0
 
     @property
@@ -1678,7 +1679,7 @@ class Node:
     # --- ciclo de vida ---
     def start(self) -> None:
         with self.lock:
-            if self.proc is not None and self.proc.poll() is None:
+            if self.closed or (self.proc is not None and self.proc.poll() is None):
                 return
             self.wanted = True
             self._spawn()
@@ -2057,6 +2058,9 @@ class Launcher:
         for t in threads:
             t.join()
         local = [n for n in self.nodes.values() if n.cfg.machine not in self.remotes]
+        for n in local:   # un "reiniciar" del panel a medias lo arrancaría después de detenido, y quedaría vivo solo
+            with n.lock:
+                n.closed = True
         threads = [threading.Thread(target=n.stop) for n in local]
         for t in threads:
             t.start()

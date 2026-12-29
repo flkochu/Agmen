@@ -5832,10 +5832,11 @@ class TestCtrlCAlArrancar(E2EBase):
 
     def test_ctrl_c_anotado_justo_antes_de_una_fase_que_se_puede_cortar_no_se_pierde(self):
         from agmen import cli
+        from agmen._signals import StopEvent
 
         for s in (signal.SIGINT, *([signal.SIGBREAK] if hasattr(signal, "SIGBREAK") else [])):
             self.addCleanup(signal.signal, s, signal.getsignal(s))
-        c = cli._CtrlC(threading.Event())
+        c = cli._CtrlC(StopEvent())
         c.catch()
         signal.raise_signal(signal.SIGINT)        # entre el "if ctrl_c.pressed" y el with: solo se anota
         self.assertTrue(c.pressed)
@@ -5849,7 +5850,7 @@ class TestCtrlCAlArrancar(E2EBase):
         c.pressed = False
         with self.assertRaises(OSError):
             with c.interruptible():
-                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+                self.assertEqual(signal.getsignal(signal.SIGINT), c._interrupt)
                 raise OSError("otra falla dentro de la fase")
         self.assertEqual(signal.getsignal(signal.SIGINT), c._note)
         with c.interruptible():
