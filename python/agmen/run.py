@@ -880,7 +880,7 @@ def _clip(text, limit: int = 40) -> str:
 
 def joints_lines(config: RobotConfig) -> list[str]:
     """Una línea por [[joints]] del perfil activo, para el arranque de agmen run (un comando, una pantalla); y al
-    final, si hay [[frame]], una que resume los marcos (frames_config.frames_line)."""
+    final, si hay marcos, una que los resume, y otra por cada uno que tomó algo del modelo (frames_config)."""
     def gains(key: str, values: tuple[float, ...] | None) -> str:
         if values is None:
             return ""
@@ -909,9 +909,9 @@ def joints_lines(config: RobotConfig) -> list[str]:
                 f"la entrada '{e.input}' del mux '{e.mux}' ({e.topic})" for e in via))
         out.append(" · ".join(parts))
     if config.frames:
-        from .frames_config import frames_line
+        from .frames_config import frames_line, taken_lines
 
-        out.append(frames_line(config.frames))
+        out += [frames_line(config.frames), *taken_lines(config.frames)]
     return out
 
 

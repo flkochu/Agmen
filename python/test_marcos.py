@@ -568,7 +568,7 @@ class TestArbol(Caso):
             check([F("base", "mano")])
         with self.assertRaisesRegex(ConfigError, r"^brazo.xml:3: modelo del robot: el nombre .*u0301"):
             fc.check_frames([], "real", ("real",), [], [], model=[F("ca\u0301mara", file="brazo.xml", line=3)])
-        otra = F("mano", "base", override=True, profiles=("sim",))
+        otra = F("mano", "base", override=True, profiles=("sim",), written=("xyz", "giro"))
         self.assertEqual({f.name: f.parent for f in check([otra], "sim")}, {"base": "", "brazo": "base", "mano": "base"})
         self.assertEqual({f.name: f.parent for f in check([otra])}["mano"], "brazo")
         with self.assertRaisesRegex(ConfigError, "el modelo no tiene ninguno llamado 'mno'. ¿Quisiste decir 'mano'"):

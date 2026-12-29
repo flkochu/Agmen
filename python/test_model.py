@@ -764,14 +764,15 @@ class TestMJCF(Base):
     def test_bola(self):
         m = self.leer(self.cuerpo('<joint name="x" type="ball"/>'))
         self.problema(m, "b", "'x' es de bola", "[[frame]]")
-        self.assertEqual(m.joints, ())
+        self.assertEqual((m.joints, [(j.name, j.joint_type, j.frame) for j in m.other_joints]), ((), [("x", "ball", "b")]))
 
     def test_articulacion_fuera_del_origen(self):
         """No cabe en un marco, y los dos [[frame]] que propone el error dan exactamente lo mismo que MuJoCo."""
         import mujoco
         m = self.leer(self.cuerpo('<joint name="x" axis="1 2 2" pos="0.3 0 0.1" ref="35"/>', 'name="b" pos="1 2 3" euler="10 20 30"'))
         f = self.problema(m, "b", "no gira en el origen del cuerpo", "[0.3, 0, 0.1]", "[[frame]]")
-        xyz, quat, axis, xyz2 = ([float(v) for v in x.split(",")] for x in re.findall(r"(?:xyz|quat|axis) = \[([^\]]*)\]", f.problem))
+        xyz, quat, axis, xyz2, quat2 = ([float(v) for v in x.split(",")] for x in re.findall(r"(?:xyz|quat|axis) = \[([^\]]*)\]", f.problem))
+        self.assertEqual(quat2, [0, 0, 0, 1])           # entero: con override, lo que falte se toma del modelo
         mjm = mujoco.MjModel.from_xml_path(str(self.dir / "robot.xml"))
         d = mujoco.MjData(mjm)
         for q in (0.0, 1.3, -2.0):
@@ -798,6 +799,24 @@ class TestMJCF(Base):
                       '<axis xyz="0 0 2"/><mimic joint="j" multiplier="-1"/></joint></robot>', "r.urdf")
         self.assertEqual([(j.name, j.joint_type, j.axis, j.frame, j.line) for j in u.joint_info],
                          [("j", "revolute", (1, 0, 0), "b", 1), ("k", "prismatic", (0, 0, 1), "c", 2)])
+
+    def test_rest(self):
+        """Dónde está uno que no cabe, con sus articulaciones en cero: con ref no es donde dice su pos. Si cuelga de un
+        cuerpo sin nombre que se mueve, no se sabe."""
+        import mujoco
+        for dentro in ('<joint name="x" axis="1 2 2" pos="0.3 0 0.1" ref="35"/>', '<joint axis="0 1 0" ref="20"/>',
+                       '<joint name="x" type="slide" axis="1 1 0" ref=".4"/><joint name="y" axis="1 0 2" pos=".1 .2 0" ref="50"/>',
+                       '<joint name="x" type="ball" pos=".1 0 0"/>'):
+            with self.subTest(dentro):
+                f = marcos(self.leer(self.cuerpo(dentro, 'name="b" pos="1 2 3" euler="10 20 30"')))["b"]
+                m = mujoco.MjModel.from_xml_path(str(self.dir / "robot.xml"))
+                d = mujoco.MjData(m)
+                d.qpos[:] = [1, 0, 0, 0] if "ball" in dentro else 0
+                mujoco.mj_kinematics(m, d)
+                self.assertLess(math.dist(f.rest[0], d.body("b").xpos), TOL)
+                self.assertLess(distancia((f.rest[0], matriz(f.rest[1])), (f.rest[0], d.body("b").xmat.reshape(3, 3).tolist())), TOL)
+        perdido = self.leer('<mujoco><worldbody><body><joint name="x"/><geom size=".1"/><body name="b"/></body></worldbody></mujoco>')
+        self.assertIsNone(marcos(perdido)["b"].rest)
 
     def test_sin_nombre_dentro_de_otro(self):
         """Dos cuerpos sin nombre que se mueven, uno dentro del otro: se dice el de más afuera."""

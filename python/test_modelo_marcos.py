@@ -32,7 +32,7 @@ from agmen import frames_math as fm  # noqa: E402
 from agmen import model as agmen_model  # noqa: E402
 from agmen.cli import main  # noqa: E402
 from agmen.frames_tree import frame_tree  # noqa: E402
-from agmen.run import ConfigError, load_config  # noqa: E402
+from agmen.run import ConfigError, joints_lines, load_config  # noqa: E402
 
 TUTORIAL = HERE.parent / "examples" / "sim" / "robot.xml"
 con_mujoco = unittest.skipUnless(importlib.util.find_spec("mujoco"), "falta el paquete mujoco (pip install mujoco)")
@@ -140,6 +140,9 @@ class TestContraMuJoCo(Caso):
         m = mujoco.MjModel.from_xml_path(str(self.dir / nombre))
         d = mujoco.MjData(m)
         azar = random.Random(7)
+        for j in range(m.njnt):                          # las que no mueven ningún marco, en 0 (qpos0 es ref)
+            if int(m.jnt_type[j]) in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+                d.qpos[m.jnt_qposadr[j]] = 0
 
         def pose(name):
             optical = name.endswith("_optical")
@@ -418,7 +421,9 @@ class TestUnion(Caso):
             for i in range(30)) + "</robot>"
         avisos = self.cargar(texto).warnings
         self.assertEqual(len(avisos), 6)
-        self.assertIn("otros 25 marcos", avisos[-1])
+        self.assertIn("y 25 más quedan fuera", avisos[-1])
+        self.assertIn("b5, b6, ", avisos[-1])
+        self.assertIn(", b28, b29. Al declarar los de arriba", avisos[-1])
 
     def test_perfiles(self):
         """El modelo vale en todos; lo de robot.toml, en el suyo."""
@@ -472,6 +477,95 @@ class TestCorregirElModelo(Caso):
                     self.assertLess(math.dist(fm.rotate(t.rotation, eje), ve), 1e-9)       # al frente, derecha y abajo
                 self.assertLess(math.dist(t.translation, (x, 0, 0.02)), 1e-9)
 
+    # --- Lo que no se escribe, con override ---
+
+    def lineas(self, cfg) -> list[str]:
+        """Lo que dice agmen run de los marcos corregidos."""
+        return [x for x in joints_lines(cfg) if x.startswith("marco corregido")]
+
+    @con_mujoco
+    def test_camara_inclinada(self):
+        """Corregir solo la posición no le quita el giro; corregir solo el giro no la mueve; y para cero, se escribe."""
+        texto = ('<mujoco><worldbody><body name="b" pos="0 0 1"><geom size=".1"/><camera name="camara" pos="0.1 0 0.2" '
+                 'xyaxes="0 -1 0 0.5 0 0.866025"/></body></worldbody></mujoco>')
+        for campos, xyz, rpy, dice in (
+                ({"xyz": [0.11, 0, 0.2]}, (0.11, 0, 0.2), (0, 30, 0), "xyz de tu robot.toml; giro del modelo [0, 30, 0]"),
+                ({"rpy_deg": [0, 28, 0]}, (0.1, 0, 0.2), (0, 28, 0), "xyz del modelo [0.1, 0, 0.2]; giro de tu robot.toml"),
+                ({}, (0.1, 0, 0.2), (0, 30, 0), "xyz del modelo [0.1, 0, 0.2]; giro del modelo [0, 30, 0]"),
+                ({"xyz": [0, 0, 0], "rpy_deg": [0, 0, 0]}, (0, 0, 0), (0, 0, 0), None)):
+            with self.subTest(campos):
+                cfg = self.cargar(texto, tabla("camara", "b", override=True, **campos), "m.xml")
+                f = self.marcos(cfg)["camara"]
+                self.assertLess(math.dist(f.translation, xyz), 1e-9)
+                self.assertLess(math.dist(fm.rpy_deg(f.rotation), rpy), 1e-3)
+                self.assertEqual((self.lineas(cfg), cfg.warnings), ([f"marco corregido, camara: {dice}"] if dice else [], []))
+
+    def test_con_otro_padre_no_se_toma(self):
+        for campos, falta in (({}, "no dice xyz ni rpy_deg"), ({"xyz": [0, 0, 1]}, "no dice rpy_deg"),
+                              ({"quat": [0, 0, 0, 1]}, "no dice xyz")):
+            resto = BRAZO + tabla("camara", "brazo", override=True, **campos)
+            self.error(resto, "'camara' reemplaza al del modelo", falta, "brazo.urdf:13) midió dónde está desde 'antebrazo', y no "
+                       "desde 'brazo'", "Escribe los dos, xyz y rpy_deg", "[0, 0, 0]", linea=linea(resto, 'name = "camara"'))
+        cfg = self.cargar(URDF, BRAZO + tabla("camara", "brazo", xyz=[0, 0, 1], rpy_deg=[0, 0, 0], override=True))
+        self.assertEqual((self.marcos(cfg)["camara"].rotation, self.lineas(cfg)), ((0, 0, 0, 1), []))
+        self.error(BRAZO + tabla("camara", "antebraso", xyz=[0, 0, 1], override=True), "¿Quisiste decir 'antebrazo'?")
+        # No aplica con topic, ni a la raíz, ni si se vuelve una raíz
+        for name, campos in (("camara", {"parent": "brazo", "topic": "/c"}), ("camara", {}), ("base", {"parent": "x"})):
+            cfg = self.cargar(URDF, BRAZO + tabla("x") + tabla(name, override=True, **campos))
+            self.assertEqual((self.marcos(cfg)[name].translation, self.lineas(cfg)), ((0, 0, 0), []))
+
+    @con_mujoco
+    def test_lo_que_se_toma_contra_mujoco(self):
+        """La postura que se toma es la de la articulación en cero, no la de ref: con joint, el marco se sigue moviendo igual
+        que en MuJoCo; fijo, queda donde está con ella en 0. También uno que no cabe."""
+        brazo = agmen_model.load_model(self.poner(MJCF, nombre="brazo.xml").with_name("brazo.xml"))
+        frames = {f.name: f for f in brazo.frames}
+        self.assertNotEqual(frames["brazo"].rotation, frames["antebrazo"].rotation)
+        for name, joint in (("brazo", "hombro"), ("dedo", "pinza"), ("base", ""), ("antebrazo", "")):
+            f = frames[name]
+            xyz, quat = f.rest or (f.translation, f.rotation)
+            for campos in ({}, {"xyz": xyz}, {"quat": quat}):
+                for mueve in ({"joint": joint}, {}) if joint else ({},):
+                    with self.subTest(name, campos=campos, mueve=mueve):
+                        extra = tabla(name, f.parent, override=True, **campos, **mueve)
+                        TestContraMuJoCo.comparar(self, MJCF, BRAZO + extra, "brazo.xml", "world", veces=5)
+                        dicho, = self.lineas(self.cargar(MJCF, BRAZO + extra, "brazo.xml"))
+                        con = {"brazo": ", con 'hombro' en 0", "dedo": ", con 'pinza' en 0", "base": "",
+                               "antebrazo": ", con 'codo' en 0"}[name]
+                        self.assertTrue(dicho.endswith(("]" if not campos or "quat" not in campos else "robot.toml") + con), dicho)
+
+    @con_mujoco
+    def test_libre_y_perdido(self):
+        """Uno libre queda donde empieza en el modelo. Si el modelo no sabe dónde está, se piden los dos."""
+        cfg = self.cargar(TUTORIAL.read_text(encoding="utf-8"), RUEDAS + tabla("robot", "world", override=True), "robot.xml")
+        self.assertTrue(self.lineas(cfg)[0].endswith(", donde empieza en el modelo"))
+        self.assertGreater(self.marcos(cfg)["robot"].translation[2], 0)
+        self.error(tabla("b", "world", xyz=[0, 0, 1], override=True), "no dice rpy_deg", "no dice dónde está", "Escribe los dos",
+                   modelo='<mujoco><worldbody><body><joint name="x"/><geom size=".1"/><body name="b"/></body></worldbody></mujoco>',
+                   nombre="m.xml")
+
+    def test_se_dice_una_vez(self):
+        """En agmen run, como información y no como aviso; y solo en el perfil del [[frame]]."""
+        resto = BRAZO + tabla("camara", "antebrazo", xyz=[0, 0, 1], override=True, profile="sim")
+        self.assertEqual(self.lineas(self.cargar(URDF, resto)), [])
+        cfg = self.cargar(URDF, resto, profile="sim")
+        self.assertEqual(self.lineas(cfg), ["marco corregido, camara: xyz de tu robot.toml; giro del modelo [0, 68.75, 0]"])
+        self.assertEqual(cfg.warnings, [])
+
+    # --- Articulaciones de más de un eje ---
+
+    @con_mujoco
+    def test_articulacion_de_bola(self):
+        texto = TUTORIAL.read_text(encoding="utf-8")
+        bola = RUEDAS.replace('"rueda_der"', '"rueda_loca", "rueda_der"')
+        loca = tabla("rueda_loca", "robot", joint="rueda_loca", axis=[0, 1, 0])
+        self.error(bola + loca, "el marco 'rueda_loca' dice joint = \"rueda_loca\"", "robot.xml:", "es de bola", "topic = ",
+                   modelo=texto, nombre="robot.xml", linea=linea(bola + loca, 'joint = "rueda_loca"', "robot.xml"))
+        for extra in ("", tabla("rueda_loca", "robot", topic="/loca")):
+            self.error(bola + extra, "[[joints]] 'ruedas' nombra 'rueda_loca'", "es de bola", "Quítala de [[joints]]", modelo=texto,
+                       nombre="robot.xml", linea=linea(bola, 'name = "ruedas"', "robot.xml"))
+        self.error(BRAZO, "nombra 'codo'", "es plana", modelo=TestUnion.BOLA)
+
     # --- joint_type y axis ---
 
     def test_toma_lo_que_no_se_escribe(self):
@@ -491,7 +585,7 @@ class TestCorregirElModelo(Caso):
         mal = BRAZO + quieto + tabla("riel", "antebrazo", joint="pinza")
         self.error(mal, "[[frame]] 'riel': falta 'axis'", "El modelo dice [0, -0.4472, 0.8944], pero en los ejes de 'dedo' (",
                    "brazo.urdf:11)", "escríbelo en los de 'riel'", linea=linea(mal, 'name = "riel"'))
-        bien = BRAZO + tabla("riel", "antebrazo", joint="pinza", axis=[1, 0, 0]) + quieto.replace('"antebrazo"', '"riel"')
+        bien = BRAZO + tabla("riel", "antebrazo", joint="pinza", axis=[1, 0, 0]) + quieto.replace('"antebrazo"', '"riel"') + "rpy_deg = [0, 0, 0]\n"
         cfg = self.cargar(URDF, bien)
         self.assertEqual((self.marcos(cfg)["riel"].joint_type, cfg.warnings), ("prismatic", []))
         mal = bien.replace("axis = [1, 0, 0]", 'axis = [1, 0, 0]\njoint_type = "revolute"')
@@ -546,7 +640,6 @@ class TestCorregirElModelo(Caso):
 
     def test_articulacion_que_ya_no_mueve_nada(self):
         for campos, partes in (({"xyz": [0, 0, 0.4]}, ("que está fijo", 'escribe joint = "codo"')),
-                               ({"topic": "/a"}, ("que sale solo de /a",)),
                                ({"joint": "hombro2", "axis": [1, 0, 0]}, ("que se mueve solo con 'hombro2'", "otro [[frame]]"))):
             with self.subTest(campos):
                 resto = BRAZO.replace('"pinza"', '"pinza", "hombro2"') + tabla("antebrazo", "brazo", override=True, **campos)
@@ -556,6 +649,14 @@ class TestCorregirElModelo(Caso):
                 for parte in ("la articulación 'codo' está en [[joints]]", "reemplazó a 'antebrazo'", "se enteran", *partes):
                     self.assertIn(parte, aviso)
                 self.assertTrue(aviso.startswith(f"robot.toml:{linea(resto, 'antebrazo')}: "), aviso)
+        # Con topic se sigue moviendo. Pero 'pinza' mueve a dos: si uno sale de un topic y el otro quedó fijo, ese no se entera
+        cfg = self.cargar(URDF, BRAZO + tabla("antebrazo", "brazo", topic="/a", override=True))
+        self.assertEqual(cfg.warnings, [])
+        suyo = tabla("dedo", "antebrazo", topic="/d", override=True)
+        self.assertEqual(self.cargar(MIMIC, BRAZO + suyo).warnings, [])
+        aviso, = self.cargar(MIMIC, BRAZO + suyo + tabla("dedo2", "antebrazo", xyz=[0, 0, 1], override=True)).warnings
+        self.assertIn("la articulación 'pinza' está en [[joints]]", aviso)
+        self.assertIn("reemplazó a 'dedo2', que está fijo", aviso)
         # Si no está en [[joints]], o el marco quedó fuera (y ya tiene su aviso), no se dice
         cfg = self.cargar(URDF, BRAZO.replace('"codo", ', "") + tabla("antebrazo", "brazo", xyz=[0, 0, 0.4], override=True))
         self.assertEqual(cfg.warnings, [])
