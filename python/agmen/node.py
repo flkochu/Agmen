@@ -274,10 +274,11 @@ class _PureNode:
         _nodos.add(self)
 
     # --- armar el nodo ---
-    def publisher(self, msg_type, to: str, *, names=None) -> Publisher:
-        """Un publicador de este nodo (t_data = node.now() si no das otro). `names`: los nombres de
-        las articulaciones en el orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
-        p = Publisher(msg_type, to, names=names)
+    def publisher(self, msg_type, to: str, topic: str | None = None, *, names=None) -> Publisher:
+        """Un publicador de este nodo (t_data = node.now() si no das otro). `topic`: si `to` es una dirección,
+        de qué topic es lo que mandas (como en Publisher). `names`: los nombres de las articulaciones en el
+        orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
+        p = Publisher(msg_type, to, topic, names=names)
         self._pubs.append(p)
         return p
 
@@ -623,10 +624,11 @@ class _NativeNode:
         _nodos.add(self)
 
     # --- armar el nodo ---
-    def publisher(self, msg_type, to: str, *, names=None) -> Publisher:
-        """Un publicador de este nodo (t_data = node.now() si no das otro). `names`: los nombres de
-        las articulaciones en el orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
-        p = Publisher(msg_type, to, names=names)
+    def publisher(self, msg_type, to: str, topic: str | None = None, *, names=None) -> Publisher:
+        """Un publicador de este nodo (t_data = node.now() si no das otro). `topic`: si `to` es una dirección,
+        de qué topic es lo que mandas (como en Publisher). `names`: los nombres de las articulaciones en el
+        orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
+        p = Publisher(msg_type, to, topic, names=names)
         self._pubs.append(p)
         return p
 

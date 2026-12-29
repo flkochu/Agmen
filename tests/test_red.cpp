@@ -955,6 +955,14 @@ void test_puerto_reusado() {
     CHECK(lanzo);
     CHECK(solo->rejected() == 0);
 
+    // Lo que pide el aviso, también desde un Node: publicar directo diciendo el topic.
+    agmen::Node nodo("directo");
+    auto directo = nodo.publisher<Chico>("127.0.0.1:" + std::to_string(solo->local_port()), "/solo");
+    (void)directo.publish(Chico{9, 1});
+    const auto d = solo->receive(2000ms);
+    CHECK(d && d->message.a == 9);
+    CHECK(solo->rejected() == 0);
+
     // Con dirección fija nadie pidió un topic: se acepta cualquiera.
     agmen::Subscriber<Chico> fijo("127.0.0.1:0");
     (void)raw.send_to(chico_packet("/cualquiera", 7, 8),

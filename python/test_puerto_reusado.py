@@ -22,6 +22,7 @@ from agmen import _backend, pubsub, wire
 from agmen import hub as H
 from agmen import hubproto as hp
 from agmen.msgs import Imagen
+from agmen.node import Node, _PureNode
 
 
 @dataclass
@@ -144,6 +145,19 @@ class _Casos:
                 self.assertTrue(hasta(lambda: sub.rejected > antes + 50, paso))
                 self.assertEqual(ajeno.shm_fallbacks, respaldos)
         self.assertEqual(set(llegaron), {1})
+
+    def test_desde_un_node_se_puede_decir_el_topic(self):
+        """El aviso pide topic=: Node.publisher() también lo acepta."""
+        sub = self.abre(self.Sub(Chico, "/mio"))
+        for nodo in {Node, _PureNode}:
+            n = nodo("directo")
+            self.addCleanup(n.stop)
+            pub = self.abre(n.publisher(Chico, f"127.0.0.1:{sub.port}", topic="/mio"))
+            self.assertEqual(pub.topic, "/mio")
+            llegaron = []
+            self.assertTrue(hasta(lambda: llegaron, lambda: (pub.publish(Chico(3)), llegaron.extend(
+                [s.message.n for s in [sub.receive(0.05)] if s]))))
+        self.assertEqual(sub.rejected, 0)
 
     def test_el_aviso_una_vez_por_quien_y_topic(self):
         """Con el topic_id si llegó un dato sin su anuncio; con un tope, para que una avalancha no llene la salida."""
