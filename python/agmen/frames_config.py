@@ -460,17 +460,24 @@ def from_model(model: Sequence[FrameConfig], here: Sequence[FrameConfig]) -> tup
     """Lo que un perfil toma del modelo, si sus [[frame]] son `here`: (los marcos que entran al árbol; los que no, nombre
     → (él, por culpa de cuál); los que se mueven libres y nadie dice dónde están).
 
-    - Con override = true, un [[frame]] reemplaza al del modelo que se llama igual.
-    - Uno que no cabe en "un eje por marco" queda fuera, con lo que cuelga de él, salvo que un [[frame]] lo declare. No
-      pide override: el modelo no decía dónde está.
-    - Uno que se mueve libre lo mueve un topic, y cuál lo dice un [[frame]] (tampoco pide override). Si ninguno lo dice,
-      es una raíz: lo que cuelga de él sí se sabe, y dónde está él, no."""
-    declared = {f.name for f in here}
-    replaced = {f.name for f in here if f.override}
+    Un [[frame]] reemplaza al del modelo que se llama igual si dice override = true. No hace falta para decir lo que el
+    modelo no sabe (§5.2):
+
+    - De dónde cuelga su raíz: el [[frame]] trae parent.
+    - Dónde está un cuerpo que se mueve libre: trae topic. Si nadie lo dice, es una raíz: lo que cuelga de él sí se
+      sabe, y dónde está él, no.
+    - Dónde está uno que no cabe en "un eje por marco": trae topic o joint. Si nadie lo dice, queda fuera del árbol, con
+      lo que cuelga de él.
+
+    Uno de estos dos sin nada que lo mueva quedaría fijo en un lugar falso: _Tree da el error."""
+    declared = {f.name: f for f in here}
     kept, out, free = [], {}, []
     for f in model:                                  # el padre siempre va antes que el hijo
         cause = f if f.kind == UNSUPPORTED else out[f.parent][1] if f.parent in out else None
-        if f.name in replaced or (f.name in declared and (cause is not None or f.kind == FREE)):
+        mine = declared.get(f.name)
+        if mine is not None and (mine.override or (not f.parent and mine.parent)
+                                 or (f.kind == FREE and mine.kind == "topic")
+                                 or (cause is not None and mine.kind != "fixed")):
             continue
         if cause is not None:
             out[f.name] = f, cause
@@ -566,6 +573,8 @@ class _Tree:
         here = frames_of(declared, profile)
         kept, self.out, self.free = from_model(model, here)
         self.frames = kept + here
+        self.model = {f.name: f for f in model}
+        self.loose = {*self.out, *(f.name for f in self.free)}               # del modelo, sin quien diga dónde están
         self.in_model = {id(f) for f in kept}
         self.joints = [j for j in joints if _runs_in(j.profiles, profile)]
         self.topics = [(i, t) for i, t in enumerate(topics) if _runs_in(t.profiles, profile)]
@@ -595,6 +604,8 @@ class _Tree:
         movers: dict[tuple[str, str], FrameConfig] = {}
         for f in self.frames:
             other = self.by_name.setdefault(f.name, f)
+            if f.name in self.loose and id(f) not in self.in_model and self.mine(f):
+                raise ConfigError(self._would_be_fixed(f))
             if other is not f and id(other) in self.in_model and self.mine(f):
                 raise ConfigError(self._already_in_model(f, other))
             if other is not f and self.mine(f, other):
@@ -623,10 +634,37 @@ class _Tree:
     def _already_in_model(self, f: FrameConfig, model: FrameConfig) -> str:
         """Un [[frame]] con el nombre de un marco del modelo (D18), sin override."""
         where = f" ({model.place.removesuffix(': ')})" if model.place else ""
-        hangs = f"cuelga de {_q(model.parent)}" if model.parent else "es una raíz"
-        return (f"{f.place}el marco {_q(f.name)} ya viene del modelo del robot{where}, donde {hangs}{self.when(f)}: un "
-                f"marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = true, y este "
-                f"reemplaza al del modelo")
+        text = f"{f.place}el marco {_q(f.name)} ya viene del modelo del robot{where}, donde "
+        if not model.parent:                         # (con parent, lo reemplaza: from_model)
+            return (f"{text}es una raíz{self.when(f)}. Quita este [[frame]]; o, para decir de dónde cuelga, ponle parent "
+                    f"(y topic, si se mueve)")
+        text = (f"{text}cuelga de {_q(model.parent)}{self.when(f)}: un marco, un padre. Quita este [[frame]] y vale el del "
+                f"modelo; o agrégale override = true, y este reemplaza al del modelo")
+        if f.parent in self.model:
+            return text
+        top = self.model[f.name]                     # quiso decir dónde está el robot, y ese no es el marco que lo dice
+        while top.parent and top.kind != FREE:
+            top = self.model[top.parent]
+        what = "se mueve libre" if top.kind == FREE else "es la raíz"
+        return (f"{text}. Si querías decir dónde está el robot, en el modelo {what} {_q(top.name)}: es a ese al que hay que "
+                f"ponerle parent (y topic, si se mueve)")
+
+    def _would_be_fixed(self, f: FrameConfig) -> str:
+        """Un [[frame]] sin override para uno que se mueve libre, sin topic; o para uno que no cabe, sin topic ni joint."""
+        model = self.model[f.name]
+        text = f"{f.place}el marco {_q(f.name)}{self.when(f)} "
+        stays = f"quedaría fijo en {_q(f.parent)}" if f.parent else "quedaría como una raíz"
+        topic = "topic = \"/…\", por donde llega su pose (Odometry, Pose o Transform)"
+        if f.name not in self.out:
+            place = f" ({model.place.removesuffix(': ')})" if model.place else ""
+            stays = f"lo movería la articulación {_q(f.joint)}" if f.kind == "joint" else stays
+            return (f"{text}se mueve libre en el modelo del robot{place}, y este [[frame]] no dice con qué topic: {stays}. "
+                    f"Agrega parent y {topic}. Si de verdad es así, agrega override = true")
+        cause = self.out[f.name][1]
+        why = f", porque cuelga de {_q(cause.name)}" if cause is not model else ""
+        return (f"{text}está en el modelo del robot, donde no cabe en \"una parte fija y un eje\"{why} "
+                f"({cause.place.removesuffix(': ')}), y este [[frame]] no dice qué lo mueve: {stays}. Agrega "
+                f"{topic}, o joint y axis. Si de verdad no se mueve, agrega override = true")
 
     def _other(self, f: FrameConfig) -> str:
         if id(f) in self.in_model:
@@ -726,8 +764,8 @@ class _Tree:
         others = [j for j in self.all_joints if f.joint in j.names]
         if others:
             return (f"{text} del perfil '{self.profile}'{self.also} (está en '{others[0].name}', "
-                    f"{self._elsewhere(others)}). Agrega '{self.profile}' al profile de ese [[joints]], o ponle al marco los mismos "
-                    f"perfiles")
+                    f"{self._elsewhere(others)}). Agrega '{self.profile}' al profile de ese [[joints]], o ponle al marco "
+                    f"los mismos perfiles")
         near = _hint(f.joint, self.groups)
         if near is not None:
             return f"{text}{self.note}. {_meant(f.joint, near)}"

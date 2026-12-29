@@ -247,8 +247,8 @@ class TestTutorial(Caso):
     def test_completo(self):
         """Con las ruedas en [[joints]] y /odom, solo queda el aviso de la rueda loca; y si se declara, ninguno."""
         self.assertEqual(len(self.tutorial(RUEDAS + ODOM).warnings), 1)
-        loca = '\n[[frame]]\nname = "rueda_loca"\nparent = "robot"\nxyz = [-0.07, 0, -0.02]\n'
-        for extra in (loca, loca + "override = true\n"):
+        loca = '\n[[frame]]\nname = "rueda_loca"\nparent = "robot"\n'
+        for extra in (loca + 'topic = "/loca"\n', loca + "xyz = [-0.07, 0, -0.02]\noverride = true\n"):
             cfg = self.tutorial(RUEDAS + ODOM + extra)
             self.assertEqual(cfg.warnings, [])
             self.assertEqual(cfg.frames[-1].name, "rueda_loca")
@@ -259,6 +259,37 @@ class TestTutorial(Caso):
                  + ODOM.replace("world", "odom"))
         cfg = self.tutorial(RUEDAS + resto)
         self.assertEqual(fm.Tree(frame_tree(cfg)).path("imu", "map").names, ["imu", "robot", "odom", "map"])
+
+    def test_lo_que_quedaria_fijo(self):
+        """Olvidar topic en un cuerpo libre lo dejaría fijo en un lugar falso: es un error, salvo con override."""
+        texto = TUTORIAL.read_text(encoding="utf-8")
+        for sin, queda in ((ODOM.replace('topic = "/odom"\n', ""), "quedaría fijo en 'world'"),
+                           (ODOM.replace('topic = "/odom"\n', "xyz = [0, 0, 1]\n"), "quedaría fijo en 'world'"),
+                           ('\n[[frame]]\nname = "robot"\n', "quedaría como una raíz"),
+                           (ODOM.replace("topic", "joint").replace("/odom", "rueda_izq") + "axis = [0, 0, 1]\n" + RUEDAS,
+                            "lo movería la articulación 'rueda_izq'")):
+            with self.subTest(sin):
+                self.error(sin, "'robot' se mueve libre en el modelo del robot (", "robot.xml:", queda, "topic = ",
+                           "override = true", modelo=texto, nombre="robot.xml", linea=9)
+        self.error(ODOM.replace('topic = "/odom"\n', 'profile = "sim"\n'), "en el perfil 'sim'", "quedaría fijo",
+                   modelo=texto, nombre="robot.xml")
+        for quieto in (ODOM.replace("topic = \"/odom\"", "override = true"), '\n[[frame]]\nname = "robot"\noverride = true\n'):
+            self.assertEqual(len(self.tutorial(RUEDAS + quieto).warnings), 1)
+        # Lo mismo con uno que no cabe
+        self.error('\n[[frame]]\nname = "rueda_loca"\nparent = "robot"\nxyz = [0, 0, 1]\n', "'rueda_loca' está en el modelo",
+                   "no cabe", "quedaría fijo en 'robot'", "override = true", modelo=texto, nombre="robot.xml", linea=9)
+
+    def test_dos_raices(self):
+        """NO_PATH nombra las dos raíces y dice qué [[frame]] las une."""
+        cfg = self.tutorial(ODOM.replace("world", "odom") + '\n[[frame]]\nname = "odom"\n')
+        with self.assertRaises(fm.FrameError) as ctx:
+            fm.Tree(frame_tree(cfg)).path("imu", "world")
+        self.assertEqual(ctx.exception.reason, "NO_PATH")
+        self.assertIn("a la raíz 'odom' y el otro a 'world'", ctx.exception.text)
+        self.assertIn('[[frame]] con name = "world", parent = "odom"', ctx.exception.text)
+        cfg = self.tutorial(ODOM.replace("world", "odom") + '\n[[frame]]\nname = "odom"\n'
+                            '\n[[frame]]\nname = "world"\nparent = "odom"\nxyz = [1, 0, 0]\n')
+        self.assertEqual(fm.Tree(frame_tree(cfg)).path("imu", "world").names, ["imu", "robot", "odom", "world"])
 
     def test_nombrar_la_rueda_loca(self):
         for resto in ('\n[[frame]]\nname = "x"\nparent = "rueda_loca"\n', '\n[[topic]]\nname = "/x"\nframe = "rueda_loca"\n'):
@@ -321,11 +352,18 @@ class TestUnion(Caso):
         self.assertEqual(cfg.frames[-1].translation, (1, 0, 0))
         nada = otro.replace('"brazo"', '"braso"') + "override = true\n"
         self.error(BRAZO + nada, "el modelo no tiene ninguno llamado 'braso'", "¿Quisiste decir 'brazo'?")
-        # La raíz de un URDF también: es la forma de colgar base de odom
+
+    def test_la_raiz_del_modelo(self):
+        """Colgarla de odom no pide override, porque el modelo no dice dónde está; repetirla sin parent, es un error."""
         base = '\n[[frame]]\nname = "odom"\n\n[[frame]]\nname = "base"\nparent = "odom"\ntopic = "/odom"\n'
-        self.error(BRAZO + base, "'base' ya viene del modelo", "es una raíz")
-        tree = fm.Tree(frame_tree(self.cargar(URDF, BRAZO + base + "override = true\n")))
-        self.assertEqual(tree.path("camara", "odom").names, ["camara", "antebrazo", "brazo", "base", "odom"])
+        for extra in ("", "override = true\n"):
+            tree = fm.Tree(frame_tree(self.cargar(URDF, BRAZO + base + extra)))
+            self.assertEqual(tree.path("camara", "odom").names, ["camara", "antebrazo", "brazo", "base", "odom"])
+        self.error(BRAZO + '\n[[frame]]\nname = "base"\n', "'base' ya viene del modelo", "es una raíz", "ponle parent")
+        # Otro que no es la raíz: el error dice cuál es
+        texto = self.error(BRAZO + base.replace('"base"', '"brazo"'), "'brazo' ya viene del modelo", "override = true",
+                           "en el modelo es la raíz 'base': es a ese")
+        self.assertNotIn("libre", texto)
 
     def test_dos_marcos_con_la_misma_articulacion(self):
         otro = '\n[[frame]]\nname = "x"\nparent = "base"\njoint = "codo"\naxis = [1, 0, 0]\n'

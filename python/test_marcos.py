@@ -562,7 +562,9 @@ class TestArbol(Caso):
                          "robot.toml:9: el marco 'mano' ya viene del modelo del robot (brazo.xml:7), donde cuelga de "
                          "'brazo': un marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = "
                          "true, y este reemplaza al del modelo")
-        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz"):
+        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz.*ponle parent"):
+            check([F("base")])
+        with self.assertRaisesRegex(ConfigError, "forman un ciclo"):      # la raíz con parent: no pide override (§5.2)
             check([F("base", "mano")])
         with self.assertRaisesRegex(ConfigError, r"^brazo.xml:3: modelo del robot: el nombre .*u0301"):
             fc.check_frames([], "real", ("real",), [], [], model=[F("ca\u0301mara", file="brazo.xml", line=3)])

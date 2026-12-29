@@ -202,8 +202,8 @@ def _suggest(name: str, valid) -> str:
 
 
 def _write_frame(name: str, parent: str) -> str:
-    return (f"Escribe en robot.toml un [[frame]] con name = \"{_clean(name)}\", parent = \"{_clean(parent)}\" y dónde está: "
-            f"xyz (si no se mueve), topic, o joint y axis")
+    return (f"Escribe en robot.toml un [[frame]] con name = \"{_clean(name)}\", parent = \"{_clean(parent)}\" y lo que lo "
+            f"mueve: topic, o joint y axis (o, si no se mueve, xyz y override = true)")
 
 
 def _es_xacro(path, line: int) -> ModelError:
@@ -838,7 +838,8 @@ class _MjcfReader:
                 f"marco gira en su origen. En el modelo, pon el origen del cuerpo en la articulación; o escribe en "
                 f"robot.toml dos [[frame]]: \"{_clean(eje)}\" (parent = \"{parent}\", xyz = {_nums(hinge[0])}, "
                 f"quat = {_nums(hinge[1])}, joint = \"{_clean(joint)}\", axis = {_nums(axis)}) y \"{_clean(name)}\" "
-                f"(parent = \"{_clean(eje)}\", xyz = {_nums(-v + 0.0 for v in pos)})", file, line)
+                f"(parent = \"{_clean(eje)}\", xyz = {_nums(-v + 0.0 for v in pos)}, "
+                f"override = true)", file, line)
         return Frame(name, parent, JOINT, *_compose(fixed, back), joint, joint_type, axis, file=file, line=line)
 
 
