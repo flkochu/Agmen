@@ -21,7 +21,7 @@ Foxglove (RFC 0013 §3.5): `LaserScan`, `PointCloud`, `Grid` (con
 
     nube = PointCloud.from_array(puntos)                 # (N, 3) o (N, 4); ver agmen/_arrays.py
     nube.as_array()["x"]                                 # sin copiar
-    mapa = Grid.from_occupancy(celdas, 0.05)             # -1 no se sabe, 0 libre, 100 ocupado
+    mapa = Grid.from_occupancy(celdas, 0.05, occupied=1) # -1 no se sabe, 0 libre, 1 ocupado; con por cientos, occupied=100
     trayectoria.check()                                  # antes de mover el robot
 
 Los tipos salen de `msgs.agmen` (el mismo archivo que importa tu `.agmen` con
@@ -83,7 +83,8 @@ def _from_array(cls, array, encoding: str | None = None, *, timestamp: int | Non
     4 → "bgra8", 1 u8 → "mono8", u16 → "mono16", f32 → "32FC1"."""
     import numpy as np
 
-    a = _arrays._array(np, array, "Imagen.from_array")
+    a = _arrays._array(np, array, "Imagen.from_array", "Llena esos lugares con arreglo.filled(valor), el que "
+                       "quieras que se vea ahí")
     if a.ndim == 2:
         a = a.reshape(a.shape[0], a.shape[1], 1)
     if a.ndim != 3:

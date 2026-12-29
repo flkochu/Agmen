@@ -3,7 +3,7 @@
     nube.as_array()["x"]                         # PointCloud → arreglo con campos con nombre
     PointCloud.from_array(puntos)                # (N, 3): x, y, z · (N, 4): x, y, z, intensity
     mapa.as_array()                              # Grid → (renglones, columnas)
-    Grid.from_occupancy(celdas, 0.05)            # mapa de ocupación: -1 no se sabe, 0 libre, 100 ocupado
+    Grid.from_occupancy(celdas, 0.05, occupied=100)   # mapa de ocupación: -1 no se sabe, 0 libre, 100 ocupado
     laser.as_array(), laser.angles()             # LaserScan → distancias y ángulos
     trayectoria.check()                          # antes de mover nada: ¿es coherente?
     trayectoria.as_array()                       # JointTrajectory → positions, (T, N), ya revisada
@@ -47,28 +47,37 @@ def _np(what: str):
         raise ImportError(f"{what} necesita NumPy: pip install numpy") from None
 
 
-def _no_mask(value, what: str) -> None:
+_FILL_NAN = "Llena esos lugares con arreglo.filled(np.nan)"
+_FILL_NONE = "Quita esos instantes: ni una posición ni un tiempo pueden faltar"
+_FILL_MAP = ("Llena esos lugares con arreglo.filled(-1) si es un mapa de ocupación (-1 = no se sabe), o con "
+             "arreglo.filled(np.nan) si son decimales")
+
+
+def _no_mask(value, what: str, hint: str = _FILL_NAN) -> None:
     """Un arreglo con máscara (np.ma), o una lista de ellos, perdería la máscara sin avisar."""
-    ma = sys.modules.get("numpy.ma")       # si nadie lo cargó, no hay ninguno
-    if ma is None or not (isinstance(value, ma.MaskedArray) or
-                          isinstance(value, (list, tuple)) and any(isinstance(v, ma.MaskedArray) for v in value)):
-        return
-    raise wire.WireError(f"{what}: llegó un arreglo con máscara (np.ma) y la máscara no viaja: se publicaría justo lo "
-                         f"que descartaste. Di qué va en esos lugares: arreglo.filled(valor), con np.nan si son "
-                         f"decimales o -1 en un mapa de ocupación")
+    if arrow.is_masked(value) or isinstance(value, (list, tuple)) and any(map(arrow.is_masked, value)):
+        raise wire.WireError(f"{what}: {arrow.mask_text(hint)}")
 
 
-def _array(np, value, what: str):
-    _no_mask(value, what)
+def _whole(value, what: str) -> int:
+    """`value` como entero de Python (un numpy.uint32 daría la vuelta al sumarlo)."""
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise wire.WireError(f"{what} es {value!r}: debe ser un entero") from None
+
+
+def _array(np, value, what: str, hint: str = _FILL_NAN):
+    _no_mask(value, what, hint)
     try:
         return np.asarray(value)
     except (TypeError, ValueError) as e:
         raise wire.WireError(f"{what}: no pude hacer un arreglo con lo que llegó ({e})") from None
 
 
-def _numbers(np, value, what: str, dtype: str):
+def _numbers(np, value, what: str, dtype: str, hint: str = _FILL_NAN):
     """`value` como arreglo de `dtype` (en little-endian). Solo números reales: ni textos, ni bool, ni complejos."""
-    a = _array(np, value, what)
+    a = _array(np, value, what, hint)
     if a.size and a.dtype.kind not in "iuf":
         raise wire.WireError(f"{what}: se esperaban números y llegó un arreglo de {a.dtype}")
     with np.errstate(over="ignore"):       # un f64 que no cabe en f32 queda en inf, y check() lo dice
@@ -94,34 +103,35 @@ def _dtype(np, fields, stride: int, what: str, stride_name: str):
         raise wire.WireError(f"{what}: no trae campos (fields está vacío): no se sabe cómo leer 'data'")
     if not isinstance(fields, (list, tuple)):
         raise wire.WireError(f"{what}: fields es una lista de PackedElementField, no {fields!r}")
+    stride = _whole(stride, f"{what}: {stride_name}")
     if not 0 < stride <= _MAX_STRIDE:
         raise wire.WireError(f"{what}: {stride_name} es {stride}: debe ser de 1 a {_MAX_STRIDE} bytes")
     names, formats, spans, seen = [], [], [], set()
     for f in fields:
         try:
-            ok = isinstance(f.name, str) and operator.index(f.offset) is not None and f.type is not None
+            name, offset, number = f.name, operator.index(f.offset), operator.index(f.type)
         except (AttributeError, TypeError):
-            ok = False
-        if not ok:
+            name = None
+        if not isinstance(name, str):
             raise wire.WireError(f"{what}: fields es una lista de PackedElementField(nombre, offset, tipo) y trae {f!r}")
-        if f.type == 0:
-            raise wire.WireError(f"{what}: el campo '{f.name}' es de tipo UNKNOWN y no se sabe cómo leerlo: quien "
+        if number == 0:
+            raise wire.WireError(f"{what}: el campo '{name}' es de tipo UNKNOWN y no se sabe cómo leerlo: quien "
                                  f"publica debe decir cuál es ({', '.join(_NAMES.values())})")
-        if f.type not in _TYPES:
-            raise wire.WireError(f"{what}: el campo '{f.name}' es de tipo {f.type!r}, que no es un NumericType "
+        if number not in _TYPES:
+            raise wire.WireError(f"{what}: el campo '{name}' es de tipo {number}, que no es un NumericType "
                                  f"({', '.join(_NAMES.values())})")
-        kind, fmt = _TYPES[f.type]
-        if not f.name or f.name in seen:
-            raise wire.WireError(f"{what}: " + (f"el campo '{f.name}' está dos veces" if f.name else
+        kind, fmt = _TYPES[number]
+        if not name or name in seen:
+            raise wire.WireError(f"{what}: " + (f"el campo '{name}' está dos veces" if name else
                                                 "un campo no tiene nombre"))
-        end = f.offset + int(fmt[2])
-        if f.offset < 0 or end > stride:
-            raise wire.WireError(f"{what}: el campo '{f.name}' ({kind}) va del byte {f.offset} al {end} y "
+        end = offset + int(fmt[2])
+        if offset < 0 or end > stride:
+            raise wire.WireError(f"{what}: el campo '{name}' ({kind}) va del byte {offset} al {end} y "
                                  f"{stride_name} es {stride}: se sale")
-        seen.add(f.name)
-        names.append(f.name)
+        seen.add(name)
+        names.append(name)
         formats.append(fmt)
-        spans.append((f.offset, end, f.name))
+        spans.append((offset, end, name))
     ordered = sorted(spans)
     for (_, end, a), (start, _, b) in zip(ordered, ordered[1:]):
         if start < end:
@@ -186,10 +196,10 @@ def cloud_as_array(self):
     np = _np("PointCloud.as_array()")
     dt = _dtype(np, self.fields, self.point_stride, "PointCloud", "point_stride")
     data = _view(self.data, "PointCloud")
-    if data.nbytes % self.point_stride:
+    if data.nbytes % dt.itemsize:
         raise wire.WireError(f"PointCloud: 'data' mide {data.nbytes} bytes y no es un número entero de puntos de "
-                             f"{self.point_stride} bytes (point_stride)")
-    return np.ndarray((data.nbytes // self.point_stride,), dtype=dt, buffer=data)
+                             f"{dt.itemsize} bytes (point_stride)")
+    return np.ndarray((data.nbytes // dt.itemsize,), dtype=dt, buffer=data)
 
 
 def _cloud_from_array(mod, cls, array, fields=None, *, timestamp=None, frame_id="", pose=None):
@@ -238,18 +248,22 @@ def grid_as_array(self):
     Para navegar con un mapa de ocupación usa occupancy(), que además revisa que lo sea."""
     np = _np("Grid.as_array()")
     dt = _dtype(np, self.fields, self.cell_stride, "Grid", "cell_stride")
-    _check_cell(self.cell_size.x, self.cell_size.y, "Grid")
-    if self.column_count <= 0:
-        raise wire.WireError(f"Grid: column_count es {self.column_count}: un mapa tiene al menos una columna")
-    if self.row_stride < self.column_count * self.cell_stride:
-        raise wire.WireError(f"Grid: row_stride es {self.row_stride} y un renglón de {self.column_count} columnas de "
-                             f"{self.cell_stride} bytes mide {self.column_count * self.cell_stride}")
+    try:
+        _check_cell(self.cell_size.x, self.cell_size.y, "Grid")
+    except (AttributeError, TypeError):
+        raise wire.WireError(f"Grid: cell_size es {self.cell_size!r}: debe ser un Vector2(x, y), en metros") from None
+    cell = dt.itemsize
+    columns, row = _whole(self.column_count, "Grid: column_count"), _whole(self.row_stride, "Grid: row_stride")
+    if columns <= 0:
+        raise wire.WireError(f"Grid: column_count es {columns}: un mapa tiene al menos una columna")
+    if row < columns * cell:
+        raise wire.WireError(f"Grid: row_stride es {row} y un renglón de {columns} columnas de {cell} bytes mide "
+                             f"{columns * cell}")
     data = _view(self.data, "Grid")
-    if data.nbytes % self.row_stride:
+    if data.nbytes % row:
         raise wire.WireError(f"Grid: 'data' mide {data.nbytes} bytes y no es un número entero de renglones de "
-                             f"{self.row_stride} bytes (row_stride)")
-    cells = np.ndarray((data.nbytes // self.row_stride, self.column_count), dtype=dt, buffer=data,
-                       strides=(self.row_stride, self.cell_stride))
+                             f"{row} bytes (row_stride)")
+    cells = np.ndarray((data.nbytes // row, columns), dtype=dt, buffer=data, strides=(row, cell))
     return cells[self.fields[0].name] if len(self.fields) == 1 else cells
 
 
@@ -272,7 +286,7 @@ def _cell_size(mod, value, what: str):
 def _grid_from_array(mod, cls, array, cell_size, field=None, *, timestamp=None, frame_id="", pose=None,
                      what="Grid.from_array"):
     np = _np(what)
-    a = _array(np, array, what)
+    a = _array(np, array, what, _FILL_MAP)
     if a.ndim != 2:
         raise wire.WireError(f"{what}: se esperaba un arreglo (renglones, columnas), no de forma {a.shape}"
                              + (": para varios valores por celda, usa un arreglo con campos con nombre"
@@ -304,35 +318,68 @@ def _check_occupancy(a, what: str) -> None:
 
 
 def _occupancy_recipe(np, a) -> str:
-    """Cómo pasar `a` (que no trae enteros) a un mapa de ocupación, según lo que trae. Solo da una receta si es la que
-    le toca: con la otra, una pared podría quedar libre. Ninguna se sale de int8."""
+    """Cómo armar un mapa de ocupación con `a` (que no trae enteros), según lo que trae: la llamada completa, para
+    copiarla. Solo da una receta si es la que le toca: con la otra, una pared podría quedar libre. Ninguna se sale de
+    int8."""
+    def call(cells: str, occupied: int = 100) -> str:
+        return f"Grid.from_occupancy({cells}.astype(np.int8), cell_size, occupied={occupied})"
+
     if a.dtype.kind == "b":
-        return ". Si True es ocupado: np.where(a, 100, 0).astype(np.int8)"
+        return ". Si True es ocupado: " + call("a", 1)
     if a.dtype.kind != "f":
         return ""
     known = a[~np.isnan(a)]
     low, high = (float(known.min()), float(known.max())) if known.size else (0.0, 0.0)
     if low < -1 or high > 100 or ((known < 0) & (known != -1)).any():
-        return f". Van de {low:g} a {high:g}: no son por cientos (0 a 100) ni probabilidades (0 a 1), con -1 en lo que no se sabe"
+        return (f". Van de {low:g} a {high:g}: no son por cientos (0 a 100) ni probabilidades (0 a 1), con -1 en lo que "
+                f"no se sabe")
     # -1 y NaN: no se sabe.
     if high <= 1:
-        return ". Van de 0 a 1, como probabilidades: np.where(a >= 0, np.round(a * 100), -1).astype(np.int8)"
+        return ". Van de 0 a 1, como probabilidades: " + call("np.where(a >= 0, np.round(a * 100), -1)")
     if known.size < a.size:
-        return ". Ya van de -1 a 100, con NaN: np.where(np.isnan(a), -1, np.round(a)).astype(np.int8)"
-    return ". Ya van de -1 a 100: np.round(a).astype(np.int8)"
+        return ". Ya van de -1 a 100, con NaN: " + call("np.where(np.isnan(a), -1, np.round(a))")
+    return ". Ya van de -1 a 100: " + call("np.round(a)")
 
 
-def _grid_from_occupancy(mod, cls, array, cell_size, *, timestamp=None, frame_id="", pose=None):
+_OCCUPIED = ("occupied=1 si trae -1, 0 y 1 (no se sabe, libre, ocupado); occupied=100 si va de -1 a 100 (-1 no se sabe, "
+             "0 libre, 100 ocupado, y lo de en medio, qué tan probable es, en por ciento)")
+_warned_one = False
+
+
+def _warn_one(what: str) -> None:
+    """Un aviso, una vez por proceso, y no un error: un mapa donde lo más ocupado es 1 % existe, y un nodo no debe caerse
+    según lo que vea el robot."""
+    global _warned_one
+    if not _warned_one:
+        _warned_one = True
+        print(f"[agmen] ⚠ {what}: el valor más alto del mapa es 1, que con occupied=100 es 1 % ocupado (casi libre). Si "
+              f"en tu mapa 1 es ocupado, usa occupied=1. (Este aviso sale una sola vez.)", file=sys.stderr, flush=True)
+
+
+def _grid_from_occupancy(mod, cls, array, cell_size, *, occupied=None, timestamp=None, frame_id="", pose=None):
     what = "Grid.from_occupancy"
     np = _np(what)
-    a = _array(np, array, what)
+    if arrow.is_masked(array) and array.dtype.kind in "ub":          # en uint8 no cabe -1, y en bool -1 es True
+        hint = "Llena esos lugares con -1 (no se sabe): arreglo.astype(np.int64).filled(-1)"
+    else:
+        hint = "Llena esos lugares con -1 (no se sabe): arreglo.filled(-1)"
+    a = _array(np, array, what, hint)
     if a.dtype.kind not in "iu":
         raise wire.WireError(f"{what}: se esperaban enteros ({_VALORES}) y llegó {a.dtype}{_occupancy_recipe(np, a)}")
-    _check_occupancy(a, what)
-    if a.size and a.max() == 1:            # casi siempre es 0/1 = libre/ocupado, y se leería como 1 % ocupado
-        raise wire.WireError(f"{what}: el valor más alto es 1, que aquí es 1 % ocupado (casi libre). Si 1 es ocupado: "
-                             f"np.where(a == 1, 100, a).astype(np.int8). Si de verdad es 1 %: "
-                             f"Grid.from_array(a.astype(np.int8), cell_size, \"{OCCUPANCY}\")")
+    if occupied is None:
+        raise wire.WireError(f"{what}: di con occupied= qué número es «ocupado» en tu arreglo: {_OCCUPIED}")
+    if not isinstance(occupied, (int, np.integer)) or isinstance(occupied, bool) or occupied not in (1, 100):
+        raise wire.WireError(f"{what}: occupied es {occupied!r} y solo puede ser 1 o 100: {_OCCUPIED}")
+    if occupied == 1:
+        bad = (a < -1) | (a > 1)
+        if bad.any():
+            raise wire.WireError(f"{what}: hay una celda en {int(a[bad][0])} y con occupied=1 solo van -1 (no se sabe), "
+                                 f"0 (libre) y 1 (ocupado). Si tu mapa va de -1 a 100, usa occupied=100")
+        a = np.where(a == 1, 100, a)
+    else:
+        _check_occupancy(a, what)
+        if a.size and a.max() == 1:
+            _warn_one(what)
     return _grid_from_array(mod, cls, a.astype("i1", copy=False), cell_size, OCCUPANCY, timestamp=timestamp,
                             frame_id=frame_id, pose=pose, what=what)
 
@@ -341,9 +388,13 @@ def grid_occupancy(self):
     """El mapa de ocupación como int8 de (renglones, columnas), sin copiar: -1 no se sabe, 0 libre, 100 ocupado.
     Error si esta Grid no es un mapa de ocupación o si una celda trae otro valor."""
     what = "Grid.occupancy()"
-    if [(f.name, f.type) for f in self.fields] != [(OCCUPANCY, _INT8)]:
+    try:
+        found = [(f.name, f.type) for f in self.fields]
+    except (AttributeError, TypeError):
+        return grid_as_array(self)              # da el error de fields mal armado
+    if found != [(OCCUPANCY, _INT8)]:
         raise wire.WireError(f"{what}: un mapa de ocupación trae un solo campo, '{OCCUPANCY}' (INT8), y este trae "
-                             + (", ".join(f"'{f.name}' ({f.type})" for f in self.fields) or "ninguno"))
+                             + (", ".join(f"'{name}' ({kind})" for name, kind in found) or "ninguno"))
     a = grid_as_array(self)
     _check_occupancy(a, what)
     return a
@@ -485,11 +536,14 @@ def trajectory_check(self) -> None:
     - ninguna posición es NaN ni infinita; en los demás, NaN es "no lo mando" e infinito es un error.
 
     No revisa que N ni los límites sean los de tu robot: eso lo sabe quien lo mueve."""
+    if not isinstance(self.joints, str):
+        raise wire.WireError(f"JointTrajectory: joints es {self.joints!r}: va el nombre de su grupo de [[joints]], como "
+                             f"texto")
     if not self.joints:
         raise wire.WireError("JointTrajectory: no dice qué articulaciones mueve (joints está vacío): pon el nombre de "
                              "su grupo de [[joints]]")
     times = self.time_from_start
-    _no_mask(times, "JointTrajectory: time_from_start")
+    _no_mask(times, "JointTrajectory: time_from_start", _FILL_NONE)
     try:
         T = len(times)
         start = max(operator.index(self.timestamp), 0)
@@ -535,7 +589,7 @@ def _check_finite(name: str, data, columns: int, nan_ok: bool) -> None:
     def at(k):
         return name if k is None else f"{name}[{k // columns}, {k % columns}]"
 
-    _no_mask(data, f"JointTrajectory: {name}")
+    _no_mask(data, f"JointTrajectory: {name}", _FILL_NAN if nan_ok else _FILL_NONE)
     data = _travels(data, at)
     for bad, text in (("nan", "NaN"), ("inf", "infinito")):
         if bad == "nan" and nan_ok:
@@ -562,13 +616,15 @@ def trajectory_from_array(cls, positions, time_from_start, joints, *, velocities
     [[joints]] en robot.toml (ej. "brazo"). Lo que no des queda vacío. Quien la recibe y mueve el robot llama a check()."""
     what = "JointTrajectory.from_array"
     np = _np(what)
-    times = _array(np, time_from_start, f"{what}: time_from_start")
+    times = _array(np, time_from_start, f"{what}: time_from_start", _FILL_NONE)
     if times.ndim != 1 or (times.size and times.dtype.kind not in "iu"):
         raise wire.WireError(f"{what}: time_from_start es una lista de nanosegundos enteros (cada 20 ms: np.arange(T) * "
                              f"20_000_000), no un arreglo {times.dtype} de forma {times.shape}")
     empty = np.zeros((0, 0), dtype="<f4")
     given = {"positions": positions, "velocities": velocities, "accelerations": accelerations, "effort": effort}
-    matrices = {k: empty if v is None else _numbers(np, v, f"{what}: {k}", "<f4") for k, v in given.items()}
+    matrices = {k: empty if v is None else _numbers(np, v, f"{what}: {k}", "<f4",
+                                                    _FILL_NONE if k == "positions" else _FILL_NAN)
+                for k, v in given.items()}
     out = cls(timestamp=wire.now_ns() if timestamp is None else int(timestamp), joints=joints,
               time_from_start=times.tolist(), **matrices)
     trajectory_check(out)
@@ -595,11 +651,17 @@ def attach(mod) -> None:
         arreglo si es contiguo, little-endian y sin huecos; si no, la copia."""
         return _grid_from_array(mod, cls, array, cell_size, field, timestamp=timestamp, frame_id=frame_id, pose=pose)
 
-    def occupancy(cls, array, cell_size, *, timestamp=None, frame_id="", pose=None):
-        """Arma un mapa de ocupación desde enteros de (renglones, columnas), con el renglón 0 en y = 0: -1 no se sabe,
-        0 libre, 100 ocupado, y lo de en medio, qué tan probable es que esté ocupado, en por ciento. Con decimales, con
-        bool o si el valor más alto es 1 (0/1 = libre/ocupado) da un error que dice cómo convertirlo."""
-        return _grid_from_occupancy(mod, cls, array, cell_size, timestamp=timestamp, frame_id=frame_id, pose=pose)
+    def occupancy(cls, array, cell_size, *, occupied=None, timestamp=None, frame_id="", pose=None):
+        """Arma un mapa de ocupación desde enteros de (renglones, columnas), con el renglón 0 en y = 0. `occupied` es
+        obligatorio y dice qué número es «ocupado» en tu arreglo:
+
+            occupied=1      trae -1 (no se sabe), 0 (libre) y 1 (ocupado); el 1 se publica como 100
+            occupied=100    va de -1 a 100: -1 no se sabe, 0 libre, 100 ocupado, y lo de en medio, qué tan probable
+                            es que esté ocupado, en por ciento. Es lo que da occupancy()
+
+        Otro valor es un error: nada se recorta. Con decimales o con bool, el error dice cómo convertirlo."""
+        return _grid_from_occupancy(mod, cls, array, cell_size, occupied=occupied, timestamp=timestamp, frame_id=frame_id,
+                                    pose=pose)
 
     for f, name in ((cloud, "from_array"), (grid, "from_array"), (occupancy, "from_occupancy")):
         f.__name__ = name

@@ -33,6 +33,7 @@ Mapeo de tipos (RFC 0001 §5; tipos de almacenamiento de Arrow):
 from __future__ import annotations
 
 import struct
+import sys
 
 from . import schema as S
 
@@ -181,6 +182,24 @@ def _is_ndarray(v) -> bool:
     return hasattr(v, "dtype") and hasattr(v, "shape") and hasattr(v, "tobytes")
 
 
+def is_masked(v) -> bool:
+    """¿Es un arreglo con máscara de NumPy (np.ma)?"""
+    ma = sys.modules.get("numpy.ma")       # NumPy lo carga al usarlo: si no está, no hay ninguno
+    return ma is not None and isinstance(v, getattr(ma, "MaskedArray", ()))
+
+
+def mask_text(hint: str) -> str:
+    return (f"llegó un arreglo con máscara (np.ma) y la máscara no viaja: se publicaría justo lo que descartaste. "
+            f"{hint}")
+
+
+def _no_mask(v, where: str) -> None:
+    if is_masked(v):
+        fill = ("con arreglo.filled(np.nan)" if v.dtype.kind == "f" else
+                "con arreglo.filled(valor): un valor que quien lo lea no tome por una medida (en un mapa de ocupación, -1)")
+        raise S.SchemaError(f"'{where}': " + mask_text(f"Llena esos lugares {fill}"))
+
+
 class Tensor:
     """Un tensor sin NumPy: su forma y sus datos (una lista plana o un buffer).
 
@@ -251,12 +270,13 @@ class _Writer:
         total = 0
         for k, r in enumerate(rows):
             if _is_ndarray(r):
+                _no_mask(r, where)
                 np = np or _np()
                 a = np.ascontiguousarray(r, dtype=_NP_DTYPES[n.prim]).reshape(-1)
                 parts.append(memoryview(a).cast("B"))
                 total += a.size
             else:
-                seq = _flat(r)
+                seq = _flat(r, where)
                 parts.append(self.prim_bytes(n, seq, f"{where}[{k}]" if len(rows) > 1 else where))
                 total += len(seq)
         if len(parts) == 1:
@@ -297,7 +317,7 @@ class _Writer:
                 self.buf(b"")
                 self.buf(data)
             else:
-                flat = [x for v in values for x in _items(v)]
+                flat = [x for v in values for x in _items(v, where)]
                 self.write(c, flat, where + "[]")
         elif k == "fsl":
             c = n.child
@@ -311,7 +331,7 @@ class _Writer:
                 self.buf(b"")
                 self.buf(data)
             else:
-                flat = [x for v in values for x in _items(v)]
+                flat = [x for v in values for x in _items(v, where)]
                 self.write(c, flat, where)
         elif k == "struct":
             for name, c in zip(n.names, n.children, strict=True):
@@ -347,22 +367,22 @@ class _Writer:
             raise AssertionError(k)
 
 
-def _flat(v) -> list:
+def _flat(v, where: str = "") -> list:
     """Una secuencia de números (puede ser anidada, para T[N][M]) → lista plana."""
     if _is_ndarray(v):
+        _no_mask(v, where)
         return v.reshape(-1).tolist()
     out = []
     for x in v:
         if isinstance(x, (list, tuple)) or _is_ndarray(x):
-            out.extend(_flat(x))
+            out.extend(_flat(x, where))
         else:
             out.append(x)
     return out
 
 
-def _items(v) -> list:
-    if _is_ndarray(v):
-        return list(v)
+def _items(v, where: str) -> list:
+    _no_mask(v, where)
     return list(v)
 
 
@@ -432,6 +452,7 @@ def _text(v, where: str) -> bytes:
 def _blob(v, where: str):
     if isinstance(v, bytes):
         return v
+    _no_mask(v, where)
     if isinstance(v, str):
         raise S.SchemaError(f"'{where}' es bytes: pásale bytes, no texto (usa .encode() o el campo string)")
     try:

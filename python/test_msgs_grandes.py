@@ -207,6 +207,9 @@ class TestTrayectoria(unittest.TestCase):
         t = JointTrajectory(joints="b", time_from_start=[0], positions=agmen.Tensor((1, 1), [1.0]))
         self.assertEqual(self.revisa(t), "")
         # Lo que se revisa es lo que viaja: positions va en f32 y los tiempos en int64.
+        for joints in (5, None, b"brazo", ["brazo"]):
+            t = JointTrajectory(joints=joints, time_from_start=[0], positions=agmen.Tensor((1, 1), [1.0]))
+            self.assertIn(f"joints es {joints!r}: va el nombre de su grupo", self.revisa(t))
         T = agmen.Tensor
         for texto, kw in (
                 ("positions[0, 1] es 1e+39: no cabe en f32", {"positions": T((1, 2), [1.0, 1e39])}),
@@ -262,7 +265,7 @@ class TestTrayectoria(unittest.TestCase):
                 ("positions[0, 0] es NaN", (np.full((4, 3), np.nan), range(4)), {}),
                 ("effort tiene forma [3, 3]", (q, range(4)), {"effort": q[:3]}),
                 ("se esperaban números", (q.astype("U3"), range(4)), {}),
-                ("positions: llegó un arreglo con máscara", (np.ma.array(q, mask=q > 3), range(4)), {}),
+                ("una posición ni un tiempo pueden faltar", (np.ma.array(q, mask=q > 3), range(4)), {}),
                 ("time_from_start: llegó un arreglo con máscara", (q, np.ma.arange(4)), {}),
                 ("no cabe en un time", (q, range(4)), {"timestamp": 2**63 - 3})):
             with self.subTest(texto), self.assertRaises(wire.WireError) as cm:
@@ -398,6 +401,12 @@ class TestPointCloud(ConNumpy):
         for malos in (5, None, "xyz", [5], [PackedElementField(5, 0, N.FLOAT32)], [PackedElementField("x", "0", N.FLOAT32)]):
             with self.subTest(malos), self.assertRaisesRegex(wire.WireError, "fields (es una lista de|está vacío)"):
                 PointCloud(point_stride=4, fields=malos, data=bytes(4)).as_array()
+        for tipo in (np.uint32, np.int64):                      # un uint32 no da la vuelta al sumarle el tamaño
+            self.falla("va del byte 4294967295 al 4294967299 y point_stride es 8: se sale",
+                       nube([("x", tipo(2**32 - 1), N.FLOAT32)], 8, 8).as_array)
+        self.assertEqual(nube([("x", np.uint32(4), np.uint8(7))], np.uint32(8), 16).as_array().shape, (2,))
+        for malo in (None, "4", 4.0):
+            self.falla(f"PointCloud: point_stride es {malo!r}: debe ser un entero", nube([x], malo, 4).as_array)
         self.falla("'data' debe ser bytes", PointCloud(point_stride=4, fields=[PackedElementField(*x)],
                                                        data="hola").as_array)
 
@@ -420,7 +429,7 @@ class TestPointCloud(ConNumpy):
                 ("llegó ('x', 'y', 5)", (np.zeros((2, 3), "f4"), ("x", "y", 5))),
                 ("fields son los nombres", (np.zeros((2, 3), "f4"), {"x", "y", "z"})),       # un set no tiene orden
                 ("llegó un arreglo con máscara (np.ma)", (np.ma.zeros((2, 3), "f4"),)),
-                ("arreglo.filled(valor)", ([np.ma.zeros(3, "f4")] * 2,)),
+                ("arreglo.filled(np.nan)", ([np.ma.zeros(3, "f4")] * 2,)),
                 ("usa arreglo.reshape(-1)", (np.zeros((2, 2), [("x", "f4"), ("y", "f4")]),)),
                 ("el campo 'p' trae varios números", (np.zeros(2, [("x", "f4"), ("y", "f4"), ("p", "f4", 3)]),)),
                 ("se enciman", (np.zeros(2, np.dtype({"names": ["x", "y"], "formats": ["<f4", "<f4"],
@@ -431,7 +440,7 @@ class TestPointCloud(ConNumpy):
 class TestGrid(ConNumpy):
     def test_ocupacion(self):
         celdas = np.array([[-1, 0, 100], [50, -1, 1]])
-        mapa = Grid.from_occupancy(celdas, 0.05, frame_id="map", pose=Pose(Vector3(-1, -2, 0)))
+        mapa = Grid.from_occupancy(celdas, 0.05, occupied=100, frame_id="map", pose=Pose(Vector3(-1, -2, 0)))
         self.assertEqual([(f.name, f.offset, f.type) for f in mapa.fields], [("occupancy", 0, N.INT8)])
         self.assertEqual((mapa.column_count, mapa.row_stride, mapa.cell_stride, mapa.cell_size), (3, 3, 1, Vector2(0.05, 0.05)))
         payload = mapa.encode_payload()
@@ -440,19 +449,66 @@ class TestGrid(ConNumpy):
             self.assertEqual(a.dtype, np.int8)
             np.testing.assert_array_equal(a, celdas)
             self.assertTrue(np.shares_memory(a, np.frombuffer(payload, "u1")))
+        otra = Grid.from_occupancy(got.occupancy(), 0.05, occupied=100, timestamp=got.timestamp, frame_id="map",
+                                   pose=got.pose)
+        self.assertEqual(otra.encode_payload(), payload, "ida y vuelta: occupancy() → from_occupancy(occupied=100)")
         f = Grid.from_occupancy
-        self.falla("hay una celda en 101", f, [[0, 101]], 1)
-        self.falla("hay una celda en -2", f, [[0, -2]], 1)
-        self.falla("hay una celda en 255", f, np.full((2, 2), 255, "u1"), 1)    # el "no se sabe" de un PGM: no es -1
+        self.falla("hay una celda en 101", f, [[0, 101]], 1, occupied=100)
+        self.falla("hay una celda en -2", f, [[0, -2]], 1, occupied=100)
+        self.falla("hay una celda en 255", f, np.full((2, 2), 255, "u1"), 1, occupied=100)  # lo de un PGM: no es -1
         for vale in ([[0, 0]], [[-1, -1]], [[-1, 0]], [[0, 2]], [[0, 100]]):
-            self.assertEqual(f(vale, 1).occupancy().tolist(), vale)
+            self.assertEqual(f(vale, 1, occupied=100).occupancy().tolist(), vale)
 
-    def receta(self, a) -> str:
-        """La receta que da el error (lo que hay entre "np." y "int8)", la primera), o ""."""
+    def test_occupied_1(self):
+        f = Grid.from_occupancy
+        for dt in ("i1", "i8", "f2"):
+            a = np.array([[-1, 0, 1], [1, 1, 0]], "i1").astype(dt)
+            if dt == "f2":
+                self.falla("se esperaban enteros", f, a, 1, occupied=1)
+                continue
+            m = f(a, 1, occupied=1)
+            self.assertEqual(m.occupancy().tolist(), [[-1, 0, 100], [100, 100, 0]])
+            self.assertEqual(a.tolist(), [[-1, 0, 1], [1, 1, 0]], "el arreglo de quien publica no se toca")
+        self.assertEqual(f(np.array([[0, 1]], "u8"), 1, occupied=1).occupancy().tolist(), [[0, 100]])
+        self.assertEqual(f(np.zeros((0, 2), "i1"), 1, occupied=1).occupancy().shape, (0, 2))
+        for malo, a in ((50, [[0, 50]]), (100, [[0, 1, 100]]), (-2, [[1, -2]]), (2, [[2]]),
+                        (255, np.array([[1, 255]], "u1"))):                         # nada se recorta
+            self.falla(f"hay una celda en {malo} y con occupied=1 solo van", f, a, 1, occupied=1)
+
+    def test_occupied_es_obligatorio(self):
+        f = Grid.from_occupancy
+        for a in ([[0, 1]], [[0, 100]], [[0, 0]]):                                  # siempre, no según los datos
+            with self.assertRaises(wire.WireError) as cm:
+                f(a, 1)
+            for parte in ("di con occupied=", "occupied=1 si trae -1, 0 y 1 (no se sabe, libre, ocupado)",
+                          "occupied=100 si va de -1 a 100"):
+                self.assertIn(parte, str(cm.exception))
+        for malo in (True, 0, 50, 255, "1", 1.0, np.array([1, 2])):
+            self.falla("solo puede ser 1 o 100", f, [[0]], 1, occupied=malo)
+        self.assertEqual(f([[0, 1]], 1, occupied=np.int64(1)).occupancy().tolist(), [[0, 100]])
+        with self.assertRaises(TypeError):
+            f([[0]], 1, 100)                                                        # solo por nombre
+
+    def test_maximo_1_avisa_una_vez(self):
+        """Con occupied=100, un máximo de 1 nunca es un error: un aviso, una sola vez por proceso."""
+        script = ("from agmen import msgs\n"
+                  "for numpy in (False, True):\n"
+                  "    G = msgs.types(numpy).Grid\n"
+                  "    for a in ([[0, 0]], [[0, 2]], [[0, 1]], [[-1, 1]]):\n"
+                  "        assert G.from_occupancy(a, 1, occupied=100).occupancy().tolist() == a\n"
+                  "        G.from_occupancy([[0, 1]], 1, occupied=1)\n")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(HERE)}
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count("⚠"), 1, r.stderr)
+        self.assertIn("es 1 % ocupado (casi libre). Si en tu mapa 1 es ocupado, usa occupied=1", r.stderr)
+
+    def receta(self, a, **kw) -> str:
+        """La receta que da el error (la llamada completa), o ""."""
         with self.assertRaises(wire.WireError) as cm:
-            Grid.from_occupancy(a, 1)
-        m = re.search(r"np\..*?astype\(np\.int8\)", str(cm.exception))
-        return m.group(0) if m else ""
+            Grid.from_occupancy(a, 1, **kw)
+        m = re.search(r": (Grid\.from_occupancy\(.*\))$", str(cm.exception))
+        return m.group(1) if m else ""
 
     def test_las_recetas_no_danan_el_mapa(self):
         """Lo que dice el error, copiado y pegado, da el mapa correcto: una pared nunca queda libre."""
@@ -464,28 +520,24 @@ class TestGrid(ConNumpy):
                 (np.array([[0.5, nan, 1.0, 0.0, -1.0]]), [[50, -1, 100, 0, -1]]),
                 (np.array([[0.0, 1.0]], dtype="f2"), [[0, 100]]),
                 (np.zeros((1, 2)), [[0, 0]]), (np.full((1, 2), -1.0), [[-1, -1]]), (np.full((1, 2), nan), [[-1, -1]]),
-                (np.array([[True, False]]), [[100, 0]]),
-                (np.array([[0, 1, -1]]), [[0, 100, -1]]), (np.array([[0, 1, -1]], dtype="i1"), [[0, 100, -1]]),
-                (np.array([[1, 1]], dtype="u1"), [[100, 100]]), (np.array([[0, 1]], dtype="u8"), [[0, 100]])):
-            with self.subTest(a=a.tolist(), dtype=str(a.dtype)):
-                receta = self.receta(a)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error")                              # ni desborda ni convierte un NaN
-                    b = eval(receta, {"np": np, "a": a})
-                self.assertEqual(b.dtype, np.int8)
-                self.assertEqual(Grid.from_occupancy(b, 1).occupancy().tolist(), bien)
+                (np.array([[True, False]]), [[100, 0]])):
+            for kw in ({}, {"occupied": 1}, {"occupied": 100}):
+                with self.subTest(a=a.tolist(), dtype=str(a.dtype), **kw):
+                    receta = self.receta(a, **kw)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error")                          # ni desborda ni convierte un NaN
+                        mapa = eval(receta, {"np": np, "a": a, "Grid": Grid, "cell_size": 0.05})
+                    self.assertEqual(mapa.occupancy().tolist(), bien)
         # Lo que no se entiende no lleva receta: dice qué llegó.
         for a in ([[0.0, 255.0]], [[-2.0, 1.0]], [[0.0, math.inf]], [[-0.5, 1.0]], [[-0.5, 50.0]]):
             self.assertEqual(self.receta(a), "", a)
         self.falla("Van de 0 a 255: no son por cientos", Grid.from_occupancy, [[0.0, 255.0]], 1)
         self.assertEqual(self.receta([["a", "b"]]), "")
-        # Un 1 % de verdad se puede mandar, diciéndolo.
-        self.falla("aquí es 1 % ocupado (casi libre)", Grid.from_occupancy, [[0, 1]], 1)
-        self.assertEqual(Grid.from_array(np.array([[0, 1]], "i1"), 1, "occupancy").occupancy().tolist(), [[0, 1]])
 
     def test_occupancy_de_otra_cosa(self):
         self.falla("este trae 'altura' (FLOAT32)", Grid.from_array(np.zeros((2, 2), "f4"), 1, "altura").occupancy)
         self.falla("este trae ninguno", Grid().occupancy)
+        self.falla("fields es una lista de PackedElementField", Grid(cell_stride=1, fields=5).occupancy)
         self.falla("hay una celda en -100", Grid.from_array(np.full((2, 2), -100, "i1"), 1, "occupancy").occupancy)
 
     def test_un_campo_y_varios(self):
@@ -527,6 +579,11 @@ class TestGrid(ConNumpy):
                 ("fields está vacío", {"fields": []}),
                 ("de tipo UNKNOWN", {"fields": [PackedElementField("v")]}),
                 ("se enciman", {"fields": [PackedElementField("v", 0, N.FLOAT32), PackedElementField("w", 2, N.INT8)]}),
+                ("column_count es None: debe ser un entero", {"column_count": None}),
+                ("row_stride es '12': debe ser un entero", {"row_stride": "12"}),
+                ("cell_stride es None: debe ser un entero", {"cell_stride": None}),
+                ("mide 17179869180", {"column_count": np.uint32(2**32 - 1), "cell_stride": np.uint32(4)}),
+                ("cell_size es None: debe ser un Vector2", {"cell_size": None}),
                 ("cell_size es (0, 0)", {"cell_size": Vector2()}),
                 ("cell_size es (nan, 1)", {"cell_size": Vector2(math.nan, 1)}),
                 ("cell_size es (inf, 1)", {"cell_size": Vector2(math.inf, 1)}),
@@ -549,7 +606,15 @@ class TestGrid(ConNumpy):
                 ("llegó un arreglo con máscara", (np.ma.zeros((2, 2), "f4"), 1)),
                 ("no pases field=", (np.zeros((2, 2), [("a", "u1")]), 1, "b"))):
             self.falla(texto, f, *args)
-        self.falla("-1 en un mapa de ocupación", Grid.from_occupancy, np.ma.array([[0, 100]], mask=[[0, 1]]), 1)
+        # El error de la máscara dice qué poner, y copiado funciona: -1 en un mapa, nunca 0.
+        for dt in ("i1", "u1", "u4", "i8", "?", "f4"):
+            a = np.ma.array(np.array([[0, 1]], dt), mask=[[0, 1]])
+            with self.subTest(dt), self.assertRaises(wire.WireError) as cm:
+                Grid.from_occupancy(a, 1, occupied=1)
+            lleno = eval(str(cm.exception).rsplit("(no se sabe): ", 1)[1], {"np": np, "arreglo": a})
+            if dt != "f4":
+                self.assertEqual(Grid.from_occupancy(lleno, 1, occupied=1).occupancy().tolist(), [[0, -1]])
+        self.falla("arreglo.filled(-1) si es un mapa de ocupación", f, np.ma.zeros((1, 1)), 1)
 
 
 class TestLaserScan(ConNumpy):
@@ -600,7 +665,7 @@ class TestDesdeUnAgmen(ConNumpy):
         for numpy in (False, True):
             t = msgs.types(numpy)
             self.assertIs(type(t.PointCloud.from_array(np.zeros((1, 3), "f4")).fields[0]), t.PackedElementField)
-            g = t.Grid.from_occupancy([[0]], 1)
+            g = t.Grid.from_occupancy([[0]], 1, occupied=1)
             self.assertIs(type(g.cell_size), t.Vector2)
             self.assertEqual(g.occupancy().tolist(), [[0]])
         u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
@@ -610,11 +675,32 @@ class TestDesdeUnAgmen(ConNumpy):
         """Sin timestamp, la hora del reloj de Agmen (en una simulación, la simulada), no la del sistema."""
         def armar(**kw):
             return (PointCloud.from_array(np.zeros((1, 3), "f4"), **kw), Grid.from_array(np.zeros((1, 1), "f4"), 1, **kw),
-                    Grid.from_occupancy([[0]], 1, **kw), LaserScan.from_array([1.0], 0, 0, **kw),
+                    Grid.from_occupancy([[0]], 1, occupied=100, **kw), LaserScan.from_array([1.0], 0, 0, **kw),
                     JointTrajectory.from_array([[1.0]], [0], "b", **kw))
         with mock.patch.object(wire, "now_ns", return_value=42):
             self.assertEqual([m.timestamp for m in armar()], [42] * 5)
             self.assertEqual([m.timestamp for m in armar(timestamp=0)], [0] * 5)        # 0 es una hora, no "no la di"
+
+    def test_mascara_puesta_directo_en_un_campo(self):
+        """Publicar sin pasar por from_array() ni check(): el mismo error, en cualquier tipo arrow."""
+        u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
+        f8, i8 = np.ma.array([1.0, 9.0], mask=[0, 1]), np.ma.array([1, 9], mask=[0, 1])
+        matriz = np.ma.array([[1.0, 9.0]], mask=[[0, 1]], dtype="f4")
+        nan, valor = "arreglo.filled(np.nan)", "(en un mapa de ocupación, -1)"
+        for campo, pista, m in (
+                ("ranges", nan, LaserScan(ranges=f8)), ("intensities", nan, LaserScan(intensities=f8.astype("f4"))),
+                ("ranges", nan, LaserScan(ranges=[f8])), ("ranges", valor, LaserScan(ranges=[1.0, i8])),
+                ("data", valor, Grid(data=i8.astype("i1"))), ("data", valor, PointCloud(data=i8.astype("u1"))),
+                ("positions", nan, JointTrajectory(positions=matriz)),
+                ("effort", nan, JointTrajectory(effort=agmen.Tensor((1, 2), matriz.reshape(-1)))),
+                ("time_from_start", valor, JointTrajectory(time_from_start=i8)),
+                ("capas[].pesos", nan, u.Red(capas=[u.Capa(pesos=matriz.reshape(1, 1, 2))]))):
+            with self.subTest(campo, tipo=type(m).__name__):
+                with self.assertRaises(ValueError) as cm:
+                    m.encode_payload()
+                self.assertTrue(str(cm.exception).startswith(f"'{campo}"), cm.exception)
+                self.assertIn("llegó un arreglo con máscara (np.ma) y la máscara no viaja", str(cm.exception))
+                self.assertIn(pista, str(cm.exception))
 
     def test_imagen_con_mascara(self):
         self.falla("Imagen.from_array: llegó un arreglo con máscara", msgs.Imagen.from_array, np.ma.zeros((2, 2), "u1"))
