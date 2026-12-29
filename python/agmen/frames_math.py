@@ -1,5 +1,5 @@
 """agmen.frames_math — las cuentas de los marcos de referencia (RFC 0013 §3.6 a §3.8). Funciones puras: ni red, ni
-hilos, ni reloj. Lo usan `agmen frame` y, después, la biblioteca de marcos.
+hilos, ni reloj. Lo usan `agmen frame` y la biblioteca de marcos (agmen.frames).
 
 Convenciones (§3.2): metros y radianes, ejes de mano derecha, y una rotación es (x, y, z, w), con w al final.
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -109,6 +110,30 @@ def apply(t: Rigid, point: Sequence[float]) -> Vector:
     return (t.translation[0] + x, t.translation[1] + y, t.translation[2] + z)
 
 
+def slerp(a: Rotation, b: Rotation, u: float) -> Rotation:
+    """El giro que está a `u` (0 a 1) del camino más corto de `a` a `b`, a velocidad constante (§3.8). `q` y `−q` son la
+    misma rotación: si vienen con signos contrarios, se le cambia a `b`. A media vuelta exacta hay dos caminos igual de
+    cortos: va por el de los signos que traen."""
+    if sum(x * y for x, y in zip(a, b)) < 0.0:
+        b = (-b[0], -b[1], -b[2], -b[3])
+    # El ángulo sale de la suma y la resta, no de un arco coseno: así no pierde cifras con dos giros casi iguales.
+    angle = 2.0 * math.atan2(math.hypot(*(y - x for x, y in zip(a, b))), math.hypot(*(y + x for x, y in zip(a, b))))
+    s = math.sin(angle)
+    if s < 1e-12:                                            # el mismo giro
+        return a
+    ka, kb = math.sin((1.0 - u) * angle) / s, math.sin(u * angle) / s
+    return unit([ka * x + kb * y for x, y in zip(a, b)])
+
+
+def interpolate(a: Rigid | float, b: Rigid | float, u: float) -> Rigid | float:
+    """Lo que hay a `u` (0 a 1) entre dos muestras: en línea recta la posición y por el camino más corto el giro. Entre
+    dos posiciones de una articulación, en línea recta: una rueda no se "envuelve" (§3.2)."""
+    if not isinstance(a, tuple):
+        return a + (b - a) * u
+    (ax, ay, az), (bx, by, bz) = a.translation, b.translation
+    return Rigid((ax + (bx - ax) * u, ay + (by - ay) * u, az + (bz - az) * u), slerp(a.rotation, b.rotation, u))
+
+
 def rpy_deg(q: Rotation) -> Vector:
     """Alabeo, cabeceo y guiñada en grados: lo contrario de rpy_deg de robot.toml (§3.2, Rz · Ry · Rx). Con el cabeceo
     en ±90° hay muchas respuestas (alabeo y guiñada giran sobre lo mismo): da la que tiene alabeo 0."""
@@ -171,7 +196,11 @@ def parent_from_frame(frame, moved: Rigid | float | None = None) -> Rigid:
 def similar(name: str, options) -> str | None:
     """El nombre más parecido a `name`, o None."""
     options = list(options)
-    same = next((o for o in options if o.casefold() == name.casefold()), None)
+
+    def plain(text: str) -> str:                             # sin mayúsculas, y cada tilde junto con su letra
+        return unicodedata.normalize("NFC", text).casefold()
+
+    same = next((o for o in options if plain(o) == plain(name)), None)
     if same is not None:
         return same
     close = difflib.get_close_matches(name, options, n=1)
@@ -241,9 +270,11 @@ class Tree:
         """El `Frame` con ese nombre. FrameError UNKNOWN_FRAME, con el más parecido, si no está."""
         frame = self.frames.get(name)
         if frame is None:
+            from .frames_config import _meant                # dice con códigos los nombres que se ven iguales
+
             near = similar(name, self.frames)
             raise FrameError("UNKNOWN_FRAME", f"'{name}' no está en /frames. " + (
-                f"¿Quisiste decir '{near}'?" if near is not None else
+                _meant(name, near) if near is not None else
                 f"Marcos: {_some(self.frames)}" if self.frames else "Ese árbol no tiene ningún marco"))
         return frame
 

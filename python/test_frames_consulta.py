@@ -1,0 +1,1071 @@
+"""agmen.frames: las consultas de marcos en el tiempo (RFC 0013 §3.8 y §3.9).
+
+- Los casos compartidos con C++ y JavaScript (tests/vectors/marcos_consulta.json): cada motivo con su texto.
+- Contra una cuenta independiente con matrices de NumPy (el Oraculo de tests/vectors/generar_marcos.py): árboles, tiempos y
+  articulaciones al azar, en el borde del historial y con muestras en desorden.
+- En vivo, con un hub de verdad: el ejemplo del RFC, qué se escucha, @frames.on, el reloj en pausa, el cierre.
+- Una grabación contesta lo mismo que en vivo.
+
+    python -m unittest discover -s python
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import importlib.util
+import io
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import agmen  # noqa: E402
+from agmen import clock, frames as fr, frames_buffer as fb, frames_math as fm, frames_pub, msgs, wire  # noqa: E402
+from agmen import hub as hubmod  # noqa: E402
+from agmen.clock import Clock  # noqa: E402
+from agmen.frames import LATEST, FrameError, Frames  # noqa: E402
+from agmen.record import Recorder  # noqa: E402
+
+try:
+    import numpy as np
+except ImportError:          # el CI lo instala; sin NumPy, esas pruebas se saltan y lo dicen
+    np = None
+
+VECTORS = HERE.parent / "tests" / "vectors"
+SEC = fb.SEC
+
+
+def generador():
+    spec = importlib.util.spec_from_file_location("generar_marcos", VECTORS / "generar_marcos.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def arbol(d: dict) -> msgs.FrameTree:
+    """El FrameTree de un diccionario como los de marcos_consulta.json."""
+    v, q = (lambda x: msgs.Vector3(*x)), (lambda x: msgs.Quaternion(*x))
+    frames = [msgs.Frame(name=f["name"], parent=f.get("parent", ""), kind=msgs.FrameKind(f["kind"]),
+                         translation=v(f.get("translation", (0, 0, 0))), rotation=q(f.get("rotation", (0, 0, 0, 1))),
+                         topic=f.get("topic", ""), hold_ms=f.get("hold_ms", 0), joint=f.get("joint", ""),
+                         joint_type=msgs.JointType(f.get("joint_type", 0)), axis=v(f.get("axis", (0, 0, 0))))
+              for f in d["frames"]]
+    joints = [msgs.JointGroup(name=g["name"], state=g["state"], command="", names=g["names"], kp=[], kd=[])
+              for g in d.get("joints", [])]
+    return msgs.FrameTree(robot="r", profile="real", version=d.get("version", 1), frames=frames, joints=joints,
+                          topics=[msgs.TopicFrame(**t) for t in d.get("topics", [])])
+
+
+def pose(valor) -> msgs.Pose:
+    return msgs.Pose(position=msgs.Vector3(*valor[:3]), orientation=msgs.Quaternion(*valor[3:]))
+
+
+def estado(valor):
+    n = len(valor)
+    return msgs.JointState[n](position=[math.nan if x is None else x for x in valor], velocity=[0.0] * n, effort=[0.0] * n)
+
+
+def paquete(m, topic: str, t: int, clock: int = 0, source: int = 7) -> bytes:
+    return bytes(wire.encode(m, 0, t, t, topic=topic, source_id=source, clock=clock))
+
+
+def esperar(que, segundos: float = 5.0) -> bool:
+    end = time.monotonic() + segundos
+    while time.monotonic() < end:
+        if que():
+            return True
+        time.sleep(0.005)
+    return bool(que())
+
+
+class Comparar(unittest.TestCase):
+    def igual(self, r, translation, rotation, age, held, donde="", tol=1e-9):
+        self.assertTrue(r, f"{donde}: {r}")
+        t, q = r.transform.translation, r.transform.rotation
+        for a, b in zip((t.x, t.y, t.z), translation, strict=True):
+            self.assertAlmostEqual(a, b, delta=tol, msg=donde)
+        q = (q.x, q.y, q.z, q.w)
+        signo = math.copysign(1.0, sum(a * b for a, b in zip(q, rotation)))
+        for a, b in zip(q, rotation, strict=True):
+            self.assertAlmostEqual(a, signo * b, delta=tol, msg=donde)
+        self.assertAlmostEqual(math.hypot(*q), 1.0, delta=1e-12)
+        self.assertEqual(r.held, held, donde)
+        if age is None:
+            self.assertTrue(math.isnan(r.age), donde)
+        else:
+            self.assertAlmostEqual(r.age, age, delta=1e-9, msg=donde)
+
+
+class TestVectores(Comparar):
+    """tests/vectors/marcos_consulta.json. No necesita NumPy."""
+
+    def test_casos(self):
+        data = json.loads((VECTORS / "marcos_consulta.json").read_text(encoding="utf-8"))
+        self.assertGreater(len(data["casos"]), 20)
+        motivos = set()
+        for caso in data["casos"]:
+            with self.subTest(caso["nombre"]):
+                motivos |= self.correr(caso, data["tolerancia"])
+        self.assertEqual(motivos - {""}, {"NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "NO_TREE",
+                                          "OTHER_CLOCK"})
+
+    def correr(self, caso, tol) -> set:
+        dicho, motivos = {}, set()
+        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"])
+        b.clock = caso["clock"]
+        for i, p in enumerate(caso["pasos"]):
+            donde = f"{caso['nombre']}, paso {i}: {json.dumps(p, ensure_ascii=False)[:300]}"
+            if "tree" in p:
+                b.set_tree(arbol(p["tree"]))
+            elif "tree_note" in p:
+                b.tree_note = p["tree_note"]
+            elif "note" in p:
+                b.feed(p["topic"]).note = p["note"]
+            elif "wrong_type" in p:
+                b.wrong_type(p["topic"], p["wrong_type"])
+            elif "sample" in p:
+                valor = [math.nan if x is None else x for x in p.get("pose", p.get("position"))]
+                b.add(p["sample"], int(p["t"]), p["clock"], p["source"], pose(valor) if "pose" in p else estado(valor))
+            elif "counts" in p:
+                f = b.feed(p["counts"])
+                self.assertEqual((f.received, f.used, dict(f.discarded)), (p["received"], p["used"], p["discarded"]), donde)
+            elif "said" in p:
+                self.assertEqual(list(dicho.values()), p["said"], donde)
+            else:
+                r = self.preguntar(b, **p["lookup"])
+                motivos.add(r.reason)
+                if "reason" in p:
+                    self.assertEqual((bool(r), r.reason), (False, p["reason"]), f"{donde}\n{r}")
+                    self.assertTrue(math.isnan(r.age) and r.transform is None and not r.held, donde)
+                    if "text" in p:
+                        self.assertEqual(r.text, p["text"], donde)
+                    self.assertTrue(r.text.startswith(p.get("starts", "")), f"{donde}\n{r}")
+                elif "translation" in p:
+                    self.igual(r, p["translation"], p["rotation"], p["age"], p["held"], donde, tol)
+        return motivos
+
+    @staticmethod
+    def preguntar(b, source, target, now, at=None, source_time=None, target_time=None, fixed=None):
+        def ns(x):
+            return LATEST if x == "LATEST" else None if x is None else int(x)
+
+        if fixed is None:
+            return b.lookup(source, target, ns(at), ns(now))
+        return b.lookup_two(source, ns(source_time), target, ns(target_time), fixed, ns(now))
+
+    @unittest.skipIf(np is None, "necesita NumPy")
+    def test_el_archivo_es_el_del_generador(self):
+        """Quien cambia el generador vuelve a escribir el archivo."""
+        def parecido(a, b, donde):
+            if isinstance(a, float) and isinstance(b, float):
+                return self.assertAlmostEqual(a, b, delta=1e-8, msg=donde)
+            self.assertEqual(type(a), type(b), donde)
+            if isinstance(a, dict):
+                self.assertEqual(list(a), list(b), donde)
+                return [parecido(a[k], b[k], f"{donde}.{k}") for k in a]
+            if isinstance(a, list):
+                self.assertEqual(len(a), len(b), donde)
+                return [parecido(x, y, f"{donde}[{i}]") for i, (x, y) in enumerate(zip(a, b))]
+            self.assertEqual(a, b, donde)
+
+        hechos = json.loads(json.dumps([c.caso for c in generador().casos()]))
+        parecido(json.loads((VECTORS / "marcos_consulta.json").read_text(encoding="utf-8"))["casos"], hechos,
+                 "corre: python tests/vectors/generar_marcos.py")
+
+
+@unittest.skipIf(np is None, "necesita NumPy")
+class TestContraElOraculo(Comparar):
+    """Muchos más casos al azar que los del archivo, con el historial lleno y recortado."""
+
+    def test_al_azar(self):
+        g, contestadas, motivos = generador(), 0, {}
+        for semilla in range(40):
+            rng = random.Random(semilla)
+            tree = g.al_azar(rng)
+            grabacion = semilla % 5 == 4
+            o, b = g.Oraculo(tree, grabacion), fb.Buffer(keep=None if grabacion else fb.HISTORY_NS, recorded=grabacion)
+            b.set_tree(arbol(tree))
+            nombres, relojes = [f["name"] for f in tree["frames"]], {t: 0 for t in g.topics(tree)}
+            for n in nombres:
+                b.lookup(n, "m0", 0)
+            for vuelta in range(300):
+                for topic in relojes:
+                    relojes[topic] += rng.choice((2, 10, 40, 120)) * 1_000_000
+                    atras = 0
+                    if rng.random() < 0.1:                   # desorden, justo en el borde de 1 s, o un reinicio
+                        atras = rng.choice((1, SEC, SEC + 1, rng.randrange(SEC))) if rng.random() < 0.2 else rng.randrange(
+                            200_000_000)
+                    t = relojes[topic] - atras
+                    if atras > SEC:
+                        relojes[topic] = t
+                    valor = g.valor_al_azar(rng, tree, topic, 0.03)
+                    o.add(topic, t, valor)
+                    b.add(topic, t, 0, 1, pose(valor) if topic != "/estado" else estado(valor))
+                if vuelta % 60 == 59:
+                    for _ in range(12):
+                        contestadas += self.comparar(rng, o, b, nombres, max(relojes.values(), default=SEC), motivos)
+        self.assertGreater(contestadas, 700)
+        self.assertGreater(min(motivos["NOT_YET"], motivos["TOO_OLD"]), 50)
+
+    def comparar(self, rng, o, b, nombres, fin, motivos) -> bool:
+        source, target = rng.choice(nombres), rng.choice(nombres)
+        bordes = [t + d for f in o.camino(source, target) if f["kind"] for m in [o.muestras(f)] if m
+                  for t in (min(m), max(m), max(m) - fb.HISTORY_NS, rng.choice(list(m))) for d in (-1, 0, 1)]
+        ats = [rng.choice(["LATEST", rng.randint(0, fin), rng.randint(max(0, fin - 10 * SEC), fin), *bordes])
+               for _ in range(2)]
+        mio = [LATEST if at == "LATEST" else at for at in ats]
+        if rng.random() < 0.3:
+            fijo = rng.choice(nombres)
+            esperado = o.dos(source, ats[0], target, ats[1], fijo, fin)
+            r = b.lookup_two(source, mio[0], target, mio[1], fijo, fin)
+        else:
+            esperado, r = o.consulta(source, target, ats[0], fin), b.lookup(source, target, mio[0], fin)
+        donde = f"{source} → {target} en {ats}"
+        if isinstance(esperado, str):
+            self.assertEqual(r.reason, esperado, donde)
+            motivos[esperado] = motivos.get(esperado, 0) + 1
+            return False
+        m, age, held = esperado
+        self.igual(r, m[:3, 3], generador_cuaternion(m), age, held, donde)
+        p = np.array([[1.0, -2.0, 0.5], [0.0, 0.0, 0.0]])
+        np.testing.assert_allclose(r.apply(p), p @ m[:3, :3].T + m[:3, 3], atol=1e-9)
+        return True
+
+
+def generador_cuaternion(m):
+    return _G.cuaternion(m[:3, :3])
+
+
+_G = generador() if np is not None else None
+
+
+class TestResultado(unittest.TestCase):
+    def setUp(self):
+        self.r = fb.FrameResult(fm.Rigid((1.0, 2.0, 3.0), (0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5))), 0.0)   # 90° en z
+
+    def cerca(self, a, b):
+        self.assertEqual(len(a), len(b))
+        for x, y in zip(a, b):
+            self.assertAlmostEqual(x, y, delta=1e-12)
+
+    def test_apply_sin_numpy(self):
+        self.cerca(self.r.apply((1, 0, 0)), (1, 3, 3))
+        self.assertIsInstance(self.r.apply((1, 0, 0)), tuple)
+        a, b = self.r.apply([(1, 0, 0), [0.0, 1.0, 0.0]])
+        self.cerca(a, (1, 3, 3))
+        self.cerca(b, (0, 2, 3))
+        self.assertEqual(self.r.apply([]), [])
+        self.assertEqual(len(self.r.apply((p for p in [(0, 0, 0)] * 3))), 3)
+        for malo in [(1, 2)], [(1, 2, 3, 4)], (1, 2):
+            with self.assertRaisesRegex(ValueError, "3 números"):
+                self.r.apply(malo)
+
+    @unittest.skipIf(np is None, "necesita NumPy")
+    def test_apply_con_numpy(self):
+        for dtype in ("f4", "f8", "i4"):
+            for forma in ((3,), (1, 3), (3, 3), (0, 3), (4, 5, 3)):
+                p = np.arange(math.prod(forma), dtype=dtype).reshape(forma)
+                antes, out = p.copy(), self.r.apply(p)
+                self.assertEqual((out.shape, out.dtype), (forma, np.float64))
+                np.testing.assert_array_equal(p, antes)
+                for x, y in zip(p.reshape(-1, 3), out.reshape(-1, 3)):
+                    self.cerca(tuple(y), self.r.apply(tuple(map(float, x))))
+        self.assertTrue(np.isnan(self.r.apply(np.array([[np.nan, 0, 0]]))).any())
+        for malo in (np.zeros((3, 2)), np.zeros(4), np.array(1.0)):
+            with self.assertRaisesRegex(ValueError, "última dimensión"):
+                self.r.apply(malo)
+
+    def test_sin_respuesta(self):
+        r = fb.FrameResult(reason="NO_PATH", text="no hay camino")
+        self.assertFalse(r)
+        self.assertIsNone(r.transform)
+        with self.assertRaisesRegex(FrameError, "NO_PATH: no hay camino"):
+            r.apply([(0, 0, 0)])
+        self.assertIn("NO_PATH", repr(r))
+        self.assertEqual((self.r.reason, self.r.text), ("", ""))
+        self.assertIsInstance(self.r.transform, msgs.Transform)
+
+    def test_se_publica(self):
+        """r.transform es el mensaje: se puede mandar tal cual."""
+        self.assertEqual(msgs.Transform.decode_payload(self.r.transform.encode_payload()), self.r.transform)
+
+
+class TestSinNumpy(unittest.TestCase):
+    def test_no_lo_carga(self):
+        code = ("import sys; sys.modules['numpy'] = None\n"
+                "from agmen import frames, frames_buffer as fb, msgs\n"
+                "b = fb.Buffer(); F = msgs.Frame\n"
+                "b.set_tree(msgs.FrameTree(frames=[F('a'), F('b', 'a', translation=msgs.Vector3(1, 0, 0))]))\n"
+                "print(b.lookup('b', 'a', 0).apply([(1, 2, 3)]))")
+        out = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), "[(2.0, 2.0, 3.0)]", out.stderr)
+
+
+ROBOT = {"frames": [{"name": "map", "kind": 0}, {"name": "odom", "parent": "map", "kind": 1, "topic": "/localizacion",
+                                                 "hold_ms": 1500},
+                    {"name": "base_link", "parent": "odom", "kind": 1, "topic": "/odom"},
+                    {"name": "laser", "parent": "base_link", "kind": 0, "translation": [0.1, 0.0, 0.2]},
+                    {"name": "camara", "parent": "base_link", "kind": 0, "translation": [0.0, 0.0, 0.5]},
+                    {"name": "brazo", "parent": "base_link", "kind": 2, "joint": "codo", "axis": [0.0, 0.0, 1.0]}],
+         "joints": [{"name": "brazo", "state": "/brazo/estado", "names": ["hombro", "codo"]}],
+         "topics": [{"topic": "/laser", "frame": "laser"}, {"topic": "/imu", "frame": "base_link"}]}
+
+
+class TestHistorial(unittest.TestCase):
+    def test_una_hora_no_crece(self):
+        """Una hora simulada: 12 articulaciones a 50 Hz y una odometría a 25 Hz. La memoria se queda como a los 20 s."""
+        names = [f"j{i}" for i in range(12)]
+        tree = {"frames": [{"name": "odom", "kind": 0}, {"name": "base", "parent": "odom", "kind": 1, "topic": "/odom"}]
+                + [{"name": n, "parent": "base", "kind": 2, "joint": n, "axis": [0, 0, 1]} for n in names],
+                "joints": [{"name": "g", "state": "/estado", "names": names}]}
+        b = fb.Buffer()
+        b.set_tree(arbol(tree))
+        b.lookup("j0", "odom", 0)
+        p, e = pose([0.0] * 6 + [1.0]), estado([0.5] * 12)
+        tracemalloc.start()
+        try:
+            for i in range(180_000):
+                t = i * 20_000_000
+                b.add("/estado", t, 0, i % 3 if i % 97 == 0 else 7, e)
+                if i % 2 == 0:
+                    b.add("/odom", t, 0, 1, p)
+                if i == 2_000:
+                    antes = tracemalloc.get_traced_memory()[0]
+            despues = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(despues, antes * 1.6 + 200_000)
+        self.assertTrue(b.lookup("j3", "odom", t - 9 * SEC))
+        self.assertEqual(b.lookup("j3", "odom", t - 11 * SEC).reason, "TOO_OLD")
+
+    def test_tiempo_que_casi_no_avanza(self):
+        """10 s de datos con 1 ns entre muestras no caben: hay un tope por marco."""
+        h = fb.History(True, fb.HISTORY_NS)
+        for i in range(3 * fb.MAX_SAMPLES):
+            h.add(i, 0.0)
+        times, _, start, n = h.view()
+        self.assertEqual((n - start, times[n - 1]), (fb.MAX_SAMPLES, 3 * fb.MAX_SAMPLES - 1))
+        self.assertLess(n, 2 * fb.MAX_SAMPLES + 2)
+
+    def test_consultar_mientras_entra(self):
+        """Un hilo mete y recorta; otros consultan. Lo que contestan siempre es la línea recta que se metió."""
+        b = fb.Buffer()
+        tree = {"frames": [{"name": "a", "kind": 0}, {"name": "b", "parent": "a", "kind": 2, "joint": "j", "joint_type": 1,
+                                                      "axis": [1, 0, 0]}],
+                "joints": [{"name": "g", "state": "/e", "names": ["j"]}]}
+        b.set_tree(arbol(tree))
+        b.lookup("b", "a", 0)
+        paso, errores, hechas, fin = 1_000_000, [], [0], threading.Event()
+        b.add("/e", 0, 0, 1, estado([0.0]))
+        ahora = [0]
+
+        def consultar(semilla):
+            rng = random.Random(semilla)
+            while not fin.is_set():
+                at = max(0, ahora[0] - rng.randrange(9 * SEC))
+                r = b.lookup("b", "a", at)
+                if not r or abs(r.transform.translation.x - at / SEC) > 1e-6:
+                    errores.append((at, ahora[0], r))
+                    return
+                hechas[0] += 1
+                if rng.random() < 0.01 and not b.lookup("b", "a", LATEST):
+                    errores.append("LATEST")
+
+        hilos = [threading.Thread(target=consultar, args=(i,)) for i in range(3)]
+        viejo = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            for h in hilos:
+                h.start()
+            for i in range(1, 40_000):
+                b.add("/e", i * paso, 0, 1, estado([i * paso / SEC]))
+                ahora[0] = i * paso
+                if i % 5000 == 0:                            # y a media corrida llega el árbol otra vez
+                    b.set_tree(arbol(tree))
+        finally:
+            fin.set()
+            sys.setswitchinterval(viejo)
+            for h in hilos:
+                h.join()
+        self.assertEqual(errores, [])
+        self.assertGreater(hechas[0], 200)
+
+    def test_otra_articulacion_del_mismo_topic(self):
+        """El mensaje trae todas: quien pregunta después por otra encuentra su historial."""
+        d = json.loads(json.dumps(ROBOT))
+        d["frames"].append({"name": "hombro", "parent": "base_link", "kind": 2, "joint": "hombro", "axis": [0, 0, 1]})
+        b = fb.Buffer()
+        b.set_tree(arbol(d))
+        b.lookup("brazo", "base_link", 0)
+        b.add("/brazo/estado", 5, 0, 1, estado([0.1, 0.2]))
+        self.assertTrue(b.lookup("hombro", "base_link", 5))
+
+    def test_pide_solo_lo_del_camino(self):
+        pedidos = []
+        b = fb.Buffer(on_topics=lambda: pedidos.append(sorted(b.topics())))
+        b.set_tree(arbol(ROBOT))
+        self.assertEqual(b.topics(), [])
+        self.assertTrue(b.lookup("laser", "camara", 0))      # fijo: no hay nada que escuchar
+        self.assertEqual(b.topics(), [])
+        b.lookup("laser", "odom", 0)
+        b.lookup("laser", "odom", 0)
+        self.assertEqual(b.topics(), ["/odom"])
+        b.lookup("brazo", "map", 0)
+        self.assertEqual(sorted(b.topics()), ["/brazo/estado", "/localizacion", "/odom"])
+        sin = json.loads(json.dumps(ROBOT))
+        sin["frames"] = sin["frames"][:1]
+        b.set_tree(arbol(sin))
+        self.assertEqual(b.topics(), [])                     # ya nadie los necesita
+        b.set_tree(arbol(ROBOT))
+        self.assertEqual(len(b.topics()), 3)                 # y al volver el árbol, otra vez
+
+    def test_arboles_mal_armados(self):
+        """Lo que no revisa nadie antes no tumba una consulta."""
+        nan = math.nan
+        for cambio, frase in (({"translation": [nan, 0, 0]}, "la parte fija de 'laser' no sirve"),
+                              ({"rotation": [0, 0, 0, 0]}, "la parte fija de 'laser' no sirve"),
+                              ({"parent": "laser"}, "un ciclo"), ({"parent": "nadie"}, "que no está")):
+            d = json.loads(json.dumps(ROBOT))
+            d["frames"][3] |= cambio
+            b = fb.Buffer()
+            b.set_tree(arbol(d))
+            r = b.lookup("laser", "odom", 0)
+            self.assertEqual(r.reason, "NO_PATH")
+            self.assertIn(frase, r.text)
+        d = json.loads(json.dumps(ROBOT))
+        d["frames"][5]["axis"] = [0, 0, 0]
+        b.set_tree(arbol(d))
+        self.assertIn("la parte fija de 'brazo'", b.lookup("brazo", "odom", 0).text)
+        d["frames"][5] |= {"axis": [0, 0, 1], "joint": "nadie"}
+        b.set_tree(arbol(d))
+        self.assertEqual(b.lookup("brazo", "odom", 0).reason, "NO_DATA")
+
+
+# --- En vivo ----------------------------------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class LaserScan(wire.Message):
+    """Lo que hace falta del LaserScan del bloque 5."""
+    SCHEMA = "LaserScan{time timestamp;string frame_id;f32[] ranges}"
+    timestamp: int = 0
+    frame_id: str = ""
+    ranges: list = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Chico(wire.Message):
+    SCHEMA = "Chico{u32 n}"
+    n: int = 0
+
+
+class EnVivo(Comparar):
+    def setUp(self):
+        self.cerrar = []
+        self.addCleanup(lambda: [c() for c in reversed(self.cerrar)])
+        self.hub = hubmod.Hub("127.0.0.1:0", log=lambda t: None)
+        parar = threading.Event()
+        hilo = threading.Thread(target=self.hub.serve, args=(parar,), daemon=True)
+        hilo.start()
+        self.cerrar.append(lambda: (parar.set(), hilo.join(3)))
+        env = {k: v for k, v in os.environ.items() if k not in ("AGMEN_NODE", "AGMEN_CLOCK", "AGMEN_CLOCK_SOURCE")}
+        entorno = mock.patch.dict(os.environ, env | {"AGMEN_HUB": f"127.0.0.1:{self.hub.sock.getsockname()[1]}"}, clear=True)
+        entorno.start()
+        self.cerrar.append(entorno.stop)
+        self.err = io.StringIO()
+        err = contextlib.redirect_stderr(self.err)
+        err.__enter__()
+        self.cerrar.append(lambda: err.__exit__(None, None, None))
+
+    def abrir(self, x):
+        self.cerrar.append(x.close)
+        return x
+
+    def publicar_arbol(self, d=ROBOT):
+        return self.abrir(frames_pub.FramesPublisher(arbol(d), say=lambda t: None).start())
+
+    def nodo(self):
+        n = self.abrir(agmen.Node("cerebro"))
+        return n, Frames(n)
+
+    def correr(self, node, mientras, segundos=20.0):
+        """spin() en este hilo; `mientras()` en otro, y al terminar se detiene el nodo."""
+        falla = []
+
+        def hacer():
+            try:
+                mientras()
+            except BaseException as e:  # noqa: BLE001
+                falla.append(e)
+            finally:
+                with contextlib.suppress(RuntimeError):      # si spin_for ya salió con un error, el nodo se cerró
+                    node.stop()
+
+        h = threading.Thread(target=hacer, daemon=True)
+        h.start()
+        node.spin_for(segundos)
+        h.join(5)
+        if falla:
+            raise falla[0]
+
+    def reloj(self, modo="sim", **kw):
+        clock.configure(modo, listen=False, **kw)
+        self.cerrar.append(lambda: clock.configure("real"))
+
+    def escuchado(self) -> set:
+        return {e.topic for e in list(self.hub.endpoints.values()) if e.kind == "sub"}
+
+
+class TestEnVivo(EnVivo):
+    def test_el_ejemplo_del_rfc(self):
+        """§3.8, tal cual."""
+        self.publicar_arbol()
+        node = self.abrir(agmen.Node("cerebro"))
+        puntos, vistos, t = [(1.0, 0.0, 0.0)], [], clock.now_ns()
+
+        frames = Frames(node)                              # lee /frames; todavía no escucha ningún marco
+
+        @frames.on(LaserScan, "/laser", target="odom")  # te lo entrega cuando ya se puede transformar
+        def ver(s, r):
+            puntos_en_odom = r.apply(puntos)               # r.transform es una Transform
+            vistos.append((s.message.timestamp, puntos_en_odom, r))
+
+        r = frames.lookup(source="laser", target="odom", at=t)   # contesta ya; nunca espera
+        if not r:
+            print(r.reason, r.text, file=self.err)         # por qué no (tabla de abajo)
+        self.assertRegex(self.err.getvalue(), "NO_TREE todavía no llega /frames|NO_DATA acabo de empezar")
+
+        odom, laser = self.abrir(agmen.Publisher(msgs.Odometry, "/odom")), self.abrir(agmen.Publisher(LaserScan, "/laser"))
+        t1, t2 = t + 80_000_000, t + 160_000_000
+
+        def datos():
+            self.assertTrue(esperar(lambda: frames.topics() and odom.subscribers and laser.subscribers))
+            laser.publish(LaserScan(timestamp=t1), t_data=t1)      # el láser llega antes que la odometría de su instante
+            time.sleep(0.05)
+            self.assertEqual(vistos, [])
+            for k in range(3):
+                odom.publish(msgs.Odometry(pose=pose([0.1 * k, 0, 0, 0, 0, 0, 1])), t_data=t + 80_000_000 * k)
+            self.assertTrue(esperar(lambda: vistos))
+
+        self.correr(node, datos)
+        sello, p, r = vistos[0]
+        self.assertEqual(sello, t1)
+        for a, b in zip(p[0], (1.2, 0.0, 0.2)):
+            self.assertAlmostEqual(a, b, delta=1e-9)
+        self.assertEqual(type(r.transform), msgs.Transform)
+        dos = frames.lookup(source="camara", source_time=t1, target="base_link", target_time=t2, fixed="odom")
+        self.igual(dos, (-0.1, 0.0, 0.5), (0, 0, 0, 1), 0.0, False)
+        self.assertEqual(self.escuchado(), {"/frames", "/odom", "/laser"})
+
+    def test_solo_escucha_lo_que_se_consulta(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="laser", target="camara", at=LATEST)))
+        time.sleep(0.2)
+        self.assertEqual(self.escuchado(), {"/frames"})
+        r = frames.lookup(source="laser", target="odom", at=LATEST)
+        self.assertIn("acabo de empezar a escuchar /odom", r.text)
+        self.assertTrue(esperar(lambda: self.escuchado() == {"/frames", "/odom"}))
+        self.assertEqual([(t.topic, t.frames) for t in frames.topics()], [("/odom", ["base_link"])])
+
+    def test_los_motivos_cambian_con_lo_que_pasa(self):
+        _, frames = self.nodo()
+        q = dict(source="base_link", target="odom", at=LATEST)
+        self.assertIn("todavía no llega /frames", frames.lookup(**q).text)
+        self.assertTrue(esperar(lambda: frames.lookup(**q).text.startswith("nadie publica /frames: arranca con agmen run")))
+        self.publicar_arbol()
+        self.assertTrue(esperar(lambda: "acabo de empezar" in frames.lookup(**q).text))
+        self.assertTrue(esperar(lambda: "nadie publica /odom, de donde sale base_link" in frames.lookup(**q).text))
+        odom = self.abrir(agmen.Publisher(msgs.Odometry, "/odom"))
+        self.assertTrue(esperar(lambda: "hay quien publique /odom" in frames.lookup(**q).text))
+        odom.publish(msgs.Odometry())
+        self.assertTrue(esperar(lambda: frames.lookup(**q)))
+        self.assertLess(frames.lookup(**q).age, 2.0)
+        self.assertRegex(frames.lookup(**(q | {"at": clock.now_ns()})).text, "odom → base_link: pediste t = .* Usa @frames.on")
+        self.assertTrue(esperar(lambda: "Dejó de llegar hace" in frames.lookup(**(q | {"at": clock.now_ns()})).text))
+
+    def test_otro_tipo_y_otro_reloj(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        q = dict(source="base_link", target="odom", at=LATEST)
+        imu = self.abrir(agmen.Publisher(msgs.Imu, "/odom"))
+        self.assertTrue(esperar(lambda: (imu.publish(msgs.Imu()), "trae Imu y ahí va Odometry, Pose o Transform"
+                                         in frames.lookup(**q).text)[1]))
+        imu.close()
+        sock = wire.udp_socket()
+        self.addCleanup(sock.close)
+        pkt = paquete(msgs.Odometry(), "/odom", 5, clock=wire.CLOCK_SIM)
+        puerto = frames._subs["/odom"].port
+        self.assertTrue(esperar(lambda: (sock.sendto(pkt, ("127.0.0.1", puerto)),
+                                         frames.lookup(**q).reason == "OTHER_CLOCK")[1]))
+        self.assertIn("/odom llega con reloj de simulación y este nodo usa el real", frames.lookup(**q).text)
+        self.assertEqual(frames.topics()[0].discarded.keys(), {"WRONG_TYPE", "OTHER_CLOCK"})
+
+    def test_un_topic_que_no_es_un_topic(self):
+        """/frames lo pudo mandar cualquiera: "0.0.0.0:7999" abriría un puerto, y "*" escucharía todo."""
+        for malo in ("0.0.0.0:7999", "*", "127.0.0.1:0", "/con espacio", "sin_barra"):
+            d = json.loads(json.dumps(ROBOT))
+            d["frames"][2]["topic"] = malo
+            _, frames = self.nodo()
+            with mock.patch.object(fr, "RawSubscriber", side_effect=AssertionError("no se escucha")):
+                fr._set_tree(frames._buffer, arbol(d), lambda *a: None)
+                r = frames.lookup(source="base_link", target="odom", at=LATEST)
+                if r.reason == "NO_DATA":
+                    self.assertTrue(esperar(lambda: "no puedo escuchar" in
+                                            frames.lookup(source="base_link", target="odom", at=LATEST).text))
+            self.assertFalse(frames.lookup(source="base_link", target="odom", at=LATEST))
+            frames.close()
+
+    def test_un_arbol_nuevo_a_media_corrida(self):
+        p = self.publicar_arbol()
+        _, frames = self.nodo()
+        odom = self.abrir(agmen.Publisher(msgs.Odometry, "/odom"))
+        q = dict(source="laser", target="odom")
+        self.assertTrue(esperar(lambda: (frames.lookup(at=LATEST, **q), odom.subscribers)[1]))
+        t = clock.now_ns()
+        for k in range(3):
+            odom.publish(msgs.Odometry(pose=pose([k, 0, 0, 0, 0, 0, 1])), t_data=t + k * 10_000_000)
+        self.assertTrue(esperar(lambda: frames.lookup(at=t + 20_000_000, **q)))
+        d = json.loads(json.dumps(ROBOT))
+        d["frames"][3]["translation"] = [5.0, 0.0, 0.0]
+        d["version"] = 2
+        p.tree = arbol(d)
+        self.assertTrue(esperar(lambda: frames.lookup(at=t, **q).transform.translation.x == 5.0))
+        self.igual(frames.lookup(at=t + 5_000_000, **q), (5.5, 0, 0), (0, 0, 0, 1), 0.0, False)   # el historial sigue
+
+    def test_argumentos(self):
+        node, frames = self.nodo()
+        for args, frase in (({}, "necesita at="), ({"at": 1.5}, "ns enteros"), ({"at": True}, "ns enteros"),
+                            ({"at": 1, "fixed": "odom"}, "los tres"), ({"source_time": 1, "fixed": "odom"}, "los tres"),
+                            ({"source_time": 1, "target_time": 2}, "los tres"),
+                            ({"source_time": 1.0, "target_time": 2, "fixed": "odom"}, "source_time")):
+            with self.assertRaisesRegex(TypeError, frase):
+                frames.lookup(source="a", target="b", **args)
+        with self.assertRaisesRegex(TypeError, "source es el nombre"):
+            frames.lookup(source=3, target="b", at=LATEST)
+        with self.assertRaises(TypeError):
+            frames.lookup("a", "b", at=LATEST)               # sin orden que recordar
+        for kw, error in (({"max_wait": -1}, ValueError), ({"max_wait": math.nan}, ValueError), ({"queue": 0}, ValueError),
+                          ({"target": ""}, TypeError)):
+            with self.assertRaises(error):
+                frames.on(LaserScan, "/laser", lambda s, r: None, **({"target": "odom"} | kw))
+        with self.assertRaisesRegex(TypeError, "from_recording"):
+            Frames("robot.mcap")
+        node.close()                                         # el nodo cierra sus Frames
+        with self.assertRaisesRegex(RuntimeError, "ya se cerraron"):
+            frames.lookup(source="a", target="b", at=LATEST)
+        with self.assertRaisesRegex(RuntimeError, "ya se cerraron"):
+            frames.on(LaserScan, "/laser", target="odom")
+        frames.close()
+
+    def test_cierre_limpio(self):
+        antes = threading.active_count()
+        self.publicar_arbol()
+        for _ in range(5):
+            node, frames = self.nodo()
+            frames.on(LaserScan, "/laser", lambda s, r: None, target="odom")
+            self.assertTrue(esperar(lambda: "/odom" in self.escuchado()))
+            t0 = time.monotonic()
+            node.close()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertFalse(frames._thread.is_alive())
+            self.assertTrue(esperar(lambda: "/odom" not in self.escuchado()))       # se dio de baja
+        self.assertTrue(esperar(lambda: threading.active_count() <= antes + 3))
+
+    def test_salir_sin_cerrar(self):
+        code = ("import agmen; from agmen.frames import Frames, LATEST\n"
+                "f = Frames(agmen.Node('n')); print(f.lookup(source='a', target='b', at=LATEST).reason)")
+        out = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True, timeout=30)
+        self.assertEqual((out.returncode, out.stdout.strip(), out.stderr), (0, "NO_TREE", ""))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "solo donde hay fork")
+    def test_fork(self):
+        code = ("import os, sys, agmen; from agmen.frames import Frames, LATEST\n"
+                "f = Frames(agmen.Node('n'))\n"
+                "if os.fork() == 0:\n"
+                "    try: f.lookup(source='a', target='b', at=LATEST)\n"
+                "    except RuntimeError as e: print(e, flush=True)\n"
+                "    os._exit(0)\n"
+                "os.wait(); print(f.lookup(source='a', target='b', at=LATEST).reason)")
+        out = subprocess.run([sys.executable, "-W", "ignore", "-c", code], cwd=HERE, capture_output=True, text=True, timeout=30)
+        self.assertRegex(out.stdout, r"este Frames es del proceso padre.*\nNO_TREE", out.stderr)
+
+
+class TestEsperar(EnVivo):
+    """@frames.on"""
+
+    def preparar(self, target="odom", **kw):
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        vistos = []
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append((s.message.timestamp, time.monotonic(), r)), target=target,
+                  **kw)
+        self.odom, self.laser = (self.abrir(agmen.Publisher(t, n)) for t, n in ((msgs.Odometry, "/odom"),
+                                                                                (LaserScan, "/laser")))
+        return node, frames, vistos
+
+    def listo(self, frames, cuantos=1):
+        self.assertTrue(esperar(lambda: frames.topics() and self.odom.subscribers and self.laser.subscribers == cuantos))
+
+    def mover(self, t, x=0.0):
+        self.odom.publish(msgs.Odometry(pose=pose([x, 0, 0, 0, 0, 0, 1])), t_data=t)
+
+    def escanear(self, t, **kw):
+        self.laser.publish(LaserScan(timestamp=t, **kw), t_data=t)
+
+    def test_en_orden_y_a_tiempo(self):
+        """200 escaneos; la odometría de cada instante llega después. Todos, en orden y dentro de max_wait."""
+        node, frames, vistos = self.preparar(max_wait=1.0, queue=50)
+        mandados = {}
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            self.mover(t)
+            for k in range(200):
+                at = t + k * 5_000_000
+                mandados[at] = time.monotonic()
+                self.escanear(at)
+                if k % 4 == 3:
+                    time.sleep(0.02)
+                    self.mover(at, k)
+            self.assertTrue(esperar(lambda: len(vistos) == 200))
+
+        self.correr(node, datos)
+        self.assertEqual([v[0] for v in vistos], sorted(mandados))
+        self.assertLess(max(v[1] - mandados[v[0]] for v in vistos), 1.0)
+        s = frames.subscriptions()[0]
+        self.assertEqual((s.received, s.delivered, s.waiting, s.dropped), (200, 200, 0, {}))
+
+    def test_max_wait(self):
+        """Lo que no llega a tiempo se tira, se cuenta y se dice una vez; lo de después sí se entrega."""
+        node, frames, vistos = self.preparar(max_wait=0.15)
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            self.mover(t)
+            t0 = time.monotonic()
+            for k in range(1, 6):
+                self.escanear(t + k * SEC)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].dropped == {"NOT_YET": 5}))
+            tardo = time.monotonic() - t0
+            self.assertTrue(0.14 < tardo < 1.0, tardo)
+            self.mover(t + 1000)
+            self.escanear(t + 500)
+            self.assertTrue(esperar(lambda: vistos))
+
+        self.correr(node, datos)
+        self.assertEqual(len(vistos), 1)
+        dicho = [x for x in self.err.getvalue().splitlines() if "@frames.on" in x]
+        self.assertEqual(len(dicho), 1, dicho)
+        self.assertRegex(dicho[0], r"\[cerebro\] ⚠ @frames.on\('/laser', target='odom'\) tiró un mensaje. NOT_YET: odom → "
+                                   r"base_link: pediste .*Esperé 0.15 s \(max_wait\)\. Los que sigan")
+        self.assertNotIn("Usa @frames.on", dicho[0])
+
+    def test_se_llena(self):
+        node, frames, vistos = self.preparar(max_wait=30.0)
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            self.mover(t)
+            for k in range(1, 21):
+                self.escanear(t + k * 1_000_000)
+                time.sleep(0.005)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].received == 20))
+            self.assertEqual(frames.subscriptions()[0].waiting, 8)
+            self.mover(t + SEC)
+            self.assertTrue(esperar(lambda: len(vistos) == 8))
+            self.assertEqual([v[0] for v in vistos], [t + k * 1_000_000 for k in range(13, 21)])   # los más nuevos
+
+        self.correr(node, datos)
+        self.assertEqual(frames.subscriptions()[0].dropped, {"NOT_YET": 12})
+        self.assertIn("se juntaron más de 8 mensajes", self.err.getvalue())
+
+    def test_lo_que_no_se_arregla_esperando(self):
+        """Un marco que no existe no se guarda max_wait: se tira ya, con la sugerencia."""
+        node, frames, vistos = self.preparar(target="odon", max_wait=30.0)
+
+        def datos():
+            self.assertTrue(esperar(lambda: self.laser.subscribers and frames._buffer.has_tree))
+            self.escanear(clock.now_ns())
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].dropped == {"UNKNOWN_FRAME": 1}, 2))
+
+        self.correr(node, datos)
+        self.assertIn("'odon' no está en /frames. ¿Quisiste decir 'odom'?", self.err.getvalue())
+        self.assertEqual(vistos, [])
+
+    def test_sin_arbol_espera(self):
+        """Lo que llega antes que /frames se guarda (§6, reto 6)."""
+        node, frames = self.nodo()
+        vistos = []
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append(r), target="base_link", max_wait=10.0)
+        laser = self.abrir(agmen.Publisher(LaserScan, "/laser"))
+
+        def datos():
+            self.assertTrue(esperar(lambda: laser.subscribers))
+            laser.publish(LaserScan())
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 1))
+            self.publicar_arbol()
+            self.assertTrue(esperar(lambda: vistos))
+
+        self.correr(node, datos)
+        self.igual(vistos[0], (0.1, 0, 0.2), (0, 0, 0, 1), 0.0, False)
+
+    def test_marco_y_tiempo_del_mensaje(self):
+        node, frames, vistos = self.preparar()
+        frames.on(Chico, "/sin_marco", lambda s, r: None, target="odom")
+        chico = self.abrir(agmen.Publisher(Chico, "/sin_marco"))
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            self.mover(t)
+            self.mover(t + 1000)
+            self.laser.publish(LaserScan(timestamp=t, frame_id="camara"), t_data=t + SEC)   # manda timestamp; y su frame_id
+            self.assertTrue(esperar(lambda: vistos))
+            self.assertTrue(esperar(lambda: chico.subscribers))
+            chico.publish(Chico())
+            self.assertTrue(esperar(lambda: frames.subscriptions()[1].dropped == {"UNKNOWN_FRAME": 1}))
+
+        self.correr(node, datos)
+        self.assertEqual(vistos[0][2].transform.translation.z, 0.5)
+        dicho = self.err.getvalue()
+        self.assertIn("su timestamp y su t_data difieren 1000.0 ms", dicho)
+        self.assertIn("el mensaje dice frame_id = 'camara' y robot.toml dice frame = 'laser'", dicho)
+        self.assertIn("/frames no dice en qué marco están medidos los datos de /sin_marco", dicho)
+
+    def test_en_el_grupo_del_usuario(self):
+        """La función corre en el hilo del grupo que se pidió, de una en una con las demás de ese grupo."""
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        ia = node.group("ia")
+        hilos, dentro, choques = {"on": set(), "every": set(), "main": set()}, [0], [0]
+
+        def ocupar(quien):
+            hilos[quien].add(threading.get_ident())
+            choques[0] += dentro[0]
+            dentro[0] += 1
+            time.sleep(0.002)
+            dentro[0] -= 1
+
+        frames.on(LaserScan, "/laser", lambda s, r: ocupar("on"), target="odom", group=ia, max_wait=2.0, queue=100)
+        frames.on(LaserScan, "/laser", lambda s, r: hilos["main"].add(threading.get_ident()), target="odom")
+        node.every(0.003, lambda: ocupar("every"), group=ia)
+        self.odom, self.laser = (self.abrir(agmen.Publisher(t, n)) for t, n in ((msgs.Odometry, "/odom"),
+                                                                                (LaserScan, "/laser")))
+
+        def datos():
+            self.assertTrue(esperar(lambda: frames.topics() and self.odom.subscribers and self.laser.subscribers == 2))
+            t = clock.now_ns()
+            self.mover(t)
+            for k in range(1, 41):
+                self.escanear(t + k * SEC // 100)
+                time.sleep(0.004)
+                self.mover(t + k * SEC // 100)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].delivered == 40))
+
+        self.correr(node, datos)
+        self.assertEqual(choques, [0])
+        self.assertEqual(hilos["on"], hilos["every"])
+        self.assertEqual(len(hilos["on"]), 1)
+        self.assertEqual(hilos["main"], {threading.get_ident()})
+        self.assertNotEqual(hilos["on"], hilos["main"])
+
+    def test_un_error_del_usuario_detiene_al_nodo(self):
+        node, frames, _ = self.preparar()
+
+        def falla(s, r):
+            raise KeyError("mi error")
+
+        frames.on(LaserScan, "/laser", falla, target="odom")
+
+        def datos():
+            self.listo(frames, 2)
+            t = clock.now_ns()
+            self.escanear(t)
+            time.sleep(0.05)
+            self.mover(t - 1)
+            self.mover(t + 1)
+            time.sleep(3)
+
+        with self.assertRaisesRegex(KeyError, "mi error"):
+            self.correr(node, datos)
+
+    def test_en_pausa_esperan(self):
+        """Con la simulación en pausa los mensajes guardados esperan con ella; al seguir, se entregan o caducan."""
+        self.reloj()
+        clock.update(Clock(t=5 * SEC, speed=1.0, paused=True))
+        node, frames, vistos = self.preparar(max_wait=0.1)
+
+        def datos():
+            self.listo(frames)
+            self.mover(5 * SEC)
+            self.escanear(5 * SEC + 1)
+            self.escanear(9 * SEC)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 2))
+            time.sleep(0.6)                                  # seis veces max_wait, de reloj de pared
+            self.assertEqual(frames.subscriptions()[0].waiting, 2)
+            self.mover(5 * SEC + 2)                          # en pausa también se entrega lo que ya se puede
+            self.assertTrue(esperar(lambda: len(vistos) == 1))
+            clock.update(Clock(t=5 * SEC, speed=1.0, paused=False))
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].dropped == {"NOT_YET": 1}))
+
+        self.correr(node, datos)
+
+    def test_paso_a_paso(self):
+        """Con un simulador que avanza paso a paso, max_wait se mide con sus pasos."""
+        self.reloj(stepped=True)
+        clock.update(Clock(t=SEC))
+        node, frames, _ = self.preparar(max_wait=0.1)
+
+        def datos():
+            self.listo(frames)
+            self.mover(SEC)
+            self.escanear(SEC + 1)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 1))
+            clock.update(Clock(t=SEC + 90_000_000))
+            time.sleep(0.2)
+            self.assertEqual(frames.subscriptions()[0].waiting, 1)
+            clock.update(Clock(t=SEC + 110_000_000))
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].dropped == {"NOT_YET": 1}))
+
+        self.correr(node, datos)
+
+    def test_no_atrasa_los_temporizadores(self):
+        """Un every(10 ms) junto a un @frames.on con mensajes que siempre esperan y caducan: no pierde ciclos."""
+        node, frames, _ = self.preparar(max_wait=0.05)
+        ciclos = [0]
+        node.every(0.01, lambda: ciclos.__setitem__(0, ciclos[0] + 1))
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            for k in range(300):
+                self.mover(t + k)
+                self.escanear(t + 3600 * SEC)                # nunca se va a poder
+                time.sleep(0.005)
+
+        self.correr(node, datos)
+        reloj = next(x for x in node.timers())
+        self.assertGreater(ciclos[0], 100)
+        self.assertLess(reloj.skipped, 0.1 * ciclos[0], reloj)      # el margen es para un CI cargado
+
+
+class TestGrabacion(EnVivo):
+    def grabar(self, eventos) -> str:
+        """Un .mcap con `eventos` [(topic, t, mensaje, reloj, fuente)], en ese orden. log_time: un segundo entre cada uno."""
+        from agmen import _mcap
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "r.mcap")
+        w, canales = _mcap.Writer(path, profile="agmen"), {}
+        for i, (topic, t, m, *resto) in enumerate(eventos):
+            c = type(m)
+            if topic not in canales:
+                canales[topic] = w.add_channel(topic, "agmen", w.add_schema(c.LAYOUT.name, "agmen", c.SCHEMA_TEXT.encode()))
+            w.add_message(canales[topic], (i + 1) * SEC, t, i, paquete(m, topic, t, *resto))
+        w.close()
+        return path
+
+    def abrir_grabacion(self, eventos):
+        rec = self.abrir(agmen.Recording(self.grabar(eventos)))
+        return Frames.from_recording(rec)
+
+    def test_una_grabacion_en_simulacion(self):
+        """El reloj de la grabación es el de su /frames. Y no hay tope de 10 s."""
+        odo = [("/odom", k * SEC, msgs.Odometry(pose=pose([k, 0, 0, 0, 0, 0, 1])), 1) for k in range(60)]
+        g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT), 1), *odo, ("/odom", 70 * SEC, msgs.Odometry(), 0)])
+        q = dict(source="base_link", target="odom")
+        self.igual(g.lookup(at=SEC // 2, **q), (0.5, 0, 0), (0, 0, 0, 1), 0.0, False)
+        self.igual(g.lookup(at=LATEST, **q), (59, 0, 0), (0, 0, 0, 1), 0.0, False)
+        self.assertIn("/odom llega con reloj real y el /frames de esta grabación usa el de simulación",
+                      g.lookup(at=61 * SEC, **q).text)
+        self.assertEqual(g.topics()[0].discarded, {"OTHER_CLOCK": 1})
+        g.close()
+        with self.assertRaisesRegex(RuntimeError, "ya se cerraron"):
+            g.lookup(at=LATEST, **q)
+
+    def test_varios_arboles(self):
+        """Vale el último; y si dos lo publicaban a la vez, el del primero."""
+        otro = json.loads(json.dumps(ROBOT))
+        otro["frames"][3]["translation"], otro["version"] = [7.0, 0.0, 0.0], 2
+        q = dict(source="laser", target="base_link", at=0)
+        g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/frames", SEC, arbol(otro))])
+        self.assertEqual(g.lookup(**q).transform.translation.x, 7.0)
+        self.assertIn("la grabación trae 2 árboles distintos en /frames: uso el último", self.err.getvalue())
+        g = self.abrir_grabacion([("/frames", 0, arbol(d), 0, f) for d, f in ((ROBOT, 1), (otro, 2), (ROBOT, 1), (otro, 2))])
+        self.assertEqual(g.lookup(**q).transform.translation.x, 0.1)
+
+    def test_sin_arbol(self):
+        g = self.abrir_grabacion([("/odom", 0, msgs.Odometry())])
+        r = g.lookup(source="laser", target="odom", at=0)
+        self.assertEqual(r.reason, "NO_TREE")
+        self.assertIn("la grabación no trae /frames", r.text)
+        g = self.abrir_grabacion([("/frames", 0, msgs.Odometry())])
+        self.assertIn("no es el FrameTree de esta versión", g.lookup(source="laser", target="odom", at=0).text)
+
+    def test_lo_mismo_que_en_vivo(self):
+        """Los mismos mensajes, por la red y desde el .mcap que grabó agmen record: contestan igual."""
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        odom = self.abrir(agmen.Publisher(msgs.Odometry, "/odom"))
+        brazo = self.abrir(agmen.Publisher(msgs.JointState[2], "/brazo/estado"))
+        rng = random.Random(3)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.mcap")
+            grabador = Recorder(path, quiet=True).start()
+            try:
+                frames.lookup(source="brazo", target="odom", at=LATEST)
+                self.assertTrue(esperar(lambda: (frames.lookup(source="brazo", target="odom", at=LATEST),
+                                                 odom.subscribers == brazo.subscribers == 2)[1], 15))
+                time.sleep(1.2)                              # que grabe un /frames
+                t = clock.now_ns()
+                for k in range(100):
+                    q = [rng.gauss(0, 1) for _ in range(4)]
+                    q = [x / math.hypot(*q) for x in q]
+                    atras = 15_000_000 if k % 10 == 5 else 0
+                    odom.publish(msgs.Odometry(pose=pose([rng.random() for _ in range(3)] + q)), t_data=t + k * SEC // 100 - atras)
+                    brazo.publish(estado([math.nan, rng.uniform(-3, 3)]), t_data=t + k * SEC // 100 + 3)
+                    time.sleep(0.002)
+                self.assertTrue(esperar(lambda: [x.received for x in frames.topics()] == [100, 100]))
+                time.sleep(0.5)
+            finally:
+                grabador.stop()
+            with agmen.Recording(path) as rec:
+                g = Frames.from_recording(rec)
+                for _ in range(200):
+                    at = t + rng.randrange(-SEC // 10, SEC + SEC // 10)
+                    a, b = (f.lookup(source="brazo", target="laser", at=at) for f in (frames, g))
+                    c, e = (f.lookup(source="brazo", target="odom", at=at) for f in (frames, g))
+                    self.assertEqual((a.reason, a.transform, a.age, a.held) if a else a.reason,
+                                     (b.reason, b.transform, b.age, b.held) if b else b.reason, f"\nen vivo: {a}\ngrabación: {b}")
+                    self.assertEqual((c.reason, c.transform), (e.reason, e.transform))
+                u = g.lookup(source="brazo", target="odom", at=LATEST)
+                self.assertTrue(u)
+                self.assertAlmostEqual(u.age, 3e-9)
+                self.assertEqual([(x.topic, x.used, x.discarded) for x in g.topics()],
+                                 [(x.topic, x.used, x.discarded) for x in frames.topics()])
+                self.assertEqual(g.lookup(source="odom", target="map", at=t).text,
+                                 "la grabación no trae /localizacion, de donde sale odom")
+                with self.assertRaisesRegex(RuntimeError, "rec.messages"):
+                    g.on(LaserScan, "/laser", target="odom")
+
+
+if __name__ == "__main__":
+    unittest.main()
