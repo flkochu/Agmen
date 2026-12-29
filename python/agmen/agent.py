@@ -753,31 +753,38 @@ def join_diffs(machine: str, diffs: list[str], limit: int) -> str:
 
 
 def _look(text) -> str:
-    """Cómo se ve un texto ya limpio (_clean): la "é" de un carácter y la de dos (e + acento) se ven igual, y las marcas
-    sueltas no se ven."""
+    """Cómo se ve, más o menos, un texto ya limpio (_clean): la "é" de un carácter y la de dos (e + acento) se ven igual.
+    Quita también las marcas sueltas: unas no se ven y otras sí, por eso _twin dice "muy parecido" y no "igual"."""
     return "".join(c for c in unicodedata.normalize("NFC", _clean(text)) if not unicodedata.category(c).startswith("M"))
 
 
+def _foreign(c: str) -> bool:
+    return not c.isascii() and not unicodedata.name(c, "").startswith("LATIN")
+
+
 def _apart(mine: str, theirs: str) -> str:
-    """En qué se distinguen dos textos distintos que en pantalla se ven iguales (la diferencia está después del corte, es
-    un carácter que no se ve…), para ponerlo tras los dos valores. Vacío si se ven distintos."""
-    if _look(mine) != _look(theirs):
-        return ""
+    """En qué se distinguen dos textos distintos que en pantalla se pueden confundir, para ponerlo tras los dos valores:
+    la diferencia está después del corte, no se ve, o es una letra de otro alfabeto (una "а" cirílica se ve como la
+    nuestra). Si no, vacío."""
+    same = _look(mine) == _look(theirs)
     for i, (x, y) in enumerate(zip(mine, theirs, strict=False), start=1):
         if x != y:
             return (f" (se distinguen en el carácter {i}: U+{ord(x):04X} en el suyo y U+{ord(y):04X} en el "
-                    f"tuyo)")
-    return f" (el suyo mide {len(mine)} caracteres y el tuyo {len(theirs)})"
+                    f"tuyo)") if same or _foreign(x) or _foreign(y) else ""
+    extra = max(mine, theirs, key=len)[min(len(mine), len(theirs)):]   # uno empieza con todo el otro
+    if not same and not _foreign(extra[:1]):
+        return ""
+    return f" (largo: {len(mine)} en el suyo y {len(theirs)} en el tuyo)"
 
 
 def _twin(name: str, others: dict[str, str], ours: bool, other: str = "otro") -> str:
-    """Para un nombre que solo está en un lado (`ours`: en el de esta computadora): si en el otro lado hay uno distinto que
-    se ve igual, lo dice (si no, parecería que sí está). `others`: {_look(nombre): nombre} del otro lado."""
+    """Para un nombre que solo está en un lado (`ours`: en el de esta computadora): si en el otro lado hay uno distinto pero
+    muy parecido, lo dice (si no, parecería que sí está). `others`: {_look(nombre): nombre} del otro lado."""
     twin = others.get(_look(name))
     if twin is None:
         return ""
     where, note = ("tuyo", _apart(name, twin)) if ours else ("suyo", _apart(twin, name))
-    return f", y en el {where} hay {other} que se ve igual{note}"
+    return f", y en el {where} hay {other} muy parecid{other[-1]}{note}"
 
 
 # ---------------------------------------------------------------------------
@@ -1703,7 +1710,7 @@ class AgentServer:
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
         for name in theirs:   # (se comparan tal cual: aquí solo se revisa que se puedan usar)
             bad = (f"mide {len(name)} caracteres y el máximo es {NODE_NAME_MAX}" if len(name) > NODE_NAME_MAX else
-                   "trae un carácter nulo (U+0000)" if "\0" in name else "")
+                   "trae un carácter nulo (U+0000)" if "\0" in name else "está vacío" if not name.strip() else "")
             if bad:
                 raise _Refused("protocolo", f"{m}: el nombre del nodo '{_clean(name)}' {bad}. Cambia su name en los dos "
                                             f"robot.toml")

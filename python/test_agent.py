@@ -1371,8 +1371,8 @@ class TestDiffNodos(unittest.TestCase):
         en, corto = "(con machine = \"robot\" en el perfil 'real')", "a" * 80 + "…"
         difieren = "(se distinguen en el carácter 91: U+0032 en el suyo y U+0031 en el tuyo)"
         self.assertEqual(diff_nodes("robot", "real", {largo + "1": self.BASE}, {largo + "2": self.BASE}), [
-            f"el nodo {corto} no está en su robot.toml {en}, y en el suyo hay otro que se ve igual {difieren}",
-            f"el nodo {corto} está en su robot.toml {en} y no en el tuyo, y en el tuyo hay otro que se ve igual {difieren}"])
+            f"el nodo {corto} no está en su robot.toml {en}, y en el suyo hay otro muy parecido {difieren}",
+            f"el nodo {corto} está en su robot.toml {en} y no en el tuyo, y en el tuyo hay otro muy parecido {difieren}"])
 
     def test_nodos_basura_del_cliente_no_revientan(self):
         # el valor de un nodo que no es un objeto: se toma como vacío, sin excepción
@@ -1712,8 +1712,12 @@ class TestDiffMux(unittest.TestCase):
                 self.assertFalse([c for c in out[0] if not c.isprintable()], repr(out[0]))
                 self.assertLess(len(out[0]), 400)
         out = self.diff(g(output=f"/{t}"), g(output=f"/{t}tt"))   # uno empieza igual que el otro
-        self.assertTrue(out[0].endswith(" en el tuyo (el suyo mide 93 caracteres y el tuyo 91)"), out)
+        self.assertTrue(out[0].endswith(" en el tuyo (largo: 93 en el suyo y 91 en el tuyo)"), out)
         self.assertNotIn("distinguen", " ".join(self.diff(g(output="/camara"), g(output="/cámara"))), "se ven distintos")
+        out = self.diff(g(output="/aa"), g(output="/a\u0430"))   # la segunda es la "а" cirílica: se ve como la nuestra
+        self.assertTrue(out[0].endswith("(se distinguen en el carácter 3: U+0430 en el suyo y U+0061 en el tuyo)"), out)
+        out = self.diff(g(output="/b"), g(output="/b\u3164"))    # un carácter que no se ve y Python cree que sí
+        self.assertTrue(out[0].endswith("(largo: 3 en el suyo y 2 en el tuyo)"), out)
 
     def test_nombres_que_se_ven_iguales_y_estan_en_un_solo_lado(self):
         g, t = grupo_mux, "m" * 90
@@ -1722,14 +1726,14 @@ class TestDiffMux(unittest.TestCase):
         en = "(en el perfil 'real')"
         difieren = "(se distinguen en el carácter 91: U+0032 en el suyo y U+0031 en el tuyo)"
         self.assertEqual(out, [
-            f"el [[mux]] '{corto}' solo está en tu robot.toml {en}, y en el suyo hay otro que se ve igual {difieren}",
-            f"el [[mux]] '{corto}' solo está en su robot.toml {en}, y en el tuyo hay otro que se ve igual {difieren}"])
+            f"el [[mux]] '{corto}' solo está en tu robot.toml {en}, y en el suyo hay otro muy parecido {difieren}",
+            f"el [[mux]] '{corto}' solo está en su robot.toml {en}, y en el tuyo hay otro muy parecido {difieren}"])
         out = self.diff(g([("a\u200b", "/x", 1)]), g([("a\u200b", "/x", 1), ("a\u200c", "/y", 2)]))   # uno está en los dos
-        self.assertEqual(out, ["la entrada 'a\ufffd' del [[mux]] 'm' solo está en su robot.toml, y en el tuyo hay otra que "
-                               "se ve igual (se distinguen en el carácter 2: U+200C en el suyo y U+200B en el tuyo)"])
+        self.assertEqual(out, ["la entrada 'a\ufffd' del [[mux]] 'm' solo está en su robot.toml, y en el tuyo hay otra "
+                               "muy parecida (se distinguen en el carácter 2: U+200C en el suyo y U+200B en el tuyo)"])
         out = self.diff(g([("a\u200b", "/x", 1)]), g([("a\u200c", "/y", 1)]))
-        self.assertEqual([("en el suyo hay otra que se ve igual (se distinguen en el carácter 2: U+200C en el suyo" in o,
-                           "en el tuyo hay otra que se ve igual (se distinguen en el carácter 2: U+200C en el suyo" in o)
+        self.assertEqual([("en el suyo hay otra muy parecida (se distinguen en el carácter 2: U+200C en el suyo" in o,
+                           "en el tuyo hay otra muy parecida (se distinguen en el carácter 2: U+200C en el suyo" in o)
                           for o in out], [(True, False), (False, True)], out)
 
     def test_nombres_raros_salen_limpios(self):
@@ -4120,7 +4124,7 @@ class TestNombresDeNodoLargosORaros(LinkCase):
         self.start_server(write=False)
         codigo, texto = self.rechazo((LARGO + "1", "imu"), (LARGO + "2", "imu"))
         self.assertEqual(codigo, "distinto")
-        self.assertEqual(texto.count("hay otro que se ve igual (se distinguen en el carácter 101: U+0032 en el suyo y "
+        self.assertEqual(texto.count("hay otro muy parecido (se distinguen en el carácter 101: U+0032 en el suyo y "
                                      "U+0031 en el tuyo)"), 2, texto)
         codigo, texto = self.rechazo(("mo\\u001b[2Jtor", "imu"), ("motor", "imu"))
         self.assertEqual(codigo, "distinto")
@@ -4131,9 +4135,9 @@ class TestNombresDeNodoLargosORaros(LinkCase):
         n = agent.NODE_NAME_MAX
         for nombre, dice in (("z" * (n + 1), f"mide {n + 1} caracteres y el máximo es {n}"),
                              ("z" * 40000, f"mide 40000 caracteres y el máximo es {n}"),
-                             ("mo\\u0000tor", "trae un carácter nulo (U+0000)")):
+                             ("mo\\u0000tor", "trae un carácter nulo (U+0000)"), (" ", "está vacío")):
             with self.subTest(dice=dice):
-                codigo, texto = self.rechazo((nombre, "imu"), (nombre, "imu")) if len(nombre) < 30000 else \
+                codigo, texto = self.rechazo((nombre, "imu"), (nombre, "imu")) if nombre.strip() and len(nombre) < 30000 else \
                     self.con_sobra(nombre)
                 self.assertEqual(codigo, "protocolo", texto)
                 self.assertTrue(texto.startswith("robot: el nombre del nodo '"), texto)
