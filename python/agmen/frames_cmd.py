@@ -506,6 +506,10 @@ class FrameEcho:
         _take(self.buffer, feed, data, self.names, clock.mono_ns(), time.monotonic_ns())
         return feed.used > used
 
+    def _moved_by(self, topic: str) -> str:
+        """Los marcos del camino que salen de un topic (los demás que mueva no son de esta pregunta)."""
+        return ", ".join(_shown(t.frame.name) for t in self.buffer.feed(topic).tracks if t.frame in self.path.moving)
+
     def _missing(self) -> None:
         """Dice, una vez, qué topic del camino no llega."""
         now, last = time.monotonic(), self.last
@@ -522,14 +526,14 @@ class FrameEcho:
         except (ConnectionError, OSError, hp.ProtocolError):
             pubs = None                       # no contestó: no es lo mismo que nadie
         for topic in late:
-            who = self.buffer.feed(topic).moves
+            who = self._moved_by(topic)
             self._once((topic, "nada"), f"NO_DATA: no ha llegado nada de {topic}, de donde sale {who}, y el agmen hub no "
                        f"contesta quién lo publica" if pubs is None else
                        f"NO_DATA: hay quien publique {topic}, de donde sale {who}, pero no ha llegado nada"
                        if topic in pubs else f"NO_DATA: nadie publica {topic}, de donde sale {who}")
 
     def _gave_up(self, missing: list[str], count: int) -> str:
-        why = [f"de {t} no ha llegado nada que sirva, y de ahí sale {self.buffer.feed(t).moves}"
+        why = [f"de {t} no ha llegado nada que sirva, y de ahí sale {self._moved_by(t)}"
                for t in missing[:3]] + ([f"y faltan {len(missing) - 3} topics más"] if len(missing) > 3 else [])
         return (f"NO_DATA: en {COUNT_WAIT_S:g} s no salió ninguna pose (llevo {self.lines} de {count}): "
                 f"{'; '.join(why) or self._refused.rstrip('.') or 'el camino no deja de cambiar'}. Sin --count, espero "

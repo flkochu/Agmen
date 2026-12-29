@@ -1961,6 +1961,18 @@ class TestComandos(ConHub):
         self.assertIn(dicho[-1].rstrip("."), eco._gave_up([], 1))
         self.assertNotIn("no deja de cambiar", eco._gave_up([], 1))
 
+    def test_echo_solo_nombra_los_marcos_del_camino(self):
+        """/patas/estado mueve también el pie, que no está entre el muslo y odom."""
+        self.publicar()
+        eco = self.abrir(frames_cmd.FrameEcho("muslo", "odom", 0, print, (dicho := []).append))
+        eco.feed.tree = arbol()
+        eco._use_tree()
+        self.assertEqual(eco.buffer.feed("/patas/estado").moves, "muslo, pie")
+        eco.since = dict.fromkeys(eco.since, float("-inf"))
+        eco._missing()
+        self.assertIn("NO_DATA: nadie publica /patas/estado, de donde sale muslo", dicho)
+        self.assertIn("y de ahí sale muslo. Sin --count", eco._gave_up(["/patas/estado"], 1))
+
     def test_echo_dos_fuentes(self):
         self.publicar()
         self.emitir("/odom", msgs.Odometry, msgs.Odometry(), cada=0.01)
