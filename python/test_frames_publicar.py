@@ -1265,8 +1265,10 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
             grabacion(self.path, t, topics=("/imu",))
             self.assertEqual(self.revisar(tablas)[0], [])
             p = play.Player(self.path, None, paused=True, quiet=True)
-            self.addCleanup(p.reader.close)
-            tree, lines = frames_pub.plan(cargar(MINIMO + "".join(tablas), "replay"), p)
+            try:
+                tree, lines = frames_pub.plan(cargar(MINIMO + "".join(tablas), "replay"), p)
+            finally:
+                p.reader.close()                      # en Windows no se puede reescribir un archivo que sigue abierto
             self.assertIsNone(tree)                                               # manda el de la grabación
             self.assertIn("⚠ manda el /frames de la grabación, y es distinto", lines[0])
             self.assertIn("[[joints]]", lines[0])
@@ -1719,9 +1721,11 @@ class TestComandos(ConHub):
     # --- como otro proceso
 
     def proceso(self, *args, **kw):
+        """agmen frame … en otro proceso. Su salida se lee como texto: en Windows los renglones terminan en \\r\\n."""
         env = {k: v for k, v in os.environ.items() if k != "PYTHONWARNINGS"}
         env.update(PYTHONPATH=str(HERE), PYTHONUTF8="1")
-        p = subprocess.Popen([sys.executable, "-m", "agmen", "frame", *args], env=env, **kw)
+        p = subprocess.Popen([sys.executable, "-m", "agmen", "frame", *args], env=env, text=True,
+                             encoding="utf-8", **kw)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         return p
@@ -1740,9 +1744,9 @@ class TestComandos(ConHub):
                     os.close(lee)
                     p = self.proceso(*args, stdout=escribe, stderr=escribe if juntos else subprocess.PIPE)
                     os.close(escribe)
-                    err = p.communicate(timeout=20)[1] or b""
+                    err = p.communicate(timeout=20)[1] or ""
                     self.assertEqual(p.returncode, 0, err)
-                    for feo in (b"Traceback", b"BrokenPipe", b"Exception"):
+                    for feo in ("Traceback", "BrokenPipe", "Exception"):
                         self.assertNotIn(feo, err)
 
     def test_nadie_lee_ya(self):
@@ -1750,13 +1754,13 @@ class TestComandos(ConHub):
         self.publicar()
         self.emitir("/odom", msgs.Pose, msgs.Pose())
         p = self.proceso("echo", "camara", "odom", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertIn(b"xyz (", p.stdout.readline())
+        self.assertIn("xyz (", p.stdout.readline())
         p.stdout.close()
         self.assertEqual(p.wait(20), 0)
         err = p.stderr.read()
         p.stderr.close()
-        self.assertNotIn(b"Traceback", err)
-        self.assertNotIn(b"Exception", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Exception", err)
 
     def test_echo_usa_el_reloj_del_robot(self):
         """Con simulación o --play, echo toma el reloj de /frames, y desde la primera línea sabe la hora."""
@@ -1773,7 +1777,7 @@ class TestComandos(ConHub):
                     eco = self.proceso("echo", "camara", "odom", "--count", "1", stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
                     try:
-                        out, err = (x.decode() for x in eco.communicate(timeout=15))
+                        out, err = eco.communicate(timeout=15)
                     except subprocess.TimeoutExpired:
                         eco.kill()
                         self.fail(f"echo no mostró nada: {eco.communicate()}")
