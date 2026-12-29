@@ -2,6 +2,7 @@
 
 - El árbol de un robot.toml como FrameTree, y su `version`: la misma en otro proceso, con el último bit de cada cuenta
   cambiado y con el archivo en otro orden; distinta con cualquier cambio de verdad.
+- Un /frames que llegó de cualquiera: checked_tree deja solo lo que sirve y dice lo demás.
 - Las cuentas, contra matrices de NumPy, con árboles al azar (fijos, topics y articulaciones).
 - Quién puede usar /frames y /tf (el hub y robot.toml), y el tipo de los topics que mueven un marco.
 - El publicador: quien llega tarde, el reloj de simulación en pausa, dos publicadores, el cierre.
@@ -171,7 +172,7 @@ class TestArbol(unittest.TestCase):
 class TestVersion(unittest.TestCase):
     def test_cabe_en_javascript(self):
         for i in range(200):
-            v = frames_tree.make_tree(str(i), "real", []).version
+            v = frames_tree.make_tree("r", "real", [], topics=[(f"/t{i}", "a")]).version
             self.assertTrue(0 < v < 2 ** 53)
 
     def test_en_otro_proceso(self):
@@ -221,12 +222,11 @@ class TestVersion(unittest.TestCase):
             return cambio
 
         cambios = {
-            "robot": poner(["robot"], "x"), "perfil": poner(["profile"], "sim"),
             "nombre": poner(["frames", 2, "name"], "imu2"), "padre": poner(["frames", 2, "parent"], "odom"),
             "kind": poner(["frames", 1, "kind"], msgs.FrameKind.FIXED), "topic": poner(["frames", 1, "topic"], "/o"),
             "hold": poner(["frames", 1, "hold_ms"], 101), "joint": poner(["frames", 5, "joint"], "codo"),
             "joint_type": poner(["frames", 5, "joint_type"], msgs.JointType.PRISMATIC),
-            "un micrómetro": poner(["frames", 2, "translation", "x"], 0.010001),
+            "10 nanómetros": poner(["frames", 2, "translation", "x"], 0.01000001),
             "giro": poner(["frames", 2, "rotation", "x"], 0.9),
             "eje": poner(["frames", 6, "axis"], msgs.Vector3(0.0, 0.0, -1.0)),
             "grupo": poner(["joints", 0, "name"], "p"), "estado": poner(["joints", 0, "state"], "/x"),
@@ -236,7 +236,8 @@ class TestVersion(unittest.TestCase):
             "topic del marco": poner(["topics", 0, "topic"], "/x"), "marco del topic": poner(["topics", 0, "frame"], "odom"),
             "un marco menos": lambda t: t.frames.pop(), "un grupo menos": lambda t: t.joints.pop(),
             "un topic menos": lambda t: t.topics.pop(),
-            "nombres corridos": lambda t: (poner(["robot"], "")(t), poner(["profile"], "rreal")(t)),
+            "un nombre corrido": lambda t: (poner(["joints", 0, "state"], "/patas/estado/patas/cmd")(t),
+                                            poner(["joints", 0, "command"], "")(t)),
         }
         vistas = {arbol().version: "el original"}
         for nombre, cambio in cambios.items():
@@ -246,13 +247,19 @@ class TestVersion(unittest.TestCase):
             self.assertNotIn(v, vistas, nombre)
             vistas[v] = nombre
 
+    def test_el_robot_y_el_perfil_no_cuentan(self):
+        """§3.7: resume lo de abajo (frames, joints y topics)."""
+        t = arbol()
+        t.robot, t.profile = "otro", "sim"
+        self.assertEqual(frames_tree.tree_version(t), arbol().version)
+
     def test_version_no_se_cuenta_a_si_misma(self):
         t = arbol()
         t.version = 7
         self.assertEqual(frames_tree.tree_version(t), arbol().version)
 
 
-VERSION_FIJA = 1715601346305863
+VERSION_FIJA = 7428853766706106
 
 
 class TestDiferencias(unittest.TestCase):
@@ -303,8 +310,8 @@ class TestEntreDosComputadoras(unittest.TestCase):
     def test_viaja_entero(self):
         """Lo que no va es lo que ya va en nombres y ganancias; todo lo demás llega igual."""
         a = arbol()
-        _, robot, b = self.viaja(a)
-        self.assertEqual((robot, b.topics, b.frames[0].name), (a.robot, a.topics, a.frames[0].name))
+        version, b = self.viaja(a)
+        self.assertEqual((version, b.topics, b.frames[0].name), (a.version, a.topics, a.frames[0].name))
         for x, y in zip(a.frames, b.frames, strict=True):
             self.assertEqual((x.name, frames_tree._frame(x)), (y.name, frames_tree._frame(y)))
         self.assertEqual([(g.name, g.state, g.command, g.names, g.kp) for g in b.joints],
@@ -393,13 +400,13 @@ class TestEntreDosComputadoras(unittest.TestCase):
 
     def test_lo_mal_formado_se_rechaza(self):
         def con(**k):
-            return {"version": 5, "robot": "r", "frames": {}, "joints": {}, "topics": {}, **k}
+            return {"version": 5, "frames": {}, "joints": {}, "topics": {}, **k}
 
         def marco(**k):
             return con(frames={"f": k})
         malos = [(x, "se esperaba un objeto") for x in (None, 7, True, "x", [], [1])]
         malos += [(con(version=x), "version no es") for x in (None, 0, -1, 1.0, True, "1", 1 << 53)]
-        malos += [(con(robot=7), "robot no es un texto"), (con(otra=1), "'otra', que esta versión no conoce")]
+        malos += [(con(robot="r"), "'robot', que esta versión no conoce"), (con(otra=1), "'otra', que esta versión no conoce")]
         malos += [({k: v for k, v in con().items() if k != falta}, f"{falta} no es un objeto")
                   for falta in ("frames", "joints", "topics")]
         malos += [(con(**{k: x}), f"{k} no es un objeto") for k in ("frames", "joints", "topics") for x in (None, 7, [])]
@@ -422,7 +429,174 @@ class TestEntreDosComputadoras(unittest.TestCase):
                     frames_tree.parse_session(malo)
                 self.assertIn(dice, str(ctx.exception))
         self.assertIsNone(frames_tree.parse_session({}))
-        self.assertEqual(frames_tree.parse_session(con())[2].frames, [])
+        self.assertEqual(frames_tree.parse_session(con())[1].frames, [])
+
+
+# --- Un /frames que llegó ----------------------------------------------------------------------------------------
+
+F, V, Q, K, J = msgs.Frame, msgs.Vector3, msgs.Quaternion, msgs.FrameKind, msgs.JointType
+Z = V(0.0, 0.0, 1.0)
+
+
+def por_topic(name, topic, parent="r", **kw):
+    return F(name=name, parent=parent, kind=K.TOPIC, topic=topic, **kw)
+
+
+def por_joint(name, joint, parent="r", axis=Z, **kw):
+    return F(name=name, parent=parent, kind=K.JOINT, joint=joint, axis=axis, **kw)
+
+
+def grupo(name="g", state="/s", names=("j",), **kw):
+    return msgs.JointGroup(name=name, state=state, names=list(names), **kw)
+
+
+class TestArbolQueLlego(unittest.TestCase):
+    """frames_tree.checked_tree: la única revisión, la que usan list, echo y --play."""
+
+    def revisar(self, *frames, joints=(), topics=()):
+        t = msgs.FrameTree(robot="x", frames=[F(name="r"), *frames], joints=list(joints), topics=list(topics))
+        bueno, problemas = frames_tree.checked_tree(t)
+        self.assertEqual(bueno.version, frames_tree.tree_version(t))
+        self.assertEqual((len(t.frames), len(t.joints), len(t.topics)), (1 + len(frames), len(joints), len(topics)))
+        if not any("en esta versión de Agmen" in x for x in problemas):         # (ese, ni se lee)
+            viaja = frames_tree.checked_tree(t.encode_payload())              # lo mismo desde los bytes
+            self.assertEqual(repr((viaja.tree, viaja.problems)), repr((bueno, problemas)))
+        for x in problemas:
+            self.assertTrue(x.isprintable(), x)
+            self.assertLess(len(x), 700)
+        return [f.name for f in bueno.frames], bueno, problemas
+
+    def test_los_de_robot_toml_pasan_enteros(self):
+        for t in (arbol(), arbol(TABLAS[2:4]), msgs.FrameTree()):
+            t.version = frames_tree.tree_version(t)
+            self.assertEqual(frames_tree.checked_tree(t.encode_payload()).problems, [])
+            self.assertEqual(frames_tree.checked_tree(t), (t, []))
+
+    def test_un_marco_malo_queda_fuera(self):
+        nan = math.nan
+        g = grupo()
+        for malo, dice in (
+                (F(name=""), "está vacío"), (F(name="", parent="r"), "está vacío"), (F(name=" "), "está vacío"),
+                (F(name="a/b", parent="r"), "reservado"), (F(name="a ", parent="r"), "espacio"),
+                (F(name="a\x1b[2J\n", parent="r"), "no se ve"), (F(name="ca\u0301mara", parent="r"), "carácter aparte"),
+                (F(name="a", parent="zz"), "cuelga de 'zz', que no está"),
+                (F(name="a", parent="r", translation=V(nan, 0, 0)), "NaN o infinito"),
+                (F(name="a", parent="r", translation=V(0, math.inf, 0)), "NaN o infinito"),
+                (F(name="a", parent="r", rotation=Q(0, 0, 0, 0)), "su cuaternión mide 0"),
+                (F(name="a", parent="r", rotation=Q(0, 0, 0, 2)), "su cuaternión mide 2"),
+                (F(name="a", parent="r", kind=9), "kind = 9 no existe"),
+                (por_joint("a", "j", joint_type=7), "joint_type = 7 no existe"),
+                (por_joint("a", "j", axis=V()), "no se puede llevar a longitud 1"),
+                (por_joint("a", "j", axis=V(nan, 0.0, 1.0)), "no se puede llevar a longitud 1"),
+                (por_joint("a", ""), "el nombre de su articulación está vacío"),
+                (por_joint("a", "j", translation=V(nan, 0, 0)), "NaN o infinito"),
+                (por_topic("a", "/s"), "es de las articulaciones de 'g'"),
+                (por_topic("a", "/x", translation=V(1, 0, 0)), "además trae una parte fija"),
+                (por_topic("a", "/x", parent=""), "no hay respecto a qué ponerlo"),
+                (por_joint("a", "j", parent=""), "no hay respecto a qué ponerlo"),
+                (F(name="a", translation=V(1, 0, 0)), "no hay respecto a qué ponerlo"),
+                *((por_topic("a", x), "inválido") for x in ("", "odom", "0.0.0.0:7999", "127.0.0.1:7999", "*", "/a b", "/",
+                                                            "/a/", "/a\n", "//a", "/á")),
+                *((por_topic("a", x), "es un topic de Agmen") for x in ("/frames", "/clock", "/mux/m"))):
+            with self.subTest(malo=repr(malo)[:120]):
+                hijos = [F(name="hijo", parent=malo.name), F(name="nieto", parent="hijo")] if malo.name else []
+                quedan, _, problemas = self.revisar(malo, *hijos, F(name="b", parent="r"), joints=[g])
+                self.assertEqual(quedan, ["r", "b"])
+                self.assertEqual(len(problemas), 1, problemas)
+                self.assertIn(dice, problemas[0])
+                self.assertEqual("Tampoco lo que cuelga de él: hijo, nieto" in problemas[0], bool(hijos))
+
+    def test_repetidos_y_ciclos(self):
+        quedan, _, (uno,) = self.revisar(F(name="a", parent="r"), F(name="a", parent="r", translation=V(1, 0, 0)),
+                                         F(name="b", parent="a"))
+        self.assertEqual((quedan, uno), (["r"], "no uso el marco 'a': está 2 veces. Tampoco lo que cuelga de él: b"))
+        quedan, _, (uno,) = self.revisar(F(name="a", parent="b"), F(name="b", parent="a"), F(name="c", parent="c"),
+                                         F(name="d", parent="a"))
+        self.assertEqual((quedan, uno), (["r"], "no uso los marcos a, b, c, d: cuelgan unos de otros en un ciclo, sin raíz"))
+        # un marco malo dentro del ciclo: se dice una vez y nadie se pierde ni se repite
+        quedan, _, (uno,) = self.revisar(F(name="a", parent="b", rotation=Q(0, 0, 0, 0)), F(name="b", parent="a"))
+        self.assertEqual(quedan, ["r"])
+        self.assertIn("Tampoco lo que cuelga de él: b", uno)
+
+    def test_articulaciones(self):
+        muchas = [f"q{i}" for i in range(4000)]
+        for grupos, quedan, dice in (
+                ([grupo(state="0.0.0.0:7999")], [], "inválido"), ([grupo(state="*")], [], "inválido"),
+                ([grupo(command="odom")], [], "inválido"), ([grupo(state="/frames")], [], "topic de Agmen"),
+                ([grupo(state="")], [], "no tiene state ni command"), ([grupo(command="/s")], [], "son el mismo topic"),
+                ([grupo("\x1b[2J")], [], "ese nombre no vale"), ([grupo(names=[])], [], "vacía"),
+                ([grupo(names=["j", "j"])], [], "está dos veces"), ([grupo(names=["a b"])], [], "tiene un espacio"),
+                ([grupo(names=muchas)], [], "caracteres"),
+                ([grupo("a", state="", command="/c", names=[f"{i:x}" for i in range(3500)])], [], "caben"),
+                ([grupo("a", "/a"), grupo("a", "/b")], [], "está 2 veces"),
+                ([grupo("a", "/a"), grupo("b", "/b", command="/a", names=["k"])], [], "otro grupo también usa '/a'"),
+                ([grupo(kp=[math.nan])], ["g"], "no uso el kp"), ([grupo(kp=[1.0], kd=[1.0, 2.0])], ["g"], "no uso el kd")):
+            with self.subTest(dice=dice, n=len(grupos[0].names)):
+                with mock.patch("agmen.hubproto.JOINT_NAMES_MAX", 10 ** 6 if dice == "caben" else 8192):
+                    _, bueno, problemas = self.revisar(joints=grupos)
+                self.assertEqual([g.name for g in bueno.joints], quedan)
+                self.assertTrue(problemas and all(dice in x for x in problemas), problemas)
+        _, bueno, _ = self.revisar(joints=[grupo(kp=[math.nan], kd=[2.0])])
+        self.assertEqual((bueno.joints[0].kp, list(bueno.joints[0].kd)), ([], [2.0]))
+        # una articulación en dos grupos: no se sabe cuál lo mueve. En ninguno: se queda, y la consulta lo dice.
+        quedan, bueno, (uno,) = self.revisar(por_joint("a", "j"), por_joint("b", "k"),
+                                             joints=[grupo("g1", "/1"), grupo("g2", "/2")])
+        self.assertEqual(quedan, ["r", "b"])
+        self.assertIn("su articulación, 'j', está en 2 [[joints]]", uno)
+        with self.assertRaises(fm.FrameError) as e:
+            fm.Tree(bueno).path("b", "r")
+        self.assertEqual(e.exception.reason, "NO_DATA")
+
+    def test_el_frame_de_los_topics(self):
+        T = msgs.TopicFrame
+        _, bueno, problemas = self.revisar(por_topic("a", "/a"), F(name="malo", parent="zz"), topics=[
+            T(topic="/bien", frame="a"), T(topic="*", frame="a"), T(topic="/clock", frame="a"), T(topic="/x", frame="no"),
+            T(topic="/y", frame="malo"), T(topic="/a", frame="r"), T(topic="/dos", frame="r"), T(topic="/dos", frame="a")])
+        self.assertEqual([t.topic for t in bueno.topics], ["/bien"])
+        self.assertEqual(len(problemas), 7, problemas)
+        for topic, dice in (("*", "inválido"), ("/clock", "topic de Agmen"), ("/x", "'no' no está en el árbol"),
+                            ("/y", "'malo' no está en el árbol"), ("/a", "mueve al marco 'a'"), ("/dos", "está 2 veces")):
+            self.assertTrue(any(f"del topic '{topic}': " in x and dice in x for x in problemas), (topic, problemas))
+
+    def test_tamano(self):
+        T = msgs.TopicFrame
+        n = frames_tree.LIST_MAX
+        bueno = msgs.FrameTree(frames=[F(name="m0")] + [F(name=f"m{i}", parent=f"m{i - 1}") for i in range(1, n)])
+        self.assertEqual(len(frames_tree.checked_tree(bueno).tree.frames), n)
+        for grande, dice in ((msgs.FrameTree(frames=[*bueno.frames, F(name="x")]), "2001 marcos"),
+                             (msgs.FrameTree(joints=[grupo()] * (n + 1)), "2001 grupos"),
+                             (msgs.FrameTree(topics=[T(topic="/a", frame="a")] * (n + 1)), "2001 topics")):
+            with self.assertRaises(frames_tree.BadTree) as e:
+                frames_tree.checked_tree(grande)
+            self.assertEqual(str(e.exception).split(" y ")[0], f"trae {dice}" + (" de articulaciones" if grande.joints else ""))
+        # todo malo: rápido y con un tope a lo que se dice
+        t0 = time.monotonic()
+        quedan, _, problemas = self.revisar(*(F(name=f"m{i}", parent=f"no{i}") for i in range(n - 1)))
+        self.assertEqual((quedan, len(problemas), problemas[-1]), (["r"], 13, f"y {n - 13} problemas más"))
+        self.assertLess(time.monotonic() - t0, 3)
+
+    def test_lo_que_no_se_puede_leer(self):
+        bien = bytes(msgs.FrameTree(frames=[F(name="a", kind=K.JOINT)]).encode_payload())
+        nueve = bytes(msgs.FrameTree(frames=[F(name="a", kind=9)]).encode_payload())      # de otra versión de Agmen
+        for datos, dice in ((nueve, "'kind' llegó con 9"), (b"", ""), (bien[:-9], ""), (b"x" * 100, "")):
+            with self.assertRaises(frames_tree.BadTree) as e:
+                frames_tree.checked_tree(datos)
+            self.assertTrue(str(e.exception).startswith("no se puede leer: "))
+            self.assertIn(dice, str(e.exception))
+        rng, bueno = random.Random(5), bytes(arbol().encode_payload())
+        for _ in range(3000):                    # bytes cambiados: o BadTree, o un árbol que se puede usar
+            datos = bytearray(bueno)
+            for _ in range(rng.choice((1, 2, 8))):
+                datos[rng.randrange(len(datos))] = rng.randrange(256)
+            try:
+                tree, _ = frames_tree.checked_tree(bytes(datos))
+            except frames_tree.BadTree:
+                continue
+            frames_cmd.draw(tree)
+            t = fm.Tree(tree)
+            for f in tree.frames:
+                camino = t.ancestry(f.name)
+                self.assertEqual(camino[-1].parent, "")
 
 
 # --- Las cuentas ------------------------------------------------------------------------------------------------
@@ -555,16 +729,31 @@ class TestCaminos(unittest.TestCase):
 
     def test_arboles_mal_armados(self):
         """/frames lo puede publicar cualquiera: un ciclo o un padre que no está dan un error, no un bucle."""
-        F = msgs.Frame
         tree = fm.Tree(msgs.FrameTree(frames=[F(name="a", parent="b"), F(name="b", parent="a"), F(name="c", parent="x")]))
         self.falla("NO_PATH", "un ciclo", lambda: tree.path("a", "b"))
         self.falla("NO_PATH", "cuelga de 'x', que no está", lambda: tree.path("c", "a"))
-        dibujo = "\n".join(frames_cmd.draw(tree.message))
-        self.assertIn("cuelga de 'x', que no está en el árbol", dibujo)
-        self.assertIn("en un ciclo, sin raíz: a, b", dibujo)
+
+    def test_los_textos_salen_limpios(self):
+        feo = "a\x1b[31m\nb"
+        tree = fm.Tree(msgs.FrameTree(robot=feo, frames=[
+            F(name=feo), F(name=feo + "c", parent=feo + "no"), F(name=feo + "j", parent=feo, kind=K.JOINT, joint=feo),
+            F(name="sola"), F(name="x" * 5000)], joints=[msgs.JointGroup(name=feo, names=[feo])]))
+        for caso in ((feo + "z", "sola"), (feo, "sola"), (feo + "c", "sola"), (feo + "j", feo), ("zz\x07", "sola"),
+                     ("x" * 4999, "sola")):
+            with self.subTest(caso=caso), self.assertRaises(fm.FrameError) as e:
+                tree.path(*caso)
+            self.assertTrue(str(e.exception).isprintable(), str(e.exception))
+            self.assertLess(len(str(e.exception)), 600)
+
+    def test_un_camino_largo_sigue_midiendo_1(self):
+        """El giro se acomoda al final: miles de productos lo irían sacando de 1."""
+        q = msgs.Quaternion(*fm.about((1.0, 2.0, 3.0), 0.7))
+        t = msgs.FrameTree(frames=[msgs.Frame(name="m0")] + [msgs.Frame(name=f"m{i}", parent=f"m{i - 1}", rotation=q)
+                                                             for i in range(1, 2000)])
+        giro = fm.Tree(t).path("m1999", "m0").resolve({}).rotation
+        self.assertLess(abs(math.hypot(*giro) - 1.0), 3e-16)
 
     def test_muchos_marcos(self):
-        F = msgs.Frame
         uno = msgs.Vector3(1.0, 0.0, 0.0)
         t = msgs.FrameTree(frames=[F(name="m0")] + [F(name=f"m{i}", parent=f"m{i - 1}", translation=uno)
                                                     for i in range(1, 5000)])
@@ -784,7 +973,9 @@ class TestReproduccion(ConHub):
                 contextlib.closing(agmen.Publisher(msgs.Pose, "/pose")) as pose:
             for p, mensajes, topic in ((pub, trees, "/frames"), (pose, [msgs.Pose()] * 3, "/pose")):
                 if topic in topics:
-                    self.assertTrue(esperar(lambda p=p: (p.publish(mensajes[0]), p.subscribers)[1]))
+                    # Se espera al grabador sin mandarle nada: un mensaje de más, contado tarde, tapaba al último.
+                    oye = getattr(p, "_beat", None) or p._drain_locked
+                    self.assertTrue(esperar(lambda p=p, oye=oye: (oye(), p.subscribers)[1]))
                     antes = rec.summary.messages
                     for m in mensajes:
                         p.publish(m)
@@ -828,7 +1019,7 @@ class TestReproduccion(ConHub):
 
     def test_varios_arboles_y_muchas_diferencias(self):
         otro = arbol()
-        otro.frames = [msgs.Frame(name=f"z{i}", parent="base_link") for i in range(30)]
+        otro.frames = [msgs.Frame(name="base_link"), *(msgs.Frame(name=f"z{i}", parent="base_link") for i in range(30))]
         otro.joints, otro.topics = [], []
         _, (linea,), _ = self.plan(self.grabar([arbol(), otro]))
         self.assertIn("trae 2 árboles distintos", linea)
@@ -1147,6 +1338,7 @@ class TestComandos(ConHub):
         self.assertIn(f"# robot 'r' · perfil real · 7 marcos, 3 articulaciones · versión {arbol().version} · /frames de",
                       lineas[0])
         self.assertIn("└─ base_link", out)
+        self.assertRegex(out, r"\nodom +raíz\n")
         self.assertRegex(out, r"├─ camara +fijo +xyz \(0\.1, 0, 0\.08\) m · giro \(0, 12\.5, 0\)°")
         self.assertRegex(out, r"└─ pie +articulación +rodilla, se desliza sobre \(0, 0, 1\) · /patas/estado\[1\]")
         self.assertRegex(out, r"base_link +topic +/odom · hold_ms 100")
@@ -1331,6 +1523,7 @@ class TestComandos(ConHub):
             hilo.join(5)
             eco.close()
         self.assertTrue(any("cambió el árbol" in x for x in say))
+
 
     def test_publish_no_se_encima(self):
         self.publicar()
