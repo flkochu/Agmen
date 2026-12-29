@@ -33,13 +33,14 @@ el árbol que Agmen arma con todo eso, sin correr nada:
 agmen frame list examples/tutorial/robot_marcos.toml
 ```
 
-Salida real (la ruta de tu computadora aparece completa; aquí la acorté con `…`):
+Salida real:
 
+<!-- tutorial_check: salida-list -->
 ```
-⚠ …/examples/tutorial/../sim/robot.xml:72: el marco 'rueda_loca' del modelo queda fuera de /frames: la articulación 'rueda_loca' es de bola, y un marco se mueve sobre un solo eje. Escribe en robot.toml un [[frame]] con name = "rueda_loca", parent = "robot" y lo que lo mueve: topic, o joint, joint_type y axis (o, si no se mueve, xyz, rpy_deg y override = true)
+⚠ examples/sim/robot.xml:72: el marco 'rueda_loca' del modelo queda fuera de /frames: la articulación 'rueda_loca' es de bola, y un marco se mueve sobre un solo eje. Escribe en robot.toml un [[frame]] con name = "rueda_loca", parent = "robot" y lo que lo mueve: topic, o joint, joint_type y axis (o, si no se mueve, xyz, rpy_deg y override = true)
 # robot 'robot del tutorial (marcos)' · perfil real · 9 marcos, 2 articulaciones · versión 1878332689096708 · de examples/tutorial/robot_marcos.toml, no de /frames
 marco                       clase         de dónde sale su pose
-──────────────────────────  ────────────  ──────────────────────────────────────────────────────────────────────────────
+──────────────────────────  ────────────  ────────────────────────────────────────────────────────────────────────────
 world                       raíz
 map                         raíz
 └─ odom                     fijo          en el mismo lugar que su padre
@@ -74,14 +75,16 @@ hay que hacer nada con él.
 La línea `⚠` de arriba es un **aviso**, no un error: el robot arranca. La rueda loca
 no tiene marco, y en la sección 6 vemos por qué y cómo arreglarlo.
 
-💡 `agmen frame list` pide al menos un `[[node]]` en `robot.toml`, aunque solo mires
-el árbol. Por eso el archivo tiene el nodo `mundo`.
+💡 Para ver el árbol no hace falta ningún nodo: `agmen frame list` y
+`agmen frame publish` también leen un `robot.toml` sin `[[node]]`. `agmen run` sí
+pide al menos uno.
 
 ## 2. Un marco fijo
 
 Un marco fijo tiene su posición escrita. Un láser atornillado al robot, por
 ejemplo, es fijo:
 
+<!-- tutorial_check: frame-lidar -->
 ```toml
 [[frame]]
 name = "lidar"
@@ -95,6 +98,7 @@ probarlo, copia el archivo a `examples/tutorial/mi_robot.toml` (las rutas del
 modelo son relativas al archivo, así que la copia funciona igual) y agrégalo ahí.
 Corre `agmen frame list examples/tutorial/mi_robot.toml` y verás la línea nueva:
 
+<!-- tutorial_check: salida-lidar -->
 ```
       └─ lidar              fijo          xyz (0, 0, 0.1) m · giro (0, 0, 90)°
 ```
@@ -122,13 +126,15 @@ topic = "/odom"                # su pose llega en un mensaje Odometry por /odom
 ```
 
 Esa línea ya está en `robot_marcos.toml`. Pero el mensaje lo tiene que publicar un
-nodo, y el robot del tutorial todavía no tiene uno. Si pides la pose ahora, Agmen
+nodo, y el robot del tutorial todavía no tiene uno. Si pides la pose ahora
+(con el árbol publicado: `agmen run`, o `agmen frame publish` de la sección 7), Agmen
 responde:
 
 ```bash
 agmen frame echo robot odom
 ```
 
+<!-- tutorial_check: salida-echo-no_data -->
 ```
 # robot visto desde odom · robot → odom · escucho /odom · Ctrl+C para salir
 # giro: alabeo, cabeceo y guiñada (como rpy_deg)
@@ -138,10 +144,12 @@ NO_DATA: nadie publica /odom, de donde sale robot
 `NO_DATA` no es un fallo del programa: es la respuesta correcta. Nadie dijo dónde
 está el robot, y Agmen no lo adivina.
 
-Vamos a darle un `/odom`. Crea `examples/tutorial/odometria.py`. Es un `/odom` de
-mentira: el robot avanza 0,1 m/s hacia el frente. Un robot de verdad lo calcula con
-sus ruedas o con un sensor de localización.
+Vamos a darle un `/odom`. El nodo ya viene en el repositorio:
+[`examples/tutorial/odometria.py`](../../examples/tutorial/odometria.py). Es un `/odom`
+de mentira: el robot avanza 0,1 m/s hacia el frente. Un robot de verdad lo calcula con
+sus ruedas o con un sensor de localización. Esto es lo que hace:
 
+<!-- tutorial_check: odometria.py -->
 ```python
 # odometria.py — un /odom de mentira para el capítulo 20: el robot avanza 0.1 m/s
 # sobre el eje x del marco odom. Un robot de verdad lo calcula con sus ruedas o con
@@ -165,8 +173,9 @@ nodo.every(0.05, paso)   # 20 Hz
 nodo.spin()
 ```
 
-Y agrega el nodo y su topic al final de `robot_marcos.toml`:
+Agrega el nodo y su topic al final de `robot_marcos.toml`:
 
+<!-- tutorial_check: nodo-odometria -->
 ```toml
 [[node]]
 name = "odometria"
@@ -185,12 +194,13 @@ agmen run examples/tutorial/robot_marcos.toml --sim
 
 Salida real, recortada (el panel y el puerto pueden ser otros si ya usas el 8080):
 
+<!-- tutorial_check: salida-run -->
 ```
 agmen     │ Agmen 0.14.0 · robot 'robot del tutorial (marcos)' · 3 nodos · agmen hub en 127.0.0.1:7390
 agmen     │ perfil sim · reloj de simulación (×1)
 agmen     │ articulaciones 'ruedas': 2 (rueda_izq, rueda_der) · estado /ruedas/estado
 agmen     │ marcos: 9 (raíces world, map) · 1 por topic (/odom) · 2 por articulación · 4 fijos
-agmen     │ ⚠ …el marco 'rueda_loca' del modelo queda fuera de /frames…
+agmen     │ ⚠ examples/sim/robot.xml:72: el marco 'rueda_loca' del modelo queda fuera de /frames: la articulación 'rueda_loca' es de bola, y un marco se mueve sobre un solo eje. Escribe en robot.toml un [[frame]] con name = "rueda_loca", parent = "robot" y lo que lo mueve: topic, o joint, joint_type y axis (o, si no se mueve, xyz, rpy_deg y override = true)
 agmen     │ panel web: http://127.0.0.1:8080/
 agmen     │ Foxglove (solo ver): conéctate a ws://127.0.0.1:8080/ws
 hub       │ ▶ iniciado (pid 17405)
@@ -210,6 +220,7 @@ Deja corriendo el robot. En **otra terminal**, pregunta otra vez dónde está:
 agmen frame echo robot odom --max-hz 1
 ```
 
+<!-- tutorial_check: salida-echo -->
 ```
 # robot visto desde odom · robot → odom · escucho /odom · Ctrl+C para salir
 # giro: alabeo, cabeceo y guiñada (como rpy_deg)
@@ -228,6 +239,7 @@ Ahora pide algo que tiene que pasar por varios marcos. La cámara vista desde `o
 agmen frame echo camara_optical odom --max-hz 1
 ```
 
+<!-- tutorial_check: salida-echo-camara -->
 ```
 # camara_optical visto desde odom · camara_optical → camara → robot → odom · escucho /odom · Ctrl+C para salir
 # giro: alabeo, cabeceo y guiñada (como rpy_deg)
@@ -238,8 +250,21 @@ La línea `camara_optical → camara → robot → odom` dice el camino. Agmen c
 las transformaciones en ese orden. La parte de `camara` hacia `robot` es fija: sale
 del modelo. Solo `robot → odom` depende de `/odom`.
 
-⚠ Con `NO_DATA` no sale solo: se queda esperando hasta que lo detengas con Ctrl+C.
-Por eso `--count` no te sirve para contar líneas cuando un marco no tiene datos.
+⚠ Sin datos, `echo` dice `NO_DATA` y se queda esperando hasta Ctrl+C: el nodo puede
+arrancar después. Con `--count N`, que es para scripts, sale después de N líneas. Y si
+pasan 10 segundos seguidos sin una sola pose, sale con el código 1 y dice por qué:
+
+```bash
+agmen frame echo robot odom --count 3
+```
+
+<!-- tutorial_check: salida-echo-count -->
+```
+# robot visto desde odom · robot → odom · escucho /odom · Ctrl+C para salir
+# giro: alabeo, cabeceo y guiñada (como rpy_deg)
+NO_DATA: nadie publica /odom, de donde sale robot
+NO_DATA: en 10 s no salió ninguna pose (llevo 0 de 3): de /odom no ha llegado nada que sirva, y de ahí sale robot. Sin --count, espero hasta Ctrl+C
+```
 
 ## 4. Un marco que se mueve con una articulación
 
@@ -258,6 +283,7 @@ names = ["rueda_izq", "rueda_der"]
 
 Si quitas ese bloque, `agmen frame list` avisa. Salida real de esa versión:
 
+<!-- tutorial_check: salida-sin-joints -->
 ```
 ⚠ estas articulaciones del modelo no están en ningún [[joints]] del perfil 'real': rueda_izq, rueda_der. Nadie va a saber dónde están los marcos que mueven (rueda_izq, rueda_der) ni lo que cuelga de ellos. Agrégalas a names de un [[joints]] con state, el topic de su JointState
 ```
@@ -296,8 +322,9 @@ Hay dos tipos de modelo:
 - **MJCF** (XML de MuJoCo): hace falta el paquete `mujoco`. Si falta, el error dice cómo
   instalarlo. Salida real, con el Python que no tiene MuJoCo:
 
+  <!-- tutorial_check: salida-sin-mujoco -->
   ```
-  error en …/examples/tutorial/robot_marcos.toml: [robot] model: …/examples/sim/robot.xml: es un modelo de MuJoCo, y para leerlo hace falta el paquete mujoco. Instálalo aquí: pip install "agmen[sim]" (o usa un URDF, que no pide nada)
+  error en examples/tutorial/robot_marcos.toml:12: [robot] model: examples/sim/robot.xml: es un modelo de MuJoCo, y para leerlo hace falta el paquete mujoco. Instálalo aquí: pip install "agmen[sim]" (o usa un URDF, que no pide nada)
   ```
 
 Esto vale también para la computadora del robot real, aunque ahí no corra ninguna
@@ -305,8 +332,9 @@ simulación, porque `agmen run` lee el modelo al arrancar.
 
 Y si la ruta del modelo está mal, el error lo dice con la línea:
 
+<!-- tutorial_check: salida-no_existe -->
 ```
-error en mi_robot.toml: mi_robot.toml:12: [robot] model: /…/examples/tutorial/no_existe.xml: el archivo del modelo no existe. Revisa la ruta
+error en examples/tutorial/mi_robot.toml:12: [robot] model: examples/tutorial/no_existe.xml: el archivo del modelo no existe. Revisa la ruta
 ```
 
 ## 6. Si algo no cabe en "un eje por marco"
@@ -323,6 +351,7 @@ La rueda loca gira sobre tres ejes a la vez. Por eso `rueda_loca` queda fuera de
 **a) Si un nodo sabe dónde está la rueda**, dale `topic`. Por ejemplo, un nodo que
 publique su pose en `/rueda_loca`:
 
+<!-- tutorial_check: frame-loca-topic -->
 ```toml
 [[frame]]
 name = "rueda_loca"
@@ -332,46 +361,61 @@ topic = "/rueda_loca"
 
 Con `topic`, el aviso desaparece. Salida real de `agmen frame list`, la línea de la rueda loca:
 
+<!-- tutorial_check: salida-loca-topic -->
 ```
       └─ rueda_loca         topic         /rueda_loca
 ```
 
-**b) Si de verdad no se mueve** (la dejas fija a propósito), escribe dónde está y
-`override = true`:
+**b) Si de verdad no se mueve** (la dejas fija a propósito), escribe dónde está,
+cómo está girada y `override = true`:
 
+<!-- tutorial_check: frame-loca-fija -->
 ```toml
 [[frame]]
 name = "rueda_loca"
 parent = "robot"
 xyz = [-0.07, 0.0, -0.01975]   # donde está, respecto al centro del robot
+rpy_deg = [0, 0, 0]            # sin girar
 override = true                # "sí, sé que el modelo dice otra cosa"
 ```
 
-Agmen lo acepta, pero lo dice una vez, porque si la rueda sí se mueve, nadie se
-entera. Salida real:
+Con las tres líneas dijiste todo a propósito, y el aviso desaparece. Salida real de
+`agmen frame list`:
 
+<!-- tutorial_check: salida-loca-fija -->
 ```
-⚠ mi_robot.toml:52: el marco 'rueda_loca' ya no se mueve con la articulación de bola 'rueda_loca', y en el modelo del robot (…/examples/sim/robot.xml:72) sí: queda fijo en 'robot'. Si se mueve, ni 'rueda_loca' ni lo que cuelga de él se enteran. Para que se entere, ponle topic; si de verdad no se mueve, escribe xyz, rpy_deg y override = true
+      └─ rueda_loca         fijo          xyz (-0.07, 0, -0.02) m
+```
+
+Si te falta una (por ejemplo, `rpy_deg`), Agmen también la deja fija, pero avisa cada vez
+que arranca: si la rueda sí se mueve, nadie se entera. Salida real:
+
+<!-- tutorial_check: salida-loca-incompleta -->
+```
+⚠ mi_robot.toml:52: el marco 'rueda_loca' ya no se mueve con la articulación de bola 'rueda_loca', y en el modelo del robot (examples/sim/robot.xml:72) sí: queda fijo en 'robot'. Si se mueve, ni 'rueda_loca' ni lo que cuelga de él se enteran. Para que se entere, ponle topic; si de verdad no se mueve, escribe xyz, rpy_deg y override = true
 ```
 
 Si nombras la rueda loca **sin** `topic` ni `override`, es un error, y `agmen run` no arranca:
 
+<!-- tutorial_check: salida-loca-error -->
 ```
-error en mi_robot.toml: mi_robot.toml:60: el marco 'rueda_loca' está en el modelo del robot, donde no cabe en "una parte fija y un eje" (…/examples/sim/robot.xml:72), y este [[frame]] no dice qué lo mueve: quedaría fijo en 'robot'. Agrega topic = "/…", por donde llega su pose (Odometry, Pose o Transform), o joint. Si de verdad no se mueve, agrega xyz, rpy_deg y override = true
+error en examples/tutorial/mi_robot.toml:52: el marco 'rueda_loca' está en el modelo del robot, donde no cabe en "una parte fija y un eje" (examples/sim/robot.xml:72), y este [[frame]] no dice qué lo mueve: quedaría fijo en 'robot'. Agrega topic = "/…", por donde llega su pose (Odometry, Pose o Transform), o joint. Si de verdad no se mueve, agrega xyz, rpy_deg y override = true
 ```
 
 ### 6.2 Un cuerpo libre: el robot entero
 
 El `robot` del modelo es un cuerpo libre: puede ir a cualquier lado. Si
-`robot_marcos.toml` no dijera `topic = "/odom"` para `robot`, Agmen lo deja como
-otra raíz y avisa. Salida real de esa versión:
+`robot_marcos.toml` no tuviera el `[[frame]]` de `robot`, Agmen lo dejaría como
+otra raíz, con un aviso. Salida real de esa versión:
 
+<!-- tutorial_check: salida-libre -->
 ```
-⚠ del modelo, se mueve libre robot, y ningún [[frame]] dice con qué topic: queda como otra raíz, sin camino hasta 'world'. Para decirlo: [[frame]] con name = "robot", parent (ej. "world") y topic (ej. "/odom")
+⚠ del modelo, 'robot' se mueve libre, y ningún [[frame]] dice con qué topic: queda como otra raíz, sin camino hasta 'world'. Para decirlo: [[frame]] con name = "robot", parent (ej. "world") y topic (ej. "/odom")
 ```
 
-Un cuerpo libre necesita `topic`, porque nada más sabe dónde está. Si quieres que
-quede en un lugar fijo, es otro caso: escribe `xyz` y `override = true`.
+Un cuerpo libre necesita `topic`, porque nada más sabe dónde está. Si escribes
+su `[[frame]]` y le falta `topic`, es un error, y `agmen run` no arranca. Si quieres que
+quede en un lugar fijo, es otro caso: escribe `xyz`, `rpy_deg` y `override = true`.
 
 ### 6.3 Dos articulaciones en el mismo cuerpo
 
@@ -382,14 +426,16 @@ al cuerpo de `rueda_izq`. Esa copia no viene en el repositorio: es solo para est
 ejemplo. Con un `[[frame]] rueda_izq` escrito a mano en `mi_robot.toml`, `agmen frame list`
 dice:
 
+<!-- tutorial_check: salida-dos-ejes -->
 ```
-⚠ mi_robot.toml:52: el marco 'rueda_izq' ya no se mueve con 'rueda_izq_2', y en el modelo del robot (…) sí: solo se mueve con 'rueda_izq'. Si se mueve, ni 'rueda_izq' ni lo que cuelga de él se enteran. Sus [[frame]] exactos, abajo
+⚠ mi_robot.toml:52: el marco 'rueda_izq' ya no se mueve con 'rueda_izq_2', y en el modelo del robot (examples/sim/dos_ejes.xml:57) sí: solo se mueve con 'rueda_izq'. Si se mueve, ni 'rueda_izq' ni lo que cuelga de él se enteran. Sus [[frame]] exactos, abajo
 ```
 
 Y al final de la salida, las tablas:
 
+<!-- tutorial_check: salida-dos-ejes-tablas -->
 ```
-Los [[frame]] exactos para lo que no cabe en "un eje por marco". Cópialos a mi_robot.toml, y pon sus articulaciones en [[joints]]:
+Los [[frame]] exactos para lo que no cabe en "un eje por marco". Cópialos a examples/tutorial/mi_robot.toml, y pon sus articulaciones en [[joints]]:
 
 # 'rueda_izq', en vez del que tienes (mi_robot.toml:52)
   [[frame]]
@@ -426,13 +472,15 @@ porque reemplaza al que trae el modelo.
 El modelo dice que la cámara está en `x = 0.105`. Si escribes otra posición para
 `camara` sin decir nada más, Agmen se niega:
 
+<!-- tutorial_check: salida-camara-error -->
 ```
-error en mi_robot.toml: mi_robot.toml:60: el marco 'camara' ya viene del modelo del robot (…/examples/sim/robot.xml:49), donde cuelga de 'robot': un marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = true, y este reemplaza al del modelo
+error en examples/tutorial/mi_robot.toml:52: el marco 'camara' ya viene del modelo del robot (examples/sim/robot.xml:49), donde cuelga de 'robot': un marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = true, y este reemplaza al del modelo
 ```
 
 Si de verdad la moviste (por ejemplo, la pusiste 20 cm adelante en vez de 10.5 cm),
 escribe `override = true`. Tu valor gana, y lo que no escribiste se toma del modelo:
 
+<!-- tutorial_check: frame-camara -->
 ```toml
 [[frame]]
 name = "camara"
@@ -444,6 +492,7 @@ override = true
 Con `override`, `frame list` muestra la cámara en el nuevo lugar (salida real, solo
 las líneas de la cámara; el giro de la cámara se toma del modelo, porque no lo escribiste):
 
+<!-- tutorial_check: salida-camara -->
 ```
       └─ camara             fijo          xyz (0.2, 0, 0.02) m
          └─ camara_optical  fijo          giro (-90, 0, -90)°
@@ -473,6 +522,7 @@ está publicando en `/frames`, el que de verdad usan los demás:
 agmen frame list
 ```
 
+<!-- tutorial_check: salida-list-vivo -->
 ```
 # robot 'robot del tutorial (marcos)' · perfil sim · 9 marcos, 2 articulaciones · versión 434715949758979 · /frames de 'agmen run' (pid 17377)
 marco                       clase         de dónde sale su pose
@@ -486,6 +536,7 @@ hasta Ctrl+C):
 agmen frame publish examples/tutorial/robot_marcos.toml
 ```
 
+<!-- tutorial_check: salida-publish -->
 ```
 # agmen hub en 127.0.0.1:7390 (dentro de este proceso: se cierra con él)
 # publico /frames: robot 'robot del tutorial (marcos)' · perfil real · 9 marcos, 2 articulaciones · versión 1878332689096708 · Ctrl+C para salir
@@ -509,8 +560,9 @@ Lo que no puedes hacer: poner `frame` a un topic que **mueve** un marco. `/odom`
 mueve a `robot`, y ya dice respecto a qué se mide (su `parent`). Si lo pones, Agmen
 lo rechaza:
 
+<!-- tutorial_check: salida-odom-frame -->
 ```
-error en mi_robot.toml: mi_robot.toml:52: el topic '/odom' no puede llevar frame: mueve al marco 'robot' ([[frame]], línea 26) y se mide respecto a su padre, 'odom'. Quita la línea frame = "robot" de este [[topic]]
+error en examples/tutorial/mi_robot.toml:52: el topic '/odom' no puede llevar frame: mueve al marco 'robot' ([[frame]], línea 26) y se mide respecto a su padre, 'odom'. Quita la línea frame = "robot" de este [[topic]]
 ```
 
 ## 9. Ver el robot en Foxglove
@@ -534,7 +586,7 @@ En el capítulo 18, la laptop corre `agmen run` y el robot corre `agmen agent` c
 nodos. Con marcos, las dos deben tener **el mismo árbol**. Si no, cada computadora ubicaría la misma cosa
 en un lugar distinto. Por eso, al conectarse, el agente del robot compara su árbol
 con el de tu laptop, y si no coinciden, **no arranca nada**. La frase de la diferencia
-dice qué marco cambia, y dónde están las dos copias:
+dice qué marco cambia, y cuánto vale en cada copia:
 
 ```
 en el marco 'imu' cambia dónde está ([0.05, 0.01, 0.03] en tu robot.toml, [0, 0, 0] en su robot.toml), cómo está girado (rpy_deg [0, 0, 180] en tu robot.toml, rpy_deg [0, 0, 0] en su robot.toml)
@@ -547,8 +599,8 @@ robot.toml deben decir lo mismo`. Para que no pase:
 - **el mismo modelo** (`robot.xml` o el URDF) en las dos. El agente del robot también lo lee;
 - **MuJoCo instalado en el robot** si el modelo es MJCF (sección 5).
 
-Si el árbol es muy grande para caber en el mensaje de conexión, el agente solo dice
-que el otro robot tiene "otros marcos u otras articulaciones". Entonces corre
+Si el árbol es muy grande para caber en el mensaje de conexión, Agmen solo dice
+que el robot tiene "otros marcos u otras articulaciones". Entonces corre
 `agmen frame list robot.toml` en las dos computadoras y compara la salida.
 
 ## 11. Grabar y reproducir con marcos
@@ -575,14 +627,17 @@ agmen run examples/tutorial/robot_marcos.toml --play examples/tutorial/grabacion
 `--skip odometria` es importante: sin él, `odometria` y la grabación publican `/odom`
 a la vez (el hub los muestra como dos publicadores). Salida real, recortada:
 
+<!-- tutorial_check: salida-play -->
 ```
-agmen     │ ⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: solo en la grabación: el frame de /camara
-agmen     │ reloj: reproducción de grabaciones/agmen-2026-12-29_09-59-10.mcap (/frames, /imu, /odom; 14.2 s), lo manda agmen run en /clock (pausa y velocidad en el panel)
+agmen     │ ⚠ examples/sim/robot.xml:72: el marco 'rueda_loca' del modelo queda fuera de /frames: la articulación 'rueda_loca' es de bola, y un marco se mueve sobre un solo eje. Escribe en robot.toml un [[frame]] con name = "rueda_loca", parent = "robot" y lo que lo mueve: topic, o joint, joint_type y axis (o, si no se mueve, xyz, rpy_deg y override = true)
+agmen     │ ⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: solo en la grabación: el frame de /camara (ese [[topic]] es del perfil 'sim', y aquí corre el perfil 'replay')
+agmen     │ reloj: reproducción de examples/tutorial/grabaciones/agmen-2026-12-29_09-59-10.mcap (/frames, /imu, /odom; 14.2 s), lo manda agmen run en /clock (pausa y velocidad en el panel)
+agmen     │ 'odometria' no arranca: lo pediste con --skip; si lo quieres, inícialo desde el panel
 ```
 
-El aviso del `/camara` sale porque `[[topic]] /camara` es solo del perfil `sim`, y
-la reproducción usa el perfil `replay`: ese marco está en la grabación, pero no en
-el árbol de hoy.
+El aviso de `/camara` no es un problema: el propio aviso dice que ese `[[topic]]` es del
+perfil `sim`, y la reproducción usa el perfil `replay`. Por eso está en la grabación y no
+en el árbol de hoy.
 
 Lo que **no** se puede hacer: reproducir una grabación en la que las articulaciones
 iban en otro orden. Como los números de `/ruedas/estado` son posiciones, cada número
@@ -590,6 +645,7 @@ le llegaría a otra rueda. Si cambias el orden de `names` en `robot.toml` y repr
 `agmen run` no arranca. (Para esta salida cambiamos el orden en una copia,
 `robot_orden.toml`, y reprodujimos la grabación de la sección anterior):
 
+<!-- tutorial_check: salida-orden -->
 ```
 error: --play: la grabación y robot.toml no tienen las mismas articulaciones, y cada número le llegaría a otra. No arranco nada.
   '/ruedas/estado': el /frames de la grabación trae otra lista de articulaciones que robot.toml, y quien lo escuche usaría esa
@@ -597,8 +653,8 @@ error: --play: la grabación y robot.toml no tienen las mismas articulaciones, y
       en robot.toml:   rueda_der, rueda_izq
       la primera diferencia es la articulación 1: 'rueda_izq' en la grabación, 'rueda_der' en robot.toml
   Qué hacer:
-    - corrige robot.toml, o usa el del día en que se grabó (viene adjunto en la grabación: agmen.Recording('grabaciones/agmen-2026-12-29_09-59-10.mcap').attachments['robot_marcos.toml'], en Python)
-    - o reproduce solo lo demás, con los marcos de robot.toml: agmen run robot_orden.toml --play grabaciones/agmen-2026-12-29_09-59-10.mcap --play-topic /imu --play-topic /odom
+    - corrige robot.toml, o usa el del día en que se grabó (viene adjunto en la grabación: agmen.Recording('examples/tutorial/grabaciones/agmen-2026-12-29_09-59-10.mcap').attachments['robot_marcos.toml'], en Python)
+    - o reproduce solo lo demás, con los marcos de robot.toml: agmen run examples/tutorial/robot_orden.toml --play examples/tutorial/grabaciones/agmen-2026-12-29_09-59-10.mcap --play-topic /imu --play-topic /odom
 ```
 
 Las dos salidas del error son las dos opciones. La segunda es la útil si solo

@@ -669,8 +669,13 @@ message FrameTree {
   resume todo el árbol y los nombres. Al conectarse, el agente compara la suya
   con la de `agmen run`, además de lo que ya compara (RFC 0011 D7), y si son
   distintas no arranca (es un dato nuevo en la conexión del agente; con D18,
-  el agente también lee el modelo para calcularla):
-  `robot: su robot.toml tiene otros marcos u otras articulaciones. Haz git pull en el robot`.
+  el agente también lee el modelo para calcularla). Dice qué marcos,
+  articulaciones o topics cambian, con el valor de cada copia:
+  `en el marco 'imu' cambia dónde está ([0.05, 0.01, 0.03] en tu robot.toml, [0, 0, 0] en su robot.toml)`,
+  y termina con qué hacer (`Haz git pull en …`). Solo si el árbol no cabe en el
+  mensaje que abre la sesión dice nada más que `su robot.toml tiene otros marcos
+  u otras articulaciones`, y manda correr `agmen frame list robot.toml` en las
+  dos computadoras para compararlos.
 - **Grabaciones**: `/frames` se graba como cualquier topic, así que una
   grabación trae su árbol, sus nombres de articulaciones y sus marcos adentro
   (requisito c). Con `agmen run --play`, manda el `/frames` **de la
