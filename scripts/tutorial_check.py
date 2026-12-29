@@ -855,6 +855,9 @@ class Cap20(Capitulo):
 
         # 2. El robot en MuJoCo con su /odom, grabando (secciones 3, 7 y 11)
         def con_robot(env: dict) -> None:
+            rueda = self.b["salida-echo-rueda"]          # (sin --count no termina solo: hasta que salga, y Ctrl+C)
+            vistos["salida-echo-rueda"] = self.agmen_vivo(["frame", "echo", "rueda_izq", "odom"], self.work, env,
+                                                          lambda s: not faltan(rueda, s), 15)
             self.pregunta(env, vistos, "salida-echo", ["echo", "robot", "odom", "--max-hz", "2", "--count", "3"])
             self.pregunta(env, vistos, "salida-echo-camara", ["echo", "camara_optical", "odom", "--max-hz", "2", "--count", "1"])
             self.pregunta(env, vistos, "salida-list-vivo", ["list"])
@@ -865,6 +868,7 @@ class Cap20(Capitulo):
         self.compara("agmen run --sim con odometria.py (sección 3)", esperado, salida)
         for clave, que in (("salida-echo", "agmen frame echo robot odom (sección 3)"),
                            ("salida-echo-camara", "agmen frame echo camara_optical odom (sección 3)"),
+                           ("salida-echo-rueda", "agmen frame echo rueda_izq odom: nadie publica las ruedas (sección 4)"),
                            ("salida-list-vivo", "agmen frame list con el robot corriendo (sección 7)")):
             self.compara(que, self.b[clave], vistos.get(clave, ""))
 
@@ -886,7 +890,7 @@ class Cap20(Capitulo):
         (self.work / orden).write_text(self.con("nodo-odometria").replace('["rueda_izq", "rueda_der"]',
                                                                           '["rueda_der", "rueda_izq"]'), encoding="utf-8")
         env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
-        r, parcial = correr([sys.executable, "-m", "agmen", "run", orden, "--play", mcap, "--no-web"], 60, cwd=self.work,
+        r, parcial = correr([sys.executable, "-m", "agmen", "run", orden, "--play", mcap, "--skip", "odometria"], 60, cwd=self.work,
                             env=env)
         self.compara("reproducir con las ruedas en otro orden: no arranca (sección 11)", self.b["salida-orden"],
                      sin_camara(parcial if r is None else r.stdout + r.stderr))

@@ -151,13 +151,13 @@ def esperar(que, segundos=20.0):
     return False
 
 
-def publicadores() -> list[str]:
-    """Los nodos que publican /frames, según el hub."""
+def publicadores(topic: str = "/frames") -> list[str]:
+    """Los nodos que publican ese topic, según el hub."""
     from agmen import hub
 
     try:
         return [f["node"] for op, f in hub.query(HUB, timeout=0.5, say=None)
-                if op == "ep" and f.get("kind") == "pub" and f.get("topic") == "/frames"]
+                if op == "ep" and f.get("kind") == "pub" and f.get("topic") == topic]
     except (ConnectionError, OSError):
         return []
 
@@ -291,16 +291,19 @@ def main():
     finally:
         stop(p, "c) sin_ruedas.toml:")
     sin_ruedas = next(iter(x for x in WORK.rglob("*.mcap") if x != mcap), "no_hay.mcap")
-    code, out, err = correr("-m", "agmen", "run", "orden.toml", "--play", sin_ruedas)
+    code, out, err = correr("-m", "agmen", "run", "orden.toml", "--play", sin_ruedas, "--skip", "odometria")
     check("c) la grabación solo trae el otro orden en su /frames: tampoco arranca, y dice las dos listas", code == 2
           and not out and "'/ruedas/estado': el /frames de la grabación trae otra lista" in err
           and "en la grabación: izquierda, derecha\n" in err and "en robot.toml:   derecha, izquierda\n" in err, out + err)
     sugerido = shlex.split(err.split("con los marcos de robot.toml: ")[-1].splitlines()[0],
                            posix=os.name != "nt") if code == 2 else []
-    p = start(*(sugerido[1:] or ["version"]), "--skip", "odometria")
+    p = start(*(sugerido[1:] or ["version"]))          # tal cual salió: con el --skip que se escribió
     try:
         check("c) el comando que sugiere arranca, y /frames lo publica agmen run", sugerido[-2:] == ["--play-topic", "/odom"]
               and esperar(lambda: publicadores() == ["agmen run"]), str(sugerido))
+        time.sleep(1.5)
+        check("c) y /odom lo publica solo la reproducción: conserva el --skip odometria", "--skip" in sugerido
+              and publicadores("/odom") == ["agmen run"], str(publicadores("/odom")))
         _, out, _ = correr("-m", "agmen", "frame", "list")
         check("c) y el árbol es el de robot.toml, con su orden", "derecha, izquierda" in out, out)
     finally:

@@ -502,6 +502,19 @@ def _frames_for(config, launcher):
     return tree
 
 
+def _other_options(args) -> list[str]:
+    """Las opciones que escribiste en agmen run, menos --play y --play-topic. Si a un comando sugerido le falta una, corre
+    otra cosa: sin --skip, el nodo y la grabación publicarían el mismo topic a la vez."""
+    out = []
+    for name in ("profile", "http"):
+        if (value := getattr(args, name)) is not None:
+            out += [f"--{name}", value]
+    for node in args.skip:
+        out += ["--skip", node]
+    return out + [f"--{name.replace('_', '-')}" for name in ("record", "no_web", "no_browser", "red", "no_net_check")
+                  if getattr(args, name) is True]
+
+
 def _plan_play(config, args, player):
     """Con --play: (el árbol que publica agmen run o None, lo que hay que decir). ValueError si la grabación trae otra
     lista de articulaciones que robot.toml (RFC 0013 §5.2). Sin marcos ni articulaciones en ningún lado, nada."""
@@ -511,7 +524,7 @@ def _plan_play(config, args, player):
     from .play_names import check
 
     trees = recorded_trees(player) if player.has_topic("/frames") else ([], "")
-    lines = check(config, player, trees[0], args.archivo, args.profile)
+    lines = check(config, player, trees[0], args.archivo, _other_options(args))
     tree, more = plan(config, player, trees)
     return tree, lines + more
 

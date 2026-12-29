@@ -52,10 +52,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   difieren. Con una versión anterior, la sesión abre y el lado nuevo avisa una vez.
 - **`agmen run --play` compara las articulaciones por topic** con las de la grabación. Si el
   orden o el número no coinciden, no arranca y dice las dos listas y qué hacer (con
-  `--play-topic`, sin `/frames`, se usa el árbol de `robot.toml`). Si el `/frames` de la
+  `--play-topic`, sin `/frames`, se usa el árbol de `robot.toml`). El comando que sugiere conserva
+  tus demás opciones (`--skip`, `--profile`...). Si el `/frames` de la
   grabación difiere del de hoy, lo avisa.
 - **Los nombres de articulación aceptan `:`** (`robot0:slide0`), para los modelos que los
-  usan. Un hub anterior a 0.15.0 los rechaza (ver PROTOCOLO, `names`).
+  usan. Un hub anterior a 0.15.0 no los rechaza: ignora el campo `names`, con cualquier nombre,
+  y no compara nada (ver PROTOCOLO, `names`).
 - **Mensajes estándar `Frame`, `FrameKind`, `JointType`, `JointGroup`, `TopicFrame` y
   `FrameTree`** en `agmen/msgs.agmen` (ver "Cambiado" sobre sus nombres).
 - **Capítulo 20 del tutorial** (`docs/tutorial/20-marcos.md`) con el robot
@@ -168,6 +170,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   quedan ocupados** al importar `agmen/msgs.agmen`. Un `.agmen` que importa ese archivo y
   define uno de esos nombres da error con las dos salidas: usar el de Agmen, o cambiarle el
   nombre (cambiarlo cambia su `schema_id`).
+- **`/frames` y `/tf` ahora son nombres de Agmen.** Si tu `robot.toml` los usa para otra cosa
+  (un `[[topic]]` con otro `type`, un `[[mux]]`, el `state` de un `[[joints]]`, el teleop o un
+  mando del panel), `agmen run` ya no arranca y dice quién lo usa. Y si un nodo usa
+  `/frames` con otro tipo, el hub lo rechaza. Qué hacer: cambia el nombre de ese
+  topic, en `robot.toml` y en tus nodos (por ejemplo, `/mis_marcos`). `/tf` con el tipo
+  `FrameTransforms` se acepta, pero Foxglove todavía no muestra esos marcos: solo los de `/frames`.
 - **Un topic que mueve un marco no lleva `frame`**: `[[topic]] name = "/odom"` con `frame`,
   aunque coincida con el del marco, es un error que pide quitarlo.
 - **Un `[[frame]]` que contradice al modelo es un error** sin `override = true`. Con
@@ -184,7 +192,8 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   que ya contaba: mensajes de control que no vienen del hub y lo que llega de una IP que no
   es de una computadora del robot.
 - **El error de un hub que no puede abrir su puerto dice quién lo tiene**: otro `agmen hub`,
-  o en Linux el proceso, si es tuyo. Si el puerto es de los que el sistema reparte a
+  o en Linux el proceso, si es tuyo (su número y su programa, nunca sus argumentos: ahí puede ir
+  una clave). Si el puerto es de los que el sistema reparte a
   cualquier programa, lo dice y pide usar otro.
 - **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
   dos `schema_id`, muestra los dos esquemas alrededor del campo que cambia, por

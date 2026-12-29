@@ -1030,8 +1030,9 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
   raíces, `NO_PATH` nombra las dos y dice qué `[[frame]]` las une.
 - **Los nombres de articulación aceptan `:`** (`robot0:slide0`: lo usan 12 de 165 modelos
   públicos que se probaron). Amplía qué nombres acepta el campo `names` de `agmen-hub/1`, que
-  todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Después de la
-  0.15.0, un hub anterior los rechazaría.
+  todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Por eso se decide
+  ahora: un hub anterior a la 0.15.0 ignora `names` (§3.4), pero uno de la 0.15.0 sí lo revisa, y
+  si `:` se aceptara en una versión posterior, el de la 0.15.0 rechazaría esos nombres.
 
 **Corregir desde `robot.toml` lo que trae el modelo (el mismo consejo, después de que una
 revisión halló marcos falsos sin aviso).**

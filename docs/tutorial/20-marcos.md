@@ -288,6 +288,24 @@ Si quitas ese bloque, `agmen frame list` avisa. Salida real de esa versión:
 ⚠ estas articulaciones del modelo no están en ningún [[joints]] del perfil 'real': rueda_izq, rueda_der. Nadie va a saber dónde están los marcos que mueven (rueda_izq, rueda_der) ni lo que cuelga de ellos. Agrégalas a names de un [[joints]] con state, el topic de su JointState
 ```
 
+Falta la otra mitad: **alguien tiene que publicar `/ruedas/estado`**. En este robot no lo hace
+nadie: `mundo.py` publica `/imu` y `/camara`, no el estado de las ruedas. Por eso, con el robot
+corriendo, `robot` sí tiene pose y las ruedas no:
+
+```bash
+agmen frame echo rueda_izq odom
+```
+
+<!-- tutorial_check: salida-echo-rueda -->
+```
+# rueda_izq visto desde odom · rueda_izq → robot → odom · escucho /ruedas/estado, /odom · Ctrl+C para salir
+# giro: alabeo, cabeceo y guiñada (como rpy_deg)
+NO_DATA: nadie publica /ruedas/estado, de donde sale rueda_izq
+```
+
+Es lo mismo que pasaba con `/odom`: Agmen no inventa que la rueda está en cero. En tu robot, ese
+topic lo publica el driver de los motores, con un `JointState[2]` (capítulo 19).
+
 En la mayoría de los robots no escribes `joint` dentro de un `[[frame]]`: el modelo ya
 dice qué articulación mueve cada marco. Lo verás en la sección 6.3, cuando el
 modelo no alcance.
@@ -574,6 +592,9 @@ Lo que aparece:
 - un canal **`/tf`**, con los marcos en el formato de Foxglove (`foxglove.FrameTransforms`);
 - **`/odom`**, con el tipo `foxglove.Odometry`.
 
+En `/tf` van los marcos que se saben: los fijos, y `robot`, que llega por `/odom`. Las ruedas
+**no salen**, porque nadie publica `/ruedas/estado` (sección 4). Aparecen en cuanto alguien lo haga.
+
 Comprobamos esto con el cliente oficial de Foxglove, el que usa
 `scripts/foxglove_check.py`, con un robot de prueba de ese script: `/tf` llega con
 sus marcos en las posiciones que dice su `robot.toml`, y `/odom` llega con el tipo
@@ -643,7 +664,7 @@ Lo que **no** se puede hacer: reproducir una grabación en la que las articulaci
 iban en otro orden. Como los números de `/ruedas/estado` son posiciones, cada número
 le llegaría a otra rueda. Si cambias el orden de `names` en `robot.toml` y reproduces,
 `agmen run` no arranca. (Para esta salida cambiamos el orden en una copia,
-`robot_orden.toml`, y reprodujimos la grabación de la sección anterior):
+`robot_orden.toml`, y reprodujimos la misma grabación, también con `--skip odometria`):
 
 <!-- tutorial_check: salida-orden -->
 ```
@@ -654,10 +675,12 @@ error: --play: la grabación y robot.toml no tienen las mismas articulaciones, y
       la primera diferencia es la articulación 1: 'rueda_izq' en la grabación, 'rueda_der' en robot.toml
   Qué hacer:
     - corrige robot.toml, o usa el del día en que se grabó (viene adjunto en la grabación: agmen.Recording('examples/tutorial/grabaciones/agmen-2026-12-29_09-59-10.mcap').attachments['robot_marcos.toml'], en Python)
-    - o reproduce solo lo demás, con los marcos de robot.toml: agmen run examples/tutorial/robot_orden.toml --play examples/tutorial/grabaciones/agmen-2026-12-29_09-59-10.mcap --play-topic /imu --play-topic /odom
+    - o reproduce solo lo demás, con los marcos de robot.toml: agmen run examples/tutorial/robot_orden.toml --skip odometria --play examples/tutorial/grabaciones/agmen-2026-12-29_09-59-10.mcap --play-topic /imu --play-topic /odom
 ```
 
-Las dos salidas del error son las dos opciones. La segunda es la útil si solo
+Las dos salidas del error son las dos opciones. El comando de la segunda se puede copiar
+tal cual: conserva las opciones que escribiste, como `--skip odometria`. Sin ella, el nodo y la
+grabación publicarían `/odom` a la vez, y la pose del robot saltaría de una a otra. Es la útil si solo
 quieres reproducir `/imu` y `/odom`: sin `/frames`, el árbol que usa es el de tu
 `robot.toml` de hoy, y el aviso dice que es distinto del de la grabación.
 
@@ -666,7 +689,8 @@ quieres reproducir `/imu` y `/odom`: sin `/frames`, el árbol que usa es el de t
 | Lo que ves (texto real, recortado) | Qué hacer |
 |---|---|
 | `el marco 'imu2' cuelga de 'base_lnk', que no existe … ¿Quisiste decir…?` | Corrige el nombre del padre. Agmen busca el más parecido y lo sugiere. |
-| `'robot3' y 'robot2' forman un ciclo` | Un marco tiene dos padres, o no hay raíz. Deja una sola raíz (sin `parent`) en el árbol. |
+| `'robot3' y 'robot2' forman un ciclo: … Uno de ellos tiene otro padre, o es la raíz (sin parent)` | Cada uno cuelga del otro, y por ahí no se llega a ninguna raíz. Corrige el `parent` de uno, o quítaselo si es la raíz. Puede haber varias raíces, como `world` y `map` en este robot. |
+| `el marco 'imu' está declarado dos veces (con padres 'robot' y 'odom'): un marco, un padre` | Deja un solo `[[frame]]` con ese nombre. Si nunca se usan juntos, ponles perfiles distintos. |
 | `el marco 'camara' ya viene del modelo del robot` | Quita tu `[[frame]]`, o agrégale `override = true` si de verdad lo movió. |
 | `el topic '/odom' no puede llevar frame` | Quita `frame` de ese `[[topic]]`: el marco ya dice respecto a qué se mide. |
 | `joint = "rueda_izqq", que no está en ningún [[joints]]. ¿Quisiste decir 'rueda_izq'?` | Corrige el nombre de la articulación. |

@@ -294,6 +294,52 @@ def ephemeral_range() -> tuple[int, int]:
         return 49152, 65535
 
 
+# Lo que puede seguir a `agmen` en una línea de comando: se copia solo si es una de estas palabras.
+_AGMEN_COMMANDS = ("hub", "run", "agent", "mux", "web", "frame", "topic", "node", "echo", "play", "record")
+
+
+def _program(args: list[str], comm: str) -> str:
+    """El nombre del programa, sin sus argumentos: ahí puede ir una clave, y esto acaba en el log. Con un intérprete de
+    Python, también el módulo (-m) o el guion; de agmen, además, cuál de sus comandos (así se sabe si es un agmen hub).
+    `args`: su línea de comando. `comm`: como lo llama el sistema, para el que reescribió la suya."""
+    first = args[0] if args else ""
+    if not first or any(c.isspace() for c in first):         # sin línea, o reescrita: "postgres: ana 10.0.0.2 …"
+        return comm or "sin nombre"
+    name, rest = os.path.basename(first), args[1:]
+    if re.fullmatch(r"(python|pypy)[\d.]*", name):
+        what, rest = _python_target(rest)
+        if what in ("-c", ""):
+            return f"{name} {what}".strip()
+        name, last = f"{name} {what}", what.removeprefix("-m ")
+    else:
+        last = name
+    return f"{name} {rest[0]}" if last == "agmen" and rest and rest[0] in _AGMEN_COMMANDS else name
+
+
+def _python_target(args: list[str]) -> tuple[str, list[str]]:
+    """De los argumentos de python: ("-m módulo", "-c", "guion.py" o "", lo que le sigue)."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if not arg.startswith("-") or arg == "-":
+            return ("" if arg == "-" else os.path.basename(arg)), args[i:]
+        if arg.startswith("--"):
+            i += arg == "--check-hash-based-pycs"             # la única larga que lleva su valor aparte
+            continue
+        for k, letter in enumerate(arg[1:], 2):               # juntas: -um agmen, -Werror
+            if letter == "c":
+                return "-c", []
+            if letter in "mWX":
+                value = arg[k:]
+                if not value:
+                    value, i = (args[i] if i < len(args) else ""), i + 1
+                if letter == "m":
+                    return (f"-m {value}" if re.fullmatch(r"[\w.]+", value) else ""), args[i:]
+                break
+    return "", []
+
+
 def _udp_owner(host: str, port: int) -> str:
     """Quién tiene abierto host:port en UDP, si el sistema lo dice (Linux, y solo de tus propios procesos). El mismo
     número en otra IP no estorba y no cuenta; 0.0.0.0 (o ::) choca con todas."""
@@ -324,8 +370,10 @@ def _udp_owner(host: str, port: int) -> str:
             try:
                 if any(os.readlink(f"/proc/{pid}/fd/{fd}") in links for fd in os.listdir(f"/proc/{pid}/fd")):
                     with open(f"/proc/{pid}/cmdline", "rb") as f:
-                        cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
-                    return f"el proceso {pid} ({_cut(_clean(cmd), 120)})"
+                        args = f.read().decode(errors="replace").split("\0")
+                    with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                        comm = f.read().strip()
+                    return f"el proceso {pid} ({_cut(_clean(_program(args, comm)), 120)})"
             except OSError:
                 continue                       # terminó, o es de otro usuario
     except (OSError, ValueError, IndexError):
@@ -402,7 +450,7 @@ class Hub:
         version = ping(listen)
         if version is not None:
             return f"Ahí ya corre un agmen hub (Agmen {_cut(_clean(version), 32)}): usa ese, o ciérralo"
-        # (Puede ser un agmen hub detenido u ocupado: entonces la línea del proceso lo dice.)
+        # (Puede ser un agmen hub detenido u ocupado: entonces el nombre del proceso lo dice.)
         text = f"No contesta como un agmen hub: lo tiene {_udp_owner(host, port)}"
         low, high = ephemeral_range()
         if low <= port <= high:
