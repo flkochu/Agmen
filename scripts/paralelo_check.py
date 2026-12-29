@@ -25,9 +25,13 @@ Cada prueba compara lo que tardaría en serie contra lo que se mide:
   8. Foxglove (RFC 0013, reto 11): el estado de 12 articulaciones a 500 Hz y
      un Foxglove que mira los marcos (/tf). ¿Las cuentas se quedan en 30 por
      segundo? ¿Frenan al nodo o al control a 1 kHz? ¿Cuánta CPU usan?
+  9. Nube (RFC 0013 §3.5): 100 000 puntos a 10 Hz (12 MB/s) hacia un Foxglove,
+     que la recibe entera en JSON, y el inspector del panel, que recibe un
+     resumen. ¿Les llega? ¿Frena al nodo, al control a 1 kHz o al alto de la
+     teleoperación, que vigila el mismo proceso?
 
-Funciona en Windows y Linux. Las pruebas 1 a 5, 7 y 8 no necesitan
-compilar nada; la 6 (y el control de la 7 y la 8) usan build/bin/doble_ritmo (si no
+Funciona en Windows y Linux. Las pruebas 1 a 5 y 7 a 9 no necesitan
+compilar nada; la 6 (y el control de la 7 a la 9) usan build/bin/doble_ritmo (si no
 está, se salta y lo dice).
 
     python scripts/paralelo_check.py
@@ -50,7 +54,7 @@ for _stream in (sys.stdout, sys.stderr):
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from agmen.panel import Panel  # noqa: E402
+from agmen.panel import Panel, Teleop  # noqa: E402
 from agmen.run import Launcher, load_config  # noqa: E402
 
 CORES = os.cpu_count() or 1
@@ -207,6 +211,52 @@ print("listo", flush=True)
 sys.stdin.readline()
 print(f"RESULTADO tf={n[0]} ok={int(ok[0])}", flush=True)
 c.close()
+""",
+    # Un lidar: 100 000 puntos (1.2 MB) a 10 Hz.
+    "nube.py": """
+import sys
+import numpy as np
+import agmen
+from agmen.msgs import PointCloud
+dur = float(sys.argv[1])
+node = agmen.Node("lidar")
+pub = node.publisher(PointCloud, "/nube")
+puntos = np.random.default_rng(1).normal(size=(100_000, 3)).astype("f4")
+n = [0]
+@node.every(1 / 10)
+def leer():
+    n[0] += 1
+    pub.publish(PointCloud.from_array(puntos, frame_id="lidar"))
+node.spin_for(dur)
+print(f"RESULTADO publicadas={n[0]}", flush=True)
+""",
+    # Un Foxglove que pide la nube, y un navegador que la mira en el inspector.
+    "miran_la_nube.py": """
+import json, sys, threading
+from agmen import ws
+fox = ws.connect(sys.argv[1], protocols=["foxglove.websocket.v1"])
+nav = ws.connect(sys.argv[1], protocols=["agmen.ws.v1"])
+fox.max_message = 16 << 20
+nav.send_text(json.dumps({"op": "subscribe", "topic": "/nube", "max_hz": 30, "summary": True}))
+nubes, resumenes, ok = [0], [0], [True]
+def lee_fox():
+    while (m := fox.recv()) is not None:
+        if isinstance(m, str):
+            for ch in json.loads(m).get("channels", []):
+                if ch["topic"] == "/nube":
+                    fox.send_text(json.dumps({"op": "subscribe", "subscriptions": [{"id": 1, "channelId": ch["id"]}]}))
+        else:
+            nubes[0] += 1
+            ok[0] = ok[0] and len(m) > 1_600_000 and m.endswith(b'"}')
+def lee_nav():
+    while (m := nav.recv()) is not None:
+        resumenes[0] += isinstance(m, str) and '"100 000 de 12 bytes"' in m
+for f in (lee_fox, lee_nav):
+    threading.Thread(target=f, daemon=True).start()
+print("listo", flush=True)
+sys.stdin.readline()
+print(f"RESULTADO nubes={nubes[0]} resumenes={resumenes[0]} ok={int(ok[0])}", flush=True)
+fox.close(); nav.close()
 """,
 }
 for name, code in NODOS.items():
@@ -628,8 +678,36 @@ def prueba_camara() -> None:
         f"el navegador rápido recibió {run['fps']:.0f} imágenes/s", ok, note)
 
 
-def _foxglove_vuelta(foxglove: bool, seconds: float, exe: Path | None) -> dict:
-    """Una vuelta: hub + panel + 12 articulaciones a 500 Hz (+ un Foxglove con /tf, + el control a 1 kHz)."""
+def _medir_altos(port: int, motor, seconds: float, out: list) -> None:
+    """Maneja desde un "navegador" y se calla, una y otra vez: cuántos ms tarda el alto en llegar al motor."""
+    from agmen import wire, ws
+
+    nav = ws.connect(f"ws://127.0.0.1:{port}/ws", protocols=["agmen.ws.v1"])
+    threading.Thread(target=lambda: [0 for _ in iter(nav.recv, None)], daemon=True).start()
+    motor.settimeout(5)
+
+    def hasta(quieto: bool) -> None:
+        while True:
+            env, payload = wire.parse(motor.recv(2048))
+            if env.encoding == wire.ENC_COMPACT and (not any(payload)) == quieto:
+                return
+
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        nav.send_text('{"op": "teleop", "left": 0.5, "right": 0.5}')
+        hasta(False)
+        t0 = time.perf_counter()
+        hasta(True)
+        out.append(1000 * (time.perf_counter() - t0))
+        time.sleep(0.03 + 0.017 * (len(out) % 6))      # el panel manda 60 por segundo como mucho; y así cambia la fase
+    nav.close()
+
+
+def _foxglove_vuelta(foxglove: bool, seconds: float, exe: Path | None, robot_py: str = "patas.py",
+                     cliente_py: str = "foxglove.py", altos: bool = False) -> dict:
+    """Una vuelta: hub + panel + un robot, 12 articulaciones a 500 Hz (+ un Foxglove con /tf, + el control a 1 kHz,
+    + los altos de la teleoperación)."""
+    import socket
     import subprocess
 
     from agmen import hub as hubmod
@@ -639,9 +717,13 @@ def _foxglove_vuelta(foxglove: bool, seconds: float, exe: Path | None) -> dict:
     os.environ["AGMEN_HUB"] = f"127.0.0.1:{h.sock.getsockname()[1]}"
     hub_stop = threading.Event()
     threading.Thread(target=h.serve, args=(hub_stop,), daemon=True).start()
-    panel = Panel("127.0.0.1:0", None, "prueba", None, None, topics=True)
+    motor = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    motor.bind(("127.0.0.1", 0))
+    teleop = Teleop("127.0.0.1:%d" % motor.getsockname()[1], 0.8) if altos else None
+    panel = Panel("127.0.0.1:0", None, "prueba", None, teleop, topics=True)
     panel.start()
     env = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8"}
+    ms: list[float] = []
     pipes = {"env": env, "stdout": subprocess.PIPE, "text": True, "encoding": "utf-8", "errors": "replace"}
     procs = []
     results: dict = {}
@@ -654,35 +736,52 @@ def _foxglove_vuelta(foxglove: bool, seconds: float, exe: Path | None) -> dict:
 
     try:
         if foxglove:
-            fox = subprocess.Popen([sys.executable, str(TMP / "foxglove.py"),
+            fox = subprocess.Popen([sys.executable, str(TMP / cliente_py),
                                     f"ws://127.0.0.1:{panel.port}/ws"], stdin=subprocess.PIPE, **pipes)
             procs.append(fox)
             if fox.stdout.readline().strip() != "listo":
                 raise RuntimeError("el Foxglove de prueba no se conectó al panel")
-        robot = subprocess.Popen([sys.executable, str(TMP / "patas.py"), str(seconds)], **pipes)
+        robot = subprocess.Popen([sys.executable, str(TMP / robot_py), str(seconds)], **pipes)
         procs.append(robot)
         control = None
         if exe is not None:
             control = threading.Thread(target=lambda: results.update(ctrl=_correr_doble_ritmo(exe, "--sin-ia", 3.0)))
             control.start()
         cpu, t0 = time.process_time(), time.perf_counter()
+        if altos:
+            _medir_altos(panel.port, motor, seconds - 0.5, ms)
         out, _ = robot.communicate(timeout=seconds + 30)
         cpu, elapsed = time.process_time() - cpu, time.perf_counter() - t0
         if control is not None:
             control.join(40)
-        got = fields(fox.communicate("fin\n", timeout=20)[0]) if foxglove else {"tf": 0, "ok": "1"}
+        got = fields(fox.communicate("fin\n", timeout=20)[0]) if foxglove else {"ok": "1"}
     finally:
         for p in procs:
             if p.poll() is None:
                 p.kill()
         panel.shutdown()
+        if teleop:
+            teleop.pub.close()
+        motor.close()
         hub_stop.set()
         if old_hub is None:
             os.environ.pop("AGMEN_HUB", None)
         else:
             os.environ["AGMEN_HUB"] = old_hub
-    return {"published": int(fields(out)["publicadas"]), "tf": int(got["tf"]), "ok": got["ok"] == "1",
-            "cpu": 100 * cpu / elapsed, "ctrl": results.get("ctrl")}
+    return {**{k: int(v) for k, v in got.items()}, "published": int(fields(out)["publicadas"]), "ok": got["ok"] == "1",
+            "cpu": 100 * cpu / elapsed, "ctrl": results.get("ctrl"), "altos": ms}
+
+
+def _control_1khz(ok: bool, refs: list[dict], runs: list[dict], ref_name: str) -> tuple[bool, str]:
+    """Lo que perdió el control a 1 kHz, la mejor de cada una. Se exige solo si en la referencia casi no perdió ciclos."""
+    if any(v["ctrl"] is None for v in refs + runs):
+        return ok, "; sin build/bin/doble_ritmo: no se midió el control a 1 kHz"
+    skipped, skipped_ref = (min(v["ctrl"][1] for v in vs) for vs in (runs, refs))
+    headroom = skipped_ref <= 0.02 * 3000
+    if headroom:
+        ok = ok and skipped - skipped_ref <= 0.10 * 3000
+    return ok, (f"; control a 1 kHz: {skipped} ciclos saltados ({ref_name}: {skipped_ref})"
+                + ("" if headroom else " (sin CPU de sobra: solo se informa)"))
 
 
 def prueba_foxglove() -> None:
@@ -710,23 +809,54 @@ def prueba_foxglove() -> None:
           and 5 * seconds <= most <= 30 * seconds + 5)       # (5: los que caen en los bordes)
     note = (f"cada mensaje, con los 12 marcos; el nodo publicó {published} estados (sin Foxglove: {published_ref}); el "
             f"panel usó {cpu:.1f} % de un núcleo (sin Foxglove: {cpu_ref:.1f} %)")
-    if exe is not None:
-        skipped, skipped_ref = (min(v["ctrl"][1] for v in vs) for vs in (runs, refs))
-        headroom = skipped_ref <= 0.02 * 3000
-        if headroom:
-            ok = ok and skipped - skipped_ref <= 0.10 * 3000
-        note += (f"; control a 1 kHz: {skipped} ciclos saltados (sin Foxglove: {skipped_ref})"
-                 + ("" if headroom else " (sin CPU de sobra: solo se informa)"))
-    else:
-        note += "; sin build/bin/doble_ritmo: no se midió el control a 1 kHz"
+    ok, control = _control_1khz(ok, refs, runs, "sin Foxglove")
+    note += control
     row("12 articulaciones a 500 Hz y un Foxglove que mira sus marcos", "500 cuentas por segundo",
         f"{most / seconds:.0f} por segundo", ok, note)
+
+
+def prueba_nube() -> None:
+    """La nube entera pasa a JSON en el proceso del panel, el mismo que da el
+    alto si el navegador que maneja se calla (a los 300 ms, revisado cada 100).
+
+    Se compara contra la misma vuelta sin nadie mirando la nube, y cuenta la
+    mejor de dos, con los límites de las otras pruebas: el nodo publica lo
+    mismo (≥ 80 %), a Foxglove le llega ≥ 80 % de lo publicado, el panel no
+    usa más de 25 puntos de CPU extra (medido: 3 a 4) y el control a 1 kHz no
+    pierde más del 10 % de ciclos extra. El alto no tarda 100 ms más, que es
+    cada cuánto revisa el vigilante (medido tres veces, con la máquina
+    cargada: 385 ms; sin nadie mirando, de 386 a 392)."""
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("SALTO nube: sin NumPy (pip install numpy)")
+        return
+    seconds = 4.0
+    exe = _doble_ritmo()
+    refs, runs = [], []
+    for _ in range(2):
+        refs.append(_foxglove_vuelta(False, seconds, exe, "nube.py", "miran_la_nube.py", altos=True))
+        runs.append(_foxglove_vuelta(True, seconds, exe, "nube.py", "miran_la_nube.py", altos=True))
+    published, published_ref = (max(v["published"] for v in vs) for vs in (runs, refs))
+    cpu, cpu_ref = (min(v["cpu"] for v in vs) for vs in (runs, refs))
+    stop, stop_ref = (min(max(v["altos"]) for v in vs) for vs in (runs, refs))
+    share = max(v["nubes"] / max(1, v["published"]) for v in runs)
+    summaries = max(v["resumenes"] for v in runs) / seconds
+    ok = (all(v["ok"] for v in runs) and published >= 0.8 * published_ref > 0 and share >= 0.8 and 2 <= summaries <= 6
+          and cpu - cpu_ref <= 25 and stop - stop_ref <= 100)
+    note = (f"a Foxglove le llegó el {100 * share:.0f} % de lo publicado, y al inspector {summaries:.0f} resúmenes por "
+            f"segundo; el nodo publicó {published} (sin nadie mirando: {published_ref}); el alto de la teleoperación "
+            f"tardó {stop:.0f} ms, el peor (sin nadie mirando: {stop_ref:.0f}); el panel usó {cpu:.1f} % de un núcleo "
+            f"(sin nadie mirando: {cpu_ref:.1f} %)")
+    ok, control = _control_1khz(ok, refs, runs, "sin nadie mirando")
+    row("nube de 100 000 puntos a 10 Hz (12 MB/s), un Foxglove y el inspector", "el alto espera a cada conversión",
+        f"alto a los {stop:.0f} ms", ok, note + control)
 
 
 def main() -> int:
     print(f"Agmen · prueba de paralelismo · {CORES} núcleos · Python {sys.version.split()[0]} · {sys.platform}\n")
     for prueba in (prueba_calculo, prueba_bloqueo, prueba_terminal, prueba_apagado, prueba_panel, prueba_grupos,
-                   prueba_camara, prueba_foxglove):
+                   prueba_camara, prueba_foxglove, prueba_nube):
         try:
             prueba()
         except Exception as e:  # noqa: BLE001 — que una prueba rota no esconda las demás
