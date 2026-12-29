@@ -620,8 +620,11 @@ class _RecordedFrames(Frames):
         self._reading = threading.RLock()                      # consultar desde varios hilos: uno lee y los demás esperan
         self._buffer = Buffer(keep=None, say=self._say_once, on_topics=self._load, recorded=True)
         self._loaded: set[str] = set()
+        self._segment = None
         trees, problem = self._read_trees()
         self._segment, self._which = self._pick(trees, segment)
+        if self._segment is not None:                          # en su tramo manda quien habla ahí, aunque sea corto
+            trees, problem = self._read_trees()
         self._use_tree_of(trees, problem)
 
     def on(self, *_args, **_kwargs):
@@ -658,16 +661,19 @@ class _RecordedFrames(Frames):
                     yield wanted[rec[1]], rec[3], rec[5]
 
     def _read_trees(self) -> tuple[list, str]:
-        """[(qué mensaje de /frames es, su árbol, su reloj)], uno por cada cambio; y por qué no se pudo leer alguno."""
+        """[(qué mensaje de /frames es, su árbol, su reloj)] del tramo, uno por cada cambio; y por qué no se pudo leer alguno."""
         trees, problem, owner, last, newest = [], "", Owner(), b"", 0
-        rows = [(now, data) for _, now, data in self._in_order({TREE_TOPIC})]
-        final = {}                                             # source_id → el último mensaje suyo (ver split_restarts)
-        for i, (_, data) in enumerate(rows):
+        start, end = self._range(TREE_TOPIC)
+        rows = [(i, now, data) for i, (_, now, data) in enumerate(self._in_order({TREE_TOPIC})) if start <= i < end]
+        ends = {}                                              # lo último de cada quien (Owner.heir)
+        for i, now, data in rows:
             try:
-                final[wire.parse(data)[0].source_id] = i
+                env = wire.parse(data)[0]
+                if env.encoding != wire.ENC_SCHEMA and env.schema_id == msgs.FrameTree.SCHEMA_ID:
+                    ends[env.source_id] = i, env.t_data, now
             except wire.WireError:
                 pass
-        for i, (now, data) in enumerate(rows):
+        for i, now, data in rows:
             try:
                 env, payload = wire.parse(data)
                 if env.encoding == wire.ENC_SCHEMA:
@@ -676,8 +682,9 @@ class _RecordedFrames(Frames):
                     problem = "no es el FrameTree de esta versión de Agmen"
                     continue
                 back = env.t_data < newest - RESTART_NS
-                if owner.takes(env.source_id, now, back=back, silence=TREE_SILENCE_NS,
-                               gone=back and final.get(owner.source, -1) < i) is False:
+                gone = back and owner.source is not None and \
+                    owner.heir(env.source_id, i, env.t_data, now, ends, TREE_SILENCE_NS)
+                if owner.takes(env.source_id, now, back=back, silence=TREE_SILENCE_NS, gone=gone) is False:
                     continue                                   # otro que publica a la vez: vale el primero (§5.2)
                 newest = env.t_data
                 payload = bytes(payload)

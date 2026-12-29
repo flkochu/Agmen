@@ -1047,11 +1047,13 @@ daba una pose falsa con `age` 0. Ahora:
   más de 1 s de retraso, la primera consulta espere a que `/loc` mande algo nuevo.
 - En una grabación no se usa: los tramos ya separan las corridas.
 - **Límite de las corridas cortas, también en vivo.** Un topic se nota que volvió a empezar solo si
-  retrocede más de 1 s. Si la corrida anterior duró menos, parece desorden: lo nuevo se tira
-  (`OUT_OF_ORDER`, con aviso) hasta que alcanza la hora vieja. Mientras tanto lo viejo sigue
-  valiendo, y puede mezclarse con lo nuevo de otro topic. Simulado: pasa en el 6 % de las consultas
-  con corridas de 0.5 s, en el 11 % con las de 0.9 s y en ninguna de 307 000 con las de 1.1 s o más.
-  Bajar ese segundo confundiría un paquete atrasado con un reinicio.
+  retrocede más de 1 s. Si la corrida anterior duró menos que eso más un periodo del topic, puede
+  parecer desorden: lo nuevo se tira (`OUT_OF_ORDER`, con aviso) hasta que alcanza la hora vieja.
+  Mientras tanto lo viejo sigue valiendo, y puede mezclarse con lo nuevo de otro topic. Simulado:
+  con corridas de 0.9 s pasa hasta en 1 de cada 4 consultas; con las de 1.1 s, en 1 de cada 40 si
+  los dos topics son de 10 Hz, y ya no si uno es de 50 Hz; con las de 1.3 s, en ninguna. El rato es
+  cerca de 1 s **del simulador**, más lo que tarde el cambio de dueño: a ×1 hasta 2 s, y a ×0.1 se
+  alarga en tiempo real (hasta 7 s en la simulación). Bajar ese segundo confundiría un paquete atrasado con un reinicio.
 
 **Reiniciar el simulador con los nodos vivos.** También lo eligió quien lo escribió, por encargo del
 orquestador; Adán puede revertirlo. Al reiniciarlo, el reloj de Agmen se detiene hasta que el
@@ -1074,9 +1076,12 @@ el silencio del dueño se mide con dos relojes, el de Agmen y el real (`time.mon
 - *Lo que queda:* si el simulador vuelve antes de que se note (1.5 periodos, o 0.1 s), en ese rato
   todavía vale lo viejo. Y si lo nuevo se publica una sola vez, se queda en `NO_DATA`: hay que
   repetirlo.
-- Al grabar pasa lo mismo: el `log_time` se detiene. Como en una grabación sí se ve lo que sigue,
-  si el dueño no vuelve a aparecer y el otro trae una hora de más de 1 s antes, ahí empieza otro
-  tramo.
+- Al grabar pasa lo mismo: el `log_time` se detiene. Como en una grabación sí se ve lo que sigue, si
+  el dueño no vuelve a aparecer y el otro trae una hora de más de 1 s antes, ahí puede empezar otro
+  tramo. Se le pide lo mismo que en vivo: que desde ahí hable más que el plazo del dueño y más de 3
+  de sus periodos. Si no, un intruso atrasado partía la grabación con solo ser el último en hablar.
+  A un topic lento le basta con que otro ya haya vuelto a empezar, en los 5 s de antes. Una última
+  corrida más corta que eso no sale como tramo: lo suyo se tira y se cuenta (`OTHER_SOURCE`).
 - "Dejó de llegar" se dice solo si de verdad no llega, en tiempo real. Si llega, pero con una hora
   de antes que la del nodo, el texto dice eso.
 
@@ -1128,11 +1133,11 @@ si lo viejo sigue siendo cierto. Es mejor no contestar.
 - Los tramos se cuentan desde 1. Uno empieza donde el `t_data` de `/frames`, o de un topic que
   mueve marcos, retrocede más de 1 s: basta con que retroceda uno. Se leen en el orden en que se
   grabaron: al reiniciarse una simulación, el `log_time` también vuelve a empezar.
-- **Límite de los tramos cortos.** Un topic lento se entera después: tiene 5 s para volver a
-  empezar sin abrir otro tramo. Pero si las corridas duran menos de unos 3 s, uno de 1 Hz puede no
-  retroceder más de 1 s, y lo suyo de una corrida queda en el tramo de otra. En 6000 grabaciones
-  simuladas pasó en un tercio de las que tenían corridas de menos de 3 s, y en ninguna de las que
-  las tenían más largas.
+- **Límite de los tramos cortos.** Un topic lento se entera después: tiene 5 s para volver a empezar
+  sin abrir otro tramo. Pero si las corridas duran menos de unos 3 s (1 s más uno o dos periodos),
+  uno de 1 Hz puede no retroceder más de 1 s, y lo suyo de una corrida queda en el tramo de otra. En
+  6000 grabaciones simuladas pasó en un tercio de las que tenían corridas de menos de 3 s, y en
+  ninguna de las que las tenían más largas.
 
 **Para después.**
 

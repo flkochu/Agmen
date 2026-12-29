@@ -286,6 +286,15 @@ class Owner:
             return None
         return True
 
+    def heir(self, source: int, row: int, t: int, now: int, ends: dict, silence: int | None = None, sure: bool = False) -> bool:
+        """En una grabación se ve lo que sigue. ¿`source`, que trae una hora de antes, es la corrida que empieza? Sí, si el
+        dueño no vuelve a salir y al otro le queda por hablar lo mismo que se le pide en vivo; un intruso que habla al último, no.
+        `ends`: {source_id: (en qué fila, su t_data, cuándo llegó) lo último suyo}. `sure`: otro topic ya volvió a empezar."""
+        if ends[self.source][0] > row:
+            return False
+        _, last, seen = ends[source]
+        return sure or max(last - t, seen - now) > max(silence or self.silence(1), 2 * self.patience())
+
 
 # --- El historial -----------------------------------------------------------------------------------------------
 
@@ -967,17 +976,17 @@ def split_restarts(entries, silence: dict[str, int] | None = None) -> list[Segme
     No todos los topics vuelven a empezar a la vez: uno de 1 Hz se entera hasta 1 s después. Lo que ese topic mandó en medio
     es del tramo anterior, y su retroceso, si llega antes de SETTLE_NS, no abre otro.
 
-    Límite: un topic se nota que volvió a empezar solo si retrocede más de RESTART_NS. Con corridas de menos de unos 3 s, uno
-    de 1 Hz puede no llegar a retroceder tanto, y lo suyo de una corrida queda en el tramo de otra.
+    Límite: un topic se nota que volvió a empezar solo si retrocede más de RESTART_NS. Si la corrida duró menos que eso más
+    uno o dos de sus periodos (con 1 Hz, unos 3 s), puede no retroceder tanto, y lo suyo queda en el tramo de otra.
 
     La hora en que llegan también se detiene si el simulador vuelve a empezar mientras se graba: un dueño muerto parece seguir
-    hablando. Aquí se puede ver lo que sigue: si otro publica con una hora de antes y el dueño no vuelve, era otra corrida."""
+    hablando. Aquí se puede ver lo que sigue: Owner.heir."""
     names, rows, final = [], array("q"), {}              # `entries` se recorre dos veces, y una grabación puede ser larga
     for i, (topic, t, source, now) in enumerate(entries):
         names.append(topic)
         rows.extend((0 if t is None else 1, t or 0, source - (1 << 63), now))
         if t is not None:
-            final[topic, source] = i
+            final.setdefault(topic, {})[source] = i, t, now
     seen: dict[str, _Seen] = {}
     silence = silence or {}
     segments = [Segment({})]
@@ -995,13 +1004,14 @@ def split_restarts(entries, silence: dict[str, int] | None = None) -> list[Segme
         if not counts:
             continue
         back = s.newest is not None and t < s.newest - RESTART_NS
-        if s.owner.takes(source, now, back=back, silence=silence.get(topic),
-                         gone=back and final.get((topic, s.owner.source), -1) < row) is False:
+        late = len(segments) > 1 and topic not in ahead and clock - began <= SETTLE_NS       # le toca volver a empezar
+        gone = back and s.owner.heir(source, row, t, now, final[topic], silence.get(topic), late)
+        if s.owner.takes(source, now, back=back, silence=silence.get(topic), gone=gone) is False:
             continue
         s.newest = t
         if s.last is not None and t < s.last - RESTART_NS:
             start = ranges.pop(topic)[0]
-            if len(segments) > 1 and topic not in ahead and clock - began <= SETTLE_NS:
+            if late:
                 old = segments[-2]                       # lo suyo de este tramo era todavía del anterior
                 old.ranges.setdefault(topic, [start, i])[1] = i
                 old.saw(s)

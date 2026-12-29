@@ -1334,6 +1334,39 @@ class TestGrabacion(EnVivo):
             self.assertAlmostEqual(g.lookup(source="laser", target="odom", at=SEC // 10).transform.translation.x, x)
             self.assertEqual(g.topics()[0].discarded, {})
 
+    def test_dos_corridas_cortas(self):
+        """La segunda dura menos de lo que se le pide a un /frames nuevo; pero en su tramo manda su árbol."""
+        otro = json.loads(json.dumps(ROBOT))
+        otro["frames"][3]["translation"], otro["version"] = [7.0, 0.0, 0.0], 2
+        eventos, horas = [], []
+        for d, x, fuente, n in ((ROBOT, 0, 7, 20), (otro, 50, 8, 11)):
+            for k in range(n):
+                t = k * SEC // 5
+                if k % 5 == 0:
+                    eventos.append(("/frames", t, arbol(d), 1, fuente))
+                eventos.append(("/odom", t, msgs.Odometry(pose=pose([x + k, 0, 0, 0, 0, 0, 1])), 1, fuente))
+                horas += [t if fuente == 7 else 19 * SEC // 5] * (len(eventos) - len(horas))
+        rec = self.abrir(agmen.Recording(self.grabar(eventos, horas)))
+        for i, x in ((1, 0.5 + 0.1), (2, 50.5 + 7.0)):
+            g = Frames.from_recording(rec, segment=i)
+            self.assertAlmostEqual(g.lookup(source="laser", target="odom", at=SEC // 10).transform.translation.x, x)
+
+    def test_un_intruso_habla_al_ultimo(self):
+        """Otro nodo, 2 s atrasado, publica a la vez. Que lo último grabado sea suyo no parte la grabación ni cambia el árbol."""
+        otro = json.loads(json.dumps(ROBOT))
+        otro["frames"][3]["translation"], otro["version"] = [7.0, 0.0, 0.0], 2
+        eventos, horas = [], []
+        for k in range(50):
+            t = 10 * SEC + k * SEC // 10
+            for fuente, d, atras in ((7, ROBOT, 0), (8, otro, 2 * SEC)):
+                if k % 7 == 0:
+                    eventos.append(("/frames", t - atras, arbol(d), 1, fuente))
+                eventos.append(("/odom", t - atras, msgs.Odometry(pose=pose([fuente, 0, 0, 0, 0, 0, 1])), 1, fuente))
+                horas += [t + fuente] * (len(eventos) - len(horas))
+        g = Frames.from_recording(self.abrir(agmen.Recording(self.grabar(eventos, horas))))
+        self.assertAlmostEqual(g.lookup(source="laser", target="odom", at=12 * SEC).transform.translation.x, 7.1)
+        self.assertEqual(g.topics()[0].discarded, {"OTHER_SOURCE": 50})
+
     def test_un_tramo_sin_arbol(self):
         g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/odom", 9 * SEC, msgs.Odometry()),
                                   ("/odom", SEC, msgs.Odometry())], segment=2)

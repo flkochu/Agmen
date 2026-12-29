@@ -815,6 +815,21 @@ def dos_horas():
     c.muestra("/odom", s(9.9), pose(60), source=2, real=s(120)).pide("base_link", "odom", s(8.35), s(9.9), s(120))
     yield c.muestra("/odom", s(9.9) + 1, pose(61), source=2, real=s(121)).pide("base_link", "odom", "LATEST", s(9.9), s(121))
 
+    c = Caso("con un dueño lento, el otro tiene que hablar más de 3 periodos", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", s(8), pose(1), real=s(100), repeat=9, every=s(0.9))                                   # hasta 15.2 y 107.2
+    c.muestra("/odom", s(5), pose(50), source=2, now=s(15.2), real=s(107.3), repeat=6, every=1).pide("base_link", "odom", s(15))
+    for i in range(1, 6):
+        c.muestra("/odom", s(5 + i * 0.1), pose(50), source=2, now=s(15.2), real=s(107.3 + i * 0.5))
+    c.pide("base_link", "odom", s(5.2), s(15.2), s(109.8), reason="NO_DATA", text=duda)
+    c.muestra("/odom", s(5.6), pose(60), source=2, now=s(15.2), real=s(110.3))                               # habló 3 s; pide 2.7
+    yield c.pide("base_link", "odom", s(5.6), s(15.2), s(110.3))
+
+    c = Caso("cámara rápida: cada reloj con su plazo", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", s(1), pose(1), real=s(100)).muestra("/odom", s(2), pose(2), real=s(100.1))            # 3 s de Agmen, 1 real
+    c.muestra("/odom", s(3), pose(3), real=s(100.2)).muestra("/odom", s(12), pose(50), source=2, real=s(101.1))
+    c.pide("base_link", "odom", s(3), s(12), s(101.1)).muestra("/odom", s(17), pose(60), source=2, real=s(101.7))
+    yield c.pide("base_link", "odom", "LATEST", s(17), s(101.7))
+
     c = Caso("de 100 ms para abajo no se duda de nadie", ROBOT).escucha("base_link", "odom")
     c.muestra("/odom", s(8), pose(1), real=s(100), repeat=11, every=s(0.02)).muestra("/odom", s(5), pose(50), source=2, now=s(8.2),
                                                                                   real=s(100.3))
@@ -1066,6 +1081,16 @@ def numeros_raros():
     yield c.paso(lookup={"source": "base_link", "source_time": str(s(2)), "target": "map", "target_time": str(s(2)),
                          "fixed": "odom", "now": None}, reason="NO_DATA", text=grande)
 
+    # Un eje no tiene que medir 1, ni tener un tamaño normal
+    for largo in (1e308, 5e-324):
+        doc = json.loads(json.dumps(ROBOT))
+        next(f for f in doc["frames"] if f["name"] == "FR_hip")["axis"] = [largo, 0.0, largo]
+        c = Caso(f"un eje de {largo:g}", doc).escucha("FR_hip", "base_link").muestra("/patas/estado", s(1), [1.0, 0.0])
+        q = math.sin(0.5) * math.sqrt(0.5)
+        hip = next(f for f in ROBOT["frames"] if f["name"] == "FR_hip")
+        yield c.paso(lookup={"source": "FR_hip", "target": "base_link", "at": str(s(1)), "now": None},
+                     translation=hip["translation"], rotation=[q, 0.0, q, math.cos(0.5)], age=0.0, held=False)
+
     c = Caso("muchas muestras en poco tiempo: se guardan todas", ROBOT).escucha("base_link", "odom")
     for i in range(151):
         c.muestra("/odom", s(i * 0.01), pose(i))
@@ -1169,7 +1194,28 @@ def tramos():
                (10, 13, None, None, [0, 5]))
     # La hora en que llegan también se detiene si el simulador vuelve a empezar mientras se graba. El primero no vuelve
     yield caso("el simulador se reinicia mientras se graba: la hora de llegada está detenida",
-               [(o, 0), (o, 4), (o, 8), (o, 0, 2, 8), (o, 1, 2, 8), (o, 9, 2)], (0, 8, [0, 3]), (0, 9, [3, 6]))
+               [(o, 6), (o, 7), (o, 8), (o, 0, 2, 8), (o, 1, 2, 8), (o, 9, 2)], (6, 8, [0, 3]), (0, 9, [3, 6]))
+    # …y el otro habla, desde ahí, más de lo que se le pide en vivo (3 periodos del dueño, entre 1 s y 3 s o más)
+    yield caso("el último en hablar es un intruso con la hora atrasada: no es otro tramo",
+               [(o, 6), (o, 4, 2, 6), (o, 7), (o, 5, 2, 7), (o, 8), (o, 6, 2, 8), (o, 7, 2, 8), (o, 9, 2, 8)], (6, 8, [0, 8]))
+    yield caso("por la hora de llegada también puede ser bastante", [(o, 6), (o, 7), (o, 8), (o, 0, 2, 8), (o, 0.5, 2, 11.1)],
+               (6, 8, [0, 3]), (0, 0.5, [3, 5]))
+    for nombre, topic, salen, paso, dura, pide in (("menos de 1 s", o, ([0, 5],), 0.1, 0.9, {}),
+                                                   ("menos de 3 periodos", o, ([0, 5],), 2, 5.5, {}),
+                                                   ("menos de los 3 s de /frames", f, (None, None, [0, 5]), 0.1, 2.9, {"frames": s(3)})):
+        yield caso(f"el otro habla {nombre}", [(topic, 6), (topic, 6 + paso), (topic, 6 + 2 * paso), (topic, 0, 2, 6 + 2 * paso),
+                                               (topic, dura, 2, 6 + 2 * paso)], (6, 6 + 2 * paso, *salen), **pide)
+    # El lento manda poco: basta con que otro topic ya haya vuelto a empezar. Pasados 5 s, ya no
+    yield caso("vuelve a empezar uno rápido, y uno lento con dos mensajes",
+               [(o, 6), (e, 6.5), (o, 7), (e, 7.5), (o, 8), (o, 0, 2, 8), (e, 7.9, 1, 8), (e, 0.5, 5, 8), (o, 1, 2, 8), (e, 1.5, 5, 8),
+                (o, 9, 2)], (6, 8, [0, 3], [0, 3]), (0, 9, [3, 6], [3, 5]))
+    yield caso("mucho después, un mensaje suelto de otro no abre un tramo",
+               [(o, 6), (e, 6.5), (o, 7), (e, 7.5), (o, 8), (o, 0, 2, 8), (e, 8, 1, 8), (o, 5.5, 2, 8), (e, 0.5, 5, 8), (o, 9, 2)],
+               (6, 8, [0, 3], [0, 2]), (0, 9, [3, 6], [2, 4]))
+    yield caso("medio segundo de atraso no es otra corrida, aunque el primero no vuelva",
+               [(o, 0), (o, 1), (o, 2), (o, 1.5, 2, 2), (o, 6, 2, 2)], (0, 2, [0, 5]))
+    yield caso("después de un tramo, la hora de antes se mide con la de ese tramo",
+               [(o, 8), (o, 9), (o, 0), (o, 1), (o, 5, 2, 1), (o, 9, 2, 1)], (8, 9, [0, 2]), (0, 1, [2, 6]))
     yield caso("de /frames no se mide el periodo: aunque salga seguido, su dueño puede callar 3 s",
                [("/frames", x) for x in (0, 0.1, 0.2)] + [("/frames", 1.5, 2, 1.5), ("/frames", -5, 2, 1.6), ("/frames", 3)],
                (0, 3, None, None, [0, 6]), frames=s(3))
