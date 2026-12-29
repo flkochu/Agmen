@@ -148,9 +148,15 @@ class Tree:
     moved: dict[str, tuple[str, str]] = field(default_factory=dict)     # topic → (padre, hijo) del marco que mueve
     joints: dict[str, list[str]] = field(default_factory=dict)          # topic del estado → nombres, en orden
     joint_frames: dict[str, list[JointFrame]] = field(default_factory=dict)   # topic del estado → lo que mueve
+    left_out: dict[str, str] = field(default_factory=dict)              # topic → su marco, si quedó fuera del árbol
     fixed: int = 0                                                      # cuántos marcos fijos (sin las raíces)
     notices: list[tuple[str, str]] = field(default_factory=list)        # (clave, texto): lo que no sirvió
     _fixed_parts: list[str] = field(default_factory=list)
+
+    @property
+    def movers(self) -> set[str]:
+        """Los topics que mueven algún marco."""
+        return {*self.moved, *self.joint_frames}
 
     @property
     def has_transforms(self) -> bool:
@@ -230,9 +236,14 @@ def read_tree(row: dict) -> Tree:
     for name, f in good.items():           # en el orden del árbol
         if name in reached and f["parent"]:
             _add(tree, f, where)
+    for f in frames:
+        if f["parent"] and f["kind"] == TOPIC and f["topic"] not in tree.moved:
+            tree.left_out.setdefault(f["topic"], f["name"])
     for t in row["topics"]:
-        if t["frame"] in names:
+        if t["frame"] in reached:          # no basta con que esté declarado: tiene que haber quedado en el árbol
             tree.frame_of.setdefault(t["topic"], t["frame"])
+        elif t["frame"] in names:
+            tree.left_out.setdefault(t["topic"], t["frame"])
         else:
             said.setdefault("el marco de un topic, que no está en el árbol", []).append(
                 f"{t['frame']} (de {t['topic']})")

@@ -542,7 +542,8 @@ class Recording:
         self._r._check_open()                # antes de crear la salida
         w = _mcap.Writer(output, profile="", library=f"agmen {__version__}", compression=compression)
         try:
-            exp = Exporter(w, {t: self._layouts[t] for t in names}, self._frame_trees(FRAMES_TOPIC, FRAME_TREE),
+            exp = Exporter(w, {t: self._layouts[t] for t in names}, self._layouts,
+                           self._frame_trees(FRAMES_TOPIC, FRAME_TREE),
                            lambda text: print(f"[agmen] ⚠ {text}", file=sys.stderr, flush=True))
             for m in self._r.messages(names):
                 exp.message(m.channel.topic, m.log_time, *wire.parse(m.data))
@@ -556,12 +557,12 @@ class Recording:
         return exp.written
 
     def _frame_trees(self, topic: str, schema_id: int):
-        """(log_time, t_data, payload) de cada /frames grabado, aunque no se exporte: dice los marcos de los demás."""
+        """(log_time, t_data, source_id, payload) de cada /frames grabado, aunque no se exporte: dice los marcos de los demás."""
         if topic in self._layouts and self._layouts[topic].schema_id == schema_id:
             for m in self._r.messages([topic]):
                 env, payload = wire.parse(m.data)
                 if env.schema_id == schema_id:
-                    yield m.log_time, env.t_data, bytes(payload)
+                    yield m.log_time, env.t_data, env.source_id, bytes(payload)
 
     # --- cerrar ---
     def close(self) -> None:

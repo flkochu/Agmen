@@ -559,12 +559,9 @@ class TestNanEnJson(unittest.TestCase):
         row = layout.unpack(_imu_sin_orientacion().encode_payload())
         texto = json.dumps(foxglove_row(layout, row), separators=(",", ":"))
         self.assertEqual(_estricto(texto), SIN_ORIENTACION)
-        # El RFC 0013 §7 pone "el puente de Foxglove" en el bloque 1, y en este bloque NO se hizo: completar
-        # foxglove.PoseInFrame / foxglove.Odometry necesita los marcos de robot.toml (bloque 3). Pasarlo al
-        # bloque 3 está propuesto y pendiente de que Adán lo confirme. Mientras, Imu se anuncia con su propio
-        # nombre. CAMBIA ESTA PRUEBA cuando entre ese mapeo.
-        self.assertEqual(foxglove_name(layout), "Imu", "¿ya entró el mapeo a esquemas de Foxglove? "
-                                                        "Actualiza esta prueba")
+        # Foxglove no tiene un tipo para una IMU: se anuncia con su propio nombre. Los que sí tienen uno (Pose,
+        # Odometry y JointState, con los marcos y los nombres de /frames) están en test_foxglove_marcos.py.
+        self.assertEqual(foxglove_name(layout), "Imu")
         json.dumps(foxglove_schema(layout), allow_nan=False)
 
     def test_grabacion_y_export(self):

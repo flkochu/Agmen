@@ -384,6 +384,41 @@ class TestMensajesChicos(Caso):
                 self.assertNotIn("frame_id", f.mensajes(topic)[0][1])
                 self.assertEqual(len([x for x in self.avisos(aviso) if f"'{topic}'" in x]), 1)
 
+    def test_el_aviso_de_la_odometria_dice_como_arreglarlo(self):
+        a = dos_ruedas()
+        a.topics = [msgs.TopicFrame("/ruedas/odom", "base_link")]
+        self.arbol(a)
+        for topic in ("/visual", "/ruedas/odom"):
+            self.anunciar(topic, msgs.Odometry)
+        self.foxglove("/visual", "/ruedas/odom")
+        for topic in ("/visual", "/ruedas/odom"):
+            self.mandar(topic, msgs.Odometry(POSE, V(), V()))
+        (visual, ruedas) = self.avisos("Agrega un [[frame]] propio con ese topic")
+        self.assertIn('name = "base_link_ruedas", parent = \'odom\', topic = \'/visual\'', visual)
+        self.assertNotIn("quita frame", visual)
+        self.assertIn('parent = \'base_link\', topic = \'/ruedas/odom\', y quita frame del [[topic]]', ruedas)
+
+    def test_un_marco_que_quedo_fuera_no_se_usa(self):
+        """F5: un marco declarado, pero fuera del árbol, no sirve de frame_id: Foxglove no sabría dónde está."""
+        a = dos_ruedas()
+        a.frames += [F(name="perdido", parent="nada"),
+                     F(name="roto", parent="odom", translation=V(math.nan, 0, 0)),
+                     F(name="hijo", parent="perdido", kind=TOPIC, topic="/hijo")]
+        a.topics += [msgs.TopicFrame("/p", "perdido"), msgs.TopicFrame("/r", "roto")]
+        self.arbol(a)
+        topics = {"/p": "perdido", "/r": "roto", "/hijo": "hijo", "/meta": None}
+        for t in topics:
+            self.anunciar(t, msgs.Pose)
+        f = self.foxglove(*topics)
+        for t in topics:
+            self.mandar(t, POSE)
+        self.assertEqual({t: f.tipo(t) for t in topics},
+                         {"/p": "Pose", "/r": "Pose", "/hijo": "Pose", "/meta": "foxglove.PoseInFrame"})
+        for t, marco in topics.items():
+            if marco:
+                self.assertEqual(f.mensajes(t), [(T0, POSE_JSON)])
+                self.assertEqual(len(self.avisos(f"{t}' (Pose) como datos, sin dibujarla: su marco '{marco}' quedó fuera")), 1)
+
     def test_nadie_mira_nadie_avisa(self):
         self.arbol(dos_ruedas())
         f = self.foxglove()
@@ -483,7 +518,8 @@ class TestTf(Caso):
         self.assertEqual(f.tipo("/tf"), "Pose", "sin árbol, como hoy")
         self.arbol(dos_ruedas())
         self.assertEqual(f.tipo("/tf"), "foxglove.FrameTransforms")
-        self.assertEqual(len(self.avisos("el topic /tf de Agmen no se ofrece")), 1)
+        (aviso,) = self.avisos("el topic /tf de Agmen no se ofrece")
+        self.assertIn("todavía no se mezclan en ese canal", aviso)
         self.arbol(msgs.FrameTree(frames=[F(name="solo")]))
         self.assertEqual(f.tipo("/tf"), "Pose", "un árbol con pura raíz no tiene nada que mandar")
 
@@ -580,6 +616,35 @@ class TestArbolNuevo(Caso):
         self.assertEqual(f.c.subs, {})
         self.assertIn("canales desconocidos", pedir(999))
 
+    def test_reiniciar_agmen_run_no_es_dos_publicadores(self):
+        """F6: un solo cambio de source_id (antes de 3 s) no avisa, y el aviso queda para cuando sí se alternen."""
+        self.foxglove("/tf")
+        self.arbol(dos_ruedas(), source=1)
+        for _ in range(3):
+            self.arbol(brazo(), source=2)
+        self.assertEqual(self.avisos("se alternan"), [])
+        with mock.patch.object(fox, "SOURCE_TIMEOUT_NS", 0):
+            self.arbol(brazo(), source=2)              # el de antes ya se calló: vale el nuevo
+        self.arbol(brazo(), source=2)
+        self.assertEqual((list(self.b.foxglove.tree.joint_frames), self.avisos("se alternan")), (["/brazo/estado"], []))
+        self.arbol(dos_ruedas(), source=3)
+        self.arbol(brazo(), source=2)                  # ahora sí: 2, 3, 2
+        self.assertEqual(len(self.avisos("se alternan")), 1)
+
+    def test_quien_se_conecta_despues_recibe_los_avisos_ya_dados(self):
+        self.arbol(dos_ruedas())
+        self.mandar("/otra", POSE)
+        primero = self.foxglove("/otra")
+        self.mandar("/otra", POSE)
+        segundo = self.foxglove("/otra")
+        self.mandar("/otra", POSE)
+        self.assertEqual(len(primero.estados()), 1)
+        self.assertEqual(segundo.estados(), primero.estados())
+        self.assertEqual(len(self.panel.logs.lineas), 1, "en los logs no se repite")
+        for k in range(live.MAX_NOTICES * 2):
+            self.b.foxglove.say(k, f"aviso {k}")
+        self.assertEqual(len(self.foxglove().estados()), live.MAX_NOTICES)
+
     def test_dos_publicadores_no_hacen_parpadear(self):
         f = self.foxglove("/tf")
         self.arbol(dos_ruedas(), source=1)
@@ -587,8 +652,8 @@ class TestArbolNuevo(Caso):
             self.arbol(brazo(), source=2)
             self.arbol(dos_ruedas(), source=1)
         self.assertEqual(self.b.foxglove.tree.moved, {"/odom": ("odom", "base_link")})
-        self.assertEqual(len(self.avisos("dos publicadores mandan /frames")), 1)
-        with mock.patch.object(live, "SOURCE_TIMEOUT_S", 0.0):       # el primero se calló
+        self.assertEqual(len(self.avisos("dos publicadores se alternan en /frames")), 1)
+        with mock.patch.object(fox, "SOURCE_TIMEOUT_NS", 0):       # el primero se calló
             self.arbol(brazo(), source=2)
         self.assertEqual(list(self.b.foxglove.tree.joint_frames), ["/brazo/estado"])
         self.assertEqual(f.tipo("/tf"), "foxglove.FrameTransforms")
@@ -784,16 +849,17 @@ class TestExport(unittest.TestCase):
         self.dir = d.name
 
     def grabar(self, mensajes, nombre="g.mcap"):
-        """mensajes: [(ms, topic, mensaje)], en orden."""
+        """mensajes: [(ms, topic, mensaje)] o [(ms, topic, mensaje, source_id)], en orden."""
         path = os.path.join(self.dir, nombre)
         w = _mcap.Writer(path)
         canales = {}
-        for i, (ms, topic, m) in enumerate(mensajes):
+        for i, (ms, topic, m, *source) in enumerate(mensajes):
             if topic not in canales:
                 lay = type(m).LAYOUT
                 canales[topic] = w.add_channel(topic, "agmen", w.add_schema(lay.name, "agmen", lay.text.encode()))
             t = T0 + ms * MS
-            w.add_message(canales[topic], t, t, i, wire.encode(m, i, t_data=t - 1, t_pub=t, topic=topic))
+            w.add_message(canales[topic], t, t, i, wire.encode(m, i, t_data=t - 1, t_pub=t, topic=topic,
+                                                             source_id=source[0] if source else 1))
         w.close()
         return path
 
@@ -860,10 +926,36 @@ class TestExport(unittest.TestCase):
     def test_solo_algunos_topics(self):
         """El /frames de la grabación dice los marcos aunque no se exporte; /tf va solo si se pide /frames."""
         path = self.grabar(self.recorrido())
-        _, tipos, _, _ = self.exportar(path, ["/meta"])
+        _, tipos, _, err = self.exportar(path, ["/meta"])
         self.assertEqual(tipos, {"/meta": ["foxglove.PoseInFrame"]})
-        _, tipos, _, _ = self.exportar(path, ["/frames"])
+        self.assertIn("no escribo los marcos en /tf: agrega /frames a la lista", err)
+        self.assertEqual(err.count("\n"), 1)
+        _, tipos, _, err = self.exportar(path, ["/frames"])
         self.assertEqual(sorted(tipos), ["/frames", "/tf"])
+        self.assertIn("en /tf faltan los marcos que mueven '/odom': agrégalos a la lista", err)
+        self.assertEqual(err.count("\n"), 1)
+        _, _, _, err = self.exportar(path, ["/frames", "/odom"])
+        self.assertEqual(err, "")
+
+    def test_sin_marcos_no_se_pide_frames(self):
+        solo_nombres = msgs.FrameTree(joints=dos_ruedas().joints)
+        path = self.grabar([(0, "/frames", solo_nombres), (1, "/ruedas/estado", msgs.JointState[2]())])
+        _, tipos, _, err = self.exportar(path, ["/ruedas/estado"])
+        self.assertEqual((tipos, err), ({"/ruedas/estado": ["foxglove.JointStates"]}, ""))
+
+    def test_dos_publicadores_grabados(self):
+        """La misma regla que en vivo: vale el primero; un reinicio no avisa, y su árbol vale a los 3 s."""
+        def marcos(ms):
+            _, _, datos, err = self.exportar(self.grabar(ms))
+            return [m["transforms"][0]["child_frame_id"] for _, m in datos["/tf"]], err
+
+        ms = [(k * 500, "/frames", (dos_ruedas(), brazo())[k % 2], 1 + k % 2) for k in range(9)]
+        got, err = marcos(ms)
+        self.assertEqual(set(got), {"imu"})
+        self.assertEqual(err.count("dos publicadores se alternan en /frames"), 1)
+        ms = [(0, "/frames", dos_ruedas(), 1), *((k * 1000, "/frames", brazo(), 2) for k in range(1, 6))]
+        got, err = marcos(ms)
+        self.assertEqual((got, err), (["imu"] * 3 + ["punta"] * 3, ""))
 
     def test_el_arbol_cambia_a_media_grabacion(self):
         otro = dos_ruedas()
@@ -897,6 +989,7 @@ class TestExport(unittest.TestCase):
         n, tipos, _, err = self.exportar(self.grabar(ms))
         self.assertEqual((n, tipos["/tf"]), (1, ["foxglove.FrameTransforms"]))
         self.assertEqual(err.count("el topic /tf de Agmen no se ofrece"), 1)
+        self.assertEqual(err.count("todavía no se mezclan en ese canal"), 1)
 
 
 class TestDocumentados(unittest.TestCase):

@@ -29,7 +29,6 @@ FRAMES_ID = wire.topic_id(fox.FRAMES_TOPIC)
 JOINT_PERIOD_S = fox.JOINT_PERIOD_NS / 1e9
 FIXED_PERIOD_S = fox.FIXED_PERIOD_NS / 1e9
 TREE_PERIOD_S = 0.5        # un árbol que cambia sin parar: se lee como mucho 2 veces por segundo
-SOURCE_TIMEOUT_S = 3.0     # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
 NO_TREE_S = 3.0            # cuánto se espera al primer /frames antes de decir que falta
 MAX_NOTICES = 100          # avisos por panel: un árbol hostil no llena los logs
 _FOX_DATA = struct.Struct("<BIQ")   # opcode 1 (messageData), subscription id, timestamp ns
@@ -72,12 +71,12 @@ class FoxgloveFeed:
         self.tf: Channel | None = None                            # /tf, si el árbol tiene algo que mandar
         self.next_channel = 1
         self.notices: set = set()
+        self.said: list[str] = []          # los textos ya dichos, para el Foxglove que se conecte después
         # El árbol: los bytes del último /frames, y lo que se leyó de ellos.
         self.raw = b""
         self.raw_size = 0
         self.dirty = False                                        # llegó uno distinto y no se ha leído
-        self.source: int | None = None
-        self.source_at = 0.0
+        self.source = fox.OneSource()                             # de quién vale /frames
         self.tree_t = 0                                           # t_data del último /frames
         self.tree: ff.Tree | None = None
         self.tree_lock = threading.Lock()                         # leer el árbol, de uno en uno
@@ -147,15 +146,11 @@ class FoxgloveFeed:
             return
 
     def _keep_tree(self, env: wire.Envelope, payload) -> None:
-        now = time.monotonic()
-        if env.source_id != self.source:
-            if self.source is not None and now - self.source_at < SOURCE_TIMEOUT_S:
-                # Dos que publican /frames: alternar entre los dos haría parpadear a Foxglove.
-                self.say(("arbol", "dos"), "dos publicadores mandan /frames a la vez (¿dos agmen run?): Foxglove usa el "
-                                           "del que llegó primero, mientras siga publicando")
-                return
-            self.source = env.source_id
-        self.source_at, self.tree_t = now, env.t_data
+        if not self.source.accept(env.source_id, time.monotonic_ns()):
+            return                         # usar los dos haría parpadear a Foxglove
+        if self.source.alternate:
+            self.say(("arbol", "dos"), fox.TWO_SOURCES)
+        self.tree_t = env.t_data
         if len(payload) == self.raw_size and payload == self.raw:
             return                         # el mismo de siempre, una vez por segundo
         self.raw_size = len(payload)
@@ -176,6 +171,7 @@ class FoxgloveFeed:
         self.notices.add(key)
         if len(self.notices) == MAX_NOTICES:
             text += f". Van {MAX_NOTICES} avisos distintos: ya no digo más"
+        self.said.append(text)
         self._say(text)
         self._tell({"op": "status", "level": 1, "message": text})
 
@@ -267,6 +263,8 @@ class FoxgloveFeed:
                 chans.append(self.tf.advert())
             if chans:
                 c.ws.send_text(json.dumps({"op": "advertise", "channels": chans}))
+            for text in self.said:         # MAX_NOTICES, como mucho
+                c.ws.send_text(json.dumps({"op": "status", "level": 1, "message": text}))
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, daemon=True, name="panel-foxglove")
                 self.thread.start()

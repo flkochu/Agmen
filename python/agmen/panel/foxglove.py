@@ -28,6 +28,7 @@ FRAMES_TOPIC, TF_TOPIC = "/frames", "/tf"
 FRAME_TREE = msgs.FrameTree.SCHEMA_ID
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
+SOURCE_TIMEOUT_NS = 3_000_000_000          # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
 
 # ----------------------------------------------------------------------
 # Las imágenes: los mismos campos que en Foxglove (RFC 0008 D4), solo cambia el nombre
@@ -136,6 +137,10 @@ def view_of(topic: str, layout: schema.Layout, tree: ff.Tree | None) -> View:
         plain.why = (f"Foxglove recibe {shown} como datos, sin dibujarlo: no ha llegado /frames, que dice los marcos y "
                      f"los nombres de las articulaciones. Lo publica agmen run")
         return plain
+    if topic in tree.left_out and kind != "JointState":
+        plain.why = (f"Foxglove recibe {shown} ({kind}) como datos, sin dibujarla: su marco "
+                     f"{ff.show(tree.left_out[topic])} quedó fuera del árbol. El aviso de /frames dice por qué")
+        return plain
     if kind == "Pose":
         frame = tree.moved[topic][0] if topic in tree.moved else tree.frame_of.get(topic)
         if frame is None:
@@ -146,7 +151,10 @@ def view_of(topic: str, layout: schema.Layout, tree: ff.Tree | None) -> View:
     if kind == "Odometry":
         if topic not in tree.moved:
             plain.why = (f"Foxglove recibe {shown} (Odometry) como datos, sin dibujarla: ningún [[frame]] de robot.toml "
-                         f"lleva topic = {shown}, así que no se sabe qué marco mueve ni respecto a cuál")
+                         f"lleva topic = {shown}, así que no se sabe qué marco mueve ni respecto a cuál. Agrega un "
+                         f"[[frame]] propio con ese topic, ej. name = \"base_link_ruedas\", "
+                         f"parent = {ff.show(tree.frame_of.get(topic, 'odom'))}, "
+                         f"topic = {shown}" + (f", y quita frame del [[topic]] de {shown}" if topic in tree.frame_of else ""))
             return plain
         parent, child = tree.moved[topic]
         return _view("foxglove.Odometry", lambda row, t: _odometry(row, t, parent, child))
@@ -221,7 +229,32 @@ def missing_notice(topic: str, joint: str) -> str:
 
 
 OWN_TF = (f"el topic {TF_TOPIC} de Agmen no se ofrece a Foxglove: ese nombre lo usa el canal con los marcos del robot "
-          f"(foxglove.FrameTransforms), que arma Agmen con /frames")
+          f"(foxglove.FrameTransforms), que arma Agmen con /frames. Los marcos que publiques ahí todavía no se mezclan "
+          f"en ese canal, así que Foxglove no los ve")
+TWO_SOURCES = ("dos publicadores se alternan en /frames (¿dos agmen run?): Foxglove usa el del que llegó primero, "
+               "mientras siga publicando")
+
+
+class OneSource:
+    """Un solo publicador de /frames a la vez: el primero, mientras no se calle SOURCE_TIMEOUT_NS. Uno que se reinicia
+    es un solo cambio de source_id, y no se avisa; dos a la vez se alternan, y eso sí (RFC 0013 §3.7)."""
+
+    def __init__(self) -> None:
+        self.source: int | None = None
+        self.at = 0
+        self.other = False                 # habló otro después del que vale
+        self.alternate = False             # …y el que vale volvió a hablar: son dos
+
+    def accept(self, source: int, now_ns: int) -> bool:
+        """¿Vale este mensaje?"""
+        if source != self.source:
+            if self.source is not None and now_ns - self.at < SOURCE_TIMEOUT_NS:
+                self.other = True
+                return False
+            self.source, self.other = source, False
+        self.alternate = self.alternate or self.other
+        self.at = now_ns
+        return True
 
 
 def topic_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, rows: list[dict], t: int, say) -> list[str]:
@@ -275,16 +308,22 @@ class Exporter:
     """Escribe en un MCAP lo mismo que el puente manda en vivo, con el /frames de la grabación.
 
     Cada mensaje usa el árbol que valía cuando se grabó; los anteriores al primero, el primero. /tf se escribe si se
-    exporta también /frames (al exportar todo, siempre). El ritmo es el de la grabación (log_time)."""
+    exporta también /frames (al exportar todo, siempre). El ritmo es el de la grabación (log_time).
 
-    def __init__(self, writer, layouts: dict[str, schema.Layout], trees, say) -> None:
+    `layouts`: los topics que se exportan; `recorded`: los nombres de todos los de la grabación; `trees`: cada
+    /frames grabado, (log_time, t_data, source_id, payload)."""
+
+    def __init__(self, writer, layouts: dict[str, schema.Layout], recorded, trees, say) -> None:
         self.w, self.layouts = writer, layouts
         self.notices: set = set()
         self._say = say
         self.written = self.transforms = 0
         self.trees: list[tuple[int, int, ff.Tree]] = []        # (log_time, t_data, árbol)
         last = tree = None
-        for log_time, t_data, payload in trees:
+        only = OneSource()
+        for log_time, t_data, source, payload in trees:
+            if not only.accept(source, log_time):
+                continue
             if payload != last:            # casi siempre es el mismo, una vez por segundo
                 last = payload
                 try:
@@ -296,11 +335,22 @@ class Exporter:
                         self.say(("arbol", key), text)
             if tree is not None:           # si el nuevo no sirve, sigue el anterior
                 self.trees.append((log_time, t_data, tree))
+        if only.alternate:
+            self.say(("arbol", "dos"), TWO_SOURCES)
         self.at = 0                        # el árbol que vale ahora
         self.tree = self.trees[0][2] if self.trees else None
         self.views: dict[str, View] = {}
         self.chans: dict[tuple[str, str], int] = {}
-        self.tf = FRAMES_TOPIC in layouts and any(t.has_transforms for _, _, t in self.trees)
+        has_tf = any(t.has_transforms for _, _, t in self.trees)
+        self.tf = has_tf and FRAMES_TOPIC in layouts
+        if has_tf and not self.tf:
+            self.say("tf-sin-frames", f"no escribo los marcos en {TF_TOPIC}: agrega {FRAMES_TOPIC} a la lista de topics")
+        elif self.tf:
+            missing = sorted(set().union(*(t.movers for _, _, t in self.trees)) & set(recorded) - set(layouts))
+            if missing:
+                more = f" y {len(missing) - 5} más" if len(missing) > 5 else ""
+                self.say("tf-incompleto", f"en {TF_TOPIC} faltan los marcos que mueven "
+                                          f"{', '.join(map(ff.show, missing[:5]))}{more}: agrégalos a la lista de topics")
         for topic in layouts:
             if not self._own_tf(topic):
                 self._channel(topic)       # también los topics sin mensajes
