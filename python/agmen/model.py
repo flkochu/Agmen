@@ -28,7 +28,8 @@ Las clases de marco (kind):
                     solo dónde empieza según el modelo
     "unsupported"   no cabe en "una parte fija y un eje". problem dice por qué y qué hacer, y
                     translation y rotation valen NaN para que nadie los use sin querer. rest es
-                    dónde está con sus articulaciones en cero, si el modelo lo dice
+                    dónde está con sus articulaciones en cero, si el modelo lo dice; y tables,
+                    los [[frame]] exactos para declararlo, si se pueden escribir
 
 Un marco "unsupported" no impide leer los demás: si robot.toml lo declara con un
 [[frame]] explícito, ese lo reemplaza y todo sirve. `agmen run` lo hace así con
@@ -73,11 +74,12 @@ import os
 import re
 import stat
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers import expat
 
 from . import frames_config
+from .frames_config import Move
 from .run import ConfigError
 
 FIXED, JOINT, FREE, UNSUPPORTED = "fixed", "joint", "free", "unsupported"
@@ -117,6 +119,9 @@ class Frame:
     line: int = 0                                     # ...y en qué línea (0 = no se sabe)
     # "unsupported", o un <mimic>: (translation, rotation) con sus propias articulaciones en cero (None = no se sabe)
     rest: tuple | None = None
+    # "unsupported" y "free": cómo llega del padre a él, en orden: poses (translation, rotation) y lo que lo mueve (Move)
+    steps: tuple = ()
+    tables: str = ""                                  # "unsupported": los [[frame]] exactos ("" si no se pueden escribir)
 
     @property
     def where(self) -> str:
@@ -134,10 +139,6 @@ class Joint:
     frame: str                                        # el marco que mueve ("" si su cuerpo no tiene nombre)
     file: str = ""
     line: int = 0
-    # Por dónde pasa el eje, visto desde el marco, en cero. Si no es 0, un marco solo no la puede seguir, porque gira en su
-    # origen; y tables son los [[frame]] que sí pueden ("" si no se pueden escribir)
-    point: tuple[float, float, float] = _CERO
-    tables: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,15 +150,21 @@ class Model:
     notes: tuple[str, ...] = ()    # lo que no salió tal cual está escrito: hay que decírselo al usuario
     joint_info: tuple[Joint, ...] = ()    # las de joints, con su tipo y su eje
     other_joints: tuple[Joint, ...] = ()  # las que se mueven sobre más de un eje: joint_type "ball", "free" o "planar"
+    mimics: dict = field(default_factory=dict)      # <mimic>: articulación → (a cuál imita, multiplier, offset)
 
     def check(self, replaced=()) -> None:
         """ModelError si algún marco "unsupported" no está en `replaced` (los nombres que robot.toml ya declara)."""
         bad = [f for f in self.frames if f.kind == UNSUPPORTED and f.name not in replaced]
         if bad:
-            rest = "".join(f"\n  {f.where}: marco {_q(f.name)}: {f.problem}" for f in bad[1:9])
+            def text(f: Frame) -> str:
+                if not f.tables:
+                    return f.problem
+                return f"{f.problem}. Los [[frame]], con sus articulaciones en [[joints]]:\n\n{f.tables}"
+
+            rest = "".join(f"\n  {f.where}: marco {_q(f.name)}: {text(f)}" for f in bad[1:9])
             more = f"\n  ... y {len(bad) - 9} más" if len(bad) > 9 else ""
             raise ModelError(bad[0].file, bad[0].line, f"el marco {_q(bad[0].name)} no se puede sacar del modelo",
-                             bad[0].problem[0].upper() + bad[0].problem[1:] + (f"\nTampoco:{rest}{more}" if rest else ""))
+                             text(bad[0])[0].upper() + text(bad[0])[1:] + (f"\nTampoco:{rest}{more}" if rest else ""))
 
 
 def load_model(path) -> Model:
@@ -271,11 +278,22 @@ def _check_finite(values, file: str, line: int, what: str) -> None:
                          "Revisa sus números en el modelo: posición, giro, eje y ref u offset")
 
 
-def _unsupported(name: str, parent: str, problem: str, file: str, line: int, rest=None) -> Frame:
+def _rest(steps):
+    """Dónde queda con todo lo que lo mueve en cero (con ref en MuJoCo, no es donde dice su pos)."""
+    out = (_CERO, _SIN_GIRO)
+    for step in steps:
+        out = out if isinstance(step, Move) else _compose(out, step)
+    return out
+
+
+def _unsupported(name: str, parent: str, problem: str, file: str, line: int, steps, known: bool = True,
+                 tables: str = "") -> Frame:
+    """`known`: el modelo dice dónde está desde su padre, si no se mueve nada de lo suyo."""
+    rest = _rest(steps) if known else None
     if rest is not None and not all(map(math.isfinite, (*rest[0], *rest[1]))):
         rest = None
     return Frame(name, parent, UNSUPPORTED, (math.nan,) * 3, (math.nan,) * 4, problem=problem, file=file, line=line,
-                 rest=rest)
+                 rest=rest, steps=tuple(steps), tables=tables)
 
 
 # ---------------------------------------------------------------------------
@@ -464,12 +482,12 @@ def _load_urdf(path: str, data: bytes) -> Model:
                   f"forman un ciclo (o cuelgan de uno)", "Un URDF es un árbol: quita la articulación que lo cierra")
 
     parent_of = {c: p for p, cs in children.items() for c in cs}
-    frames, info = [], {}
+    frames, info, mimics = [], {}, {}
     for link in order:
         if link not in moved_by:
             frames.append(Frame(link, "", FIXED, _CERO, _SIN_GIRO, file=path, line=links[link].line))
             continue
-        frames.append(_urdf_frame(path, link, parent_of[link], moved_by[link], joints, info, err, child, attr))
+        frames.append(_urdf_frame(path, link, parent_of[link], moved_by[link], joints, info, mimics, err, child, attr))
     notes = []
     if sensors := robot.all("sensor"):
         notes.append(f"{_donde(path, sensors[0].line)}: los <sensor> de un URDF no dan marcos ({len(sensors)} aquí): "
@@ -477,11 +495,13 @@ def _load_urdf(path: str, data: bytes) -> Model:
     names = tuple(moved_by[n] for n in order if n in moved_by and joints[moved_by[n]].attrs.get("type") in _URDF_1DOF)
     others = tuple(Joint(moved_by[n], _URDF_MAS_EJES[kind], None, n, path, joints[moved_by[n]].line)
                    for n in order if n in moved_by and (kind := joints[moved_by[n]].attrs.get("type")) in _URDF_MAS_EJES)
-    return Model(path, "urdf", tuple(frames), names, tuple(notes), tuple(info[n] for n in names), others)
+    return Model(path, "urdf", tuple(frames), names, tuple(notes), tuple(info[n] for n in names), others, mimics)
 
 
-def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, info: dict, err, child, attr) -> Frame:
-    """El marco de un <link>: el de la articulación que lo une a su padre. Si es de un solo número, la apunta en `info`."""
+def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, info: dict, mimics: dict, err, child,
+                attr) -> Frame:
+    """El marco de un <link>: el de la articulación que lo une a su padre. Si es de un solo número, la apunta en `info`; y a
+    cuál imita, en `mimics`."""
     node = joints[name]
     what = f"la articulación {_q(name)}"
     kind = attr(node, "type", what)
@@ -521,11 +541,15 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, info
             if abs(math.hypot(*q) - 1) > 1e-3:
                 raise err(origin, f"el quat_xyzw de {what} mide {math.hypot(*q):.6g} y debe medir 1", "Normalízalo")
         fixed = (xyz, _unit(q))
-    if kind == "fixed" or kind == "floating":
-        return Frame(link, parent, FIXED if kind == "fixed" else FREE, *fixed, file=path, line=node.line)
+    if kind == "fixed":
+        return Frame(link, parent, FIXED, *fixed, file=path, line=node.line)
+    if kind in _URDF_MAS_EJES:
+        steps = (fixed, Move(name, _URDF_MAS_EJES[kind]))
+    if kind == "floating":
+        return Frame(link, parent, FREE, *fixed, file=path, line=node.line, steps=steps)
     if kind in _URDF_NO_CABE:
         return _unsupported(link, parent, f"{what} es {kind}, y un marco se mueve sobre un solo eje. "
-                            f"{_write_frame(link, parent)}", path, node.line, fixed)
+                            f"{_write_frame(link, parent)}", path, node.line, steps)
 
     axis = (1.0, 0.0, 0.0)                              # lo que dice URDF si no hay <axis>
     if (axis_node := child(node, "axis", what)) is not None:
@@ -544,13 +568,14 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, info
             raise err(mimic, f"{what} imita a {_q(joint)}, que no es ninguna articulación", _suggest(joint, joints))
         multiplier = numbers(mimic, "multiplier", 1)[0] if "multiplier" in mimic.attrs else 1.0
         offset = numbers(mimic, "offset", 1)[0] if "offset" in mimic.attrs else 0.0
+        mimics[name] = (joint, multiplier, offset)
         leader = joints[joint]
         if abs(multiplier) != 1 or leader.attrs.get("type") not in _URDF_1DOF or leader.all("mimic"):
             why = (f"con multiplier = {multiplier:g}, y un marco solo puede moverse igual (1) o al revés (-1)"
                    if abs(multiplier) != 1 else
                    "que a su vez imita a otra" if leader.all("mimic") else "que no se mueve sobre un solo eje")
             return _unsupported(link, parent, f"{what} imita (mimic) a {_q(joint)}, {why}. {_write_frame(link, parent)}",
-                                path, node.line, fixed)
+                                path, node.line, (fixed, Move(name, joint_type, axis)))
         # q = ±líder + offset: el offset pasa a la parte fija, y el signo, al eje
         own, fixed = fixed, _compose(fixed, _shift(joint_type, axis, offset))
         axis = tuple(a * multiplier + 0.0 for a in axis)
@@ -690,10 +715,10 @@ def _without_files(mujoco, spec) -> None:
             named(mesh, mesh.file)
             mesh.file, mesh.content_type, mesh.scale = "", "", [1, 1, 1]
             mesh.uservert, mesh.userface = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
-    for field in spec.hfields:
-        if field.file:
-            named(field, field.file)
-            field.file, field.content_type, field.nrow, field.ncol, field.userdata = "", "", 2, 2, [0, 0, 0, 1]
+    for hfield in spec.hfields:
+        if hfield.file:
+            named(hfield, hfield.file)
+            hfield.file, hfield.content_type, hfield.nrow, hfield.ncol, hfield.userdata = "", "", 2, 2, [0, 0, 0, 1]
     for texture in spec.textures:
         sides = range(len(texture.cubefiles))
         if texture.file or any(texture.cubefiles[i] for i in sides):
@@ -727,9 +752,9 @@ class _MjcfReader:
         self.frames: list[Frame] = []
         self.notes: list[str] = []
         self.taken: dict[str, str] = {}                 # nombre del marco → de qué clase es
-        # por cuerpo: el marco del que cuelga lo suyo, dónde está visto desde ese marco, y por qué no se sabe
+        # por cuerpo: el marco del que cuelga lo suyo, cómo se llega a él desde ese marco (Frame.steps), y por qué no se
+        # sabe dónde está
         self.anchor: list[tuple[str, tuple, str]] = []
-        self.tables_of: dict[int, str] = {}             # cuerpo que no cabe → sus [[frame]] exactos
         self.lines = lines
         self.names = {self.name(tag, i) for tag, n in (("body", m.nbody), ("camera", m.ncam), ("site", m.nsite))
                       for i in range(n)}
@@ -785,9 +810,8 @@ class _MjcfReader:
             if int(m.jnt_type[j]) in one_number and self.name("joint", j):
                 body = int(m.jnt_bodyid[j])
                 where = self.where("body", body)
-                axis, point = self.seen(j, *where)
-                joints.append(Joint(self.name("joint", j), self.joint_type(j), axis, self.name("body", body), *where, point,
-                                    self.tables_of.get(body, "") if any(point) else ""))
+                joints.append(Joint(self.name("joint", j), self.joint_type(j), self.body_axis(j, *where),
+                                    self.name("body", body), *where))
         kinds = {int(self.mj.mjtJoint.mjJNT_BALL): "ball", int(self.mj.mjtJoint.mjJNT_FREE): "free"}
         others = [Joint(self.name("joint", j), kinds[int(m.jnt_type[j])], None, self.name("body", int(m.jnt_bodyid[j])),
                         *self.where("body", int(m.jnt_bodyid[j])))
@@ -799,7 +823,8 @@ class _MjcfReader:
         for i, name in cameras:
             moving = int(m.cam_mode[i]) != self.mj.mjtCamLight.mjCAMLIGHT_FIXED
             parent = self.anchor[int(m.cam_bodyid[i])][0]
-            self.attached("camera", "cam", i, name, _CAMARA, f"la cámara se mueve sola (mode = {self.camera_mode(i)}). "
+            self.attached("camera", "cam", i, name, _CAMARA, Move("", "camera") if moving else None,
+                          f"la cámara se mueve sola (mode = {self.camera_mode(i)}). "
                           f"{_write_frame(name, parent)}, o ponle mode=\"fixed\"" if moving else "")
             file, line = self.where("camera", i)
             optical = self.claim(self.name("camera", i) + "_optical", "camera", i, "el marco óptico")
@@ -817,20 +842,13 @@ class _MjcfReader:
     def axis(self, j: int) -> tuple[float, float, float]:
         return tuple(float(v) + 0.0 for v in self.m.jnt_axis[j])
 
-    def seen(self, j: int, file: str, line: int):
-        """(eje, punto por el que pasa) en los ejes del cuerpo con sus articulaciones en cero; el punto es 0 si un marco,
-        que gira en su origen, la puede seguir. En MuJoCo se aplican en orden: lo que siga en el mismo cuerpo, si lleva
-        ref, mueve al cuerpo respecto a este eje."""
+    def body_axis(self, j: int, file: str, line: int) -> tuple[float, float, float]:
+        """El eje, en los ejes del cuerpo con sus articulaciones en cero. En MuJoCo se aplican en orden: lo que siga en el
+        mismo cuerpo, si lleva ref, gira al cuerpo respecto a este eje."""
         m, body = self.m, int(self.m.jnt_bodyid[j])
-        joint_type, axis, pos, _ = self.motion(j, file, line)
         after = range(j + 1, int(m.body_jntadr[body]) + int(m.body_jntnum[body]))
-        t, q = self.rest((_CERO, _SIN_GIRO), after, file, line)
-        back = (-q[0], -q[1], -q[2], q[3])
-        axis = tuple(v + 0.0 for v in _rotate(back, axis))
-        point = _rotate(back, tuple(p - d for p, d in zip(pos, t)))
-        along = sum(p * a for p, a in zip(point, axis))
-        point = tuple(p - along * a + 0.0 for p, a in zip(point, axis))
-        return axis, _CERO if joint_type == PRISMATIC or math.hypot(*point) <= _FUERA_DEL_EJE else point
+        x, y, z, w = _rest(self.moves(after, file, line))[1]
+        return tuple(v + 0.0 for v in _rotate((-x, -y, -z, w), self.axis(j)))
 
     def camera_mode(self, i: int) -> str:
         return self.mj.mjtCamLight(int(self.m.cam_mode[i])).name.removeprefix("mjCAMLIGHT_").lower()
@@ -846,72 +864,81 @@ class _MjcfReader:
                 self.notes.append(f"{self.path}: {what} sin nombre: {len(unnamed)}{at}. No dan marco: ponles name si los "
                                   f"necesitas")
 
-    def attached(self, tag: str, kind: str, i: int, name: str, turn, problem: str = "") -> None:
-        """El marco de algo que va fijo a un cuerpo (una cámara o un site). `turn`: de sus ejes en MuJoCo a los del marco."""
+    def attached(self, tag: str, kind: str, i: int, name: str, turn, move=None, problem: str = "") -> None:
+        """El marco de algo que va fijo a un cuerpo (una cámara o un site), salvo que `move` lo mueva. `turn`: de sus ejes en
+        MuJoCo a los del marco."""
         parent, at, lost = self.anchor[int(getattr(self.m, f"{kind}_bodyid")[i])]
         file, line = self.where(tag, i)
         if lost:
             problem = f"{lost}. {_write_frame(name, parent)}; o ponle name a ese cuerpo"
+        pose = _compose(self.pose(kind, i, file, line, f"el marco {_q(name)}"), (_CERO, turn))
         if problem:
-            self.frames.append(_unsupported(name, parent, problem, file, line))
+            steps = (*at, pose, *([move] if move is not None else []))
+            self.frames.append(_unsupported(name, parent, problem, file, line, steps, known=False))
         else:
-            pose = self.pose(kind, i, file, line, f"el marco {_q(name)}")
-            self.frames.append(Frame(name, parent, FIXED, *_compose(_compose(at, pose), (_CERO, turn)), file=file,
-                                     line=line))
+            self.frames.append(Frame(name, parent, FIXED, *_rest((*at, pose)), file=file, line=line))
 
     def body(self, i: int) -> None:
         m, name = self.m, self.name("body", i)
         if i == 0:
             self.taken[name] = "el mundo"
             self.frames.append(Frame(name, "", FIXED, _CERO, _SIN_GIRO, file=self.path))
-            self.anchor.append((name, (_CERO, _SIN_GIRO), ""))
+            self.anchor.append((name, (), ""))
             return
         file, line = self.where("body", i)
         parent, at, lost = self.anchor[int(m.body_parentid[i])]
-        fixed = _compose(at, self.pose("body", i, file, line, f"el cuerpo {_q(name)}"))
+        at = (*at, self.pose("body", i, file, line, f"el cuerpo {_q(name)}"))
         first = int(m.body_jntadr[i])
         joints = range(first, first + int(m.body_jntnum[i]))
         mocap = int(m.body_mocapid[i]) >= 0
+        fixed = _rest(at)                               # (no sirve si `lost`)
+        free = mocap or (len(joints) == 1 and int(m.jnt_type[first]) == self.mj.mjtJoint.mjJNT_FREE)
+        steps = (*at, Move(self.name("joint", first) if joints else "", "free")) if free else \
+            (*at, *self.moves(joints, file, line))
         if not name:
             if joints or mocap:
                 lost = lost or f"cuelga de un cuerpo sin nombre que se mueve ({_donde(file, line)})"
-            self.anchor.append((parent, fixed, lost))
+            self.anchor.append((parent, steps, lost))
             return
         self.claim(name, "body", i, "el cuerpo")
-        self.anchor.append((name, (_CERO, _SIN_GIRO), ""))
+        self.anchor.append((name, (), ""))
         if lost:
             frame = _unsupported(name, parent, f"{lost}. {_write_frame(name, parent)}; o ponle name a ese cuerpo",
-                                 file, line)
-        elif mocap or (len(joints) == 1 and int(m.jnt_type[first]) == self.mj.mjtJoint.mjJNT_FREE):
-            frame = Frame(name, parent, FREE, *fixed, file=file, line=line)
+                                 file, line, steps, False)
+        elif free:
+            frame = Frame(name, parent, FREE, *fixed, file=file, line=line, steps=steps)
         elif not joints:
             frame = Frame(name, parent, FIXED, *fixed, file=file, line=line)
         elif len(joints) > 1:
             which = ", ".join(_q(self.name("joint", j) or "sin nombre") for j in joints)
+            tables = self.chain(name, parent, fixed, joints, file, line)
+            fix = ("o decláralo en robot.toml con un [[frame]] por articulación" if tables else
+                   f"o e{_write_frame(name, parent)[1:]}. Con sus articulaciones solo se puede si todas tienen name y "
+                   f"ninguna es de bola")
             frame = _unsupported(name, parent, f"el cuerpo tiene {len(joints)} articulaciones ({which}), y un marco se "
-                                 f"mueve con una sola. Usa un cuerpo por articulación en el modelo, o "
-                                 f"{self.chain(name, parent, fixed, joints, file, line)}", file, line,
-                                 self.rest(fixed, joints, file, line))
+                                 f"mueve con una sola. Usa un cuerpo por articulación en el modelo, {fix}", file, line,
+                                 steps, tables=tables)
         else:
-            frame = self.jointed(name, parent, fixed, first, file, line)
+            frame = self.jointed(name, parent, fixed, steps, first, file, line)
         self.frames.append(frame)
 
-    def jointed(self, name: str, parent: str, fixed, j: int, file: str, line: int) -> Frame:
+    def jointed(self, name: str, parent: str, fixed, steps, j: int, file: str, line: int) -> Frame:
         """El marco de un cuerpo con una sola articulación, que no es libre."""
         m, joint = self.m, self.name("joint", j)
         if int(m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL:
             return _unsupported(name, parent, f"la articulación {_q(joint)} es de bola, y un marco se mueve sobre un solo "
-                                f"eje. {_write_frame(name, parent)}", file, line, fixed)
+                                f"eje. {_write_frame(name, parent)}", file, line, steps)
         if not joint:
             return _unsupported(name, parent, "su articulación no tiene nombre, y el estado de las articulaciones se busca "
                                 f"por nombre. {_write_frame(name, parent)}; o ponle name a ese <joint> en el modelo",
-                                file, line, self.rest(fixed, [j], file, line))
+                                file, line, steps)
         joint_type, axis, pos, back = self.motion(j, file, line)
         if any(pos):
             return _unsupported(
                 name, parent, f"la articulación {_q(joint)} no gira en el origen del cuerpo (su pos es {_nums(pos)}), y un "
                 f"marco gira en su origen. En el modelo, pon el origen del cuerpo en la articulación; o "
-                f"{self.chain(name, parent, fixed, [j], file, line)}", file, line, self.rest(fixed, [j], file, line))
+                f"decláralo en robot.toml con dos [[frame]]: uno en la articulación, y el suyo", file, line, steps,
+                tables=self.chain(name, parent, fixed, [j], file, line))
         return Frame(name, parent, JOINT, *_compose(fixed, back), joint, joint_type, axis, file=file, line=line)
 
     def motion(self, j: int, file: str, line: int):
@@ -925,20 +952,25 @@ class _MjcfReader:
             pos = _CERO
         return joint_type, axis, pos, _shift(joint_type, axis, -ref)
 
-    def rest(self, fixed, joints, file: str, line: int):
-        """Dónde está un cuerpo con sus articulaciones en cero (con ref, no es donde dice su pos)."""
+    def moves(self, joints, file: str, line: int) -> tuple:
+        """Las articulaciones de un cuerpo, en su orden, como Frame.steps."""
+        out: list = []
         for j in joints:
-            if int(self.m.jnt_type[j]) != self.mj.mjtJoint.mjJNT_BALL:
-                _, _, pos, back = self.motion(j, file, line)
-                fixed = _compose(_compose(_compose(fixed, (pos, _SIN_GIRO)), back), (tuple(-v for v in pos), _SIN_GIRO))
-        return fixed
+            name = self.name("joint", j)
+            if int(self.m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL:
+                pos, back = tuple(float(v) for v in self.m.jnt_pos[j]), (_CERO, _SIN_GIRO)
+                move = Move(name, "ball")
+            else:
+                joint_type, axis, pos, back = self.motion(j, file, line)
+                move = Move(name, joint_type, axis)
+            out += [_compose((pos, _SIN_GIRO), back), move, (tuple(-v for v in pos), _SIN_GIRO)]
+        return tuple(out)
 
     def chain(self, name: str, parent: str, fixed, joints, file: str, line: int) -> str:
-        """Qué escribir en robot.toml para un cuerpo que un solo marco no puede seguir: los [[frame]] exactos, uno por
-        articulación, y el cuerpo fijo al último si ese no gira en su origen. Las apunta en tables_of."""
+        """Los [[frame]] exactos para un cuerpo que un solo marco no puede seguir: uno por articulación, y el cuerpo fijo al
+        último si ese no gira en su origen. "" si alguna no tiene nombre o es de bola."""
         if any(not self.name("joint", j) or int(self.m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL for j in joints):
-            return (f"e{_write_frame(name, parent)[1:]}. Con sus articulaciones solo se puede si todas tienen name y "
-                    f"ninguna es de bola")
+            return ""
         tables = []
         numbers = (f"{name}_eje{n if n > 1 else ''}" for n in range(1, len(self.names) + len(joints) + 2))
         for j in joints:
@@ -950,8 +982,7 @@ class _MjcfReader:
             parent, fixed = new, (tuple(-v + 0.0 for v in pos), _SIN_GIRO)
         if parent != name:
             tables.append(_frame_table(name, parent, fixed))
-        self.tables_of[int(self.m.jnt_bodyid[joints[0]])] = text = "\n\n".join(tables) + "\n"
-        return f"escribe en robot.toml, con sus articulaciones en [[joints]]:\n\n{text}"
+        return "\n\n".join(tables) + "\n"
 
 
 def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], bool, bool]:

@@ -840,7 +840,7 @@ class TestAlAzar(Caso):
             rng.shuffle(nombres)
             marcos = [fc.FrameConfig(x, padre[x], line=i + 1, file="r.toml") for i, x in enumerate(nombres)]
             with self.subTest(vuelta):
-                got, _ = fc.check_frames(marcos, "real", ("real",), [], [])
+                got, *_ = fc.check_frames(marcos, "real", ("real",), [], [])
                 self.assertEqual(got, marcos)
                 x = rng.choice(nombres)
                 abajo = {x}                      # x y lo que cuelga de él: colgarlo de ahí hace un ciclo

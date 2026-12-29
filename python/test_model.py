@@ -770,8 +770,12 @@ class TestMJCF(Base):
         """No cabe en un marco, y los dos [[frame]] que propone el error dan exactamente lo mismo que MuJoCo."""
         import mujoco
         m = self.leer(self.cuerpo('<joint name="x" axis="1 2 2" pos="0.3 0 0.1" ref="35"/>', 'name="b" pos="1 2 3" euler="10 20 30"'))
-        f = self.problema(m, "b", "no gira en el origen del cuerpo", "[0.3, 0, 0.1]", "[[frame]]")
-        xyz, quat, axis, xyz2, quat2 = ([float(v) for v in x.split(",")] for x in re.findall(r"(?:xyz|quat|axis) = \[([^\]]*)\]", f.problem))
+        f = self.problema(m, "b", "no gira en el origen del cuerpo", "[0.3, 0, 0.1]", "con dos [[frame]]")
+        xyz, quat, axis, xyz2, quat2 = ([float(v) for v in x.split(",")] for x in re.findall(r"(?:xyz|quat|axis) = \[([^\]]*)\]", f.tables))
+        self.assertNotIn("\n", f.problem)               # una línea: las tablas van aparte, y Model.check las dice
+        with self.assertRaises(ModelError) as ctx:
+            m.check()
+        self.assertIn(f.tables, str(ctx.exception))
         self.assertEqual(quat2, [0, 0, 0, 1])           # entero: con override, lo que falte se toma del modelo
         mjm = mujoco.MjModel.from_xml_path(str(self.dir / "robot.xml"))
         d = mujoco.MjData(mjm)
@@ -784,8 +788,8 @@ class TestMJCF(Base):
 
     def test_el_marco_sugerido_no_choca(self):
         m = self.leer(self.cuerpo('<joint name="x" pos="1 0 0"/><site name="b_eje"/><camera name="b_eje2"/>'))
-        self.assertIn('name = "b_eje3"\n  parent = "world"', marcos(m)["b"].problem)
-        self.assertIn('name = "b"\n  parent = "b_eje3"', marcos(m)["b"].problem)
+        self.assertIn('name = "b_eje3"\n  parent = "world"', marcos(m)["b"].tables)
+        self.assertIn('name = "b"\n  parent = "b_eje3"', marcos(m)["b"].tables)
 
     def test_joint_info(self):
         """El tipo, el eje y el marco de cada articulación de un número, también en un cuerpo que no cabe; con <mimic>, lo

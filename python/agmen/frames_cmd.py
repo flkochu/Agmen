@@ -1,7 +1,7 @@
 """agmen frame … — los marcos de referencia desde la terminal (RFC 0013 §3.7 y §3.8).
 
     agmen frame list                       el árbol que se está publicando en /frames
-    agmen frame list robot.toml            el árbol de un archivo, sin correr nada
+    agmen frame list robot.toml            el árbol de un archivo, sin correr nada, con todos sus avisos y tablas
     agmen frame echo camara odom           dónde está la cámara vista desde odom, en vivo
     agmen frame publish robot.toml         publica /frames sin agmen run, hasta Ctrl+C
 
@@ -239,8 +239,8 @@ def _head(message, version: int, origin: str) -> str:
             f"versión {version} · {origin}")
 
 
-def _load(args):
-    """(config, árbol) de un robot.toml, o (None, código de salida)."""
+def _load(args, full: bool = False):
+    """(config, árbol) de un robot.toml, o (None, código de salida). `full`: con los avisos que agmen run recorta."""
     from .frames_tree import BadTree, checked_tree, frame_tree
     from .run import ConfigError, load_config
 
@@ -249,7 +249,10 @@ def _load(args):
     except ConfigError as e:
         _warn(f"error en {args.archivo}: {e}")
         return None, 2
-    for warning in config.warnings:
+    warnings, detail = config.warnings, config.frame_detail
+    if full and detail is not None:
+        warnings = [w for w in warnings if w not in detail.short] + detail.full
+    for warning in warnings:
         _warn(f"⚠ {warning}")
     tree = frame_tree(config)
     if tree is None:
@@ -264,7 +267,7 @@ def _load(args):
 
 def cmd_list(args) -> int:
     if args.archivo:
-        config, tree = _load(args)
+        config, tree = _load(args, full=True)
         if config is None:
             return tree
         head = _head(tree, tree.version, f"de {args.archivo}, no de /frames")
@@ -295,7 +298,11 @@ def cmd_list(args) -> int:
             feed.close()
         tree = feed.tree
         head = _head(tree, feed.version, "/frames de " + (" y ".join(map(who, sources)) or "alguien que ya se fue"))
-    _print("\n".join([head, *draw(tree)]))
+    lines = [head, *draw(tree)]
+    if args.archivo and config.frame_detail is not None and config.frame_detail.tables:
+        lines += ["", "Los [[frame]] exactos para lo que no cabe en \"un eje por marco\". "
+                      f"Cópialos a {args.archivo}, y pon sus articulaciones en [[joints]]:", "", config.frame_detail.tables]
+    _print("\n".join(lines))
     return 0
 
 

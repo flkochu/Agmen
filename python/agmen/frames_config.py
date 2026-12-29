@@ -29,7 +29,7 @@ import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from .run import (ConfigError, JointsConfig, TopicConfig, _check_keys, _clip, _fmt_profiles, _parse_profiles,
                   _runs_in, _show, tomllib)
@@ -49,10 +49,30 @@ QUAT_TOLERANCE = 1e-3                            # cuánto puede apartarse de 1 
 HOLD_MS_MAX = 2**32 - 1                          # hold_ms viaja en /frames como u32 (§3.7)
 _ROTATIONS = ("rpy_deg", "quat", "optical")
 FREE, UNSUPPORTED = "free", "unsupported"        # clases que solo vienen del modelo, y no llegan a /frames: from_model
-_OUT_SHOWN = 5                                   # marcos del modelo que no caben con su explicación, como mucho
+_SHOWN = 5                                       # avisos de una misma clase que salen en agmen run, como mucho
 _AXIS_TOLERANCE = 0.01                           # cuánto se aparta un eje escrito a mano del del modelo (0.6°)
-_REST_SHOWN = 50                                 # ...y de los demás, cuántos nombres
+# Cuándo un marco no queda donde dice el modelo. Con números escritos a mano (que se redondean): 1 mm, más 5 mm por cada
+# metro del camino, o 0.6°. Con los del modelo, solo el redondeo de las cuentas
+_WRITTEN_M, _WRITTEN_REACH, _WRITTEN_RAD, _EXACT = 0.001, 0.005, 0.01, 1e-6
+_TRIES = 8                                       # en cuántas posiciones de sus articulaciones se compara
+_REST_SHOWN = 50                                 # ...y de los que faltan, cuántos nombres
 _CYCLE_SHOWN = 12                                # marcos de un ciclo que se escriben, como mucho
+
+
+class Move(NamedTuple):
+    """Algo que mueve a un marco: una articulación, o lo que el modelo mueve sin decir un número."""
+    name: str                                    # "" = no tiene nombre
+    kind: str                                    # "revolute", "prismatic", "ball", "free", "planar" o "camera"
+    axis: tuple[float, float, float] | None = None
+
+
+@dataclass
+class FrameDetail:
+    """Los avisos de los marcos sin recortar. agmen run no los dice todos, para no llenar la pantalla; agmen frame list
+    robot.toml sí."""
+    short: list[str] = field(default_factory=list)                  # los que van en RobotConfig.warnings
+    full: list[str] = field(default_factory=list)                   # todos, sin "y N más"
+    tables: str = ""                                                # los [[frame]] exactos de los que no caben
 
 
 @dataclass
@@ -75,7 +95,10 @@ class FrameConfig:
     problem: str = field(default="", compare=False)                 # solo del modelo, "unsupported": por qué no cabe
     written: tuple[str, ...] = field(default=(), compare=False)     # qué escribió de la parte fija: "xyz", "giro"
     taken: str = field(default="", compare=False)                   # con override, qué se tomó del modelo (_inherit)
-    rest: tuple | None = field(default=None, compare=False)         # solo del modelo: Frame.rest
+    rest: tuple | None = field(default=None, compare=False)         # solo del modelo: Frame.rest,
+    steps: tuple = field(default=(), compare=False)                 # ...Frame.steps
+    tables: str = field(default="", compare=False)                  # ...y Frame.tables
+    exact: tuple | None = field(default=None, compare=False)        # el eje del modelo, si axis es ese escrito a mano
 
     @property
     def place(self) -> str:
@@ -462,7 +485,8 @@ def read_model(value, base_dir: Path, places: Places) -> tuple[list[FrameConfig]
     except ModelError as e:
         raise ConfigError(f"{where}: {e}") from None
     frames = [FrameConfig(f.name, f.parent, f.kind, f.translation, f.rotation, joint=f.joint, joint_type=f.joint_type,
-                          axis=f.axis, file=f.file, line=f.line, problem=f.problem, rest=f.rest) for f in model.frames]
+                          axis=f.axis, file=f.file, line=f.line, problem=f.problem, rest=f.rest, steps=f.steps,
+                          tables=f.tables) for f in model.frames]
     return frames, model
 
 
@@ -476,25 +500,15 @@ def _degrees(q) -> tuple:
     return tuple(round(v, 4) + 0.0 for v in rpy_deg(q))
 
 
-def _off_origin(f: FrameConfig, source: Model) -> str:
-    """Un [[frame]] con la articulación que mueve a su cuerpo en el modelo, y que no gira en su origen: un marco solo no la
-    puede seguir (§5.2). ConfigError con los [[frame]] que sí; con override, el aviso ("" si no pasa)."""
-    joint = next((j for j in source.joint_info if j.name == f.joint and j.frame == f.name and any(j.point)), None)
-    if joint is None:
-        return ""
-    name, on = _q(f.name), "agrega override = true"
-    text = (f"{f.place}el marco {name} dice joint = \"{_clip(f.joint, 80)}\", y en el modelo del robot "
-            f"({_place(joint.file, joint.line)[:-2]}) esa articulación no gira en el origen de {name}: pasa por "
-            f"{_numbers_text(joint.point)}, visto desde él. Un marco solo gira en su origen, y al moverse quedaría en otro "
-            f"lugar")
-    if f.override:
-        return (f"{text}. Vale lo de robot.toml, porque dice override = true; si no era a propósito, quítalo, y el error te "
-                f"da los [[frame]] exactos")
-    if not joint.tables:
-        raise ConfigError(f"{text}. Muévelo con topic; o, en el modelo, pon el origen del cuerpo en la articulación. Si de "
-                          f"verdad es así, {on}")
-    raise ConfigError(f"{text}. Cambia este [[frame]] por estos, con sus articulaciones en [[joints]]:\n\n{joint.tables}\n"
-                      f"Si de verdad es así, {on} al tuyo")
+def _leader_of(name: str, mimics: dict, until: str = "") -> tuple[str, float, float]:
+    """(la articulación que manda, multiplier, offset): con <mimic>, a la que imita, y así hasta la que no imita a otra (o
+    hasta `until`); si no, ella misma."""
+    times, plus, seen = 1.0, 0.0, set()
+    while name in mimics and name != until and name not in seen:
+        seen.add(name)
+        name, m, b = mimics[name]
+        times, plus = times * m, times * b + plus
+    return name, times, plus
 
 
 def _is_out(f: FrameConfig, model: dict[str, FrameConfig], here: Iterable[set[str]]) -> bool:
@@ -527,6 +541,15 @@ def _inherit(f: FrameConfig, model: dict[str, FrameConfig], names: set[str], sou
     # Un marco "joint" está medido con old.joint en cero; si imita a otra (<mimic>), esa es su líder, y no la suya
     mine = old.kind == UNSUPPORTED or (old.rest is not None and f.kind == "joint" and f.joint in own)
     pose = old.rest if mine else (old.translation, old.rotation)
+    if old.kind == UNSUPPORTED and pose is not None and f.joint and f.joint not in own:
+        for joint in source.joint_info:              # la mueve otra a la que imita: en 0, esta está en su offset
+            if joint.frame == f.name and joint.name in source.mimics:
+                leader, _, offset = _leader_of(joint.name, source.mimics, f.joint)
+                if leader == f.joint:
+                    from .frames_math import PRISMATIC, REVOLUTE, Rigid, compose, joint_motion
+
+                    kind = PRISMATIC if joint.joint_type == "prismatic" else REVOLUTE
+                    pose, own = compose(Rigid(*pose), joint_motion(kind, joint.axis, offset)), [leader]
     if f.parent != old.parent or pose is None:
         lacks = " ni ".join({"xyz": "xyz", "giro": "rpy_deg"}[w] for w in missing)
         at = f" ({old.place.removesuffix(': ')})" if old.place else ""
@@ -581,7 +604,9 @@ def _complete(f: FrameConfig, model: dict[str, FrameConfig], source: Model | Non
                      ". No hay uno por defecto: con el eje equivocado el robot se vería en otra postura")
             raise ConfigError(f"{f.place}[[frame]] {_q(f.name)}: falta 'axis', {_AXIS_HELP}{other}")
         f.axis = same.axis
-    elif same is not None and not _same_axis(f, same):
+    elif same is not None and (exact := _same_axis(f, same)) is not None:
+        f.exact = exact
+    elif same is not None:
         back = " (al revés)" if math.dist(f.axis, [-v for v in same.axis]) <= _AXIS_TOLERANCE else ""
         wrong.append((f"axis = {_numbers_text(f.axis)}", f"{_numbers_text(same.axis)}{back}", "axis"))
     if not wrong:
@@ -600,16 +625,18 @@ def _and(wrong) -> str:
     return " y ".join(w[2] for w in wrong)
 
 
-def _same_axis(f: FrameConfig, same) -> bool:
-    """¿El eje escrito es el del modelo? En los ejes del marco; o, si el [[frame]] giró el marco, el mismo visto desde el
-    padre. Un eje al revés no es el mismo: la articulación se movería al contrario."""
+def _same_axis(f: FrameConfig, same) -> tuple | None:
+    """El eje del modelo, en los ejes de `f`, si el escrito es ese; None si es otro. En los ejes del marco; o, si el
+    [[frame]] giró el marco, el mismo visto desde el padre. Uno al revés no es el mismo: se movería al contrario."""
     if math.dist(f.axis, same.axis) <= _AXIS_TOLERANCE:
-        return True
+        return same.axis
     if getattr(same, "kind", "") != "joint" or same.parent != f.parent:
-        return False
+        return None
     from .frames_math import rotate
 
-    return math.dist(rotate(f.rotation, f.axis), rotate(same.rotation, same.axis)) <= _AXIS_TOLERANCE
+    x, y, z, w = f.rotation
+    exact = rotate((-x, -y, -z, w), rotate(same.rotation, same.axis))
+    return exact if math.dist(f.axis, exact) <= _AXIS_TOLERANCE else None
 
 
 def from_model(model: Sequence[FrameConfig], here: Sequence[FrameConfig]) -> tuple[list[FrameConfig], dict, list]:
@@ -622,8 +649,8 @@ def from_model(model: Sequence[FrameConfig], here: Sequence[FrameConfig]) -> tup
     - De dónde cuelga su raíz: el [[frame]] trae parent, y no es uno del modelo (ni cuelga de uno), que cuelga de ella.
     - Dónde está un cuerpo que se mueve libre: trae topic. Si nadie lo dice, es una raíz: lo que cuelga de él sí se
       sabe, y dónde está él, no.
-    - Dónde está uno que no cabe en "un eje por marco": trae topic o joint. Si nadie lo dice, queda fuera del árbol, con
-      lo que cuelga de él.
+    - Dónde está uno que no cabe en "un eje por marco": trae topic, o joint y cuelga del mismo marco del modelo (también
+      por otros [[frame]]). Si nadie lo dice, queda fuera del árbol, con lo que cuelga de él.
 
     Uno de estos dos sin nada que lo mueva quedaría fijo en un lugar falso: _Tree da el error."""
     declared = {f.name: f for f in here}
@@ -634,7 +661,8 @@ def from_model(model: Sequence[FrameConfig], here: Sequence[FrameConfig]) -> tup
         mine = declared.get(f.name)
         if mine is not None and (mine.override or (not f.parent and mine.parent and not _under(mine, declared, names))
                                  or (f.kind == FREE and mine.kind == "topic")
-                                 or (cause is not None and mine.kind != "fixed")):
+                                 or (cause is not None and (mine.kind == "topic" or (
+                                     mine.kind == "joint" and _under(mine, declared, names) == f.parent)))):
             continue
         if cause is not None:
             out[f.name] = f, cause
@@ -657,6 +685,70 @@ def _under(f: FrameConfig, declared: dict[str, FrameConfig], names: set[str]) ->
     return f.parent
 
 
+def _steps(path: Sequence[FrameConfig]) -> list:
+    """Cómo se llega al primero de `path` desde el padre del último: poses y Move, en orden."""
+    out: list = []
+    for f in reversed(path):
+        out += f.steps or ((f.translation, f.rotation),
+                           *([Move(f.joint, f.joint_type, f.exact or f.axis)] if f.kind == "joint" else []))
+    return out
+
+
+def _pose(steps: Iterable, q: dict[str, float], leader):
+    """(la pose de unos `steps` con cada articulación en q, y 0 si no está; cuánto mide el camino)."""
+    from .frames_math import IDENTITY, PRISMATIC, REVOLUTE, Rigid, compose, joint_motion
+
+    out, reach = IDENTITY, 0.0
+    for s in steps:
+        if isinstance(s, Move):
+            if s.kind not in JOINT_TYPES:
+                continue                             # una de bola o libre, sin moverse
+            name, times, plus = leader(s.name)
+            value = times * q.get(name, 0.0) + plus
+            s = joint_motion(PRISMATIC if s.kind == "prismatic" else REVOLUTE, s.axis, value)
+        else:
+            s = Rigid(*s)
+        reach += math.hypot(*s.translation)
+        out = compose(out, s)
+    return out, reach
+
+
+def _try(i: int, n: int) -> float:
+    """La posición de la articulación número `n` en el intento `i`: en el 0, todas en cero; en los demás, cada una por su
+    lado, porque con todas a la par hay errores que no se ven."""
+    return round(1.5 * math.sin(1.9 * i + 2.4 * i * n), 2)
+
+
+def _near(a, b, meters: float, radians: float) -> bool:
+    turn = 2 * math.hypot(*(x - y * (1 if sum(map(float.__mul__, a.rotation, b.rotation)) >= 0 else -1)
+                            for x, y in zip(a.rotation, b.rotation)))
+    return math.dist(a.translation, b.translation) <= meters and turn <= radians
+
+
+def _turned(q, t):
+    """La misma transformación, en unos ejes girados por `q`."""
+    from .frames_math import Rigid, compose, inverse
+
+    return compose(compose(Rigid(rotation=q), t), inverse(Rigid(rotation=q)))
+
+
+def _what_moves(key, m: Move) -> str:
+    if m.kind in JOINT_TYPES:
+        return (_q(m.name) + (f" (imita a {_q(key)})" if key != m.name else "") if m.name else
+                "una articulación sin nombre")
+    what = {"topic": "el topic", "free": "su movimiento libre", "camera": "lo que mueve a la cámara",
+            "ball": "la articulación de bola", "planar": "la articulación plana"}[m.kind]
+    return f"{what} {_q(m.name)}" if m.name else what
+
+
+def _join(items: list[str]) -> str:
+    return f"{', '.join(items[:-1])} y {items[-1]}" if len(items) > 1 else items[0]
+
+
+def _wrote(f: FrameConfig) -> list[str]:
+    return [{"xyz": "xyz", "giro": "el giro"}[w] for w in f.written]
+
+
 # --- Revisar el árbol -------------------------------------------------------------------------------------------
 
 def frames_of(declared: Sequence[FrameConfig], profile: str) -> list[FrameConfig]:
@@ -666,9 +758,9 @@ def frames_of(declared: Sequence[FrameConfig], profile: str) -> list[FrameConfig
 
 def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[str], joints: Sequence[JointsConfig],
                  topics: Sequence[TopicConfig], places: Places | None = None, model: Sequence[FrameConfig] = (),
-                 source: Model | None = None) -> tuple[list[FrameConfig], list[str]]:
-    """Revisa el árbol en cada perfil y devuelve (los marcos del perfil activo, los avisos). ConfigError con el archivo
-    y la línea si algo está mal.
+                 source: Model | None = None) -> tuple[list[FrameConfig], list[str], FrameDetail]:
+    """Revisa el árbol en cada perfil y devuelve (los marcos del perfil activo, los avisos, y lo que no cupo en ellos).
+    ConfigError con el archivo y la línea si algo está mal.
 
     `declared`, `joints` y `topics` son los de TODO el archivo (de todos los perfiles); `profile`, el activo, y
     `known`, todos los conocidos. `model` y `source`: los marcos del modelo del robot y el modelo (D18; ver read_model),
@@ -690,19 +782,20 @@ def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[
     names = in_model | {f.name for f in declared}
     known = tuple(known)
     here = {x: {f.name for f in frames_of(declared, x)} for x in (profile, *known)}
-    changed = [(f, _off_origin(f, source)) for f in declared if f.kind == "joint" and source is not None]
+    all_of = {f.name: f for f in declared}
     for f in declared:
         if f.override or (f.kind == "joint" and f.name in by_name and
-                          _is_out(f, by_name, (n for x, n in here.items() if _runs_in(f.profiles, x)))):
+                          _under(f, all_of, in_model) == by_name[f.name].parent and _is_out(
+                              f, by_name, (n for x, n in here.items() if _runs_in(f.profiles, x)))):
             _inherit(f, by_name, names, source)
-    changed += [(f, _complete(f, by_name, source)) for f in declared if f.kind == "joint"]
+    said = {id(f): text for f in declared if f.kind == "joint" and (text := _complete(f, by_name, source))}
     for x in (profile, *(p for p in known if p != profile)):
         tree = _Tree(declared, model, joints, topics, places, x, profile, source)
         tree.check()
+        tree.compare(said)
         if x == profile:
             active = tree
-    return active.frames, [*active.warnings(), *(text for f, text in changed if text and _runs_in(f.profiles, profile)),
-                           *(source.notes if source is not None else ())]
+    return active.frames, *active.warnings()
 
 
 _MORE_AXES = {"ball": "es de bola: gira sobre tres ejes", "free": "es libre: se mueve en todas direcciones",
@@ -827,6 +920,161 @@ class _Tree:
                               f"{self.when(f, other)}: una articulación mueve un solo marco. {self._other(other)}Lo que va "
                               f"atornillado a lo que ella mueve es un marco fijo que cuelga de {_q(other.name)}")
 
+    # --- ¿Se mueve todo como en el modelo? ---
+
+    def compare(self, said: dict[int, str]) -> None:
+        """Cada [[frame]] con el nombre de uno del modelo, ¿se mueve con lo mismo que ahí, y queda en el mismo lugar? Se
+        mira visto desde el marco del modelo más cercano, subiendo por el árbol. Con eso basta: uno del modelo que nadie
+        declaró cuelga del suyo como siempre, y los que no existen en el modelo no se comparan.
+
+        Lo que un topic mueve no se compara: lo reemplaza. Que falte algo que lo mueve es un aviso; que se mueva distinto, o
+        quede en otro lugar, un error, salvo override = true, que avisa (§5.2). `said`: lo que ya dijo _complete."""
+        self.changed: list[tuple[FrameConfig, str]] = []
+        if self.source is None:
+            return
+        first: dict[str, tuple[FrameConfig, list]] = {}  # marco nuevo sin nada del modelo arriba → el primero que cuelga
+        here = [f for f in self.here.values() if f.name in self.model]
+        for f in sorted(here, key=lambda f: bool(self.model[f.name].parent)):            # la raíz del modelo, primero
+            if f.kind == "topic" or not f.parent:
+                continue
+            path, up = [f], self.by_name.get(f.parent)   # él, y los nuevos hasta el de referencia, que no va
+            while up is not None and up.name not in self.model and up.parent and up.kind != "topic" and up not in path:
+                path.append(up)
+                up = self.by_name.get(up.parent)
+            if up is None or up in path:                 # solo si no es de este perfil: si no, check ya dio el error
+                continue
+            if up.name in self.model:
+                self._judge(f, path, up, [], said, False)
+            else:
+                other, back = first.setdefault(up.name, (f, path))
+                self._judge(f, path, other, back, said, up.kind != "topic")
+
+    def _model_path(self, f: str, other: str | None) -> tuple[list, list]:
+        """En el modelo, los marcos de `f` y los de `other` hasta el que tienen en común (que no va). None: hasta la raíz."""
+        ups = []
+        for name in (f, other):
+            up = []
+            while name:
+                up.append(self.model[name])
+                name = up[-1].parent
+            ups.append(up)
+        a, b = ups
+        while a and b and a[-1] is b[-1]:
+            a.pop()
+            b.pop()
+        return a, b
+
+    def _leader(self, name: str) -> tuple[str, float, float]:
+        return _leader_of(name, self.source.mimics)
+
+    def _judge(self, f: FrameConfig, path: list, other: FrameConfig, back: list, said: dict[int, str], root: bool) -> None:
+        """Un marco visto desde otro. `path` y `back`: los marcos del árbol, desde cada uno hasta el que tienen en común.
+        `root`: ese es una raíz nueva, que no se mueve; lo que lo mueve se mira desde la raíz del modelo."""
+        if not self.mine(*path, *back):
+            return
+        ours = [_steps(path), _steps(back)]
+        theirs = [_steps(x) for x in self._model_path(f.name, other.name)]
+        now, before = self._moved_by(*ours), self._moved_by(*theirs)
+        text = said.get(id(f), "")
+        if other is not f and not text and (now or before.keys() <= now.keys()):
+            text = self._elsewhere_than_model(f, path, other, back, ours, theirs, now, before)
+        if root:
+            now, before = self._moved_by(ours[0]), self._moved_by(_steps(up := self._model_path(f.name, None)[0]))
+            top = self.by_name.get(up[-1].name)
+            if top is not None and top.kind == "topic" and top not in path:       # dónde está el robot, por un topic
+                before[top.name] = Move(top.topic, "topic")
+        lacks = [_what_moves(k, m) for k, m in before.items() if k not in now]
+        if lacks and self.active:
+            text += (". Además, " if text else f"{f.place}el marco {_q(f.name)} ") + self._lacks(f, lacks, before, now)
+        if text and self.active:
+            self.changed.append((f, text))
+
+    def _moved_by(self, *sides) -> dict:
+        """Las articulaciones que mueven a un marco visto desde otro, con <mimic> resuelto. Lo que está en los dos lados se
+        queda en lo de cada uno: _model_path ya quitó los marcos que tienen en común."""
+        return {self._leader(m.name)[0] if m.kind in JOINT_TYPES and m.name else m: m
+                for side in sides for m in side if isinstance(m, Move)}
+
+    def _lacks(self, f: FrameConfig, lacks: list[str], before: dict, now: dict) -> str:
+        model = self.model[f.name]
+        at = f" ({model.place.removesuffix(': ')})" if model.place else ""
+        how = f"solo se mueve con {_some(m.name for m in now.values())}" if now else f"queda fijo en {_q(f.parent)}"
+        many = len(lacks) > 1
+        numbers = [m for k, m in before.items() if k not in now and m.kind in JOINT_TYPES and m.name]
+        if not self._same_parent(f):
+            fix = f"En el modelo cuelga de {_q(model.parent)}: cuélgalo de ahí, o ponle topic"
+        elif model.tables:
+            fix = f"Sus [[frame]] exactos: {self.command}"
+        elif len(numbers) == len(lacks) == 1 and not now:
+            fix = f"Para que lo mueva, escribe joint = \"{_clip(numbers[0].name)}\""
+        else:
+            fix = "Para que se entere, ponle topic"
+        return (f"ya no se mueve con {_join(lacks)}, y en el modelo del robot{at} sí: {how}. Si se mueve{'n' * many}, ni "
+                f"{_q(f.name)} ni lo que cuelga de él se enteran. {fix}")
+
+    def _same_parent(self, f: FrameConfig) -> bool:
+        return _under(f, self.here, set(self.model)) == self.model[f.name].parent
+
+    def _elsewhere_than_model(self, f, path, other, back, ours, theirs, now, before) -> str:
+        """Si no queda donde dice el modelo en alguna posición de las articulaciones: ConfigError, o el aviso si dice
+        override = true ("" si queda igual). Lo que el modelo no conoce, o lo que ya no lo mueve, está en cero.
+
+        Un [[frame]] con override puede escribir otro xyz u otro giro: para eso es. Entonces no se compara dónde está, sino
+        cómo se mueve desde ahí."""
+        from .frames_math import compose, inverse
+
+        shared = [k for k in now if k in before or k in self.source.joints]
+        used = [*path, *back]
+        by_hand = any(x.written or x.name not in self.model for x in used)
+        alone = len(path) == 1 and len(back) < 2         # sin marcos nuevos en el camino
+
+        def seen(sides, i: int):
+            q = {k: _try(i, n) for n, k in enumerate(shared)}
+            (a, far), (b, far2) = [_pose(side, q, self._leader) for side in sides]
+            return compose(inverse(b), a), far + far2
+
+        starts = [seen(sides, 0)[0] for sides in (ours, theirs)]
+        turn = compose(inverse(starts[0]), starts[1]).rotation               # de los ejes del modelo a los del [[frame]]
+        for i in range(_TRIES if shared else 1):
+            (mine, reach), (right, _) = seen(ours, i), seen(theirs, i)
+            exact = (_EXACT * (1 + reach),) * 2
+            if i and alone:                              # dónde empieza ya se vio: ahora, cómo se mueve desde ahí
+                a, b = (compose(inverse(s), t) for s, t in zip(starts, (mine, right)))
+                same = _near(a, b, *exact) or _near(a, _turned(turn, b), *exact)
+            elif alone and f.override:                   # corregido: agmen run lo dice, y no como aviso
+                if len(f.written) == 2 and not _near(mine, right, *exact):
+                    f.taken = f"{_clip(f.name, 80)}: xyz y giro de tu robot.toml"
+                same = _near(mine, right, *(math.inf if w in f.written else e for w, e in zip(("xyz", "giro"), exact)))
+            else:
+                same = _near(mine, right, *((_WRITTEN_M + _WRITTEN_REACH * reach, _WRITTEN_RAD) if by_hand else exact))
+            if not same:
+                return self._elsewhere_text(f, other, mine, right, {k: now[k] for k in shared} if i else {}, i)
+        return ""
+
+    def _elsewhere_text(self, f: FrameConfig, other, mine, right, moving: dict, i: int) -> str:
+        model = self.model[f.name]
+        at = f" ({model.place.removesuffix(': ')})" if model.place else ""
+        q = {k: _try(i, n) for n, k in enumerate(moving)}
+        when = ", ".join(f"{_q(m.name)} en {self._own(m, q):.3g}" for m in moving.values())
+        turned = math.dist(mine.translation, right.translation) <= 0.0005            # solo cambia el giro
+        a, b = [_numbers_text(round(v, 4) + 0.0 for v in (_degrees(t.rotation) if turned else t.translation))
+                for t in (mine, right)]
+        text = (f"{f.place}el marco {_q(f.name)} no queda donde dice el modelo del robot{at}: "
+                f"{f'con {when}, ' if when else ''}visto desde {_q(other.name)} {'gira' if turned else 'está en'} {a}, y en "
+                f"el modelo {b}")
+        if f.override:
+            return f"{text}. Vale lo de robot.toml, porque dice override = true"
+        if model.tables:
+            raise ConfigError(f"{text}{self.note}. Un solo marco no lo puede seguir, o sus números son otros. Los exactos, "
+                              f"con sus articulaciones en [[joints]]:\n\n{model.tables}\nSi el tuyo está bien, agrégale "
+                              f"override = true")
+        raise ConfigError(f"{text}{self.note}. Quita {' y '.join(_wrote(f)) or 'este [[frame]]'}: se toma del modelo. "
+                          f"Si el que está mal es el modelo, corrígelo, o agrega override = true")
+
+    def _own(self, m: Move, q: dict) -> float:
+        name, times, plus = self._leader(m.name)
+        return times * q.get(name, 0.0) + plus
+
     def _mimics(self, f: FrameConfig, joint: str) -> bool:
         """¿En el modelo esa articulación ya mueve a este marco? Con un <mimic>, mueve a varios."""
         return f.name in self.model and f.kind == "joint" and self.model[f.name].joint == joint
@@ -867,10 +1115,15 @@ class _Tree:
             return (f"{text}se mueve libre en el modelo del robot{place}, y este [[frame]] no dice con qué topic: {stays}. "
                     f"Agrega parent y {topic}. Si de verdad es así, agrega override = true")
         cause = self.out[f.name][1]
+        if f.kind == "joint":
+            return (f"{text}cuelga de {_q(f.parent)}, y en el modelo del robot ({model.place.removesuffix(': ')}) cuelga de "
+                    f"{_q(model.parent)}: cambiar de padre pide override = true. Cuélgalo de {_q(model.parent)}"
+                    + (", y declara primero ese, que quedó fuera de /frames" if model.parent in self.out else "")
+                    + ", o agrega override = true")
         why = f", porque cuelga de {_q(cause.name)}" if cause is not model else ""
         return (f"{text}está en el modelo del robot, donde no cabe en \"una parte fija y un eje\"{why} "
                 f"({cause.place.removesuffix(': ')}), y este [[frame]] no dice qué lo mueve: {stays}. Agrega "
-                f"{topic}, o joint y axis. Si de verdad no se mueve, agrega override = true")
+                f"{topic}, o joint. Si de verdad no se mueve, agrega override = true")
 
     def _other(self, f: FrameConfig) -> str:
         if id(f) in self.in_model:
@@ -901,8 +1154,13 @@ class _Tree:
         """robot.toml nombra un marco del modelo que quedó fuera del árbol: por qué, y qué [[frame]] escribir (§5.2)."""
         f, cause = self.out[name]
         why = "" if cause is f else f"cuelga de {_q(cause.name)}, y "
+        tables = f". Sus [[frame]], con sus articulaciones en [[joints]]:\n\n{cause.tables}" if cause.tables else ""
         return (f"{text} {_q(name)}{self.note}, que está en el modelo del robot ({f.place.removesuffix(': ')}) y no cabe en "
-                f"el árbol: {why}{cause.problem}")
+                f"el árbol: {why}{cause.problem}{self._first(cause)}{tables}")
+
+    def _first(self, f: FrameConfig) -> str:
+        """Qué declarar antes que `f`: el marco del que cuelga, si también quedó fuera."""
+        return f". Primero declara {_q(self.out[f.parent][1].name)}, de donde cuelga" if f.parent in self.out else ""
 
     def _cycles(self) -> None:
         done: set[str] = set()
@@ -1007,9 +1265,15 @@ class _Tree:
                 f"Marcos declarados: {_some(self.by_name)}" if self.by_name else
                 f"Declara el marco, ej.\n\n  [[frame]]\n  name = \"{_clip(t.frame, 80)}\""))
 
-    def warnings(self) -> list[str]:
+    @property
+    def command(self) -> str:
+        file = self.places.file if self.places is not None else "robot.toml"
+        return f"agmen frame list {file}" + (f" --profile {self.profile}" if self.profile != "real" else "")
+
+    def warnings(self) -> tuple[list[str], FrameDetail]:
         """Lo que falta y no impide arrancar: los marcos cuya articulación no tiene quien diga dónde está (el grupo no
-        declara su state, o la articulación del modelo no está en ninguno), y los del modelo que quedan fuera o sueltos."""
+        declara su state, o la articulación del modelo no está en ninguno), los que ya no se mueven como en el modelo, y los
+        del modelo que quedan fuera o sueltos. Una línea por marco, y pocas de cada clase; todas, en FrameDetail."""
         blind: dict[str, list[str]] = {}
         lost: dict[str, list[str]] = {}              # articulación del modelo → sus marcos
         for f in self.frames:
@@ -1034,53 +1298,54 @@ class _Tree:
                        f"{'queda como otra raíz' if len(self.free) == 1 else 'quedan como otras raíces'}, sin camino hasta "
                        f"{_q(first.parent)}. Para decirlo: [[frame]] con name = \"{_clip(first.name, 80)}\", parent (ej. "
                        f"\"{_clip(first.parent, 80)}\") y topic (ej. \"/odom\")")
-        out += self._unused_joints()
+        detail = FrameDetail(out, [*out])
+
+        def add(lines: list[str], what: str, names: Iterable[str] = ()) -> None:
+            detail.full += [line.replace(f"exactos: {self.command}", "exactos, abajo") for line in lines]
+            out.extend(lines[:_SHOWN])
+            if rest := lines[_SHOWN:]:
+                names = list(names)[_SHOWN:]
+                who = f": {_some(names, _REST_SHOWN)}" if names else ""
+                out.append(f"y {len(rest)} más {what}{who}. Todos: {self.command}")
+
+        add([text for _, text in self.changed], "que no se mueven como en el modelo", [f.name for f, _ in self.changed])
+        fixed = []
         for f in self.frames:
             urdf = self.source is not None and self.source.format == "urdf"      # (en MuJoCo es "world", que no se mueve)
             if urdf and f.parent and f.kind == "fixed" and not f.written and f.name in self.model and \
-                    not self.model[f.name].parent:
-                out.append(f"{f.place}{_q(f.name)}, la raíz del modelo del robot, queda fija en {_q(f.parent)}: si el robot "
-                           f"se mueve, nadie se va a enterar. Agrega topic = \"/…\", por donde llega su pose ({_types()}); "
-                           f"o, si está atornillada ahí, dilo con xyz = [0, 0, 0]")
-        causes: dict[str, list[str]] = {}
+                    not self.model[f.name].parent and not self._moves_above(f):
+                fixed.append(f"{f.place}{_q(f.name)}, la raíz del modelo del robot, queda fija en {_q(f.parent)}: si el "
+                             f"robot se mueve, nadie se va a enterar. Agrega topic = \"/…\", por donde llega su pose "
+                             f"({_types()}); o, si está atornillada ahí, dilo con xyz = [0, 0, 0]")
+        add(fixed, "")                               # (solo hay una)
+        below: dict[str, list[str]] = {}
         for name, (_, cause) in self.out.items():
-            causes.setdefault(cause.name, []).extend([name] if name != cause.name else [])
-        for name in list(causes)[:_OUT_SHOWN]:
-            also = f", con lo que cuelga de él ({_some(causes[name])})" if causes[name] else ""
+            below.setdefault(cause.name, []).extend([name] if name != cause.name else [])
+        lines, tables = [], []
+        for name, names in below.items():
             f = self.out[name][0]
-            out.append(f"{f.place}el marco {_q(name)} del modelo queda fuera de /frames{also}: {f.problem}")
-        if len(causes) > _OUT_SHOWN:
-            rest = [n for n, (_, cause) in self.out.items() if cause.name in list(causes)[_OUT_SHOWN:]]
-            out.append(f"y {len(rest)} más quedan fuera de /frames, porque no caben en \"una parte fija y un eje\" o "
-                       f"cuelgan de uno que no cabe: {_some(rest, _REST_SHOWN)}. Al declarar los de arriba, sale el aviso "
-                       f"completo de los que siguen")
-        return out
+            also = f", con lo que cuelga de él ({_some(names)})" if names else ""
+            exact = f". Sus [[frame]] exactos: {self.command}" if f.tables else ""
+            lines.append(f"{f.place}el marco {_q(name)} del modelo queda fuera de /frames{also}: {f.problem}{self._first(f)}"
+                         f"{exact}")
+            if f.tables:
+                first = self._first(f).removeprefix(". ")
+                tables.append(f"# {_q(name)}{f'. {first}' if first else ''}\n{f.tables}")
+        add(lines, "quedan fuera de /frames", below)
+        for f, _ in self.changed:
+            if self.model[f.name].tables:
+                tables.append(f"# {_q(f.name)}, en vez del que tienes ({f.place.removesuffix(': ')})\n"
+                              f"{self.model[f.name].tables}")
+        detail.tables = "\n".join(tables)
+        add(list(self.source.notes) if self.source is not None else [], "sobre los nombres del modelo")
+        return out, detail
 
-    def _unused_joints(self) -> list[str]:
-        """Las articulaciones que están en [[joints]] y en el modelo, y ya no mueven ningún marco porque un [[frame]]
-        reemplazó al que movían. No cuentan los que quedaron fuera, que ya tienen su aviso, ni los que ahora salen de un
-        topic, que se siguen moviendo."""
-        moving = {f.joint for f in self.frames if f.kind == "joint"}
-        lost: dict[str, list[str]] = {}
-        for j in self.source.joint_info if self.source is not None else ():
-            if j.name not in self.groups or j.name in moving:
-                continue
-            frames = [f.name for f in self.model.values() if f.joint == j.name or (f.name == j.frame and not f.joint)]
-            still = [n for n in frames if n in self.here and n not in self.out and self.here[n].kind != "topic"]
-            if still:                                # (varios, si otros la imitan: basta con decir uno)
-                lost.setdefault(still[0], []).append(j.name)
-        out = []
-        for name, joints in lost.items():
-            f = self.here[name]
-            who, are, move, turn = (("las articulaciones", "están", "mueven", "muevan") if len(joints) > 1 else
-                                    ("la articulación", "está", "mueve", "mueva"))
-            how = f"que se mueve solo con {_q(f.joint)}" if f.kind == "joint" else "que está fijo"
-            fix = (f"escribe joint = \"{_clip(joints[0])}\" en ese [[frame]]" if f.kind != "joint" and len(joints) == 1 else
-                   f"declara otro [[frame]] por cada una (joint, joint_type y axis) entre {_q(name)} y su padre")
-            out.append(f"{f.place}{who} {_some(map(_q, joints))} {are} en [[joints]] y en el modelo, y ya no {move} ningún "
-                       f"marco: este [[frame]] reemplazó a {_q(name)}, {how}. Si se {move}, ni {_q(name)} ni lo que cuelga "
-                       f"de él se enteran. Para que lo {turn}, {fix}")
-        return out
+    def _moves_above(self, f: FrameConfig) -> bool:
+        while f.parent:
+            f = self.by_name[f.parent]
+            if f.kind in ("topic", "joint"):
+                return True
+        return False
 
 
 # --- El arranque ------------------------------------------------------------------------------------------------

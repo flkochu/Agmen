@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
-    from .frames_config import FrameConfig   # (al correr se importa solo si robot.toml habla de marcos)
+    from .frames_config import FrameConfig, FrameDetail   # (al correr se importa solo si robot.toml habla de marcos)
 
 
 class ConfigError(Exception):
@@ -203,6 +203,7 @@ class RobotConfig:
     inherited: list[InheritedNames] = field(default_factory=list)
     # Los marcos del perfil activo, ya revisados (RFC 0013 §3.6): los de [robot] model y los [[frame]].
     frames: list[FrameConfig] = field(default_factory=list)
+    frame_detail: FrameDetail | None = None   # de los marcos, lo que no cabe en warnings: agmen frame list robot.toml
 
     def topics_used(self) -> set[str]:
         """Los topics que este robot.toml dice que usa: [[topic]], los de los [[mux]],
@@ -1234,13 +1235,15 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     mux_configs = [m for m in mux_configs if _runs_in(m.profiles, profile)]
     frames: list[FrameConfig] = []
     frame_warnings: list[str] = []
+    frame_detail = None
     if places is not None or "model" in robot:
         # Hay [[frame]], algún [[topic]] con frame o un modelo del robot: el árbol, antes de arrancar (regla 1).
         from .frames_config import Places, check_frames, read_model
 
         places = places or Places(path.name, text, data)
         model, source = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None)
-        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places, model, source)
+        frames, frame_warnings, frame_detail = check_frames(frames_all, profile, known, joints_all, topics, places, model,
+                                                            source)
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
     joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
     # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al
@@ -1313,7 +1316,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                        local=bool(active.get("local", False)), machines=machines,
                        warnings=_typo_warnings(mentions, raw_tables, who_names) + mux_warnings
                        + joints_web_warnings + gains_warnings + frame_warnings, joints=joints,
-                       inherited=inherited, frames=frames)
+                       inherited=inherited, frames=frames, frame_detail=frame_detail)
 
 
 def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
