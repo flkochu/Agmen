@@ -182,22 +182,47 @@ def _is_ndarray(v) -> bool:
     return hasattr(v, "dtype") and hasattr(v, "shape") and hasattr(v, "tobytes")
 
 
-def is_masked(v) -> bool:
-    """¿Es un arreglo con máscara de NumPy (np.ma)?"""
-    ma = sys.modules.get("numpy.ma")       # NumPy lo carga al usarlo: si no está, no hay ninguno
-    return ma is not None and isinstance(v, getattr(ma, "MaskedArray", ()))
-
-
 def mask_text(hint: str) -> str:
     return (f"llegó un arreglo con máscara (np.ma) y la máscara no viaja: se publicaría justo lo que descartaste. "
             f"{hint}")
 
 
-def _no_mask(v, where: str) -> None:
-    if is_masked(v):
-        fill = ("con arreglo.filled(np.nan)" if v.dtype.kind == "f" else
-                "con arreglo.filled(valor): un valor que quien lo lea no tome por una medida (en un mapa de ocupación, -1)")
-        raise S.SchemaError(f"'{where}': " + mask_text(f"Llena esos lugares {fill}"))
+def mask_expr(v) -> tuple:
+    """(cómo escribir el arreglo en una receta, su dtype). `v` es un np.ma o una lista que trae alguno."""
+    if S.is_masked(v):
+        return "arreglo", v.dtype
+    try:
+        return "np.ma.stack(arreglo)", sys.modules["numpy.ma"].stack(v).dtype
+    except (TypeError, ValueError):            # renglones de distinto largo...: sin receta exacta
+        return "np.ma.stack(arreglo)", next(x for x in v if S.is_masked(x)).dtype
+
+
+def fill_nan(v) -> str:
+    """La receta para llenar con nan lo que tapa la máscara de `v`; funciona copiada: un entero no puede ser nan."""
+    def as_float(dt) -> str:
+        return dt.str if dt.kind == "f" else "<f4" if dt.itemsize <= 2 else "<f8"
+
+    expr, dt = mask_expr(v)
+    if dt.names is not None:
+        if any(dt[n].kind != "f" for n in dt.names):
+            expr += f".astype({[(n, as_float(dt[n])) for n in dt.names]})"
+    elif dt.kind != "f":
+        expr += f".astype(np.{'float32' if dt.itemsize <= 2 else 'float64'})"
+    return f"{expr}.filled(np.nan)"
+
+
+def _no_mask(v, where: str, prim: str | None = None, whole=None) -> None:
+    """`prim`: el tipo de los números del campo, o None si no es de números. `whole`: la lista de donde sale `v`."""
+    if not S.is_masked(v):
+        return
+    whole = v if whole is None else whole
+    if prim in ("f32", "f64"):
+        fill = f" con nan: {fill_nan(whole)}"
+    elif prim is None and v.dtype.kind in "iu" and v.dtype.itemsize == 1:      # `data` de una Grid o de una Imagen
+        fill = f"; en un mapa de ocupación, con -1: {mask_expr(whole)[0]}.astype(np.int8).filled(-1)"
+    else:
+        fill = " con un valor que quien lo lea no tome por un dato bueno, o quítalos"
+    raise S.SchemaError(f"'{where}': " + mask_text(f"Llena esos lugares{fill}"))
 
 
 class Tensor:
@@ -210,7 +235,11 @@ class Tensor:
     __slots__ = ("shape", "data")
 
     def __init__(self, shape, data) -> None:
-        self.shape = tuple(int(d) for d in shape)
+        try:
+            self.shape = tuple(int(d) for d in shape)
+        except (TypeError, ValueError):
+            raise S.SchemaError(f"Tensor(forma, datos): la forma es una lista de enteros, ej. (2, 3); llegó "
+                                f"{shape!r}") from None
         self.data = data
 
     def __repr__(self) -> str:
@@ -270,13 +299,13 @@ class _Writer:
         total = 0
         for k, r in enumerate(rows):
             if _is_ndarray(r):
-                _no_mask(r, where)
+                _no_mask(r, where, n.prim)
                 np = np or _np()
                 a = np.ascontiguousarray(r, dtype=_NP_DTYPES[n.prim]).reshape(-1)
                 parts.append(memoryview(a).cast("B"))
                 total += a.size
             else:
-                seq = _flat(r, where)
+                seq = _flat(r, where, n.prim)
                 parts.append(self.prim_bytes(n, seq, f"{where}[{k}]" if len(rows) > 1 else where))
                 total += len(seq)
         if len(parts) == 1:
@@ -292,7 +321,7 @@ class _Writer:
             vals = [_scalar(n.prim, v, where) for v in values]
             self.buf(self.prim_bytes(n, vals, where))
         elif k == "bool":
-            self.buf(_pack_bits([bool(v) for v in values]))
+            self.buf(_pack_bits([v if v is True or v is False else S.plain_bool(v, where) for v in values]))
         elif k in ("utf8", "binary"):
             offsets, parts, pos = [0], [], 0
             for v in values:
@@ -367,15 +396,16 @@ class _Writer:
             raise AssertionError(k)
 
 
-def _flat(v, where: str = "") -> list:
+def _flat(v, where: str = "", prim: str | None = None) -> list:
     """Una secuencia de números (puede ser anidada, para T[N][M]) → lista plana."""
     if _is_ndarray(v):
-        _no_mask(v, where)
+        _no_mask(v, where, prim)
         return v.reshape(-1).tolist()
     out = []
     for x in v:
         if isinstance(x, (list, tuple)) or _is_ndarray(x):
-            out.extend(_flat(x, where))
+            _no_mask(x, where, prim, v)
+            out.extend(_flat(x, where, prim))
         else:
             out.append(x)
     return out
@@ -383,6 +413,8 @@ def _flat(v, where: str = "") -> list:
 
 def _items(v, where: str) -> list:
     _no_mask(v, where)
+    if _is_ndarray(v) and v.dtype.kind == "b":
+        return v.tolist()                      # bool de Python: es lo más rápido de empacar
     return list(v)
 
 
@@ -422,7 +454,10 @@ def _scalar(prim: str, v, where: str):
             raise S.SchemaError(f"'{where}' debe ser un número, no {type(v).__name__}") from None
     try:
         return int(v)
-    except (TypeError, ValueError):
+    except Exception as e:
+        S.no_masked_value(v, where)            # NumPy da un MaskError, que no dice en qué campo
+        if not isinstance(e, (TypeError, ValueError)):
+            raise
         raise S.SchemaError(f"'{where}' debe ser un entero, no {type(v).__name__}") from None
 
 

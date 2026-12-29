@@ -83,8 +83,7 @@ def _from_array(cls, array, encoding: str | None = None, *, timestamp: int | Non
     4 → "bgra8", 1 u8 → "mono8", u16 → "mono16", f32 → "32FC1"."""
     import numpy as np
 
-    a = _arrays._array(np, array, "Imagen.from_array", "Llena esos lugares con arreglo.filled(valor), el que "
-                       "quieras que se vea ahí")
+    a = _arrays._array(np, array, "Imagen.from_array", _arrays._fill_pixel)
     if a.ndim == 2:
         a = a.reshape(a.shape[0], a.shape[1], 1)
     if a.ndim != 3:
@@ -105,7 +104,7 @@ def _from_array(cls, array, encoding: str | None = None, *, timestamp: int | Non
     if c != channels:
         raise wire.WireError(f"Imagen.from_array: '{encoding}' tiene {channels} canales y el arreglo trae {c}")
     data = np.ascontiguousarray(a, dtype=dtype)
-    return cls(timestamp=wire.now_ns() if timestamp is None else int(timestamp), frame_id=frame_id,
+    return cls(timestamp=_arrays._time(timestamp, "Imagen.from_array"), frame_id=frame_id,
                width=w, height=h, encoding=encoding, step=w * bpp, data=data.reshape(-1).view("u1"))
 
 

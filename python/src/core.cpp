@@ -291,6 +291,13 @@ struct Where {
     }
 };
 
+// Un bool o un entero con máscara de NumPy (np.ma) no puede decir "no se sabe": SchemaError. Lo decide la misma
+// función de agmen/schema.py que usa el núcleo de Python; aquí solo se llama si `v` tiene un `mask`.
+void no_masked_value(PyObject* v, const Where& where) {
+    if (PyObject_HasAttrString(v, "mask") == 0) return;
+    nb::module_::import_("agmen.schema").attr("no_masked_value")(nb::handle(v), where.str());
+}
+
 class PyLayout {
 public:
     explicit PyLayout(const std::string& text) : l_(text) {
@@ -412,6 +419,7 @@ private:
     static void write_prim(Prim p, PyObject* v, std::uint8_t* at, const Where& where) {
         switch (p) {
             case Prim::Bool: {
+                if (v != Py_True && v != Py_False) no_masked_value(v, where);   // bool() de uno con máscara no avisa
                 const int b = PyObject_IsTrue(v);
                 if (b < 0) throw nb::python_error();
                 at[0] = static_cast<std::uint8_t>(b);
@@ -434,7 +442,11 @@ private:
             }
             default: {
                 PyObject* i = PyNumber_Long(v);   // como int(value) en Python
-                if (i == nullptr) throw nb::python_error();
+                if (i == nullptr) {
+                    const nb::python_error error;      // se lleva el error de Python (el MaskError de NumPy, si es ese)
+                    no_masked_value(v, where);
+                    throw error;
+                }
                 const std::size_t n = agmen::schema::prim_size(p);
                 const Range r = int_range(p);
                 if (is_unsigned(p)) {

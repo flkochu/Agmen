@@ -38,6 +38,7 @@ from __future__ import annotations
 import math
 import re
 import struct
+import sys
 from dataclasses import dataclass
 
 from . import _backend
@@ -401,6 +402,25 @@ def schema_id(text: str) -> int:
 # Codificar y decodificar (layout compact)
 # ---------------------------------------------------------------------------
 
+def is_masked(v) -> bool:
+    """¿Es un arreglo o un valor con máscara de NumPy (np.ma)?"""
+    ma = sys.modules.get("numpy.ma")       # NumPy lo carga al usarlo: si no está, no hay ninguno
+    return ma is not None and isinstance(v, getattr(ma, "MaskedArray", ()))
+
+
+def no_masked_value(v, where: str) -> None:
+    """Un bool o un entero con máscara no puede decir "no se sabe" (un decimal sí: nan): error. También lo llama el
+    núcleo de C++ (python/src/core.cpp)."""
+    if is_masked(v) and (v.mask.dtype.names is not None or v.mask.any()):
+        raise SchemaError(f"'{where}': llegó un valor con máscara (np.ma): es un dato que descartaste, y un bool o un "
+                          f"entero no puede decir «no se sabe». Pon tú el valor que va ahí, o no publiques este mensaje")
+
+
+def plain_bool(v, where: str) -> bool:
+    no_masked_value(v, where)              # bool() de un valor con máscara da True o False, sin avisar
+    return bool(v)
+
+
 class Layout:
     """El codificador de un esquema, sin código generado.
 
@@ -473,11 +493,15 @@ class Layout:
     def _flatten(t: Type, value, out: list, where: str) -> None:
         if isinstance(t, Prim):
             if t.name == "bool":
-                out.append(bool(value))
+                out.append(value if value is True or value is False else plain_bool(value, where))
             elif t.name in ("f32", "f64"):
                 out.append(float(value))
             else:
-                out.append(int(value))
+                try:
+                    out.append(int(value))
+                except Exception:              # el de NumPy (MaskError) no dice en qué campo ni qué hacer
+                    no_masked_value(value, where)
+                    raise
         elif isinstance(t, Array):
             if len(value) != t.n:
                 raise SchemaError(f"'{where}' debe tener {t.n} elementos, tiene {len(value)}")

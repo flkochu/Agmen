@@ -1095,7 +1095,9 @@ puede revertirlas. Las dos primeras, y D-a, D-b y D-c, 3 votos de 3.
 - **Un arreglo con máscara (`np.ma`) es un error** (D-b), aunque no tape nada: la máscara no
   viaja y se publicaría justo lo descartado. El error dice con qué llenar: `nan` en distancias
   y puntos, -1 en mapas, nunca 0. Vale también si el arreglo se pone directo en un campo de un
-  mensaje `arrow`, y en `Imagen.from_array()`, que ya existía (D-c).
+  mensaje `arrow`, y en `Imagen.from_array()`, que ya existía (D-c). Un `bool`, un entero, un
+  `time` o un enum con máscara también es un error. Un decimal suelto, o de un mensaje chico
+  (`compact`), sale como `nan`: ya quiere decir "no se mide" (§3.2) y no publica lo tapado.
 - **`Grid.from_occupancy()` pide siempre `occupied=1` o `occupied=100`** (D-d): qué número es
   "ocupado" en el arreglo. Con 1 trae -1, 0 y 1, y el 1 se publica como 100; con 100 va de -1 a
   100. Solo enteros, y otro valor es un error: nada se recorta. Sin decirlo, un mapa 0/1 se

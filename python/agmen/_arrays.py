@@ -47,16 +47,55 @@ def _np(what: str):
         raise ImportError(f"{what} necesita NumPy: pip install numpy") from None
 
 
-_FILL_NAN = "Llena esos lugares con arreglo.filled(np.nan)"
-_FILL_NONE = "Quita esos instantes: ni una posición ni un tiempo pueden faltar"
-_FILL_MAP = ("Llena esos lugares con arreglo.filled(-1) si es un mapa de ocupación (-1 = no se sabe), o con "
-             "arreglo.filled(np.nan) si son decimales")
+# Qué hacer con lo que tapa una máscara: una receta que funciona copiada, nunca un 0 (parecería un dato bueno).
+
+def _fill_nan(value) -> str:
+    return f"Llena esos lugares con nan: {arrow.fill_nan(value)}"
 
 
-def _no_mask(value, what: str, hint: str = _FILL_NAN) -> None:
+def _fill_gone(value) -> str:
+    return "Quita esos instantes: ni una posición ni un tiempo pueden faltar"
+
+
+def _fill_minus_1(value) -> str:
+    expr, dt = arrow.mask_expr(value)
+    if dt.kind in "ub":                        # ahí no cabe -1 (y en bool, -1 es True)
+        expr += ".astype(np.int64)"
+    return f"Llena esos lugares con -1 (no se sabe): {expr}.filled(-1)"
+
+
+def _fill_pixel(value) -> str:
+    return f"Llena esos lugares con el valor que quieras que se vea ahí: {arrow.mask_expr(value)[0]}.filled(valor)"
+
+
+def _fill_map(value) -> str:
+    expr, dt = arrow.mask_expr(value)
+    if dt.names is not None:
+        return _fill_nan(value)
+    if dt.kind in "ub":                        # al entero con signo que sigue: Foxglove no tiene int64
+        expr += f".astype(np.{'int16' if dt.itemsize == 1 else 'int32' if dt.itemsize == 2 else 'float64'})"
+    if dt.kind != "f":
+        return f"Llena esos lugares con -1 (no se sabe): {expr}.filled(-1)"
+    return (f"Si es un mapa de ocupación, llena esos lugares con -1 (no se sabe): {expr}.filled(-1). Si no, con nan: "
+            f"{expr}.filled(np.nan)")
+
+
+def _no_mask(value, what: str, hint=_fill_nan) -> None:
     """Un arreglo con máscara (np.ma), o una lista de ellos, perdería la máscara sin avisar."""
-    if arrow.is_masked(value) or isinstance(value, (list, tuple)) and any(map(arrow.is_masked, value)):
-        raise wire.WireError(f"{what}: {arrow.mask_text(hint)}")
+    if schema.is_masked(value) or isinstance(value, (list, tuple)) and any(map(schema.is_masked, value)):
+        raise wire.WireError(f"{what}: {arrow.mask_text(hint(value))}")
+
+
+def _time(timestamp, what: str) -> int:
+    """El timestamp de un mensaje: si no lo dan, la hora de Agmen."""
+    if timestamp is None:
+        return wire.now_ns()
+    try:
+        return operator.index(timestamp)
+    except TypeError:
+        raise wire.WireError(f"{what}: timestamp es {timestamp!r}: son nanosegundos, en un entero. La hora de Agmen es "
+                             f"agmen.clock.now_ns() (time.time() da segundos), y es la que lleva si no das "
+                             f"timestamp") from None
 
 
 def _whole(value, what: str) -> int:
@@ -67,7 +106,7 @@ def _whole(value, what: str) -> int:
         raise wire.WireError(f"{what} es {value!r}: debe ser un entero") from None
 
 
-def _array(np, value, what: str, hint: str = _FILL_NAN):
+def _array(np, value, what: str, hint=_fill_nan):
     _no_mask(value, what, hint)
     try:
         return np.asarray(value)
@@ -75,7 +114,7 @@ def _array(np, value, what: str, hint: str = _FILL_NAN):
         raise wire.WireError(f"{what}: no pude hacer un arreglo con lo que llegó ({e})") from None
 
 
-def _numbers(np, value, what: str, dtype: str, hint: str = _FILL_NAN):
+def _numbers(np, value, what: str, dtype: str, hint=_fill_nan):
     """`value` como arreglo de `dtype` (en little-endian). Solo números reales: ni textos, ni bool, ni complejos."""
     a = _array(np, value, what, hint)
     if a.size and a.dtype.kind not in "iuf":
@@ -99,10 +138,10 @@ def _view(data, what: str) -> memoryview:
 def _dtype(np, fields, stride: int, what: str, stride_name: str):
     """El dtype de un punto o de una celda, ya revisado: cada campo cabe en `stride`
     y ninguno se encima con otro."""
-    if not fields:
-        raise wire.WireError(f"{what}: no trae campos (fields está vacío): no se sabe cómo leer 'data'")
     if not isinstance(fields, (list, tuple)):
         raise wire.WireError(f"{what}: fields es una lista de PackedElementField, no {fields!r}")
+    if not fields:
+        raise wire.WireError(f"{what}: no trae campos (fields está vacío): no se sabe cómo leer 'data'")
     stride = _whole(stride, f"{what}: {stride_name}")
     if not 0 < stride <= _MAX_STRIDE:
         raise wire.WireError(f"{what}: {stride_name} es {stride}: debe ser de 1 a {_MAX_STRIDE} bytes")
@@ -177,8 +216,8 @@ def _pack(np, mod, a, names, what: str, stride_name: str):
     return fields, stride, data.reshape(-1).view("u1")
 
 
-def _common(timestamp, frame_id: str, pose) -> dict:
-    out = {"timestamp": wire.now_ns() if timestamp is None else int(timestamp), "frame_id": frame_id}
+def _common(what: str, timestamp, frame_id: str, pose) -> dict:
+    out = {"timestamp": _time(timestamp, what), "frame_id": frame_id}
     if pose is not None:
         out["pose"] = pose
     return out
@@ -233,7 +272,7 @@ def _cloud_from_array(mod, cls, array, fields=None, *, timestamp=None, frame_id=
         raise wire.WireError(f"{what}: hacen falta al menos dos de x, y, z para saber dónde está cada punto; llegaron "
                              f"{', '.join(names) or 'ninguno'}")
     packed, stride, data = _pack(np, mod, a, names, what, "point_stride")
-    return cls(point_stride=stride, fields=packed, data=data, **_common(timestamp, frame_id, pose))
+    return cls(point_stride=stride, fields=packed, data=data, **_common(what, timestamp, frame_id, pose))
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +325,7 @@ def _cell_size(mod, value, what: str):
 def _grid_from_array(mod, cls, array, cell_size, field=None, *, timestamp=None, frame_id="", pose=None,
                      what="Grid.from_array"):
     np = _np(what)
-    a = _array(np, array, what, _FILL_MAP)
+    a = _array(np, array, what, _fill_map)
     if a.ndim != 2:
         raise wire.WireError(f"{what}: se esperaba un arreglo (renglones, columnas), no de forma {a.shape}"
                              + (": para varios valores por celda, usa un arreglo con campos con nombre"
@@ -305,7 +344,7 @@ def _grid_from_array(mod, cls, array, cell_size, field=None, *, timestamp=None, 
     size = _cell_size(mod, cell_size, what)
     packed, stride, data = _pack(np, mod, a, names, what, "cell_stride")
     return cls(column_count=a.shape[1], cell_size=size, row_stride=stride * a.shape[1], cell_stride=stride,
-               fields=packed, data=data, **_common(timestamp, frame_id, pose))
+               fields=packed, data=data, **_common(what, timestamp, frame_id, pose))
 
 
 _VALORES = "-1 no se sabe, 0 libre, 100 ocupado"
@@ -317,15 +356,15 @@ def _check_occupancy(a, what: str) -> None:
         raise wire.WireError(f"{what}: hay una celda en {bad}: van de -1 a 100 ({_VALORES})")
 
 
-def _occupancy_recipe(np, a) -> str:
+def _occupancy_recipe(np, a, x: str = "a") -> str:
     """Cómo armar un mapa de ocupación con `a` (que no trae enteros), según lo que trae: la llamada completa, para
-    copiarla. Solo da una receta si es la que le toca: con la otra, una pared podría quedar libre. Ninguna se sale de
+    copiarla (`x`: cómo se escribe `a`, que pudo llegar como lista). Solo da una receta si es la que le toca: con la otra, una pared podría quedar libre. Ninguna se sale de
     int8."""
     def call(cells: str, occupied: int = 100) -> str:
         return f"Grid.from_occupancy({cells}.astype(np.int8), cell_size, occupied={occupied})"
 
     if a.dtype.kind == "b":
-        return ". Si True es ocupado: " + call("a", 1)
+        return ". Si True es ocupado: " + call(x, 1)
     if a.dtype.kind != "f":
         return ""
     known = a[~np.isnan(a)]
@@ -335,10 +374,10 @@ def _occupancy_recipe(np, a) -> str:
                 f"no se sabe")
     # -1 y NaN: no se sabe.
     if high <= 1:
-        return ". Van de 0 a 1, como probabilidades: " + call("np.where(a >= 0, np.round(a * 100), -1)")
+        return ". Van de 0 a 1, como probabilidades: " + call(f"np.where({x} >= 0, np.round({x} * 100), -1)")
     if known.size < a.size:
-        return ". Ya van de -1 a 100, con NaN: " + call("np.where(np.isnan(a), -1, np.round(a))")
-    return ". Ya van de -1 a 100: " + call("np.round(a)")
+        return ". Ya van de -1 a 100, con NaN: " + call(f"np.where(np.isnan({x}), -1, np.round({x}))")
+    return ". Ya van de -1 a 100: " + call(f"np.round({x})")
 
 
 _OCCUPIED = ("occupied=1 si trae -1, 0 y 1 (no se sabe, libre, ocupado); occupied=100 si va de -1 a 100 (-1 no se sabe, "
@@ -359,13 +398,10 @@ def _warn_one(what: str) -> None:
 def _grid_from_occupancy(mod, cls, array, cell_size, *, occupied=None, timestamp=None, frame_id="", pose=None):
     what = "Grid.from_occupancy"
     np = _np(what)
-    if arrow.is_masked(array) and array.dtype.kind in "ub":          # en uint8 no cabe -1, y en bool -1 es True
-        hint = "Llena esos lugares con -1 (no se sabe): arreglo.astype(np.int64).filled(-1)"
-    else:
-        hint = "Llena esos lugares con -1 (no se sabe): arreglo.filled(-1)"
-    a = _array(np, array, what, hint)
+    a = _array(np, array, what, _fill_minus_1)
     if a.dtype.kind not in "iu":
-        raise wire.WireError(f"{what}: se esperaban enteros ({_VALORES}) y llegó {a.dtype}{_occupancy_recipe(np, a)}")
+        raise wire.WireError(f"{what}: se esperaban enteros ({_VALORES}) y llegó {a.dtype}"
+                             f"{_occupancy_recipe(np, a, 'a' if isinstance(array, np.ndarray) else 'np.asarray(a)')}")
     if occupied is None:
         raise wire.WireError(f"{what}: di con occupied= qué número es «ocupado» en tu arreglo: {_OCCUPIED}")
     if not isinstance(occupied, (int, np.integer)) or isinstance(occupied, bool) or occupied not in (1, 100):
@@ -417,7 +453,7 @@ def _check_scan(start, end, ranges, intensities, what: str) -> None:
                              f"ninguna")
     try:
         finite = math.isfinite(start) and math.isfinite(end)
-    except TypeError:
+    except (TypeError, OverflowError):
         finite = False
     if not finite:
         raise wire.WireError(f"{what}: start_angle es {start} y end_angle es {end}: deben ser números (en radianes)")
@@ -448,7 +484,8 @@ def scan_as_array(self):
 
 def scan_angles(self):
     """El ángulo de cada rayo (rad), del primero (start_angle) al último (end_angle), los dos incluidos."""
-    return _np("LaserScan.angles()").linspace(self.start_angle, self.end_angle, len(scan_as_array(self)))
+    n = len(scan_as_array(self))               # también revisa los ángulos
+    return _np("LaserScan.angles()").linspace(float(self.start_angle), float(self.end_angle), n)
 
 
 def scan_from_array(cls, ranges, start_angle, end_angle, *, intensities=None, timestamp=None, frame_id="", pose=None):
@@ -466,7 +503,7 @@ def scan_from_array(cls, ranges, start_angle, end_angle, *, intensities=None, ti
     if i.ndim != 1:
         raise wire.WireError(f"{what}: intensities debe ser una lista de números, no de forma {i.shape}")
     _check_scan(start, end, r, i, what)
-    return cls(start_angle=start, end_angle=end, ranges=r, intensities=i, **_common(timestamp, frame_id, pose))
+    return cls(start_angle=start, end_angle=end, ranges=r, intensities=i, **_common(what, timestamp, frame_id, pose))
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +580,7 @@ def trajectory_check(self) -> None:
         raise wire.WireError("JointTrajectory: no dice qué articulaciones mueve (joints está vacío): pon el nombre de "
                              "su grupo de [[joints]]")
     times = self.time_from_start
-    _no_mask(times, "JointTrajectory: time_from_start", _FILL_NONE)
+    _no_mask(times, "JointTrajectory: time_from_start", _fill_gone)
     try:
         T = len(times)
         start = max(operator.index(self.timestamp), 0)
@@ -589,7 +626,7 @@ def _check_finite(name: str, data, columns: int, nan_ok: bool) -> None:
     def at(k):
         return name if k is None else f"{name}[{k // columns}, {k % columns}]"
 
-    _no_mask(data, f"JointTrajectory: {name}", _FILL_NAN if nan_ok else _FILL_NONE)
+    _no_mask(data, f"JointTrajectory: {name}", _fill_nan if nan_ok else _fill_gone)
     data = _travels(data, at)
     for bad, text in (("nan", "NaN"), ("inf", "infinito")):
         if bad == "nan" and nan_ok:
@@ -616,16 +653,16 @@ def trajectory_from_array(cls, positions, time_from_start, joints, *, velocities
     [[joints]] en robot.toml (ej. "brazo"). Lo que no des queda vacío. Quien la recibe y mueve el robot llama a check()."""
     what = "JointTrajectory.from_array"
     np = _np(what)
-    times = _array(np, time_from_start, f"{what}: time_from_start", _FILL_NONE)
+    times = _array(np, time_from_start, f"{what}: time_from_start", _fill_gone)
     if times.ndim != 1 or (times.size and times.dtype.kind not in "iu"):
         raise wire.WireError(f"{what}: time_from_start es una lista de nanosegundos enteros (cada 20 ms: np.arange(T) * "
                              f"20_000_000), no un arreglo {times.dtype} de forma {times.shape}")
     empty = np.zeros((0, 0), dtype="<f4")
     given = {"positions": positions, "velocities": velocities, "accelerations": accelerations, "effort": effort}
     matrices = {k: empty if v is None else _numbers(np, v, f"{what}: {k}", "<f4",
-                                                    _FILL_NONE if k == "positions" else _FILL_NAN)
+                                                    _fill_gone if k == "positions" else _fill_nan)
                 for k, v in given.items()}
-    out = cls(timestamp=wire.now_ns() if timestamp is None else int(timestamp), joints=joints,
+    out = cls(timestamp=_time(timestamp, what), joints=joints,
               time_from_start=times.tolist(), **matrices)
     trajectory_check(out)
     return out

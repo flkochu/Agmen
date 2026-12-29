@@ -11,6 +11,32 @@ struct Capa {
     tensor<f32,3> pesos
 }
 
+# Para las máscaras de NumPy (np.ma): los mismos campos en compact y en arrow, y listas de cada clase.
+message Chico {
+    bool        si
+    i32         n
+    f32         x
+    time        t
+    NumericType tipo
+    bool[2]     dos
+    i32[2]      enteros
+}
+
+message Suelto {
+    bool        si
+    i32         n
+    f32         x
+    time        t
+    NumericType tipo
+    string      nota
+}
+
+message Listas {
+    bool[]   si
+    string[] textos
+    bytes[]  trozos
+}
+
 message Red {
     tensor<u8,1>    una
     tensor<f64,4>   cuatro
