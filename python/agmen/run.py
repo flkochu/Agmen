@@ -1175,7 +1175,7 @@ def load_config(path: str | Path, profile: str | None = None, *, need_nodes: boo
         if "frame" in raw:
             from .frames_config import Places, topic_frame
 
-            places = places or Places(path.name, text, data)
+            places = places or Places(path.name, text, data, str(path))
             frame = topic_frame(raw, i - 1, places)
         topics.append(TopicConfig(raw["name"], str(raw.get("type", "")), bool(raw.get("required", False)),
                                   float(gap) if gap is not None else None, profiles, frame))
@@ -1194,7 +1194,7 @@ def load_config(path: str | Path, profile: str | None = None, *, need_nodes: boo
     if "frame" in data:
         from .frames_config import Places, parse_frames
 
-        places = places or Places(path.name, text, data)
+        places = places or Places(path.name, text, data, str(path))
         frames_all = parse_frames(data, places)
         mentions += [(f"[[frame]] '{f.name}'", f.name, f.profiles) for f in frames_all]
 
@@ -1255,7 +1255,7 @@ def load_config(path: str | Path, profile: str | None = None, *, need_nodes: boo
         # Hay [[frame]], algún [[topic]] con frame o un modelo del robot: el árbol, antes de arrancar (regla 1).
         from .frames_config import Places, check_frames, read_model
 
-        places = places or Places(path.name, text, data)
+        places = places or Places(path.name, text, data, str(path))
         model, source = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None)
         frames, frame_warnings, frame_detail = check_frames(frames_all, profile, known, joints_all, topics, places, model,
                                                             source)

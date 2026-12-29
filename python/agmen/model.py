@@ -75,7 +75,6 @@ import re
 import stat
 import warnings
 from dataclasses import dataclass, field
-from pathlib import Path
 from xml.parsers import expat
 
 from . import frames_config
@@ -170,6 +169,7 @@ class Model:
 
 def load_model(path) -> Model:
     """Lee la cinemática de un URDF o de un MJCF; cuál es, lo dice su primer elemento y no la extensión."""
+    frames_config.new_reading()
     data = _read(path)
     if str(path).lower().endswith(".xacro"):
         raise _es_xacro(path, 0)
@@ -257,10 +257,10 @@ def _frame_table(name: str, parent: str, fixed, joint=None, whole: bool = True) 
 
 
 def _es_xacro(path, line: int) -> ModelError:
-    name = Path(path).name
-    base = name.split(".")[0] or "robot"
+    file = frames_config.short_path(str(path))
+    urdf = os.path.join(os.path.dirname(file), (os.path.basename(file).split(".")[0] or "robot") + ".urdf")
     return ModelError(path, line, "es un xacro, y hay que convertirlo antes a URDF",
-                      f"Conviértelo con: {shell_command('xacro', name, '-o', base + '.urdf')}   (viene con ROS; "
+                      f"Conviértelo con: {shell_command('xacro', file, '-o', urdf)}   (viene con ROS; "
                       f"sin ROS: pip install xacro). "
                       f"Luego da ese .urdf como modelo")
 

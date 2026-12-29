@@ -31,6 +31,7 @@ sys.path.insert(0, str(HERE))
 from agmen import frames_config  # noqa: E402
 from agmen import frames_math as fm  # noqa: E402
 from agmen import model as agmen_model  # noqa: E402
+from agmen._shell import shell_command  # noqa: E402
 from agmen.cli import main  # noqa: E402
 from agmen.frames_tree import frame_tree  # noqa: E402
 from agmen.run import ConfigError, joints_lines, load_config  # noqa: E402
@@ -107,6 +108,11 @@ class Caso(unittest.TestCase):
         toml = self.dir / "robot.toml"
         toml.write_text(ROBOT.format(nombre) + resto, encoding="utf-8")
         return toml
+
+    def lista(self) -> str:
+        """agmen frame list con el robot.toml de la prueba: con su carpeta, para copiarlo desde donde se corrió."""
+        toml = os.path.join(os.path.realpath(self.dir), "robot.toml")
+        return shell_command("agmen", "frame", "list", frames_config.short_path(toml))
 
     def cargar(self, modelo, resto: str = "", nombre: str = "brazo.urdf", profile=None):
         return load_config(self.poner(modelo, resto, nombre), profile)
@@ -211,7 +217,7 @@ class TestContraMuJoCo(Caso):
             with self.subTest(titulo):
                 cfg = self.cargar(texto, grupo, "brazo.xml")
                 aviso, = cfg.warnings
-                self.assertTrue(aviso.endswith("Sus [[frame]] exactos: agmen frame list robot.toml"), aviso)
+                self.assertTrue(aviso.endswith(f"Sus [[frame]] exactos: {self.lista()}"), aviso)
                 self.assertNotIn("\n", aviso)
                 tablas = cfg.frame_detail.tables
                 cfg = self.cargar(texto, grupo + "\n" + tablas, "brazo.xml")
@@ -467,7 +473,7 @@ class TestUnion(Caso):
         self.assertEqual(len(cfg.warnings), 6)
         self.assertFalse([a for a in cfg.warnings if "\n" in a])
         self.assertTrue(cfg.warnings[-1].startswith("y 25 más quedan fuera de /frames: b5, b6, "), cfg.warnings[-1])
-        self.assertTrue(cfg.warnings[-1].endswith(", b28, b29. Todos: agmen frame list robot.toml"), cfg.warnings[-1])
+        self.assertTrue(cfg.warnings[-1].endswith(f", b28, b29. Todos: {self.lista()}"), cfg.warnings[-1])
         self.assertEqual((cfg.frame_detail.short, len(cfg.frame_detail.full), cfg.frame_detail.tables), (cfg.warnings, 30, ""))
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -1138,6 +1144,61 @@ class TestErrores(Caso):
             agmen_model.load_model(os.path.join(otro, "sim", "malo.urdf"))
         self.assertTrue(str(ctx.exception).startswith(f"{espera}:3: "), ctx.exception)
         os.chdir(antes)
+        # En Windows, un enlace en otra unidad: relpath no puede, y con los nombres reales sí
+        de_verdad = os.path.relpath
+
+        def por_unidad(ruta, desde):
+            if ruta.startswith(otro) != desde.startswith(otro):
+                raise ValueError("otra unidad")
+            return de_verdad(ruta, desde)
+        frames_config.new_reading()
+        with mock.patch("os.path.relpath", por_unidad):
+            self.assertEqual(corta(str(malo), otro), espera)
+
+    def test_la_ruta_si_un_enlace_cambia(self):
+        """Cada vez que se lee se mira otra vez: lo de antes señalaría otro archivo."""
+        base = Path(os.path.realpath(self.dir))
+        enlace = base / "enlace"
+        for x in ("a", "b"):
+            (base / x).mkdir()
+            (base / x / "m.urdf").write_text("esto no es un modelo", encoding="utf-8")
+        ruta = str(enlace / "m.urdf")
+        antes = os.getcwd()
+        self.addCleanup(os.chdir, antes)
+        os.chdir(base / "a")
+        for x, espera in (("a", "m.urdf"), ("b", os.path.join("..", "enlace", "m.urdf"))):
+            try:
+                os.symlink(base / x, enlace, target_is_directory=True)
+            except OSError:
+                self.skipTest("Windows sin permiso para crear enlaces")
+            self.addCleanup(lambda: os.path.lexists(enlace) and os.unlink(enlace))
+            with self.assertRaises(agmen_model.ModelError) as ctx:
+                agmen_model.load_model(ruta)
+            os.unlink(enlace)
+            self.assertTrue(str(ctx.exception).startswith(f"{espera}: "), ctx.exception)
+        os.chdir(antes)
+
+    def test_la_ruta_con_puntos_que_no_se_puede_comprobar(self):
+        """"enlace/../r.urdf" no existe, y quitarle el ".." daría el nombre de uno que sí."""
+        base = Path(os.path.realpath(self.dir))
+        (base / "lejos" / "dentro").mkdir(parents=True)
+        (base / "r.urdf").write_text("otro", encoding="utf-8")
+        (base / "robot").mkdir()
+        corta = frames_config._short_from
+        sin_carpeta = os.path.join(str(base), "nada", "..", "r.urdf")
+        if not os.path.exists(sin_carpeta):                          # (Windows quita el ".." antes de abrir)
+            self.assertEqual(corta(sin_carpeta, str(base)), sin_carpeta)
+        self.assertEqual(corta(os.path.join(str(base), "robot", "..", "no.urdf"), str(base)), "no.urdf")   # esta sí se sabe
+        try:
+            os.symlink(base / "lejos" / "dentro", base / "enlace", target_is_directory=True)
+        except OSError:
+            return                                                   # Windows sin permiso para crear enlaces
+        por_enlace = os.path.join(str(base), "enlace", "..", "r.urdf")
+        if not os.path.exists(por_enlace):
+            self.assertEqual(corta(por_enlace, str(base)), por_enlace)
+            with self.assertRaises(agmen_model.ModelError) as ctx:
+                agmen_model.load_model(por_enlace)
+            self.assertIn(por_enlace, str(ctx.exception))
 
     def test_modelo_roto(self):
         self.error("", "brazo.urdf:3: ", modelo="<robot>\n<link name='a'/>\n<link name='a/b'/></robot>", linea=3)

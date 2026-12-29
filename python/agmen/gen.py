@@ -16,7 +16,7 @@ import types
 from pathlib import Path
 
 from . import idl, schema
-from ._shell import shell_command
+from ._shell import option, shell_command
 from ._version import __version__
 from .idl import AgmenFile, EnumDef, FieldDef, StructDef
 
@@ -744,6 +744,7 @@ def main(args) -> int:
     ensure_utf8_output()
     cpp_dir = Path(args.cpp) if args.cpp else None
     py_dir = Path(args.python) if args.python else None
+    where = [*(option("--cpp", args.cpp) if args.cpp else ()), *(option("--python", args.python) if args.python else ())]
     status = 0
     for name in args.archivos:
         try:
@@ -758,7 +759,7 @@ def main(args) -> int:
             old = path.read_text(encoding="utf-8") if path.is_file() else None
             if args.check_files:
                 if old != text:
-                    print(f"desactualizado: {path} (corre {shell_command('agmen', 'gen', name)} para regenerarlo)",
+                    print(f"desactualizado: {path} (corre {shell_command('agmen', 'gen', name, *where)} para regenerarlo)",
                           file=sys.stderr)
                     status = 1
                 continue

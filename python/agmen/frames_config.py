@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from ._shell import shell_command
+from ._shell import option, shell_command
 from .run import (ConfigError, JointsConfig, TopicConfig, _check_keys, _clip, _fmt_profiles, _parse_profiles,
                   _runs_in, _show, tomllib)
 
@@ -116,21 +116,38 @@ def short_path(file: str) -> str:
         return file
 
 
+def new_reading() -> None:
+    """Se va a leer un robot.toml o un modelo: olvida las rutas cortas de la lectura anterior."""
+    _short_from.cache_clear()
+
+
 @functools.lru_cache(256)
 def _short_from(file: str, here: str) -> str:
+    # Lo guardado vale para una lectura (new_reading): después, un enlace puede llevar a otro archivo.
     try:
         path = os.path.normpath(file)
-        if path != file and os.path.lexists(file) and not os.path.samefile(path, file):
+        if os.pardir in Path(file).parts and not os.path.samefile(os.path.dirname(file), os.path.dirname(path) or os.curdir):
             return file                                              # "enlace/.." no es la carpeta del enlace
-        short = os.path.relpath(path, here)
-        if short.split(os.sep)[0] == os.pardir:                      # ¿está dentro, pero con otro nombre de la carpeta?
-            folder, name = os.path.split(path)                       # (un enlace, o C:\Users\RUNNER~1 en Windows)
-            inside = os.path.relpath(os.path.join(os.path.realpath(folder), name), os.path.realpath(here))
-            if inside.split(os.sep)[0] != os.pardir:
-                return inside
-        return min(short, path, key=len)
-    except (OSError, ValueError):                                    # (ValueError: en otra unidad de Windows)
+    except OSError:                                                  # esa carpeta no existe: no se puede comprobar
         return file
+    short = _relative(path, here)
+    if short is None or not _inside(short):                          # ¿está dentro, pero con otro nombre de la carpeta?
+        folder, name = os.path.split(path)                           # (un enlace, o C:\Users\RUNNER~1 en Windows)
+        real = _relative(os.path.join(os.path.realpath(folder), name), os.path.realpath(here))
+        if real is not None and _inside(real):
+            return real
+    return file if short is None else min(short, path, key=len)
+
+
+def _relative(path: str, here: str) -> str | None:
+    try:
+        return os.path.relpath(path, here)
+    except ValueError:                                               # en otra unidad de Windows
+        return None
+
+
+def _inside(relative: str) -> bool:
+    return relative.split(os.sep)[0] != os.pardir
 
 
 def _place(file: str, line: int) -> str:
@@ -223,10 +240,13 @@ def table_lines(text: str, key: str) -> list[int]:
 
 class Places:
     """Dónde está cada tabla de robot.toml, para los errores. Si no se puede saber con seguridad (las tablas están
-    escritas en línea), no da ninguna línea: nunca una equivocada."""
+    escritas en línea), no da ninguna línea: nunca una equivocada. `path`: la ruta del archivo, con su carpeta, para los
+    comandos que se sugieren."""
 
-    def __init__(self, file: str, text: str, data: dict) -> None:
+    def __init__(self, file: str, text: str, data: dict, path: str = "") -> None:
         self.file, self._text, self._data = file, text, data
+        self.path = path or file
+        new_reading()
         self._lines: dict[str, list[int]] = {}
 
     def line(self, key: str, index: int) -> int:
@@ -1319,8 +1339,8 @@ class _Tree:
 
     @property
     def command(self) -> str:
-        file = self.places.file if self.places is not None else "robot.toml"
-        profile = ("--profile", self.profile) if self.profile != "real" else ()
+        file = short_path(self.places.path) if self.places is not None else "robot.toml"
+        profile = option("--profile", self.profile) if self.profile != "real" else ()
         return shell_command("agmen", "frame", "list", file, *profile)
 
     def warnings(self) -> tuple[list[str], FrameDetail]:
