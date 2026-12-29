@@ -538,6 +538,36 @@ class TestTfDeAgmen(CasoGrande):
             (aviso,) = esperar(lambda: self.avisos("'mesa' de /tf lleva más de"), 3)
         self.assertIn("Foxglove lo sigue dibujando donde estaba. Repítelo, o decláralo como [[frame]]", aviso)
 
+    def test_nadie_miraba_tf_y_nada_caduco(self):
+        """Mientras nadie mira /tf no se lee: que un marco no llegue no quiere decir que se dejó de publicar."""
+        f = self.con_arbol()
+        self.mandar("/tf", tf(("odom", "mesa")))
+        esperar(lambda: "mesa" in self.recibidos(f))
+        (sid,) = f.subs
+        self.b._fox_op(f.c, json.dumps({"op": "unsubscribe", "subscriptionIds": [sid]}))
+        with mock.patch.object(big, "NAMED_LIFE_NS", 10**8), mock.patch.object(live, "CHECK_PERIOD_S", 0.02):
+            time.sleep(0.2)
+            self.foxglove("/tf")
+            esperar(lambda: not self.b.foxglove.named_frames.known)
+            time.sleep(0.05)
+        self.assertEqual(self.panel.logs.lineas, [])
+
+    def test_por_que_va_como_datos_se_arregla_y_vuelve(self):
+        ahora = [0]
+        self.b.foxglove.notices._clock = lambda: ahora[0]
+        bueno, malo = dos_ruedas(), dos_ruedas()
+        malo.topics = []
+        self.anunciar("/meta", msgs.Pose)
+        self.anunciados["/meta"] = msgs.Pose
+        f = self.foxglove("/meta")
+        for k, arbol in enumerate((malo, bueno, malo)):
+            ahora[0] = k * 100 * 10**9
+            with mock.patch.object(live, "TREE_PERIOD_S", 0.0):
+                self.arbol(arbol)
+            f.leer()                                       # al cambiar de tipo es otro canal: se suscribe otra vez
+            self.mandar("/meta", POSE)
+        self.assertEqual(len(self.avisos("robot.toml no dice en qué marco")), 2)
+
     def test_dos_nodos_con_el_mismo_marco(self):
         f = self.con_arbol()
         for k in range(4):
