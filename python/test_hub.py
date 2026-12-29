@@ -349,11 +349,36 @@ class TestModoRed(unittest.TestCase):
                 (("127.0.0.1", 40001), dict(pid=2)),                             # dice el puerto de otro
                 ((ROBOT, 6000), dict(pid=2)),                                    # otra IP
                 (dueno, dict(pid=2, machine="robot", addr=f"{ROBOT}:6000")),     # una entrada del puente
-                (dueno, dict(pid=1, topic="/otro"))]):                           # el mismo proceso, otro topic
+                (dueno, dict(pid=1, topic="/otro")),                             # el mismo proceso, otro topic
+                (dueno, dict(pid=1))]):                                          # y el mismo topic
             with self.subTest(src=src, extra=extra):
                 self.sub(f"x{i}", src=src, **extra)
                 self.assertIn("vivo", self.hub.endpoints)
                 self.assertIn("lejos", self.hub.endpoints)
+
+    def test_a_quien_se_registro_desde_otro_socket_no_lo_quita(self):
+        """Un cliente escrito a mano que registra desde otro puerto puede seguir vivo (p. ej. solo usa su TCP)."""
+        self.sub("a_mano", src=("127.0.0.1", 50001), tcp=6000)
+        self.sub("nuevo", src=("127.0.0.1", 6000), pid=2)
+        self.assertEqual(set(self.hub.endpoints), {"a_mano", "nuevo"})
+
+    def test_dos_registros_del_mismo_proceso_no_se_quitan_en_cada_latido(self):
+        dueno = ("127.0.0.1", 6000)
+        for t in range(4):
+            self.sub("s1", src=dueno, now=t)
+            self.sub("s2", src=dueno, now=t + 0.5)
+        self.assertEqual(set(self.hub.endpoints), {"s1", "s2"})
+        self.assertFalse([t for t in self.logs if "murió" in t])
+
+    def test_el_mismo_puerto_en_otra_ip_no_se_quita(self):
+        """Uno en 127.0.0.1 y otro en AGMEN_NET_IP con el mismo número: son dos sockets, los dos vivos."""
+        self.hub.net_ip = "127.0.0.9"
+        self.sub("local", src=("127.0.0.1", 6000))
+        self.sub("red", src=("127.0.0.9", 6000), pid=2)
+        self.sub("local", src=("127.0.0.1", 6000), now=1.0)
+        self.assertEqual(set(self.hub.endpoints), {"local", "red"})
+        self.sub("nuevo", src=("127.0.0.9", 6000), pid=3)                # en su IP sí
+        self.assertEqual(set(self.hub.endpoints), {"local", "nuevo"})
 
     def test_quien_tiene_el_puerto_quita_al_muerto(self):
         dueno = ("127.0.0.1", 6000)

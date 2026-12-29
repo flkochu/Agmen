@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -74,6 +75,31 @@ class TestPuro(unittest.TestCase):
                 finally:
                     o.close()
 
+    def test_sin_puertos_no_queda_nada_abierto(self):
+        """Si el sistema no tiene otro puerto que dar: el error, y ningún socket ni hilo de sobra."""
+        class Agotado(_Cae):
+            def bind(self, addr):
+                if addr[1] == 0:
+                    raise OSError(98, "sin puertos")
+                super().bind(addr)
+
+        casos = {
+            "Publisher grande": lambda: pubsub._PurePublisher(Imagen, "/a"),
+            "Publisher grande a una dirección": lambda: pubsub._PurePublisher(Imagen, "127.0.0.1:9"),
+            "Mux a una dirección": lambda: Mux([MuxInput("x", f"127.0.0.1:{entrada}", 1)], "127.0.0.1:9", hold_ms=300,
+                                               log=lambda _t: None),
+        }
+        entrada = puerto_libre()
+        for nombre, abre in casos.items():
+            with self.subTest(nombre), mock.patch.object(
+                    wire, "udp_socket", lambda: Agotado(socket.AF_INET, socket.SOCK_DGRAM)):
+                hilos = set(threading.enumerate())
+                with self.assertRaisesRegex(OSError, "sin puertos"):
+                    abre()
+                self.assertEqual(set(threading.enumerate()) - hilos, set())
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:      # la entrada del mux se cerró
+            s.bind(("127.0.0.1", entrada))
+
     def test_el_puerto_de_fabrica_no_se_reparte(self):
         """Linux reparte de fábrica desde el 32768; Windows y macOS, desde el 49152."""
         self.assertLess(int(hp.DEFAULT_HUB.rsplit(":", 1)[1]), 32768)
@@ -96,23 +122,43 @@ class TestErrorDelHub(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind(("127.0.0.1", 0))      # uno de los que reparte el sistema
             texto = self.falla(f"127.0.0.1:{s.getsockname()[1]}")
-        self.assertIn("No es un agmen hub", texto)
+        self.assertIn("No contesta como un agmen hub", texto)
         self.assertIn("los que el sistema reparte a cualquier programa", texto)
         self.assertIn(hp.DEFAULT_HUB, texto)
         if sys.platform == "linux":
             self.assertIn(f"lo tiene el proceso {os.getpid()} (", texto)
+
+    @unittest.skipUnless(sys.platform == "linux", "solo Linux dice de quién es un puerto")
+    def test_no_culpa_a_quien_tiene_el_numero_en_otra_ip(self):
+        p = puerto_libre()
+        codigo = ("import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                  "s.bind((sys.argv[1], int(sys.argv[2]))); print(flush=True); sys.stdin.read()")
+        procs = {}
+        for ip in ("127.0.0.2", "127.0.0.1"):
+            q = procs[ip] = subprocess.Popen([sys.executable, "-c", codigo, ip, str(p)], stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE)
+            self.addCleanup(lambda q=q: (q.stdin.close(), q.stdout.close(), q.wait()))
+            q.stdout.readline()
+        for ip, q in procs.items():
+            self.assertIn(f"lo tiene el proceso {q.pid} (", self.falla(f"{ip}:{p}"))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:      # en todas las IP: choca con cualquiera
+            s.bind(("0.0.0.0", 0))
+            self.assertIn(f"lo tiene el proceso {os.getpid()} (", self.falla(f"127.0.0.1:{s.getsockname()[1]}"))
+        if os.path.exists("/proc/net/udp6"):                               # una IPv4 en un socket IPv6
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s.bind(("::ffff:127.0.0.1", 0))
+                self.assertIn(f"lo tiene el proceso {os.getpid()} (", self.falla(f"127.0.0.1:{s.getsockname()[1]}"))
 
     def test_fuera_de_los_que_se_reparten(self):
         p = puerto_libre()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind(("127.0.0.1", p))
             texto = self.falla(f"127.0.0.1:{p}")
-        self.assertIn("No es un agmen hub", texto)
+        self.assertIn("No contesta como un agmen hub", texto)
         self.assertNotIn("reparte", texto)
 
     def test_ya_hay_un_hub(self):
-        import threading
-
         h = hub.Hub(f"127.0.0.1:{puerto_libre()}", [], log=lambda _t: None)
         stop = threading.Event()
         t = threading.Thread(target=h.serve, args=(stop,), daemon=True)

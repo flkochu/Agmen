@@ -294,14 +294,31 @@ def ephemeral_range() -> tuple[int, int]:
         return 49152, 65535
 
 
-def _udp_owner(port: int) -> str:
-    """Quién tiene abierto el puerto UDP `port`, si el sistema lo dice (Linux, y solo de tus propios procesos)."""
+def _udp_owner(host: str, port: int) -> str:
+    """Quién tiene abierto host:port en UDP, si el sistema lo dice (Linux, y solo de tus propios procesos). El mismo
+    número en otra IP no estorba y no cuenta; 0.0.0.0 (o ::) choca con todas."""
     try:
+        # /proc escribe la IP como un entero del procesador; en udp6, una IPv4 son los últimos 8 dígitos.
+        mine = f"{int.from_bytes(socket.inet_aton(socket.gethostbyname(host)), sys.byteorder):08X}"
+        any4, mapped = "0" * 8, f"{'0' * 16}{int.from_bytes(bytes([0, 0, 255, 255]), sys.byteorder):08X}"
+
+        def clashes(local: str) -> bool:
+            ip, p = local.rsplit(":", 1)
+            if int(p, 16) != port:
+                return False
+            if len(ip) == 32:
+                if ip == "0" * 32:
+                    return True
+                if not ip.startswith(mapped):
+                    return False
+                ip = ip[24:]
+            return ip == mine or any4 in (ip, mine)
+
         inodes = set()
         for table in ("/proc/net/udp", "/proc/net/udp6"):
             if os.path.exists(table):
                 with open(table, encoding="ascii") as f:
-                    inodes |= {x[9] for x in map(str.split, f.readlines()[1:]) if int(x[1].rsplit(":", 1)[1], 16) == port}
+                    inodes |= {x[9] for x in map(str.split, f.readlines()[1:]) if clashes(x[1])}
         links = {f"socket:[{i}]" for i in inodes}
         for pid in filter(str.isdigit, os.listdir("/proc") if links else []):
             try:
@@ -329,7 +346,7 @@ class Hub:
         try:
             self.sock.bind((host, int(port)))
         except OSError as e:
-            raise OSError(f"no se pudo abrir el hub en {listen}: {e}. {self._why_not(listen, int(port), e)}") from None
+            raise OSError(f"no se pudo abrir el hub en {listen}: {e}. {self._why_not(listen, host, int(port), e)}") from None
         try:   # con cientos de endpoints de otra computadora, el puente le late muchas líneas de golpe (§9.1)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, QUERY_RCVBUF)
         except OSError:
@@ -374,7 +391,7 @@ class Hub:
         self._state_size = 0      # lo que midió en partes la última lista (para el tope, antes de armar otra)
 
     # --- modo red ---
-    def _why_not(self, listen: str, port: int, e: OSError) -> str:
+    def _why_not(self, listen: str, host: str, port: int, e: OSError) -> str:
         """Quién tiene el puerto y qué hacer."""
         self.sock.close()
         if e.errno == errno.EACCES:
@@ -385,7 +402,8 @@ class Hub:
         version = ping(listen)
         if version is not None:
             return f"Ahí ya corre un agmen hub (Agmen {_cut(_clean(version), 32)}): usa ese, o ciérralo"
-        text = f"No es un agmen hub: lo tiene {_udp_owner(port)}"
+        # (Puede ser un agmen hub detenido u ocupado: entonces la línea del proceso lo dice.)
+        text = f"No contesta como un agmen hub: lo tiene {_udp_owner(host, port)}"
         low, high = ephemeral_range()
         if low <= port <= high:
             return (f"{text}. El {port} está entre los que el sistema reparte a cualquier programa ({low} a {high}), así "
@@ -768,13 +786,14 @@ class Hub:
         Un nodo que muere sin despedirse se queda aquí EXPIRE_S; si el sistema le da su puerto a otro, los publicadores
         del muerto le mandaban a él. Que el puerto ya es del nuevo no se le cree por decirlo (`port` puede ser
         cualquiera): lo prueba que el `sub` salió de ese mismo puerto, que solo puede tener abierto un proceso. Por
-        eso solo vale entre los de esta computadora: a los de otra los registra el puente, desde el suyo. Dos `sub`
-        del mismo proceso en topics distintos se dejan: un socket puede escuchar dos topics."""
+        eso solo vale entre los de esta computadora: a los de otra los registra el puente, desde el suyo. También se
+        le pide al viejo: quien se registró desde otro socket (un cliente escrito a mano) puede seguir vivo. A los
+        del mismo proceso no los quita: un socket puede escuchar dos topics, y dos registros iguales se quitarían uno
+        al otro en cada latido."""
         if f.get("machine") or f.get("port") != str(src[1]) or src[0] not in (hp.LOCALHOST, self.net_ip):
             return set()
         old = [e for e in self.endpoints.values()
-               if e.kind == "sub" and not e.machine and e.addr == src and e.id != f["id"]
-               and (e.pid != f.get("pid", "") or e.topic == f["topic"])]
+               if e.kind == "sub" and not e.machine and e.addr == src and e.src == src and e.pid != f.get("pid", "")]
         for e in old:
             del self.endpoints[e.id]
             self._forget(e)
