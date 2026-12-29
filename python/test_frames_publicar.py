@@ -1595,6 +1595,197 @@ class TestComandos(ConHub):
             eco.close()
         self.assertTrue(any("cambió el árbol" in x for x in say))
 
+    def test_otro_marco_en_el_mismo_topic(self):
+        """El árbol nuevo mueve otro marco con el mismo topic: lo que llegó con el de antes ya no vale."""
+        T = msgs.FrameTree
+        uno = self.publicar(T(frames=[F(name="r"), por_topic("a", "/p"), F(name="c", parent="a", translation=V(1, 0, 0))]))
+        self.emitir("/p", msgs.Pose, msgs.Pose(position=V(0.0, 5.0, 0.0)))
+        out, say, stop, vuelve = [], [], threading.Event(), []
+        eco = frames_cmd.FrameEcho("c", "r", 0, out.append, say.append)
+        hilo = threading.Thread(target=lambda: vuelve.append(eco.run(stop)), daemon=True)
+        hilo.start()
+        try:
+            self.assertTrue(esperar(lambda: any("(   1.0000,    5.0000" in x for x in out)), say)
+            uno.close()
+            self.publicar(T(frames=[F(name="r"), por_topic("b", "/p"), F(name="c", parent="b", translation=V(2, 0, 0))]))
+            self.assertTrue(esperar(lambda: any("(   2.0000,    5.0000" in x for x in out), 8), say)
+        finally:
+            stop.set()
+            hilo.join(5)
+            eco.close()
+        self.assertEqual(vuelve, [0])
+
+    def test_al_cambiar_el_arbol_se_suelta_lo_de_antes(self):
+        """Lo último de cada topic y los topics que ya no hacen falta."""
+        T, eco = msgs.FrameTree, self.abrir(frames_cmd.FrameEcho("c", "r", 0, print, print))
+        eco.feed.tree = T(frames=[F(name="r"), por_topic("a", "/p"), por_topic("c", "/q", "a")])
+        eco._use_tree()
+        viejo = eco.rx["/q"]
+        self.assertTrue(eco._take("/p", wire.encode(msgs.Pose(), 0, 1, topic="/p")))
+        self.assertEqual(list(eco.last), ["/p"])
+        eco.feed.tree = T(frames=[F(name="r"), por_topic("b", "/p"), F(name="c", parent="b")])
+        eco._use_tree()
+        self.assertEqual((eco.last, list(eco.rx)), ({}, ["/p"]))
+        with self.assertRaises(RuntimeError):
+            viejo.receive_raw(0)
+
+    def test_un_arbol_hostil_no_atora_a_list(self):
+        """Un marco sin nombre era un bucle sin fin. Lo malo se dice y lo demás se dibuja."""
+        self.publicar(msgs.FrameTree(robot="\x1b[2J", frames=[
+            F(name=""), F(name="r"), F(name="a", parent="zz"), F(name="b", parent="b"), F(name="bien", parent="r")]))
+        code, out, err = self.correr("list")
+        self.assertEqual((code, len(out.splitlines())), (0, 5))
+        self.assertIn("└─ bien", out)
+        self.assertEqual(err.count("⚠ /frames: no uso"), 3, err)
+        self.assertNotIn("\x1b", out + err)
+
+    def test_echo_solo_escucha_topics(self):
+        """Lo que llega por la red nunca es una dirección donde escuchar."""
+        abiertos, real = [], pubsub.RawSubscriber
+        self.enterContext(mock.patch.object(pubsub, "RawSubscriber", lambda t: (abiertos.append(t), real(t))[1]))
+        for topic in ("0.0.0.0:7999", "*", "", "odom", "/a b", "/frames"):
+            with self.subTest(topic=topic):
+                p = self.publicar(msgs.FrameTree(frames=[F(name="r"), por_topic("a", topic)]))
+                code, out, err = self.correr("echo", "a", "r")
+                p.close()
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("⚠ /frames: no uso el marco 'a': ", err)
+                self.assertIn("UNKNOWN_FRAME: 'a' no está en /frames", err)
+                self.assertTrue(esperar(lambda: not frames_pub.publishers()))
+        self.assertEqual(set(abiertos), {"/frames"})
+
+    def test_echo_con_lo_que_antes_tronaba(self):
+        g = grupo()
+        for marco, grupos in ((F(name="a", parent="r", translation=V(math.nan, 0, 0)), []),
+                              (F(name="a", parent="r", rotation=Q(0, 0, 0, 0)), []),
+                              (por_joint("a", "j", axis=V()), [g]), (por_topic("a", "/s"), [g])):
+            p = self.publicar(msgs.FrameTree(frames=[F(name="r"), marco], joints=grupos))
+            code, out, err = self.correr("echo", "a", "r")
+            p.close()
+            self.assertEqual((code, out, "Traceback" in err), (1, "", False), err)
+            self.assertIn("⚠ /frames: no uso el marco 'a'", err)
+            self.assertTrue(esperar(lambda: not frames_pub.publishers()))
+
+    def test_un_arbol_que_no_se_puede_leer(self):
+        """Se dice eso, y no que no llegó nada; con uno bueno antes, sigue valiendo."""
+        self.publicar(msgs.FrameTree(frames=[F(name="a", kind=9)]))
+        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 2.0):
+            for args in (["list"], ["echo", "a", "b"]):
+                code, out, err = self.correr(*args)
+                self.assertEqual((code, out, len(err.splitlines())), (1, "", 2), err)
+                self.assertIn("⚠ no uso un /frames que llegó: no se puede leer: 'kind' llegó con 9", err)
+                self.assertIn("NO_TREE: lo que llega por /frames no sirve", err)
+
+    def test_sigue_valiendo_el_anterior(self):
+        p, dicho = self.publicar(), []
+        feed = self.abrir(frames_cmd.TreeFeed(dicho.append))
+        self.assertIsNone(feed.wait())
+        p.tree = msgs.FrameTree(frames=[F(name="a", kind=9)])                      # el mismo publicador
+        self.assertTrue(esperar(lambda: feed.poll() or dicho))
+        self.assertEqual((feed.tree.version, len(dicho)), (arbol().version, 1))
+        p.tree = arbol(TABLAS[:-1])
+        self.assertTrue(esperar(feed.poll))
+        self.assertEqual((len(feed.tree.frames), len(dicho)), (6, 1))
+
+    def test_echo_no_gira_si_falta_un_topic(self):
+        """Llega /odom y /patas/estado no: antes, un núcleo al 100 %."""
+        self.publicar()
+        self.emitir("/odom", msgs.Pose, msgs.Pose())
+        eco, stop, vueltas = frames_cmd.FrameEcho("pie", "odom", 5, print, lambda _: None), threading.Event(), [0]
+
+        def poll(real=eco.feed.poll):
+            vueltas[0] += 1
+            return real()
+        hilo = threading.Thread(target=eco.run, args=(stop,), daemon=True)
+        hilo.start()
+        try:
+            self.assertTrue(esperar(lambda: "/odom" in eco.last))
+            eco.feed.poll = poll
+            time.sleep(1.5)
+        finally:
+            stop.set()
+            hilo.join(5)
+            eco.close()
+        self.assertTrue(5 <= vueltas[0] <= 30, vueltas)
+
+    def test_mas_topics_que_sockets(self):
+        self.publicar()
+        with mock.patch.object(pubsub, "RawSubscriber", lambda t, real=pubsub.RawSubscriber: real(t) if t == "/frames" else
+                               (_ for _ in ()).throw(OSError(24, "Too many open files"))):
+            code, _, err = self.correr("echo", "camara", "odom")
+        self.assertEqual(code, 1)
+        self.assertIn("NO_DATA: no puedo escuchar /odom (topics del camino: 1)", err)
+
+    # --- como otro proceso
+
+    def proceso(self, *args, **kw):
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONWARNINGS"}
+        env.update(PYTHONPATH=str(HERE), PYTHONUTF8="1")
+        p = subprocess.Popen([sys.executable, "-m", "agmen", "frame", *args], env=env, **kw)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_nadie_lee_la_salida(self):
+        """agmen frame … | head -1: sale con 0 y sin quejarse."""
+        self.publicar()
+        self.emitir("/odom", msgs.Pose, msgs.Pose())
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + "".join(TABLAS), encoding="utf-8")
+            for args, juntos in ((("list",), False), (("list", path), False), (("echo", "camara", "odom"), False),
+                                 (("echo", "camara", "odom"), True), (("echo", "imu", "camara"), False)):
+                with self.subTest(args=args, juntos=juntos):
+                    lee, escribe = os.pipe()
+                    os.close(lee)
+                    p = self.proceso(*args, stdout=escribe, stderr=escribe if juntos else subprocess.PIPE)
+                    os.close(escribe)
+                    err = p.communicate(timeout=20)[1] or b""
+                    self.assertEqual(p.returncode, 0, err)
+                    for feo in (b"Traceback", b"BrokenPipe", b"Exception"):
+                        self.assertNotIn(feo, err)
+
+    def test_nadie_lee_ya(self):
+        """head se va después de la primera línea."""
+        self.publicar()
+        self.emitir("/odom", msgs.Pose, msgs.Pose())
+        p = self.proceso("echo", "camara", "odom", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertIn(b"xyz (", p.stdout.readline())
+        p.stdout.close()
+        self.assertEqual(p.wait(20), 0)
+        err = p.stderr.read()
+        p.stderr.close()
+        self.assertNotIn(b"Traceback", err)
+        self.assertNotIn(b"Exception", err)
+
+    def test_echo_usa_el_reloj_del_robot(self):
+        """Con simulación o --play, echo toma el reloj de /frames, y desde la primera línea sabe la hora."""
+        for modo in (clock.SIM, clock.REPLAY):
+            with self.subTest(modo=modo):
+                servidor = clock.ClockServer(mode=modo, t=1_000_000_000_000)
+                servidor.start()
+                p = self.publicar()
+                pub, stop = agmen.Publisher(msgs.Pose, "/odom"), threading.Event()
+                hilo = threading.Thread(target=lambda pub=pub, stop=stop: [pub.publish(msgs.Pose())
+                                                                           for _ in iter(lambda: stop.wait(0.02), True)])
+                hilo.start()
+                try:
+                    eco = self.proceso("echo", "camara", "odom", "--count", "1", stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE)
+                    try:
+                        out, err = (x.decode() for x in eco.communicate(timeout=15))
+                    except subprocess.TimeoutExpired:
+                        eco.kill()
+                        self.fail(f"echo no mostró nada: {eco.communicate()}")
+                finally:
+                    stop.set()
+                    hilo.join()
+                    pub.close()
+                    p.close()
+                    servidor.close()
+                self.assertEqual(eco.returncode, 0, err)
+                self.assertRegex(out, r"edad 0\.\d+ s \(/odom\)\n$")
+                self.assertTrue(esperar(lambda: not frames_pub.publishers()))
 
     def test_publish_no_se_encima(self):
         self.publicar()
