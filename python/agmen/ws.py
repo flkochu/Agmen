@@ -14,11 +14,14 @@ Lo grande (desde BIG: una imagen, una nube) sale al final y sin estorbar. Por un
 en medio de otro, así que lo chico siempre espera a que termine el grande que va saliendo: con una imagen de 6 MB y una
 red de 5 MB/s, más de un segundo. Por eso el servidor:
 
-- manda un ping detrás de cada grande, y no manda otro hasta que el navegador contesta. El pong es la única medida que
-  sirve en todas partes: el sistema puede aceptar megas que el otro no ha leído (en Windows, el mensaje entero);
-- descansa lo mismo que tardó: la red queda libre la mitad del tiempo para lo chico;
+- manda un ping antes y otro después de cada grande. Entre un pong y el otro pasa lo que tardó en transmitirse, sin
+  contar la latencia. Es la única medida que sirve en todas partes: el sistema puede aceptar megas que el otro no ha
+  leído (en Windows, el mensaje entero);
+- con eso sabe la velocidad, y deja en camino lo que se transmite en WINDOW_S;
+- si uno tardó, descansa otro tanto: la red queda libre la mitad del tiempo para lo chico;
 - si uno tarda más de SLOW_S, deja de mandar los de esa clave y lo dice (`on_slow`): esa red no alcanza;
-- guarda uno solo en espera por clave (por topic), el más nuevo.
+- guarda uno solo en espera por clave (por topic), el más nuevo, y salen por turnos;
+- a quien no contesta los pings no le manda nada grande, y lo dice (`on_mute`).
 """
 
 from __future__ import annotations
@@ -43,16 +46,20 @@ MAX_CLIENT_MESSAGE = 128 << 10
 MAX_QUEUE_BYTES = 4 << 20      # datos pendientes por conexión antes de descartar
 MAX_DATA = (64 << 20) + 1024   # lo más grande que se manda: un mensaje de Agmen (64 MiB, RFC 0008) con su sobre
 BIG = 64 << 10                 # desde aquí un mensaje es grande: espera aparte, y no se copia
-# Lo grande que puede ir en camino, sin que el navegador haya dicho que llegó (siempre cabe uno). Con varios, una red
-# lejana (la respuesta tarda 100 ms) no baja de 5 MB/s; a 5 MB/s, medio mega son 0.1 s de espera para lo chico.
-IN_FLIGHT = 512 << 10
+# Lo grande que puede ir en camino, sin que el navegador haya dicho que llegó: lo que se transmite en WINDOW_S, porque eso
+# es lo que espera lo chico. Siempre cabe uno. FIRST_FLIGHT: mientras no se sabe la velocidad.
+WINDOW_S = 0.1
+FIRST_FLIGHT, MAX_FLIGHT = 512 << 10, 4 << 20
 # Los tiempos se miden con perf_counter: en Windows, hasta Python 3.12, monotonic avanza a saltos de 15.6 ms.
 SLOW_S = 0.4                   # si uno grande tarda más en llegar, atrasa todo lo demás
 REST_FROM_S = 0.05             # si tardó más que esto, el siguiente espera otro tanto
-# Cuánto se deja de mandar lo de una clave lenta: la primera vez puede ser un tropiezo del WiFi; desde la segunda seguida
-# es la red, y se dice. Se vuelve a probar: quizá el robot ya está más cerca.
-SLOW_WAIT_S = (1.0, 10.0, 60.0)
+# Uno que tardó de más: la primera vez puede ser un tropiezo del WiFi, y se prueba otra vez en STUMBLE_S. Si se repite, o
+# tardó más de HOPELESS_S, es la red: se dice, y se espera SLOW_REST veces lo que tardó (probar no atrasa más del 2 % del
+# tiempo). Uno que por la velocidad ya medida tardaría más de HOPELESS_S ni se intenta.
+HOPELESS_S = 1.0
+STUMBLE_S, SLOW_REST, MAX_SLOW_WAIT_S = 1.0, 50, 600.0
 STUCK_S = 1.0                  # sin respuesta en este tiempo: no se le guarda nada grande a quien no lee
+MUTE_S = 5.0                   # si nunca contestó un ping en este tiempo, se dice
 MAX_WAITING = 128 << 20        # lo que esperan todas las conexiones juntas, antes de tirar lo grande
 MAX_CONTROL = 1000             # mensajes de control pendientes: más = cliente atorado, se cierra
 
@@ -141,8 +148,9 @@ def read_frame(rfile, require_mask: bool, max_message: int = MAX_MESSAGE,
 
 
 class Waiting:
-    """Lo que esperan todas las conexiones de un panel. Si pasa de `limit`, lo grande no cabe; lo chico, siempre (cada
-    conexión tiene su tope). Un mensaje que esperan varias se cuenta una vez: es la misma memoria."""
+    """Lo que esperan todas las conexiones de un panel. Si pasa de `limit`, lo grande no cabe, salvo uno por cada conexión que
+    sí contesta: las que no leen no le quitan la cámara a nadie. Lo chico, siempre (cada conexión tiene su tope). Un
+    mensaje que esperan varias se cuenta una vez: es la misma memoria."""
 
     def __init__(self, limit: int = MAX_WAITING) -> None:
         self.limit = limit
@@ -155,11 +163,12 @@ class Waiting:
         with self._lock:
             self.bytes += n
 
-    def take(self, data) -> bool:
+    def take(self, data, first: bool) -> bool:
+        """`first`: es el único de una conexión que contesta."""
         with self._lock:
             users = self._big.get(id(data), 0)
             if not users:
-                if self.bytes + len(data) > self.limit:
+                if self.bytes + len(data) > self.limit and not first:
                     self.refused += 1
                     return False
                 self.bytes += len(data)
@@ -204,13 +213,21 @@ class WebSocket:
         self._data: deque[tuple] = deque()       # lo chico: (el frame, desde cuándo espera)
         self._queued = 0                         # lo que mide lo de _data
         self._bigs: dict = {}                    # lo grande: clave → (cabeza, datos); el más nuevo de cada una
-        self._flying: deque[tuple] = deque()     # los grandes sin respuesta: (número, clave, bytes, cuándo empezó a salir)
-        self._flights = 0                        # cuántos grandes han salido: el número de cada uno, que va en su ping
-        self._answered = 0.0                     # cuándo llegó la última respuesta
+        self._turn: dict = {}                    # clave → el ping de su último grande: le toca a la que más ha esperado
+        self._pings: deque[tuple] = deque()      # los que no han contestado: (número, cuándo salió, clave, bytes del grande)
+        self._last_ping = 0
+        self._flying = 0                         # bytes de los grandes que van en camino
+        self._answered = 0.0                     # cuándo llegó la última respuesta (0: nunca ha contestado)
+        self._round_trip = 0.0                   # cuánto tardó
+        self._pace = 0.0                         # segundos por byte (0: no se sabe)
         self._rest_until = 0.0
         self._slow: dict = {}                    # clave → (veces seguidas, hasta cuándo, el tamaño que sí llegaría)
-        # Lo llama el hilo de recv, sin candados: on_slow(clave, bytes, segundos que tardó, segundos hasta otra prueba)
+        # Los llama el hilo de escritura, sin candados: on_slow(clave, bytes, segundos que tarda, segundos hasta otra
+        # prueba), y on_mute() una vez, si nunca contestó los pings.
         self.on_slow = lambda key, size, took, wait: None
+        self.on_mute = lambda: None
+        self._told_mute = False
+        self._news: deque[tuple] = deque()       # lo que falta decir: (función, argumentos)
         self.waiting = Waiting()                 # el panel le pone a todas el mismo
         self._cv = threading.Condition()
         self._writer = threading.Thread(target=self._write_loop, daemon=True, name="ws-writer")
@@ -220,8 +237,14 @@ class WebSocket:
     def _frame(self, opcode: int, payload: bytes) -> bytes:
         return encode_frame(opcode, payload, mask=self.client)
 
-    def send_text(self, text: str) -> None:
-        self._push_control(self._frame(OP_TEXT, text.encode("utf-8")))
+    def send_text(self, text: str, ping: bool = False) -> None:
+        """ping=True: con un ping detrás, para saber cuánto tarda en llegar (late_s)."""
+        self._push_control(self._frame(OP_TEXT, text.encode("utf-8")), ping)
+
+    def _ping(self, key=None, n: int = 0) -> bytes:
+        self._last_ping += 1
+        self._pings.append((self._last_ping, time.perf_counter(), key, n))
+        return self._frame(OP_PING, struct.pack("!Q", self._last_ping))
 
     def send_binary(self, data: bytes, keep: bool = False, head: bytes = b"", key=None) -> bool:
         """keep=True: va con los mensajes de control (nunca se descarta y sale
@@ -252,8 +275,14 @@ class WebSocket:
                 self._forget_big(key)
                 self.dropped += 1
             if big:
-                others = sum(len(d) for _, d in self._bigs.values())
-                if others and others + n > self.max_queue_bytes or not self.waiting.take(data):
+                # Si no caben juntos, se queda el que lleva más sin mandar: dos cámaras a la vez van por turnos.
+                turn = self._turn.get(key, 0)
+                for k in [k for k in self._bigs if self._turn.get(k, 0) > turn]:
+                    if self._waiting_bytes() + n > self.max_queue_bytes:
+                        self._forget_big(k)
+                        self.dropped += 1
+                if self._bigs and self._waiting_bytes() + n > self.max_queue_bytes \
+                        or not self.waiting.take(data, bool(self._answered) and not self._bigs and not self._flying):
                     self.dropped += 1
                     return False
                 self._bigs[key] = (_frame_head(OP_BINARY, n) + head, data)
@@ -271,13 +300,40 @@ class WebSocket:
 
     def _takes(self, key, n: int) -> bool:
         now = time.perf_counter()
-        if self._flying and now - max(self._flying[0][3], self._answered) > STUCK_S:
+        if not self._answered:                   # antes de mandarle nada grande, que conteste un ping
+            if not self._pings:
+                self._control.append(self._ping())
+                self._cv.notify()
+            elif now - self._pings[0][1] > MUTE_S and not self._told_mute:
+                self._told_mute = True
+                self._tell(self.on_mute)
+        if self._pings and now - max(self._pings[0][1], self._answered) > STUCK_S:
             for k in list(self._bigs):           # ya son viejos
                 self._forget_big(k)
                 self.dropped += 1
             return False
+        if key not in self._slow and n * self._pace > HOPELESS_S:
+            self._too_slow(key, n, n * self._pace, now)
         _, until, fits = self._slow.get(key, (0, 0.0, 0))
         return now >= until or n <= fits
+
+    def _too_slow(self, key, n: int, took: float, now: float) -> None:
+        times = self._slow.get(key, (0,))[0] + 1
+        stumble = times == 1 and (took <= HOPELESS_S or 0 < n * self._pace <= SLOW_S)
+        wait = STUMBLE_S if stumble else min(SLOW_REST * took, MAX_SLOW_WAIT_S)
+        self._slow[key] = (times, now + wait, int(n * SLOW_S / took))
+        if key in self._bigs:
+            self._forget_big(key)
+            self.dropped += 1
+        if not stumble:
+            self._tell(self.on_slow, key, n, took, wait)
+
+    def _tell(self, *news) -> None:
+        self._news.append(news)
+        self._cv.notify()
+
+    def _waiting_bytes(self) -> int:
+        return sum(len(d) for _, d in self._bigs.values())
 
     def _forget_big(self, key) -> None:
         self.waiting.give(self._bigs.pop(key)[1])
@@ -289,7 +345,7 @@ class WebSocket:
         for key in list(self._bigs):
             self._forget_big(key)
 
-    def _push_control(self, frame: bytes) -> None:
+    def _push_control(self, frame: bytes, ping: bool = False) -> None:
         with self._cv:
             if self.closed:
                 return
@@ -298,33 +354,42 @@ class WebSocket:
                 self.closed = True
                 self._cv.notify()
                 return
+            if ping and len(self._pings) < 100:  # si no contesta ninguno, no se juntan más
+                frame += self._ping()
             self._control.append(frame)
             self._cv.notify()
 
     def queued_bytes(self) -> int:
         with self._cv:
-            return self._queued + sum(len(d) for _, d in self._bigs.values())
+            return self._queued + self._waiting_bytes()
 
     def late_s(self) -> float:
-        """Desde hace cuánto espera lo más viejo de lo chico."""
+        """Cuánto tarda en llegar lo chico: desde hace cuánto espera lo más viejo, o lo que tardó el último ping en
+        volver. Un solo reloj, el de aquí."""
         with self._cv:
-            return time.perf_counter() - self._data[0][1] if self._data else 0.0
+            old = [x[0][1] for x in (self._data, self._pings) if x]
+            return max(self._round_trip, time.perf_counter() - min(old)) if old else self._round_trip
 
     def _big_wait(self) -> float | None:
         """Cuánto falta para mandar lo grande que sigue. None: hay que esperar una respuesta, o no hay nada."""
-        if not self._bigs:
+        if not self._bigs or not self._answered:
             return None
-        if self._flying:
-            n = len(next(iter(self._bigs.values()))[1])
-            if n + sum(f[2] for f in self._flying) > IN_FLIGHT:
-                return None
+        window = min(WINDOW_S / self._pace, MAX_FLIGHT) if self._pace else FIRST_FLIGHT
+        if self._flying and self._flying + len(self._bigs[self._next()][1]) > window:
+            return None
         return max(0.0, self._rest_until - time.perf_counter())
+
+    def _next(self):
+        return min(self._bigs, key=lambda k: self._turn.get(k, 0))
 
     def _write_loop(self) -> None:
         while True:
             big = None
+            while self._news:
+                tell, *args = self._news.popleft()
+                tell(*args)
             with self._cv:
-                while not self.closed and not self._control and not self._data and (wait := self._big_wait()) != 0:
+                while not (self.closed or self._control or self._data or self._news) and (wait := self._big_wait()) != 0:
                     self._cv.wait(wait)
                 if self._control:
                     parts = (self._control.popleft(),)
@@ -334,12 +399,14 @@ class WebSocket:
                     parts = (self._data.popleft()[0],)
                     self._queued -= len(parts[0])
                     self.waiting.small(-len(parts[0]))
+                elif self._news:
+                    continue
                 else:
-                    key = next(iter(self._bigs))
+                    key = self._next()
                     head, big = self._bigs.pop(key)
-                    self._flights += 1
-                    self._flying.append((self._flights, key, len(big), time.perf_counter()))
-                    parts = (head, big, self._frame(OP_PING, struct.pack("!Q", self._flights)))
+                    self._flying += len(big)
+                    parts = (self._ping() + head, big, self._ping(key, len(big)))
+                    self._turn[key] = self._last_ping
             try:
                 for part in parts:
                     self.sock.sendall(part)
@@ -358,31 +425,29 @@ class WebSocket:
         self._shutdown_socket()
 
     def _pong(self, payload: bytes) -> None:
-        """El navegador recibió todo hasta ese ping: lo grande que iba antes ya llegó."""
-        if len(payload) != 8:
-            return
-        number, now, told = struct.unpack("!Q", payload)[0], time.perf_counter(), []
+        """El navegador recibió todo hasta ese ping."""
+        number, now = int.from_bytes(payload, "big"), time.perf_counter()
         with self._cv:
-            while self._flying and self._flying[0][0] <= number:
-                _, key, n, start = self._flying.popleft()
-                took = now - max(start, self._answered)
+            if len(payload) != 8 or number > self._last_ping:
+                return                           # no es de un ping nuestro (RFC 6455 permite mandar pongs sueltos)
+            before = self._answered              # un pong puede contestar varios pings (RFC 6455 §5.5.3)
+            while self._pings and self._pings[0][0] <= number:
+                _, sent, key, n = self._pings.popleft()
+                self._round_trip = now - sent
+                took = max(now - max(sent, before), 1e-6)              # desde el pong del ping que iba antes
                 self._answered = now
+                if not n:
+                    continue
+                self._flying -= n
                 if took > SLOW_S:
-                    times = self._slow.get(key, (0,))[0] + 1
-                    wait = SLOW_WAIT_S[min(times, len(SLOW_WAIT_S)) - 1]
-                    self._slow[key] = (times, now + wait, int(n * SLOW_S / took))
-                    if key in self._bigs:
-                        self._forget_big(key)
-                        self.dropped += 1
-                    if times > 1:
-                        told.append((key, n, took, wait))
+                    self._too_slow(key, n, took, now)
                 else:
                     self._slow.pop(key, None)
+                # Promediado: una respuesta que llegó junto con la anterior no quiere decir que la red es infinita.
+                self._pace = 0.7 * self._pace + 0.3 * took / n if self._pace else took / n
                 if took > REST_FROM_S:
                     self._rest_until = now + min(took, 1.0)
             self._cv.notify()
-        for args in told:
-            self.on_slow(*args)
 
     def _shutdown_socket(self) -> None:
         try:

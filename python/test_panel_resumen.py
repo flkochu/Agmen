@@ -279,10 +279,10 @@ process.stdout.write(JSON.stringify(box.innerHTML));"""
                       '<span class="f">  position</span>'):
             self.assertIn(texto, got)
 
-    def js(self, desde: str, hasta: str, prueba: str):
+    def js(self, desde: str, hasta: str, prueba: str, antes: str = ""):
         """Corre un pedazo de la página, y después `prueba`, que escribe su resultado con out(…)."""
         html = (Path(summaries.__file__).with_name("index.html")).read_text(encoding="utf-8")
-        r = subprocess.run(["node", "-e", html[html.index(desde):html.index(hasta)]
+        r = subprocess.run(["node", "-e", antes + html[html.index(desde):html.index(hasta)]
                             + "\nfunction out(x) { process.stdout.write(JSON.stringify(x)); process.exit(0); }\n" + prueba],
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -301,22 +301,34 @@ let connected = true, rec = null;
 """
 
     def test_cuanto_va_atrasado(self):
-        """El reloj del panel no es el de la página: se compara cada estado con el que menos tardó."""
-        got = self.js(*self.ATRASO, self.FALSA + """
-const r = []; let l = noLate();
-r.push(lateNow(l, 9e9));
-for (const [sent, now, espera] of [[1000, 50100, 0], [1500, 50601, 0], [2000, 53600, 0], [2500, 53700, 40], [3000, 52110, 700]]) {
-  l = lateFrom(l, { sent_ms: sent, late_ms: espera }, now); r.push(Math.round(lateNow(l, now)));
-}
-r.push(Math.round(lateNow(l, 52110 + 400)), Math.round(lateNow(l, 52110 + 4000)));
-for (let k = 0; k < 36000; k++) l = lateFrom(l, { sent_ms: 3500 + k * 500, late_ms: 0 }, 52600 + k * 500.02);
-r.push(Math.round(l.ms) < 5); out(r);""")
-        self.assertEqual(got, [0, 0, 1, 2500, 2140, 710, 710, 3500, True])
+        got = self.js(*self.ATRASO, """
+out([[{ at: 0, ms: 0 }, 9e9], [{ at: 100, ms: 700 }, 200], [{ at: 100, ms: 700 }, 4600]].map((x) => lateNow(...x)));""")
+        self.assertEqual(got, [0, 700, 4000], "lo que dice el panel, o lo que lleva callado")
+
+    def test_al_reconectar_y_al_volver_la_imagen_se_quita_el_letrero(self):
+        got = self.js("let ws = null", "// ---------- nodos ----------", """
+const caja = { style: {}, classList: { toggle() {} } }, $ = () => caja, selected = new Set(["/camara"]), T = () => ({});
+const location = { search: "", protocol: "http:", host: "x" }, allStop = () => 0;
+const resubscribe = () => 0, onState = () => 0, clearTimeout = () => 0;
+let rec = null, llega; class WebSocket { constructor() { llega = this; } }
+connect(); llega.onopen();
+llega.onmessage({ data: '{"op":"state","late_ms":2300}' });
+llega.onmessage({ data: '{"op":"error","topic":"/camara","msg":"tu red no alcanza"}' });
+const r = [caja.textContent];
+llega.onclose(); r.push(caja.style.display); connect(); llega.onopen(); showLate(); r.push(caja.style.display); out(r);""".replace(
+            "const caja", "var caja"), antes="var toast = () => 0, setTimeout = () => 0, Agmen = { Decoder: class {} };\n")
+        self.assertRegex(got[0], r"(?s)^⚠ Lo que ves va atrasado 2\.3 s.*\n⚠ tu red no alcanza$")
+        self.assertEqual(got[1:], ["none", "none"])
+        got = self.js("function handleData(m, srcNow)", "// ---------- cámara: Imagen", """
+var slowNote = { "/camara": "x", "/otra": "y" }, selected = new Set(["/camara", "/otra"]), T = () => ({}), follow = () => false;
+var Agmen = { hex64: () => "" };
+handleData({ topic: "/camara", env: {} }, 0); out(slowNote);""")
+        self.assertEqual(got, {"/otra": "y"})
 
     def test_dice_que_va_atrasado_y_que_imagen_se_detuvo(self):
         got = self.js(*self.ATRASO, self.FALSA + """
 const r = [], ve = () => { showLate(); r.push([caja.style.display, caja.textContent]); };
-late = { base: 0, at: performance.now(), ms: 999 }; ve();
+late = { at: performance.now(), ms: 999 }; ve();
 late.ms = 2300; ve();
 onSlow({ topic: "/camara", msg: "tu red no alcanza" }); onSlow({ topic: "/otra", msg: "no se mira" }); ve();
 late.ms = 0; ve(); r.push(ts.cam.meta.textContent);

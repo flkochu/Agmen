@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 
 from .. import hubproto, schema, wire
 from .._version import __version__
-from ..ws import MAX_DATA, Waiting, WebSocket
+from ..ws import BIG, MAX_DATA, Waiting, WebSocket
 from .command import show_value
 from .foxglove import Notices, foxglove_name, foxglove_row, foxglove_schema, slow_notice, too_big_notice  # noqa: F401
 from .foxglove_live import FoxgloveClient, FoxgloveFeed
@@ -173,6 +173,7 @@ class Bridge:
         self.session = uuid.uuid4().hex[:12]
         self.total_dropped = 0
         self.too_big: set[str] = set()       # topics de los que ya se dijo que no caben (100, como mucho)
+        self.mute: set[str] = set()          # de quién ya se dijo que no contesta los pings (100, como mucho)
         self.clock = time.monotonic          # el tiempo de los avisos de rechazos (las pruebas lo reemplazan)
 
     # ------------------------------------------------------------------
@@ -253,9 +254,10 @@ class Bridge:
     def _serve_agmen(self, ws: WebSocket, peer: str) -> None:
         c = AgmenClient(ws, peer)
         ws.on_slow = lambda *a: self._slow(c, *a)
+        ws.on_mute = lambda: self._mute(c, lambda text: {"op": "error", "msg": text})
         ws.send_text(json.dumps({"op": "hello", "protocol": AGMEN_PROTOCOL, "version": __version__,
                                  "robot": self.panel.robot_name, "session": self.session}))
-        ws.send_text(self._state(self._state_json(), ws))
+        ws.send_text(self._state(self._state_json(), ws), ping=True)
         lines, _ = self.panel.logs.since(0)
         if lines:
             ws.send_text(json.dumps({"op": "logs", "lines": lines[-INITIAL_LOGS:]}))
@@ -286,6 +288,18 @@ class Bridge:
         if ann:
             c.ws.send_text(json.dumps({"op": "error", "topic": ann.topic,
                                        "msg": slow_notice(ann.topic, ann.schema_id, size, took, wait)}))
+
+    def _mute(self, c: AgmenClient | FoxgloveClient, message) -> None:
+        """Un cliente que no contesta los pings: un script, porque los navegadores contestan solos."""
+        text = ("no contestas los pings del WebSocket, y sin eso no se sabe si ya te llegó lo anterior: no te mando mensajes "
+                f"de {BIG >> 10} KiB o más (imágenes, nubes). Lee la conexión sin parar y contesta cada ping con un pong que "
+                "traiga los mismos bytes (RFC 6455 §5.5.3; las librerías de WebSocket lo hacen solas)")
+        c.ws.send_text(json.dumps(message(text)))
+        with self.lock:
+            again = c.peer in self.mute or len(self.mute) >= 100
+            self.mute.add(c.peer)
+        if not again:
+            self.panel.logs.add("agmen", f"panel: a {c.peer}: {text}", "agmen")
 
     def _stop_driving(self, c: AgmenClient, why: str) -> None:
         c.teleop_at = 0.0
@@ -374,9 +388,11 @@ class Bridge:
     def _serve_foxglove(self, ws: WebSocket, peer: str) -> None:
         f = FoxgloveClient(ws, peer)
         ws.on_slow = lambda *a: self.foxglove.slow(f, *a)
+        ws.on_mute = lambda: self._mute(f, lambda text: {"op": "status", "level": 1, "message": text})
         ws.send_text(json.dumps({"op": "serverInfo", "name": f"agmen {__version__}", "capabilities": [],
                                  "supportedEncodings": ["json"], "sessionId": self.session,
-                                 "metadata": {"robot": self.panel.robot_name or "", "agmen": __version__}}))
+                                 "metadata": {"robot": self.panel.robot_name or "", "agmen": __version__}}),
+                     ping=True)              # hasta que conteste uno, no se le manda nada grande
         self.foxglove.connect(f)
         self.panel.logs.add("agmen", f"panel: se conectó un visor Foxglove ({peer}), solo lectura", "agmen")
         try:
@@ -437,9 +453,8 @@ class Bridge:
 
     @staticmethod
     def _state(text: str, ws: WebSocket) -> str:
-        """El estado, con lo que la página necesita para saber si lo que enseña va atrasado: `sent_ms`, cuándo salió (solo
-        sirve para comparar un estado con otro), y `late_ms`, desde hace cuánto espera su dato más viejo."""
-        return f'{text[:-1]}, "sent_ms": {time.monotonic() * 1000:.0f}, "late_ms": {ws.late_s() * 1000:.0f}}}'
+        """El estado, con cuánto tarda en llegarle lo que se le manda (`late_ms`), para que la página lo diga."""
+        return f'{text[:-1]}, "late_ms": {ws.late_s() * 1000:.0f}}}'
 
     def _full(self) -> None:
         """¿No cupo algo grande por lo que esperan todas las conexiones juntas? Se dice, y otra vez si se arregló y volvió."""
@@ -471,4 +486,4 @@ class Bridge:
                 if clients:
                     msg = self._state_json()
                     for c in clients:
-                        c.ws.send_text(self._state(msg, c.ws))
+                        c.ws.send_text(self._state(msg, c.ws), ping=True)

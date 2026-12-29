@@ -320,7 +320,7 @@ function connect() {
   const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws` + (t ? `?t=${encodeURIComponent(t)}` : "");
   ws = new WebSocket(url, ["agmen.ws.v1"]);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { connected = true; retry = 500; late = noLate(); slowNote = {}; resubscribe(); };
+  ws.onopen = () => { connected = true; retry = 500; late = { at: 0, ms: 0 }; slowNote = {}; resubscribe(); };
   ws.onclose = () => {
     connected = false; allStop(); showLate();
     setStatus("bad", "sin conexión con Agmen · reintentando…");
@@ -329,7 +329,7 @@ function connect() {
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") { onPacket(ev.data); return; }
     const m = JSON.parse(ev.data);
-    if (m.op === "state") { late = lateFrom(late, m, performance.now()); onState(m); showLate(); }
+    if (m.op === "state") { late = { at: performance.now(), ms: m.late_ms }; onState(m); showLate(); }
     else if (m.op === "logs") appendLogs(m.lines);
     else if (m.op === "summary") onSummary(m);
     else if (m.op === "error") { toast(m.msg); if (m.topic) onSlow(m); }
@@ -344,16 +344,10 @@ function connect() {
 }
 
 // ---------- ¿lo que se ve es de ahora? ----------
-// El estado llega dos veces por segundo y dice cuándo salió del panel. Ese reloj no es el de aquí: solo cuenta cuánto más
-// que el que menos tardó (`base`, que sube despacio porque dos relojes nunca van iguales). `late_ms`: lo que ya esperaba
-// el dato más viejo antes de salir.
+// El estado llega dos veces por segundo, y `late_ms` dice cuánto tarda en llegar lo que manda el panel: lo mide él, con sus
+// pings, así que no se comparan relojes. Si el estado deja de llegar, también va atrasado.
 const LATE_MS = 1000, STATE_MS = 500;
-const noLate = () => ({ base: Infinity, at: 0, ms: 0 });
-let late = noLate(), slowNote = {};     // slowNote: topic → por qué no se nos manda (tu red no alcanza)
-function lateFrom(old, m, now) {
-  const trip = now - m.sent_ms, base = Math.min(old.base + (now - old.at) * 1e-4, trip);
-  return { base, at: now, ms: trip - base + m.late_ms };
-}
+let late = { at: 0, ms: 0 }, slowNote = {};     // slowNote: topic → por qué no se nos manda (tu red no alcanza)
 function lateNow(l, now) { return l.at ? Math.max(l.ms, now - l.at - STATE_MS) : 0; }
 function lateText(ms) {
   return ms > LATE_MS ? `⚠ Lo que ves va atrasado ${(ms / 1000).toFixed(1)} s: el robot ya no está ahí. La red entre el robot y ` +
