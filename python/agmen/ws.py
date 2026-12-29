@@ -25,12 +25,24 @@ from urllib.parse import urlsplit
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 MAX_MESSAGE = 1 << 20          # lo más grande que aceptamos recibir (1 MiB)
+# Lo más grande que un servidor acepta de un cliente (128 KiB). Leer un JSON no deja correr a los demás hilos de
+# Python, y con 20 clientes mandando basura de 1 MiB el alto de la teleoperación salía al doble o más de su tiempo.
+# Lo más grande que se necesita: un Foxglove que pide 2000 topics de una vez, 82 KB con los números más largos.
+MAX_CLIENT_MESSAGE = 128 << 10
 MAX_QUEUE_BYTES = 4 << 20      # datos pendientes por conexión antes de descartar
 MAX_CONTROL = 1000             # mensajes de control pendientes: más = cliente atorado, se cierra
 
 
 class WebSocketError(Exception):
     pass
+
+
+class MessageTooBig(WebSocketError):
+    """Llegó un mensaje más grande que el máximo: `unread` bytes siguen sin leer."""
+
+    def __init__(self, text: str, unread: int) -> None:
+        super().__init__(text)
+        self.unread = unread
 
 
 def accept_key(key: str) -> str:
@@ -76,8 +88,10 @@ def _read_exact(rfile, n: int) -> bytes:
     return data
 
 
-def read_frame(rfile, require_mask: bool) -> tuple[bool, int, bytes]:
-    """Lee un frame: (fin, opcode, payload ya desenmascarado)."""
+def read_frame(rfile, require_mask: bool, max_message: int = MAX_MESSAGE,
+               before: int = 0) -> tuple[bool, int, bytes]:
+    """Lee un frame: (fin, opcode, payload ya desenmascarado). `before`: lo que ya llegó de este mensaje en otros
+    fragmentos. Si con este frame pasa de `max_message`: MessageTooBig, sin leerlo."""
     b0, b1 = _read_exact(rfile, 2)
     if b0 & 0x70:
         raise WebSocketError("bits reservados en uso (no negociamos extensiones)")
@@ -91,8 +105,8 @@ def read_frame(rfile, require_mask: bool) -> tuple[bool, int, bytes]:
         n = struct.unpack("!Q", _read_exact(rfile, 8))[0]
     if opcode >= 0x8 and (n > 125 or not fin):
         raise WebSocketError("frame de control inválido")
-    if n > MAX_MESSAGE:
-        raise WebSocketError(f"mensaje de {n} bytes: el máximo es {MAX_MESSAGE}")
+    if opcode < 0x8 and before + n > max_message:
+        raise MessageTooBig(f"mensaje de {before + n} bytes: el máximo es {max_message}", n + (4 if masked else 0))
     key = _read_exact(rfile, 4) if masked else b""
     payload = _read_exact(rfile, n) if n else b""
     return fin, opcode, _xor(payload, key) if masked else payload
@@ -103,16 +117,20 @@ class WebSocket:
 
     - `recv()` lee el siguiente mensaje (texto → str, binario → bytes) y
       responde solo los ping. Devuelve None cuando la conexión se cierra.
+      Uno más grande que `max_message` cierra la conexión (código 1009) sin
+      leerlo, y `too_big` dice cuánto medía.
     - `send_text()` / `send_binary()` nunca bloquean: encolan y el hilo de
       escritura manda. `send_binary` devuelve False si la cola estaba llena y
       el mensaje se descartó (ver `dropped`)."""
 
     def __init__(self, sock: socket.socket, rfile, client: bool = False,
-                 max_queue_bytes: int = MAX_QUEUE_BYTES) -> None:
+                 max_queue_bytes: int = MAX_QUEUE_BYTES, max_message: int = MAX_MESSAGE) -> None:
         self.sock = sock
         self.rfile = rfile
         self.client = client
         self.max_queue_bytes = max_queue_bytes
+        self.max_message = max_message
+        self.too_big = ""
         self.dropped = 0
         self.closed = False
         self.protocol: str | None = None
@@ -215,9 +233,14 @@ class WebSocket:
         size = 0
         while True:
             try:
-                fin, opcode, payload = read_frame(self.rfile, require_mask=not self.client)
+                fin, opcode, payload = read_frame(self.rfile, not self.client, self.max_message, size)
             except (OSError, ConnectionError, ValueError):
                 self._mark_closed()
+                return None
+            except MessageTooBig as e:
+                self.too_big = str(e)
+                self._discard(e.unread)
+                self.close(1009, self.too_big)
                 return None
             except WebSocketError:
                 self.close(1002, "error de protocolo")
@@ -246,9 +269,6 @@ class WebSocket:
                 return None
             parts.append(payload)
             size += len(payload)
-            if size > MAX_MESSAGE:
-                self.close(1009, "mensaje demasiado grande")
-                return None
             if fin:
                 data = b"".join(parts)
                 if kind == OP_BINARY:
@@ -258,6 +278,16 @@ class WebSocket:
                 except UnicodeDecodeError:
                     self.close(1007, "texto que no es UTF-8")
                     return None
+
+    def _discard(self, n: int) -> None:
+        """Tira lo que falta del mensaje, sin guardarlo (hasta MAX_MESSAGE): cerrar con bytes sin leer manda un
+        RST, que puede borrarle al cliente el código y el motivo del cierre."""
+        n = min(n, MAX_MESSAGE)
+        try:
+            while n > 0 and (block := self.rfile.read(min(n, 1 << 16))):
+                n -= len(block)
+        except (OSError, ValueError):
+            pass
 
     def _mark_closed(self, after_queue: bool = False) -> None:
         with self._cv:
@@ -322,7 +352,7 @@ def server_handshake(handler, protocol: str | None = None) -> WebSocket | None:
     handler.end_headers()
     handler.wfile.flush()
     handler.close_connection = True
-    return WebSocket(handler.connection, handler.rfile)
+    return WebSocket(handler.connection, handler.rfile, max_message=MAX_CLIENT_MESSAGE)
 
 
 # ---------------------------------------------------------------------------

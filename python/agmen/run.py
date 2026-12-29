@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
-    from .frames_config import FrameConfig   # (al correr se importa solo si robot.toml habla de marcos)
+    from .frames_config import FrameConfig, FrameDetail   # (al correr se importa solo si robot.toml habla de marcos)
 
 
 class ConfigError(Exception):
@@ -201,7 +201,9 @@ class RobotConfig:
     joints: list[JointsConfig] = field(default_factory=list)   # [[joints]] del perfil activo (RFC 0013 §3.4)
     # Las entradas de [[mux]] (del perfil activo) que heredan la lista de un [[joints]] (RFC 0013 D6 = d).
     inherited: list[InheritedNames] = field(default_factory=list)
-    frames: list[FrameConfig] = field(default_factory=list)   # [[frame]] del perfil activo, ya revisados (RFC 0013 §3.6)
+    # Los marcos del perfil activo, ya revisados (RFC 0013 §3.6): los de [robot] model y los [[frame]].
+    frames: list[FrameConfig] = field(default_factory=list)
+    frame_detail: FrameDetail | None = None   # de los marcos, lo que no cabe en warnings: agmen frame list robot.toml
 
     def topics_used(self) -> set[str]:
         """Los topics que este robot.toml dice que usa: [[topic]], los de los [[mux]],
@@ -243,7 +245,12 @@ def _parse_cmd(value, where: str) -> list[str]:
     if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
         args = list(value)
     elif isinstance(value, str) and value.strip():
-        args = shlex.split(value, posix=(os.name != "nt"))
+        try:
+            args = shlex.split(value, posix=(os.name != "nt"))
+        except ValueError:      # comillas o un \ final sin cerrar
+            raise ConfigError(f"{where}: no se entiende el comando {_show(value)}: hay una comilla (' o \") sin cerrar, o "
+                              "termina en \\. Escríbelo como lista, una parte por texto: "
+                              "[\"python\", \"nodo.py\", \"it's\"]") from None
     else:
         raise ConfigError(f"{where}: 'cmd' debe ser un texto (\"./build/bin/motor\") o una lista de textos")
     # "python" / "python3" → el mismo Python que corre agmen. Así robot.toml
@@ -874,7 +881,7 @@ def _clip(text, limit: int = 40) -> str:
 
 def joints_lines(config: RobotConfig) -> list[str]:
     """Una línea por [[joints]] del perfil activo, para el arranque de agmen run (un comando, una pantalla); y al
-    final, si hay [[frame]], una que resume los marcos (frames_config.frames_line)."""
+    final, si hay marcos, una que los resume, y otra por cada uno que tomó algo del modelo (frames_config)."""
     def gains(key: str, values: tuple[float, ...] | None) -> str:
         if values is None:
             return ""
@@ -903,9 +910,9 @@ def joints_lines(config: RobotConfig) -> list[str]:
                 f"la entrada '{e.input}' del mux '{e.mux}' ({e.topic})" for e in via))
         out.append(" · ".join(parts))
     if config.frames:
-        from .frames_config import frames_line
+        from .frames_config import frames_line, taken_lines
 
-        out.append(frames_line(config.frames))
+        out += [frames_line(config.frames), *taken_lines(config.frames)]
     return out
 
 
@@ -979,7 +986,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     _check_keys(data, {"robot", "node", "mux", "topic", "hub", "web", "clock", "record", "profile", "machine",
                        "joints", "frame"}, path.name)
     robot = data.get("robot", {})
-    _check_keys(robot, {"name", "before", "profile"}, "[robot]")
+    _check_keys(robot, {"name", "before", "profile", "model"}, "[robot]")
     if not isinstance(robot.get("name", ""), str):
         raise ConfigError(f"[robot] name es el nombre del robot, un texto, ej. name = \"mi_robot\"; llegó "
                           f"{_show(robot['name'])}")
@@ -1014,7 +1021,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         env = raw.get("env", {})
         if not isinstance(env, dict):
             raise ConfigError(f"{where}: 'env' debe ser una tabla, ej. env = {{ NIVEL = \"3\" }}")
-        if not isinstance(raw.get("cwd", ""), str):
+        if not isinstance(raw.get("cwd", ""), str) or "\0" in raw.get("cwd", ""):
             raise ConfigError(f"{where}: cwd es la carpeta donde corre, un texto relativo a {path.name}, ej. cwd = "
                               f"\"nodos\"; llegó {_show(raw['cwd'])}")
         nodes.append(NodeConfig(
@@ -1228,10 +1235,15 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     mux_configs = [m for m in mux_configs if _runs_in(m.profiles, profile)]
     frames: list[FrameConfig] = []
     frame_warnings: list[str] = []
-    if places is not None:   # hay [[frame]] o algún [[topic]] con frame: el árbol, antes de arrancar (regla 1)
-        from .frames_config import check_frames
+    frame_detail = None
+    if places is not None or "model" in robot:
+        # Hay [[frame]], algún [[topic]] con frame o un modelo del robot: el árbol, antes de arrancar (regla 1).
+        from .frames_config import Places, check_frames, read_model
 
-        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places)
+        places = places or Places(path.name, text, data)
+        model, source = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None)
+        frames, frame_warnings, frame_detail = check_frames(frames_all, profile, known, joints_all, topics, places, model,
+                                                            source)
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
     joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
     # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al
@@ -1304,7 +1316,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                        local=bool(active.get("local", False)), machines=machines,
                        warnings=_typo_warnings(mentions, raw_tables, who_names) + mux_warnings
                        + joints_web_warnings + gains_warnings + frame_warnings, joints=joints,
-                       inherited=inherited, frames=frames)
+                       inherited=inherited, frames=frames, frame_detail=frame_detail)
 
 
 def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
@@ -1352,8 +1364,9 @@ def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
             commands.append(parse_command(raw, k, base_dir))
         except CommandError as e:
             raise ConfigError(str(e) if where == "[web]" else f"{where}: {e}") from None
-        except OSError as e:                 # messages con una ruta que el sistema no admite
-            raise ConfigError(f"[{sub}.command]] #{k + 1}: no se puede leer messages: {e.strerror or e}. Es la ruta de un "
+        except (OSError, ValueError) as e:   # messages con una ruta que el sistema no admite (ValueError: con \0)
+            why = getattr(e, "strerror", None) or e
+            raise ConfigError(f"[{sub}.command]] #{k + 1}: no se puede leer messages: {why}. Es la ruta de un "
                               f".agmen, relativa a robot.toml") from None
     names_seen = [c.name for c in commands]
     dup = next((n for n in names_seen if names_seen.count(n) > 1), None)

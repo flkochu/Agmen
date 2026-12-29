@@ -221,6 +221,22 @@ class TestArchivoRaro(unittest.TestCase):
             with self.subTest(dice):
                 self.error(texto, dice)
 
+    def test_comillas_sin_cerrar_y_caracter_nulo(self):
+        """Lo que da traceback en shlex o en el sistema, no en TOML: un apóstrofo en cmd o before, y un \\0 en una ruta."""
+        panel = '[[web.command]]\nname = "c"\ntarget = "/c"\ntype = "Imu"\nmessages = "\\u0000"\n'
+        nodo, before = '[[node]]\nname = "n"\ncmd = "python n.py %s"\n', MINIMO.replace('"r"', '"r"\nbefore = ["echo %s"]')
+        for texto, dice in ((nodo % "'hola", "[[node]] 'n'"), (before % "'hola", "[robot] before")):
+            with self.subTest(dice):
+                self.error(texto, dice, "sin cerrar", "Escríbelo como lista")
+        for texto, dice in ((nodo % "it's", "[[node]] 'n'"), (before % "it's", "[robot] before")):
+            with self.subTest(dice + ", a media palabra"):
+                if os.name == "nt":     # en Windows, un ' a media palabra es una letra más: el comando se entiende
+                    self.assertIn("it's", str(self.load(texto)))
+                else:
+                    self.error(texto, dice, "sin cerrar", "Escríbelo como lista")
+        self.error('[[node]]\nname = "n"\ncmd = "x"\ncwd = "\\u0000"\n', "cwd es la carpeta")
+        self.error(MINIMO + panel, "no se puede leer messages")
+
     def test_cualquier_valor_en_cualquier_clave(self):
         """Ningún valor, en ninguna clave de ninguna tabla, da otra cosa que una configuración o un ConfigError."""
         nodo = '[[node]]\nname = "n"\ncmd = "x"\n'
@@ -1294,7 +1310,7 @@ class TestJoints(unittest.TestCase):
         self.assertEqual((j.state, j.command), ("", "/patas/cmd"))
 
     def test_nombres_de_mujoco_y_urdf(self):
-        nombres = ["FR_hip", "brazo/codo.1", "joint-2", "J3"]
+        nombres = ["FR_hip", "brazo/codo.1", "joint-2", "robot0:slide0"]
         j = self.load(MINIMO + joints(names=nombres, kp=1, kd=0)).joints[0]
         self.assertEqual(j.names, tuple(nombres))
         self.assertEqual(j.kp, (1.0,) * 4)
@@ -1449,12 +1465,12 @@ class TestJoints(unittest.TestCase):
     def test_nombres_invalidos(self):
         casos = {"": "está vacío", "FR hip": "tiene un espacio", "a,b": "tiene una coma", "a=b": "tiene un '='",
                  "a\tb": "carácter de control", "a\x01": "carácter de control", "cadera_izquierdá": "tiene 'á'",
-                 "a:b": "tiene ':'"}
+                 ":a": "empieza con ':'"}
         for nombre, por_que in casos.items():
             with self.subTest(nombre=nombre):
                 self.assertConfigError(MINIMO + joints(names=["ok", nombre], kp=1, kd=1),
                                        "[[joints]] 'patas': names[1] =", "no es un nombre de articulación válido",
-                                       por_que, "'_', '-', '.' o '/'")
+                                       por_que, "'_', '-', '.', '/' o ':'")
 
     def test_mas_articulaciones_de_las_que_caben(self):
         from agmen.joints import max_joints

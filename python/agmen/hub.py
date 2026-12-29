@@ -69,6 +69,9 @@ def builtin_type(topic: str) -> str | None:
 # que el hub no tenga que cargar los mensajes.
 FRAME_TREE_SCHEMA = "d97346b4541ac88e"
 POSE_SCHEMAS = {"Odometry": "284dc2a8b388e10f", "Pose": "0ddd001323c61ac4", "Transform": "6d70abe3cd89424f"}
+# /frames sale cada segundo. Si lo publican dos, vale el primero mientras siga hablando: tras 3 s sin nada suyo, vale el
+# otro (RFC 0013 §5.2). Lo usan agmen frame y el panel; está aquí porque el panel no carga los marcos si no hay.
+SOURCE_GONE_S = 3.0
 
 SHAPE_MAX = 80   # caracteres por lado en el aviso de dos esquemas distintos (que no salga una línea enorme)
 

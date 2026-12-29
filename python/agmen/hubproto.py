@@ -223,14 +223,14 @@ def is_topic(target: str) -> bool:
 # La única definición: la usan [[joints]] de robot.toml (agmen.run), names= de Publisher y Subscriber y el hub.
 # Solo letras ASCII, dígitos y los signos que usan MuJoCo y URDF en la práctica: todos están en _SAFE, así que la
 # lista viaja sin '%XX'. Sin espacios, comas, '=' ni controles. Empieza con letra, dígito o '_' (no con un signo:
-# "/", "." o "-" solos no nombran nada, y un "-" al principio parece una opción de línea de comandos).
+# "/", "." o ":" solos no nombran nada, y un "-" al principio parece una opción de línea de comandos).
 # Los dos topes son provisionales (se le presentan a Adán): JOINT_NAME_MAX caracteres por nombre y
 # JOINT_NAMES_MAX caracteres en todo el campo (los nombres separados por comas).
 JOINT_NAME_MAX = 64
 JOINT_NAMES_MAX = 8192
-JOINT_CHAR_RE = re.compile(r"[A-Za-z0-9_./-]")
-JOINT_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
-JOINT_NAME_HELP = ("Usa letras (sin acentos), dígitos, '_', '-', '.' o '/', y empieza con letra, dígito o '_', "
+JOINT_CHAR_RE = re.compile(r"[A-Za-z0-9_./:-]")
+JOINT_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./:-]*")
+JOINT_NAME_HELP = ("Usa letras (sin acentos), dígitos, '_', '-', '.', '/' o ':', y empieza con letra, dígito o '_', "
                    "como en el modelo (MuJoCo o URDF), ej. \"FR_hip\" o \"brazo/codo.1\"")
 
 

@@ -731,7 +731,7 @@ nodo.publisher(JointCommand[4], "/x", names=["FR hip", "FR_thigh", "FR_calf", "F
 
 <!-- tutorial_check: error-names-espacio -->
 ```
-ValueError: Publisher en '/x': names[0] = 'FR hip' no es un nombre de articulación válido (tiene un espacio). Usa letras (sin acentos), dígitos, '_', '-', '.' o '/', y empieza con letra, dígito o '_', como en el modelo (MuJoCo o URDF), ej. "FR_hip" o "brazo/codo.1"
+ValueError: Publisher en '/x': names[0] = 'FR hip' no es un nombre de articulación válido (tiene un espacio). Usa letras (sin acentos), dígitos, '_', '-', '.', '/' o ':', y empieza con letra, dígito o '_', como en el modelo (MuJoCo o URDF), ej. "FR_hip" o "brazo/codo.1"
 ```
 
 Y si la lista no tiene tantos nombres como el tipo, Python lo dice al crear el
