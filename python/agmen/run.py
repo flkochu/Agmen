@@ -1239,9 +1239,8 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         from .frames_config import Places, check_frames, read_model
 
         places = places or Places(path.name, text, data)
-        model, model_joints, notes = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None, ())
-        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places, model, model_joints)
-        frame_warnings += notes
+        model, source = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None)
+        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places, model, source)
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
     joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
     # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al

@@ -377,7 +377,7 @@ class TestCombinaciones(Caso):
         if len(giros) > 1 or "hold_ms" in c:
             return None
         if "joint" in c:
-            return "joint" if "axis" in c and "optical" not in c else None
+            return "joint" if "optical" not in c else None      # sin axis: lo revisa check_frames
         return "fixed" if not c & {"axis", "joint_type"} else None
 
     def test_todas(self):
@@ -400,7 +400,7 @@ class TestCombinaciones(Caso):
                     self.assertIn("es una raíz, y una raíz no lleva", str(ctx.exception))
                 else:
                     self.assertEqual(fc._parse_frame(raiz, "x").parent, "")
-        self.assertEqual(valen, 2 + 8 + 12)     # topic (con o sin hold_ms); fijo: xyz × giro; joint: xyz × giro × tipo
+        self.assertEqual(valen, 2 + 8 + 24)     # topic (con o sin hold_ms); fijo: xyz × giro; joint: xyz × giro × tipo × eje
 
     def test_los_textos(self):
         self.error(BASE + marco(topic="/odom", joint="a"), "lleva topic y joint", linea=11)
@@ -564,7 +564,7 @@ class TestArbol(Caso):
                          "true, y este reemplaza al del modelo")
         with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz.*ponle parent"):
             check([F("base")])
-        with self.assertRaisesRegex(ConfigError, "forman un ciclo"):      # la raíz con parent: no pide override (§5.2)
+        with self.assertRaisesRegex(ConfigError, "'mano' cuelga de 'base', que es la raíz.*override = true"):
             check([F("base", "mano")])
         with self.assertRaisesRegex(ConfigError, r"^brazo.xml:3: modelo del robot: el nombre .*u0301"):
             fc.check_frames([], "real", ("real",), [], [], model=[F("ca\u0301mara", file="brazo.xml", line=3)])

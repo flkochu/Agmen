@@ -438,6 +438,199 @@ class TestUnion(Caso):
         self.assertIn("los <sensor> de un URDF no dan marcos", cfg.warnings[0])
 
 
+MIMIC = URDF.replace("</robot>", '''<link name="dedo2"/><joint name="pinza2" type="prismatic"><parent link="antebrazo"/>
+<child link="dedo2"/><axis xyz="0 1 0"/><limit lower="0" upper="1" effort="1" velocity="1"/>
+<mimic joint="pinza" multiplier="-1"/></joint></robot>''')
+
+
+def tabla(name: str, parent: str | None = None, **campos) -> str:
+    """Una tabla [[frame]]. Los valores se escriben con JSON, que para textos, números y listas es TOML."""
+    campos = {"name": name, **({"parent": parent} if parent else {}), **campos}
+    return "\n[[frame]]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in campos.items())
+
+
+class TestCorregirElModelo(Caso):
+    """§5.2, "Corregir desde robot.toml lo que trae el modelo": nada queda en un lugar falso sin decirlo."""
+
+    def marcos(self, cfg) -> dict:
+        return {f.name: f for f in cfg.frames}
+
+    # --- Las cámaras ---
+
+    @con_mujoco
+    def test_recalibrar_una_camara(self):
+        """Con override y solo xyz, la cámara sigue viendo al frente; y otro marco óptico colgado de ella da lo mismo."""
+        texto = TUTORIAL.read_text(encoding="utf-8")
+        for extra, optico, x in (("", "camara_optical", 0.105),
+                                 (tabla("camara", "robot", xyz=[0.11, 0, 0.02], override=True), "camara_optical", 0.11),
+                                 (tabla("otro", "camara", optical=True), "otro", 0.105),
+                                 (tabla("camara_optical", "camara", optical=True, override=True), "camara_optical", 0.105)):
+            with self.subTest(extra):
+                tree = fm.Tree(frame_tree(self.cargar(texto, RUEDAS + ODOM + extra, "robot.xml")))
+                t = tree.path(optico, "robot").resolve({})
+                for eje, ve in (((0, 0, 1), (1, 0, 0)), ((1, 0, 0), (0, -1, 0)), ((0, 1, 0), (0, 0, -1))):
+                    self.assertLess(math.dist(fm.rotate(t.rotation, eje), ve), 1e-9)       # al frente, derecha y abajo
+                self.assertLess(math.dist(t.translation, (x, 0, 0.02)), 1e-9)
+
+    # --- joint_type y axis ---
+
+    def test_toma_lo_que_no_se_escribe(self):
+        """Reemplazar al dedo, que se desliza, sin joint_type no lo vuelve giratorio; y el eje es el del modelo."""
+        eje = (0, -1 / math.sqrt(5), 2 / math.sqrt(5))
+        for campos in ({}, {"joint_type": "prismatic"}, {"axis": [0, -1, 2]}, {"axis": [0, -0.45, 0.89]}):
+            with self.subTest(campos):
+                cfg = self.cargar(URDF, BRAZO + tabla("dedo", "antebrazo", joint="pinza", xyz=[0.021, 0, 0.3], override=True,
+                                                      **campos))
+                dedo = self.marcos(cfg)["dedo"]
+                self.assertEqual((dedo.joint_type, cfg.warnings), ("prismatic", []))
+                self.assertLess(math.dist(dedo.axis, eje), 0.01)
+
+    def test_con_otro_nombre(self):
+        """En otro marco, el tipo se toma igual; el eje se pide, porque se mide en los ejes de ese marco."""
+        quieto = tabla("dedo", "antebrazo", xyz=[0, 0, 0.3], override=True)
+        mal = BRAZO + quieto + tabla("riel", "antebrazo", joint="pinza")
+        self.error(mal, "[[frame]] 'riel': falta 'axis'", "El modelo dice [0, -0.4472, 0.8944], pero en los ejes de 'dedo' (",
+                   "brazo.urdf:11)", "escríbelo en los de 'riel'", linea=linea(mal, 'name = "riel"'))
+        bien = BRAZO + tabla("riel", "antebrazo", joint="pinza", axis=[1, 0, 0]) + quieto.replace('"antebrazo"', '"riel"')
+        cfg = self.cargar(URDF, bien)
+        self.assertEqual((self.marcos(cfg)["riel"].joint_type, cfg.warnings), ("prismatic", []))
+        mal = bien.replace("axis = [1, 0, 0]", 'axis = [1, 0, 0]\njoint_type = "revolute"')
+        texto = self.error(mal, 'con joint_type = "revolute"', 'joint_type = "prismatic"', "brazo.urdf:11", "Quita joint_type",
+                           "corrígelo", linea=linea(mal, 'name = "riel"'))
+        self.assertNotIn("override", texto)          # un marco con nombre nuevo no lo acepta
+
+    def test_contradecir_al_modelo(self):
+        """Con override vale lo de robot.toml, y se avisa con los dos valores. El eje al revés también contradice."""
+        for campos, dos in (({"joint_type": "revolute"}, ('"revolute"', '"prismatic"')),
+                            ({"axis": [0, 1, -2]}, ("[0, 0.4472, -0.8944]", "[0, -0.4472, 0.8944] (al revés)")),
+                            ({"axis": [1, 0, 0], "joint_type": "revolute"}, ('"revolute" y axis = [1, 0, 0]', '"prismatic" y '))):
+            with self.subTest(campos):
+                resto = BRAZO + tabla("dedo", "antebrazo", joint="pinza", override=True, **campos)
+                aviso, = self.cargar(URDF, resto).warnings
+                for parte in (*dos, "brazo.urdf:11", "override = true", f"robot.toml:{linea(resto, 'name = ' + chr(34) + 'dedo')}: "):
+                    self.assertIn(parte, aviso)
+                self.assertIn("ya viene del modelo", self.error(resto.replace("override = true", "")))
+        # En otro perfil, el aviso no sale; y el error, sí
+        resto = BRAZO + tabla("dedo", "antebrazo", joint="pinza", override=True, axis=[1, 0, 0], profile="sim")
+        self.assertEqual(self.cargar(URDF, resto).warnings, [])
+        self.assertEqual(len(self.cargar(URDF, resto, profile="sim").warnings), 1)
+
+    def test_eje_en_un_marco_girado(self):
+        """El mismo eje físico, escrito en los ejes de un marco que robot.toml giró, no contradice al modelo."""
+        q = fm.multiply(agmen_model.load_model(self.poner(URDF).with_name("brazo.urdf")).frames[2].rotation,
+                        fm.about((0, 0, 1), math.pi / 2))
+        cfg = self.cargar(URDF, BRAZO + tabla("antebrazo", "brazo", joint="codo", quat=q, axis=[0, -1, 0], override=True))
+        self.assertEqual(cfg.warnings, [])
+
+    @con_mujoco
+    def test_eje_al_reves_en_uno_que_no_cabe(self):
+        base = ('<mujoco><worldbody><body name="base"><joint name="x" type="slide" axis="1 0 0"/><joint name="giro" axis="0 0 1"/>'
+                '<geom size=".1"/></body></worldbody></mujoco>')
+        riel = tabla("riel", "world", joint="x", axis=[1, 0, 0])
+        for eje, partes in (([0, 0, -1], ("[0, 0, -1]", "(al revés)")), ([0, 1, 0], ("[0, 1, 0]", "axis = [0, 0, 1]"))):
+            self.error(grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro", axis=eje), *partes, "Quita axis",
+                       "o agrega override = true", modelo=base, nombre="b.xml")
+        cfg = self.cargar(base, grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro"), "b.xml")
+        self.assertEqual((cfg.warnings, [f.joint_type for f in cfg.frames]), ([], ["", "prismatic", "revolute"]))
+
+    def test_sin_modelo_es_lo_de_siempre(self):
+        toml = self.poner(URDF, BRAZO + tabla("raiz") + tabla("x", "raiz", joint="codo", axis=[0, 0, 1]))
+        sin = toml.read_text(encoding="utf-8").replace('model = "brazo.urdf"\n', "")
+        toml.write_text(sin, encoding="utf-8")
+        self.assertEqual(load_config(toml).frames[1].joint_type, "revolute")
+        toml.write_text(sin.replace("axis = [0, 0, 1]\n", ""), encoding="utf-8")
+        with self.assertRaisesRegex(ConfigError, r"^robot\.toml:\d+: \[\[frame\]\] 'x': falta 'axis'.*No hay uno por defecto"):
+            load_config(toml)
+
+    # --- Articulaciones que ya no mueven nada ---
+
+    def test_articulacion_que_ya_no_mueve_nada(self):
+        for campos, partes in (({"xyz": [0, 0, 0.4]}, ("que está fijo", 'escribe joint = "codo"')),
+                               ({"topic": "/a"}, ("que sale solo de /a",)),
+                               ({"joint": "hombro2", "axis": [1, 0, 0]}, ("que se mueve solo con 'hombro2'", "otro [[frame]]"))):
+            with self.subTest(campos):
+                resto = BRAZO.replace('"pinza"', '"pinza", "hombro2"') + tabla("antebrazo", "brazo", override=True, **campos)
+                if "joint" not in campos:
+                    resto = resto.replace(', "hombro2"', "")
+                aviso, = self.cargar(URDF, resto).warnings
+                for parte in ("la articulación 'codo' está en [[joints]]", "reemplazó a 'antebrazo'", "se enteran", *partes):
+                    self.assertIn(parte, aviso)
+                self.assertTrue(aviso.startswith(f"robot.toml:{linea(resto, 'antebrazo')}: "), aviso)
+        # Si no está en [[joints]], o el marco quedó fuera (y ya tiene su aviso), no se dice
+        cfg = self.cargar(URDF, BRAZO.replace('"codo", ', "") + tabla("antebrazo", "brazo", xyz=[0, 0, 0.4], override=True))
+        self.assertEqual(cfg.warnings, [])
+        cfg = self.cargar(TestUnion.BOLA, BRAZO.replace('"codo", ', ""))
+        self.assertEqual(len(cfg.warnings), 1)
+
+    @con_mujoco
+    def test_base_plana_con_un_solo_marco(self):
+        """Seguir solo el giro deja a la base en el origen: se dice con sus dos deslizamientos. También en frame list."""
+        base = ('<mujoco><worldbody><body name="base"><joint name="x" type="slide" axis="1 0 0"/><joint name="y" type="slide" '
+                'axis="0 1 0"/><joint name="giro" axis="0 0 1"/><geom size=".1"/></body></worldbody></mujoco>')
+        toml = self.poner(base, grupo_de("x", "y", "giro") + tabla("base", "world", joint="giro", axis=[0, 0, 1]), "b.xml")
+        aviso, = load_config(toml).warnings
+        self.assertIn("las articulaciones 'x', 'y' están en [[joints]] y en el modelo, y ya no mueven ningún marco", aviso)
+        self.assertIn("'giro'", aviso)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["frame", "list", str(toml)]), 0)
+        self.assertIn("ya no mueven ningún marco", err.getvalue())
+
+    # --- La raíz ---
+
+    def test_raiz_sin_topic(self):
+        """La raíz de un URDF con parent y nada más queda fija, y se avisa con las dos salidas."""
+        odom = BRAZO + tabla("odom")
+        aviso, = self.cargar(URDF, odom + tabla("base", "odom")).warnings
+        for parte in ("'base', la raíz del modelo", "fija en 'odom'", "topic = ", "xyz = [0, 0, 0]"):
+            self.assertIn(parte, aviso)
+        for campos in ({"xyz": [0, 0, 0]}, {"rpy_deg": [0, 0, 0]}, {"topic": "/odom"}):
+            self.assertEqual(self.cargar(URDF, odom + tabla("base", "odom", **campos)).warnings, [], campos)
+
+    @con_mujoco
+    def test_world_colgado_de_su_robot(self):
+        """El mundo no cuelga del robot: ni directo, ni por un marco del robot, ni por uno de robot.toml."""
+        texto = TUTORIAL.read_text(encoding="utf-8")
+        libre = tabla("odom") + tabla("robot", "odom", topic="/odom")
+        for extra, partes in ((tabla("world", "robot"), ("'robot' cuelga de 'world'",)),
+                              (libre + tabla("world", "robot", xyz=[0, 0, 0]), ("'robot' cuelga de 'world'",)),
+                              (libre + tabla("world", "imu", topic="/w"), ("'imu' cuelga de 'world'",)),
+                              (libre + tabla("mesa", "imu") + tabla("world", "mesa"), ("'mesa' (que cuelga de 'imu')",))):
+            with self.subTest(extra):
+                self.error(RUEDAS + extra, "'world' cuelga de", "es al revés", "override = true", *partes, modelo=texto,
+                           nombre="robot.xml", linea=linea(RUEDAS + extra, 'name = "world"', "robot.xml"))
+        self.cargar(texto, RUEDAS + libre + tabla("world", "robot", override=True), "robot.xml")
+        self.cargar(texto, RUEDAS + libre + tabla("mapa") + tabla("world", "mapa"), "robot.xml")
+
+    # --- <mimic> ---
+
+    def test_reemplazar_un_dedo_con_mimic(self):
+        """La misma articulación mueve a los dos dedos en el modelo: reemplazar a cualquiera, o a los dos, no choca."""
+        for dedos in (("dedo",), ("dedo2",), ("dedo", "dedo2")):
+            with self.subTest(dedos):
+                cfg = self.cargar(MIMIC, BRAZO + "".join(tabla(d, "antebrazo", joint="pinza", xyz=[0, 0, 0.3], override=True)
+                                                         for d in dedos))
+                m = self.marcos(cfg)
+                self.assertEqual((cfg.warnings, m["dedo2"].axis), ([], (0, -1, 0)))      # al revés que su líder
+                self.assertGreater(m["dedo"].axis[2], 0)
+        self.error(BRAZO + tabla("dedo", "antebrazo", joint="pinza", override=True) + tabla("otro", "base", joint="pinza",
+                                                                                            axis=[1, 0, 0]),
+                   "'pinza' mueve a dos marcos", modelo=MIMIC)
+
+    # --- La línea ---
+
+    def test_linea_de_model_dentro_de_un_texto(self):
+        toml = self.poner(URDF)
+        toml.write_text('robot.model = "no.urdf"\nrobot.name = """\nmodel = "no.urdf"\n"""\n'
+                        '[[node]]\nname = "a"\ncmd = "b"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ConfigError, r"^robot\.toml: \[robot\] model: "):     # sin línea, antes que una falsa
+            load_config(toml)
+        toml.write_text("[robot]\nname = \'\'\'\nmodel = \"no.urdf\"\n\'\'\'\nmodel = \"no.urdf\"\n"
+                        '[[node]]\nname = "a"\ncmd = "b"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ConfigError, r"^robot\.toml:5: \[robot\] model: "):
+            load_config(toml)
+
+
 class TestErrores(Caso):
     def test_la_ruta(self):
         toml = self.poner(URDF)
