@@ -4106,7 +4106,8 @@ class TestNombresDeNodoLargosORaros(LinkCase):
                                                                  for x in launcher.logs.since(0)[0]), 15), "sus logs")
                 nodo.stop()
                 self.assertTrue(self.esperar_estado(nodo, "detenido"), nodo.state)
-        self.assertFalse(self.vivo("motor") or self.vivo("imu"))
+        # (En Windows, vivo() mira el último latido: un nodo recién detenido parece vivo hasta que vence la ventana.)
+        self.assertTrue(self.espera(lambda: not self.vivo("motor") and not self.vivo("imu")), "quedaron nodos vivos")
         self.assertFalse([t for t, _ in self.said if "inesperado" in t], self.said)
 
     def rechazo(self, laptop: tuple, robot: tuple) -> tuple[str, str]:
