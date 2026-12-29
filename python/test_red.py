@@ -24,6 +24,7 @@ from unittest import mock
 from agmen import hub as H
 from agmen import hubproto as hp
 from agmen import pubsub, wire
+from puertos_prueba import puerto_libre
 
 TOPE_S = 8.0
 
@@ -43,14 +44,6 @@ class Grande(wire.Message):         # arrow: por TCP
 
 
 BIG = bytes(range(256)) * 400       # 100 KiB: más que un datagrama
-
-
-def free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 def until(cond, tope=TOPE_S, every=None):
@@ -82,7 +75,7 @@ class Hub:
     """Un hub en un hilo, y un proceso "puente" a mano que le repite `red` y las entradas de fuera."""
 
     def __init__(self, net_ip: str | None = None):
-        self.addr = f"127.0.0.1:{free_port()}"
+        self.addr = f"127.0.0.1:{puerto_libre()}"
         self.logs: list[str] = []
         p = env(AGMEN_NET_IP=net_ip)
         try:

@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 from agmen.run import ConfigError, Printer, load_config
+from puertos_prueba import puerto_libre
 
 MINIMO = '[robot]\nname = "r"\n\n[[node]]\nname = "motor"\ncmd = "./build/bin/motor --rate 10"\n'
 
@@ -1674,7 +1675,6 @@ class TestJoints(unittest.TestCase):
     def test_hub_de_verdad_con_joints(self):
         """De punta a punta: un hub con lo que le pasa agmen run. JointState[12] en el state del grupo no
         es "no declarado"; Imu en el command avisa como un [[topic]] con type."""
-        import socket
 
         import agmen
         from agmen import hub as H
@@ -1686,10 +1686,7 @@ class TestJoints(unittest.TestCase):
         cmd = next(n for n in cfg.nodes if n.name == "hub").cmd
         esperados = H.parse_expected([cmd[i + 1] for i, a in enumerate(cmd) if a == "--expect"],
                                      [cmd[i + 1] for i, a in enumerate(cmd) if a == "--require"])
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        addr = f"127.0.0.1:{s.getsockname()[1]}"
-        s.close()
+        addr = f"127.0.0.1:{puerto_libre()}"
         logs: list[str] = []
         hub = H.Hub(addr, esperados, log=logs.append, grace_s=0.0)
         stop = threading.Event()

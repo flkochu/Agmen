@@ -18,7 +18,6 @@ import json
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -30,20 +29,15 @@ for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 EXE = ".exe" if sys.platform == "win32" else ""
 BIN = ROOT / "build" / "bin"
 
 
-def free(kind) -> str:
-    """Una dirección libre: no choca con otro agmen."""
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return f"127.0.0.1:{s.getsockname()[1]}"
-
-
-HTTP, LISTEN = free(socket.SOCK_STREAM), free(socket.SOCK_DGRAM)
+HTTP, LISTEN = f"127.0.0.1:{puerto_libre()}", f"127.0.0.1:{puerto_libre()}"
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
-       "AGMEN_HUB": free(socket.SOCK_DGRAM)}
+       "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
 failed = False
 REQUIRED = "--required" in sys.argv
 VERSION = "0.8.0"   # @foxglove/ws-protocol

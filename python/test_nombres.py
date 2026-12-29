@@ -37,6 +37,7 @@ from agmen import hubproto as hp
 from agmen import tables as T
 from agmen.msgs import Imagen, JointCommand, JointState
 from agmen.run import ConfigError, load_config, prepare_hub
+from puertos_prueba import puerto_libre
 
 ROOT = Path(__file__).resolve().parent.parent
 TOPE_S = 10.0
@@ -60,14 +61,6 @@ def until(cond, tope=TOPE_S, every=None):
     return cond()
 
 
-def free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
 def joints_del_rfc(require=False, extra=()):
     """Lo que agmen run le pasa al hub para el [[joints]] del RFC."""
     names = [f"/patas/cmd={','.join(PATAS)}", f"/patas/estado={','.join(PATAS)}", *extra]
@@ -79,8 +72,8 @@ class HubEnMemoria(unittest.TestCase):
 
     def nuevo_hub(self, joints=None, cls=H.Hub):
         self.logs: list[str] = []
-        self.hub = cls(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0, joints=joints) \
-            if cls is H.Hub else cls(f"127.0.0.1:{free_port()}", log=self.logs.append, grace_s=0.0)
+        self.hub = cls(f"127.0.0.1:{puerto_libre()}", log=self.logs.append, grace_s=0.0, joints=joints) \
+            if cls is H.Hub else cls(f"127.0.0.1:{puerto_libre()}", log=self.logs.append, grace_s=0.0)
         self.addCleanup(self.hub.sock.close)
         self.sent: list[bytes] = []
         self.hub._send = lambda data, addr: self.sent.append(data)
@@ -256,7 +249,7 @@ class TestFormato(unittest.TestCase):
                          f"machine=robot addr=127.0.0.2:7000 solo=x".encode())
 
     def test_el_estado_sin_names_es_el_de_siempre(self):
-        hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None, joints=joints_del_rfc())
+        hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda _: None, joints=joints_del_rfc())
         self.addCleanup(hub.sock.close)
         hub._send = lambda *a: None
         hub.handle(hp.encode("pub", id="a", node="n", pid=1, topic="/patas/cmd", schema=S12, type="JointCommand",
@@ -699,7 +692,7 @@ class TestHubAnterior(HubEnMemoria):
 
 class HubProceso:
     def __init__(self, case, *args):
-        self.addr = f"127.0.0.1:{free_port()}"
+        self.addr = f"127.0.0.1:{puerto_libre()}"
         env = dict(os.environ, PYTHONPATH=str(ROOT / "python"), PYTHONIOENCODING="utf-8")
         self.p = subprocess.Popen([sys.executable, "-m", "agmen", "hub", "--listen", self.addr, *args],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True,
@@ -815,7 +808,7 @@ class TestAgmenRun(unittest.TestCase):
                           f'env = {{ AGMEN_BACKEND = "pure" }}\n')
             (Path(d) / "robot.toml").write_text(robot, encoding="utf-8")
             env = dict(os.environ, PYTHONPATH=str(ROOT / "python"), PYTHONIOENCODING="utf-8",
-                       AGMEN_HUB=f"127.0.0.1:{free_port()}")
+                       AGMEN_HUB=f"127.0.0.1:{puerto_libre()}")
             kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
             p = subprocess.Popen([sys.executable, "-m", "agmen", "run", str(Path(d) / "robot.toml"), "--no-web"],
                                  cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True,
@@ -890,7 +883,7 @@ class TestEntreComputadorasSinRed(unittest.TestCase):
             self.assertIn(frag, str(ctx.exception))
 
     def test_local_table_lleva_names_del_estado(self):
-        hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None)
+        hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda _: None)
         self.addCleanup(hub.sock.close)
         hub._send = lambda *a: None
         hub.handle(hp.encode("pub", id="a", node="politica", pid=1, topic="/patas/cmd", schema=S12,
@@ -1045,7 +1038,7 @@ class TestLineaDeSiempre(unittest.TestCase):
         """Compatibilidad hacia atrás: el hub de 3a33553 recibe una línea con names= y la acepta sin chistar."""
         viejo = cargar_anterior("hub", "_hub_anterior_ataque")
         self.addCleanup(sys.modules.pop, "agmen._hub_anterior_ataque", None)
-        hub = viejo.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None, grace_s=0.0)
+        hub = viejo.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda _: None, grace_s=0.0)
         self.addCleanup(hub.sock.close)
         enviado = []
         hub._send = lambda data, addr: enviado.append(data)
@@ -1440,7 +1433,7 @@ class TestHubProcesoRequire(unittest.TestCase):
         for args, frag in casos:
             with self.subTest(args=args):
                 env = dict(os.environ, PYTHONPATH=str(ROOT / "python"), PYTHONIOENCODING="utf-8")
-                r = subprocess.run([sys.executable, "-m", "agmen", "hub", "--listen", f"127.0.0.1:{free_port()}",
+                r = subprocess.run([sys.executable, "-m", "agmen", "hub", "--listen", f"127.0.0.1:{puerto_libre()}",
                                     *args], capture_output=True, text=True, encoding="utf-8", env=env, timeout=30)
                 self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
                 self.assertIn(frag, r.stdout + r.stderr)
@@ -1498,7 +1491,7 @@ class TestAgmenRunLlegaElBueno(unittest.TestCase):
             (Path(d) / "lector.py").write_text(LECTOR, encoding="utf-8")
             (Path(d) / "robot.toml").write_text(robot_extra, encoding="utf-8")
             env = dict(os.environ, PYTHONPATH=str(ROOT / "python"), PYTHONIOENCODING="utf-8",
-                       AGMEN_HUB=f"127.0.0.1:{free_port()}")
+                       AGMEN_HUB=f"127.0.0.1:{puerto_libre()}")
             kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
             p = subprocess.Popen([sys.executable, "-m", "agmen", "run", str(Path(d) / "robot.toml"), "--no-web"],
                                  cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True,
@@ -1925,7 +1918,7 @@ class TestServeNoSeCae(unittest.TestCase):
                     raise type(kind, (Exception,), {})(f"falla \x1b[2J\u202e {'x' * 500}")
                 return super().handle(data, addr, now)
 
-        hub = Fragil(f"127.0.0.1:{free_port()}", log=logs.append, grace_s=0.0)
+        hub = Fragil(f"127.0.0.1:{puerto_libre()}", log=logs.append, grace_s=0.0)
         stop = threading.Event()
         hilo = threading.Thread(target=hub.serve, args=(stop,), daemon=True)
         hilo.start()
@@ -1961,7 +1954,7 @@ class TestErrorLargoPorElPuente(unittest.TestCase):
         a = tuple(f"{i:04d}" + "a" * 60 for i in range(100))
         b = a[:50] + tuple(f"{i:04d}" + "b" * 60 for i in range(50, 120))
         joints = [H.JointNames(self.TOPIC, b)] if contra_toml else None
-        hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None, joints=joints)
+        hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda _: None, joints=joints)
         self.addCleanup(hub.sock.close)
         sent: list[bytes] = []
         hub._send = lambda data, addr: sent.append(data)
@@ -2008,7 +2001,7 @@ class TestErrorLargoPorElPuente(unittest.TestCase):
                 self.assertIn(msg, aviso)
 
     def test_el_principio_sigue_siendo_el_del_rfc(self):
-        hub = H.Hub(f"127.0.0.1:{free_port()}", log=lambda _: None, joints=joints_del_rfc())
+        hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda _: None, joints=joints_del_rfc())
         self.addCleanup(hub.sock.close)
         sent: list[bytes] = []
         hub._send = lambda data, addr: sent.append(data)

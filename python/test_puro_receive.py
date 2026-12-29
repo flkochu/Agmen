@@ -11,7 +11,6 @@ import contextlib
 import io
 import os
 import signal
-import socket
 import threading
 import time
 import types
@@ -22,6 +21,7 @@ from unittest import mock
 
 from agmen import hub as H
 from agmen import pubsub, wire
+from puertos_prueba import puerto_libre
 
 TICK = 0.015625   # time.monotonic() de Windows con Python <= 3.12: pasos de 15.625 ms
 
@@ -38,12 +38,6 @@ class Grande(wire.Message):         # codificación arrow (bytes): por TCP
     SCHEMA = "PuroGrande{u32 w;bytes data}"
     w: int
     data: bytes
-
-
-def puerto_libre() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def esperar(cond, tope=10.0):

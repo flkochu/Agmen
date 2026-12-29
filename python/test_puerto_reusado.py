@@ -23,6 +23,7 @@ from agmen import hub as H
 from agmen import hubproto as hp
 from agmen.msgs import Imagen
 from agmen.node import Node, _PureNode
+from puertos_prueba import puerto_libre
 
 
 @dataclass
@@ -49,9 +50,7 @@ class _Casos:
     Sub = Pub = None
 
     def setUp(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            self.addr = f"127.0.0.1:{s.getsockname()[1]}"
+        self.addr = f"127.0.0.1:{puerto_libre()}"
         self.hub = H.Hub(self.addr, [], log=lambda _t: None, grace_s=0.3)
         self.stop = threading.Event()
         hilo = threading.Thread(target=self.hub.serve, args=(self.stop,), daemon=True)

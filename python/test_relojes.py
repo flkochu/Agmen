@@ -9,7 +9,6 @@ Nada depende de la hora real de esta máquina: las horas se inyectan (relojes de
 from __future__ import annotations
 
 import json
-import socket
 import time
 import unittest
 import warnings
@@ -23,6 +22,7 @@ from agmen import hub as H
 from agmen import hubproto as hp
 from agmen import relojes as R
 from agmen import tables as T
+from puertos_prueba import puerto_libre
 
 MS = 1_000_000
 BASE = 1_700_000_000_000_000_000   # una hora de pared cualquiera (ns)
@@ -363,11 +363,7 @@ class TestDeVerdad(TA.ServerCase):
 # ===========================================================================
 
 def hub_de_prueba() -> H.Hub:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    hub = H.Hub(f"127.0.0.1:{port}", log=lambda t: None)
+    hub = H.Hub(f"127.0.0.1:{puerto_libre()}", log=lambda t: None)
     hub._sent = []
     hub._send = lambda data, addr: hub._sent.append(data)
     return hub

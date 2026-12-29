@@ -29,23 +29,7 @@ from agmen import wire, ws  # noqa: E402
 from agmen.panel import MotorCommand, Panel, Teleop  # noqa: E402
 from agmen.panel.bridge import client_json  # noqa: E402
 from agmen.pubsub import Publisher  # noqa: E402
-
-
-def free_udp() -> int:
-    """Un puerto libre en UDP **y en TCP**: el panel escucha en los dos (los
-    mensajes arrow llegan por TCP al mismo puerto). Antes solo se revisaba UDP,
-    y si una conexión TCP de otra prueba usaba ese número, el panel no podía
-    abrir su TCP (Address already in use; pasó en el CI de Linux)."""
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u, \
-                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t:
-            u.bind(("127.0.0.1", 0))
-            port = u.getsockname()[1]
-            try:
-                t.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
+from puertos_prueba import puerto_libre  # noqa: E402
 
 
 def recv_all(s: socket.socket) -> str:
@@ -135,7 +119,7 @@ class PanelCase(unittest.TestCase):
     teleop_target = None
 
     def setUp(self):
-        self.listen = f"127.0.0.1:{free_udp()}"
+        self.listen = f"127.0.0.1:{puerto_libre()}"
         teleop = Teleop(self.teleop_target, 0.8) if self.teleop_target else None
         self.panel = Panel(self.http, self.listen, "prueba", None, teleop, topics=False)
         self.panel.start()
@@ -1251,7 +1235,7 @@ class TestClave(PanelCase):
     saltar el firewall de Windows); la regla de cuándo hay clave se prueba arriba."""
 
     def setUp(self):
-        self.listen = f"127.0.0.1:{free_udp()}"
+        self.listen = f"127.0.0.1:{puerto_libre()}"
         self.panel = Panel("127.0.0.1:0", self.listen, "prueba", None, None, topics=False, token="clave-de-prueba-123")
         self.panel.start()
         self.base = f"127.0.0.1:{self.panel.port}"
@@ -1595,7 +1579,7 @@ class TestFoxglove(PanelCase):
         from agmen import msgs
 
         # Un mundo aparte: con teleoperación, que PanelCase arma en setUp.
-        self.panel.teleop = Teleop(f"127.0.0.1:{free_udp()}", 0.8)
+        self.panel.teleop = Teleop(f"127.0.0.1:{puerto_libre()}", 0.8)
         frames = [msgs.Frame(name="r")] + [msgs.Frame(name=f"m{i}", parent="r") for i in range(50)]
         self.pub(msgs.FrameTree, "/frames").publish(msgs.FrameTree(frames=frames))
         time.sleep(0.3)

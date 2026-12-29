@@ -29,6 +29,7 @@ from agmen import machines
 from agmen.machines import DEFAULT_PORT, lan_addresses, placement, split_host, these_are_here
 from agmen.machines import Place, and_names, check_hosts, place_machines, placement_lines, remote_error
 from agmen.run import ConfigError, Launcher, load_config
+from puertos_prueba import puerto_libre
 
 ROOT = Path(__file__).resolve().parents[1]
 AJENA = "192.0.2.10"
@@ -318,9 +319,7 @@ class TestMaquinasEnLaLineaDeComandos(unittest.TestCase):
     def remoto(self):
         """Un host:puerto que SI es de aqui (127.0.0.1) pero AGMEN_REMOTE_HOSTS lo vuelve "otra computadora",
         con un puerto donde no escucha nadie: agmen run lo intenta y recibe "conexion rechazada"."""
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.puerto_cerrado = s.getsockname()[1]
+        self.puerto_cerrado = puerto_libre()
         return f"127.0.0.1:{self.puerto_cerrado}"
 
     CLAVE = "kq3f-9xm2-7tdw"

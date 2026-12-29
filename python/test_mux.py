@@ -18,6 +18,7 @@ from agmen import wire
 from agmen.mux import Mux, MuxInput, parse_input
 from agmen.pubsub import RawSubscriber
 from agmen.run import ConfigError, load_config
+from puertos_prueba import puerto_libre
 
 
 @dataclass
@@ -1707,10 +1708,7 @@ class TestMotorDelTutorial(unittest.TestCase):
         import subprocess
         import time
 
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
+        port = puerto_libre()
         p = subprocess.Popen([str(_motor_bin()), "--escuchar", f"127.0.0.1:{port}", "2.5"], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         self.addCleanup(lambda: p.poll() is None and p.kill())
@@ -1781,10 +1779,7 @@ class TestMuxContraUnHubReal(unittest.TestCase):
         import os
         from unittest import mock
 
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        self.puerto = s.getsockname()[1]
-        s.close()
+        self.puerto = puerto_libre()
         p = mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{self.puerto}"})
         p.start()
         self.addCleanup(p.stop)
