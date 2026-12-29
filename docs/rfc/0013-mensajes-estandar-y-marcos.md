@@ -395,6 +395,7 @@ enum NumericType : u8 {          # foxglove.NumericType
     INT32 = 6
     FLOAT32 = 7
     FLOAT64 = 8
+    FLOAT16 = 9                  # §5.3
 }
 
 struct PackedElementField {         # foxglove.PackedElementField
@@ -1060,6 +1061,22 @@ revisión halló marcos falsos sin aviso).**
   marcos fijos es el del último `/frames`.
 - Hasta el bloque 5, un topic `/tf` propio no se ofrece aparte ni se mezcla, y el aviso lo
   dice. `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
+
+### 5.3 Lo que quedó por decidir en el bloque 5
+
+Las votó un consejo de tres agentes la noche del 2026-12-29, por delegación de Adán, que
+puede revertirlas. Las dos, 3 votos de 3.
+
+- **`NumericType` lleva `FLOAT16 = 9`.** Foxglove lo agregó en su SDK 0.32.0 y §3.5 promete
+  sus mismos campos. Agregarlo después de publicar sería peor: el `schema_id` no cambia y un
+  nodo anterior rechazaría la nube completa. NumPy lo lee sin copiar; C++20 no trae un
+  decimal de 16 bits, así que ahí cada quien lo convierte. **Un puente con ROS 2 traduce por
+  nombre, nunca por número**: en su `PointField`, el 9 es `INT64`.
+- **En C++, un `tensor` sin llenar nace con sus dimensiones en cero, como en Python**: lo
+  escribe `agmen gen`. Antes nacía sin forma, y publicar un `JointTrajectory` con solo
+  `positions` lanzaba una excepción. No cambia los bytes ni el `schema_id`. Se descartó que
+  el núcleo aceptara un tensor sin forma: escondería uno que perdió sus datos por error. Hay
+  que volver a generar los `.hpp` que usen `tensor`.
 
 ## 6. Las partes difíciles
 
