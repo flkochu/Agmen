@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agmen.model import ModelError, load_model
+from agmen.model import ModelError, _quiet, load_model
 
 RAIZ = Path(__file__).resolve().parent.parent
 ROBOT_XML = RAIZ / "examples" / "sim" / "robot.xml"
@@ -547,8 +547,19 @@ class TestArchivo(Base):
             with self.assertRaisesRegex(ModelError, "no es un archivo normal"):
                 load_model(ruta)
         if HAY_MUJOCO:
-            with self.assertRaisesRegex(ModelError, r"tubo\.urdf: no es un archivo normal"):
-                self.leer('<mujoco><include file="tubo.urdf"/></mujoco>')
+            # un include, un submodelo (y lo suyo), y una malla: MuJoCo también se quedaría esperando
+            for d in ("d", "s/d"):
+                (self.dir / d).mkdir(parents=True)
+                os.mkfifo(self.dir / d / f"tubo_{d[0]}.stl")
+            self.archivo('<mujoco><compiler meshdir="d"/><asset><mesh file="tubo_s.stl"/></asset></mujoco>', "s/sub.xml")
+            for texto, tubo in (('<include file="tubo.urdf"/>', "tubo.urdf"),
+                                ('<asset><model name="s" file="tubo.urdf"/></asset>', "tubo.urdf"),
+                                ('<asset><model name="s" file="s/sub.xml"/></asset>', "tubo_s.stl"),
+                                ('<asset><mesh file="d/tubo_d.stl"/></asset>', "tubo_d.stl"),
+                                ('<compiler assetdir="d"/><asset><mesh name="m" file="tubo_d.stl"/></asset><worldbody><body name="b">'
+                                 '<joint name="j" axis="0 0 0"/><geom type="mesh" mesh="m"/></body></worldbody>', "tubo_d.stl")):
+                with self.subTest(texto), self.assertRaisesRegex(ModelError, re.escape(tubo) + "', que no es un archivo normal"):
+                    self.leer(f"<mujoco>{texto}</mujoco>")
 
     def test_tope_de_tamano(self):
         with mock.patch("agmen.model._MAX_BYTES", 1 << 20):
@@ -698,7 +709,8 @@ class TestMJCF(Base):
                       '<hfield name="h" file="h.png" size="1 1 1 1"/><texture type="2d" file="d\\t.png"/>'
                       '<texture name="c" type="cube" file="c.png" gridsize="3 4" gridlayout=".U..LFRB.D.."/>'
                       '<texture name="s" type="skybox" fileright="a.png" fileup="b.png"/><material name="q" texture="t"/>'
-                      '<skin name="k" file="k.skn"/></asset><worldbody><geom type="hfield" hfield="h"/><body name="b" pos="1 2 3">'
+                      '<skin name="k" file="k.skn"/><skin file="k2.skn"/></asset>'
+                      '<worldbody><geom type="hfield" hfield="h"/><body name="b" pos="1 2 3">'
                       '<joint name="j"/><geom type="mesh" mesh="m" material="q"/><geom type="box" mesh="n"/></body></worldbody></mujoco>')
         self.assertEqual((marcos(m)["b"].translation, m.joints), ((1, 2, 3), ("j",)))
 
@@ -842,6 +854,100 @@ class TestMJCF(Base):
         self.falla('<mujoco><compiler alignfree="true" fusestatic="true"/><worldbody><body name="b"><freejoint/><geom size="1"/>'
                    '<body name="c"/></body></worldbody></mujoco>', "alignfree junto con fusestatic", nombre="robot.xml")
 
+    def test_attach(self):
+        """Un submodelo se lee igual que con MuJoCo, con prefix y sin él, y con alignfree en cualquiera de los dos lados:
+        ahí manda el <compiler> del submodelo. Sin las mallas sale lo mismo, o un error si hacen falta."""
+        import mujoco
+        alig, geoms, tetra = 'alignfree="true"', 'inertiafromgeom="true"', "v 1 2 3\nv 2 2 3\nv 1 4 3\nv 1 2 6\n"
+        casos = [(p, c, s, j, malla) for p, c in (("", ""), ("p-", ""), ("p-", alig)) for s in ("", alig, geoms, f"{alig} {geoms}")
+                 for j in ("", 'align="true"', 'align="false"') for malla in (False, True)]
+        for prefijo, principal, sub, junta, malla in casos:
+            geom = 'type="mesh" mesh="m" pos="1 0 0"' if malla else 'type="box" size="1 2 3" pos="1 0 0" euler="10 20 30"'
+            self.archivo(f'<mujoco><compiler {sub}/><asset><mesh name="m" file="m.obj"/></asset><worldbody><body name="h" pos="0 0 5">'
+                         f'<freejoint name="f" {junta}/><geom {geom}/><site name="s" pos="1 2 3"/></body><body name="g"/></worldbody>'
+                         '</mujoco>', "sub.xml")
+            ruta = self.archivo(f'<mujoco><compiler {principal}/><asset><model name="s" file="sub.xml"/></asset><worldbody>'
+                                f'<frame pos="1 1 1" euler="10 0 0"><attach model="s" body="h" prefix="{prefijo}"/></frame>'
+                                '<body name="a"><joint name="j"/><geom size="1"/></body></worldbody></mujoco>')
+            with self.subTest(prefijo=prefijo, principal=principal, sub=sub, junta=junta, malla=malla):
+                self.archivo(tetra + "f 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n", "m.obj")
+                con = load_model(ruta)
+                with _quiet(mujoco):                     # con prefix vacío, MuJoCo 4 avisa
+                    self.contra_mujoco(con, *self.mujoco(ruta), veces=2)
+                (self.dir / "m.obj").unlink()
+                alineado = "true" in junta or (not junta and alig in sub)
+                self.assertEqual(marcos(con)[f"{prefijo}s"].translation != (1, 2, 3), alineado)
+                if alineado and malla:
+                    with self.assertRaisesRegex(ModelError, f"{prefijo}h' usa align.*mallas"):
+                        load_model(ruta)
+                elif not alineado:
+                    self.assertEqual(load_model(ruta), con)
+
+    def test_attach_con_articulacion_y_mallas_que_no_estan(self):
+        """También un submodelo de un submodelo, y sin nada que sostenga la masa del cuerpo más que la malla."""
+        malla = '<asset><mesh name="m" file="no.stl"/>{}</asset>'
+        self.archivo("<mujoco>" + malla.format("") + '<worldbody><body name="h"><joint name="j" ref="30"/><geom type="mesh" mesh="m"/>'
+                     '<site name="s" pos="1 2 3"/></body></worldbody></mujoco>', "chico.xml")
+        self.archivo("<mujoco>" + malla.format('<model name="u" file="chico.xml"/>') + '<worldbody><body name="g" pos="0 0 1">'
+                     '<joint name="k"/><geom type="mesh" mesh="m"/><attach model="u" body="h" prefix="p-"/></body></worldbody></mujoco>',
+                     "sub.xml")
+        texto = ('<mujoco><asset><model name="u" file="sub.xml"/></asset><worldbody><attach model="u" body="g" prefix="q-"/>'
+                 '</worldbody></mujoco>')
+        m = self.leer(texto)
+        m.check()
+        self.assertEqual([(f.name, f.parent, f.kind) for f in m.frames],
+                         [("world", "", "fixed"), ("q-g", "world", "joint"), ("q-p-h", "q-g", "joint"), ("q-p-s", "q-p-h", "fixed")])
+        for nombre in ("sub.xml", "chico.xml"):
+            t = (self.dir / nombre).read_text(encoding="utf-8")
+            self.archivo(t.replace('<mesh name="m" file="no.stl"/>', "").replace('type="mesh" mesh="m"', 'size="1"'), nombre)
+        self.contra_mujoco(m, *self.mujoco(self.dir / "robot.xml"))
+
+    def test_fusestatic_con_alignfree(self):
+        """Solo es un error si al fundir los hijos el cuerpo libre se queda solo, y si alguien pidió alignfree."""
+        self.archivo('<mujoco><compiler alignfree="true"/><worldbody><body name="b"><freejoint/><geom size="1"/><body name="c">'
+                     '<geom size="1"/></body></body></worldbody></mujoco>', "sub.xml")
+        self.falla('<mujoco><compiler fusestatic="true"/><asset><model name="s" file="sub.xml"/></asset><worldbody>'
+                   '<attach model="s" body="b" prefix="p-"/></worldbody></mujoco>', "'p-b' usa alignfree junto con fusestatic",
+                   nombre="robot.xml")
+        for alinear, dentro in (("", ""), (' alignfree="true"', '<body><joint name="j"/><geom size="1"/></body>')):
+            m = self.leer(f'<mujoco><compiler fusestatic="true"{alinear}/><worldbody><body name="b"><freejoint/><geom size="1"/>'
+                          f'<body name="c" pos="1 2 3"><geom size="1"/>{dentro}</body></body></worldbody></mujoco>')
+            self.assertEqual(marcos(m)["c"].translation, (1, 2, 3))
+
+    def test_include_que_no_sirve(self):
+        """Buscar en qué línea está cada cosa no tumba nada: si el modelo está mal, lo dice MuJoCo."""
+        for d in ("rob", "ok/sub", "sub", "dir/sub/b.xml"):
+            (self.dir / d).mkdir(parents=True)
+        for archivo in ("a" * 300, "no_esta.xml", "sub", "a&#1;b.xml"):
+            self.falla(f'<mujoco><include file="{archivo}"/></mujoco>', nombre="robot.xml")
+        self.falla('<mujoco><include file="../rob/robot.xml"/></mujoco>', "already included", nombre="rob/robot.xml")
+        # estos dos sí son válidos: MuJoCo busca primero en la carpeta del modelo principal
+        z = '<mujocoinclude>\n<body name="z"/></mujocoinclude>'
+        for d, dentro, bueno in (("ok", "../sub/a.xml", "sub/a.xml"), ("dir", "b.xml", "dir/b.xml")):
+            self.archivo(f'<mujocoinclude><include file="{dentro}"/></mujocoinclude>', f"{d}/sub/a.xml")
+            self.archivo(z, bueno)
+            m = self.leer('<mujoco><worldbody><include file="sub/a.xml"/></worldbody></mujoco>', f"{d}/r.xml")
+            self.assertEqual((marcos(m)["z"].line, Path(marcos(m)["z"].file).resolve()), (2, (self.dir / bueno).resolve()))
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() != 0, "aquí no se puede quitar el permiso de leer")
+    def test_include_sin_permiso(self):
+        (self.dir / "sub").mkdir()
+        self.archivo("<mujocoinclude/>", "sub/a.xml")
+        (self.dir / "sub").chmod(0)
+        self.addCleanup((self.dir / "sub").chmod, 0o700)
+        self.falla('<mujoco><include file="sub/a.xml"/></mujoco>', nombre="robot.xml")
+
+    def test_el_manejador_de_avisos_se_queda(self):
+        import mujoco
+        avisos = []
+        antes = mujoco.get_mju_user_warning()
+        self.addCleanup(mujoco.set_mju_user_warning, antes)
+        mujoco.set_mju_user_warning(avisos.append)
+        propio = mujoco.get_mju_user_warning()
+        self.leer('<mujoco><worldbody><body name="b"/></worldbody></mujoco>')
+        self.falla("<mujoco><bodi/></mujoco>", nombre="robot.xml")
+        self.assertIs(mujoco.get_mju_user_warning(), propio)
+
     def test_mujoco_no_lo_puede_leer(self):
         e = self.falla('<mujoco><worldbody><bodi/></worldbody></mujoco>', "MuJoCo no puede leer el modelo", "bodi",
                        "python -m mujoco.viewer", nombre="robot.xml")
@@ -855,9 +961,10 @@ class TestMJCF(Base):
         self.assertEqual(m.joints, ("x", "y"))
 
     def test_comentario_que_expat_no_acepta(self):
-        """MuJoCo acepta "--" en un comentario, y mucha gente los escribe: el modelo se lee, solo se pierde la línea."""
+        """MuJoCo acepta "--" en un comentario, y mucha gente los escribe."""
         m = self.leer("<!-- -- robot -- -->\n" + self.cuerpo('<site name="s"/>'))
         self.assertEqual([f.name for f in m.frames], ["world", "b", "s"])
+        self.assertEqual(marcos(m)["b"].line, 3)
 
     def test_bomba_en_mjcf(self):
         bomba = '<!DOCTYPE mujoco [<!ENTITY a0 "lol">' + "".join(

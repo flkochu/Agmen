@@ -9,7 +9,8 @@
 
 Solo lee la cinemática: dónde está cada pieza, dónde está cada articulación, su
 eje y su tipo. Las mallas, los colores y las masas no importan, y no hace falta
-tenerlas. Es una función pura: no publica nada ni cambia nada.
+tenerlas (salvo con align o alignfree en MuJoCo, que mueven el marco de un cuerpo
+libre a su centro de masa). Es una función pura: no publica nada ni cambia nada.
 
 Dónde está un marco, visto desde su padre (lo mismo que dice §3.6):
 
@@ -526,10 +527,10 @@ def _load_mjcf(path: str, data: bytes) -> Model:
                          "Actualízalo: pip install --upgrade \"agmen[sim]\"")
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         raise ModelError(path, 0, "está en UTF-16, y MuJoCo solo lee UTF-8", "Guárdalo en UTF-8")
-    lines = _named_lines(path)
+    lines, alignfree = _named_lines(path)
     try:
         with _quiet(mujoco):
-            m, spec = _compile(mujoco, path, lines)
+            m, spec = _compile(mujoco, path, lines, alignfree)
             return _MjcfReader(mujoco, path, m, spec, lines).read()
     except UnicodeDecodeError:                          # MuJoCo no convierte el texto, aunque el XML diga su encoding
         try:
@@ -555,82 +556,81 @@ def _quiet(mujoco):
         mujoco.set_mju_user_warning(before)
 
 
-def _compile(mujoco, path: str, lines):
-    """(modelo compilado, su MjSpec), sin abrir las mallas: solo hace falta la cinemática. Si así no se puede, se intenta
-    con todo; si tampoco, el error que vale es el primero (el segundo puede ser solo una malla que falta)."""
-    aligned, error = "", None
+def _compile(mujoco, path: str, lines, alignfree: bool):
+    """(modelo compilado, su MjSpec). Primero sin abrir las mallas, que casi nunca hacen falta: solo importan si MuJoCo
+    mueve un cuerpo libre a su centro de masa (align o alignfree), y entonces se compila todo de verdad. Si lo mueve o
+    no se ve en lo compilado, no en el XML: con <attach> manda el <compiler> del submodelo."""
+    fix = f"Corrígelo hasta que abra con: python -m mujoco.viewer --mjcf={path}"
     try:
         spec = mujoco.MjSpec.from_file(path)
-        bodies = [(b, b.joints) for b in spec.bodies]   # una sola vez: MuJoCo recorre el árbol cada vez que se piden
-        aligned = _aligned_body(mujoco, path, spec, bodies)
-        try:
-            _check_numbers(path, bodies, lines)
-            _easy_to_compile(mujoco, spec, bodies)
-            _without_files(mujoco, spec, bodies)
+        _check_numbers(path, spec, lines)
+        _check_fused(mujoco, path, spec, alignfree)
+        _without_files(mujoco, spec)
+        m = spec.compile()
+        moved = _moved_to_center(mujoco, m)
+        if moved:
+            fix = (f"El cuerpo {_q(moved)} usa align o alignfree, que mueve su marco a su centro de masa: por eso aquí "
+                   f"hacen falta también las mallas. Ponle align=\"false\" a su <freejoint>, o copia las mallas")
+            spec = mujoco.MjSpec.from_file(path)
+            _easy_to_compile(mujoco, spec)
             m = spec.compile()
-            if not aligned:
-                return m, spec
-        except (ModelError, UnicodeDecodeError):
-            raise
-        except Exception as e:
-            error = e
-        spec = mujoco.MjSpec.from_file(path)
-        _easy_to_compile(mujoco, spec, [(b, b.joints) for b in spec.bodies])
-        return spec.compile(), spec
+        return m, spec
     except (ModelError, UnicodeDecodeError):
         raise
     except Exception as e:                              # según la versión: ValueError, FatalError, UnicodeEncodeError...
-        fix = f"Corrígelo hasta que abra con: python -m mujoco.viewer --mjcf={path}"
-        if aligned and error is None:
-            fix = (f"El cuerpo {_q(aligned)} usa align o alignfree, que mueve su marco a su centro de masa: por eso aquí "
-                   f"hacen falta también las mallas. Ponle align=\"false\" a su <freejoint>, o copia las mallas")
-        text = " ".join(str(error or e).split())
-        raise ModelError(path, 0, f"MuJoCo no puede leer el modelo: {text}", fix) from e
+        raise ModelError(path, 0, f"MuJoCo no puede leer el modelo: {' '.join(str(e).split())}", fix) from e
 
 
-def _aligned_body(mujoco, path: str, spec, bodies) -> str:
-    """El primer cuerpo libre que MuJoCo va a mover a su centro de masa (align o alignfree); "" si no hay. Ahí las
-    masas sí cambian el marco del cuerpo, así que hay que compilar todo."""
-    def moved(j) -> bool:
-        return j.type == mujoco.mjtJoint.mjJNT_FREE and (int(j.align) == 1 or
-                                                         (int(j.align) == 2 and bool(spec.compiler.alignfree)))
-
-    for body, joints in bodies:
-        if not any(map(moved, joints)):
-            continue
-        if spec.compiler.fusestatic and body.bodies:
-            raise ModelError(path, 0, f"el cuerpo {_q(body.name)} usa alignfree junto con fusestatic, y según la "
-                             f"versión de MuJoCo su marco queda en otro lugar", "Quita uno de los dos en <compiler>, "
-                             "o ponle align=\"false\" a su <freejoint>")
-        if not body.bodies:                             # con cuerpos hijos no lo mueve
-            return body.name or "(sin nombre)"
+def _moved_to_center(mujoco, m) -> str:
+    """El primer cuerpo libre que quedó en su centro de masa; "" si ninguno. _without_files puso ese centro en otro lado."""
+    for j in range(m.njnt):
+        body = int(m.jnt_bodyid[j])
+        if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE and max(abs(m.body_ipos[body])) < 1e-9:
+            return mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, body) or "(sin nombre)"
     return ""
 
 
-def _check_numbers(path: str, bodies, lines) -> None:
+def _check_numbers(path: str, spec, lines) -> None:
     """Antes de compilar: con un nan, MuJoCo unas veces no dice nada y otras dice que la simulación es inestable."""
-    for body, joints in bodies:
+    for body in spec.bodies:
         file, line = lines.get(("body", body.name), (path, 0))
         _check_finite((*body.pos, *body.quat), file, line, f"el cuerpo {_q(body.name)}")
-        for j in joints:
+        for j in body.joints:
             _check_finite((*j.pos, *j.axis, j.ref), file, line, f"la articulación {_q(j.name)}")
 
 
-def _easy_to_compile(mujoco, spec, bodies) -> None:
+def _check_fused(mujoco, path: str, spec, alignfree: bool) -> None:
+    """Con fusestatic, MuJoCo 4 mueve a su centro de masa también al cuerpo libre que se queda sin hijos al fundirlos; las
+    versiones de antes no. Aquí no se funde nada, así que no se vería."""
+    for body in spec.bodies if spec.compiler.fusestatic else ():
+        if not any(j.type == mujoco.mjtJoint.mjJNT_FREE and (int(j.align) == 1 or (int(j.align) == 2 and alignfree))
+                   for j in body.joints):
+            continue
+        below = some = list(body.bodies)
+        while below and not below[-1].joints:
+            below = below[:-1] + list(below[-1].bodies)
+        if some and not below:
+            raise ModelError(path, 0, f"el cuerpo {_q(body.name)} usa alignfree junto con fusestatic, y según la "
+                             f"versión de MuJoCo su marco queda en otro lugar", "Quita uno de los dos en <compiler>, "
+                             "o ponle align=\"false\" a su <freejoint>")
+
+
+def _easy_to_compile(mujoco, spec) -> None:
     """Lo que no cambia dónde está cada marco y puede impedir compilar (aquí no se simula nada)."""
     spec.compiler.fusestatic = False                    # con true, los cuerpos que no se mueven desaparecen
     spec.memory = mujoco.MjSpec().memory                # la que haga falta
-    for _, joints in bodies:
-        for joint in joints:                            # dos articulaciones sobre el mismo eje, sin esto, no compilan
+    for body in spec.bodies:
+        for joint in body.joints:                         # dos articulaciones sobre el mismo eje, sin esto, no compilan
             joint.armature = 1.0
 
 
-def _without_files(mujoco, spec, bodies) -> None:
+def _without_files(mujoco, spec) -> None:
     """Deja el modelo sin nada que abrir (mallas, texturas...) y sin que las masas importen. No borra elementos, los
     cambia por algo trivial: borrar uno recorre todo el modelo, y con miles tarda minutos."""
     def named(item, file: str) -> None:                 # sin name, se llama como su archivo
         item.name = item.name or re.sub(r".*[/\\]|\.[^.]*$", "", file)
 
+    _easy_to_compile(mujoco, spec)
     spec.compiler.inertiafromgeom = 0
     for mesh in spec.meshes:
         if mesh.file:
@@ -650,12 +650,17 @@ def _without_files(mujoco, spec, bodies) -> None:
                 texture.cubefiles[i] = ""
             texture.builtin = mujoco.mjtBuiltin.mjBUILTIN_FLAT
             texture.width, texture.height = 1, 1 if texture.type == mujoco.mjtTexture.mjTEXTURE_2D else 6
-    for skin in [k for k in spec.skins if k.file]:      # nadie apunta a una piel, y casi nunca hay
-        spec.delete(skin) if hasattr(spec, "delete") else skin.delete()
-    for body, _ in bodies:
+    for skin in spec.skins:
+        if skin.file:
+            skin.file, skin.vert, skin.face = "", [0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 1, 2]
+            skin.bodyname, skin.bindpos, skin.bindquat = ["world"], [0, 0, 0], [1, 0, 0, 0]
+            skin.vertid, skin.vertweight = [[0, 1, 2]], [[1, 1, 1]]
+    for body in spec.bodies:
         if body.name != "world":
+            # con ipos escrito, MuJoCo no saca la masa de los geoms. El de los cuerpos libres no es 0: _moved_to_center
+            free = any(j.type == mujoco.mjtJoint.mjJNT_FREE for j in body.joints)
             body.explicitinertial, body.mass, body.inertia = True, 1.0, [1.0, 1.0, 1.0]
-            body.fullinertia = [math.nan] * 6
+            body.ipos, body.iquat, body.fullinertia = [0.31, 0.17, 0.73] if free else [0, 0, 0], [1, 0, 0, 0], [math.nan] * 6
 
 
 class _MjcfReader:
@@ -821,25 +826,56 @@ class _MjcfReader:
         return Frame(name, parent, JOINT, *_compose(fixed, back), joint, joint_type, axis, file=file, line=line)
 
 
-def _named_lines(path: str) -> dict[tuple[str, str], tuple[str, int]]:
-    """{(elemento, nombre): (archivo, línea)} del modelo y de lo que incluye, solo para los errores. Lo que no se
-    pueda leer así se queda sin línea: el modelo ya lo leyó MuJoCo."""
+def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], bool]:
+    """{(elemento, nombre): (archivo, línea)} del modelo y de lo que incluye, solo para los errores; y si algún <compiler>,
+    también el de un submodelo, puede tener alignfree. Lo que no se pueda leer se queda sin línea: si está mal, lo dirá
+    MuJoCo. El único error de aquí es que el modelo pida algo que no es un archivo (una tubería, un dispositivo), porque
+    MuJoCo se quedaría esperándolo para siempre."""
     out: dict = {}
-    folder = Path(path).parent
-    pending, seen = [Path(path)], set()
+    alignfree = False
+    pending, seen = [(path, os.path.dirname(path), False)], set()
+    assets: dict[str, tuple[str, int]] = {}             # mallas, texturas... → quién las pide
+    folders, subfolders = {}, {"": None}                # dict y no set: siempre en el mismo orden
+
+    def opened(options, file: str, line: int) -> str:
+        """El que MuJoCo abre: el primero que exista ("" = ninguno). os.path no falla con una ruta que no sirve."""
+        found = next(filter(os.path.exists, options), "")
+        if found and not os.path.isfile(found) and not os.path.isdir(found):
+            raise ModelError(file, line, f"pide el archivo {_q(found)}, que no es un archivo normal", "Corrige esa ruta")
+        return found
+
     while pending:
-        file = pending.pop()
-        if file in seen:
+        file, folder, attached = pending.pop()          # folder: la del modelo principal, o la del submodelo
+        if os.path.realpath(file) in seen:
             continue
-        seen.add(file)
+        seen.add(os.path.realpath(file))
+        others = []
 
-        def start(node, file=file):
-            if node.tag in ("body", "camera", "site") and node.attrs.get("name"):
-                out.setdefault((node.tag, node.attrs["name"]), (str(file), node.line))
-            elif node.tag == "include" and node.attrs.get("file"):
-                pending.extend(p for p in (folder / node.attrs["file"], file.parent / node.attrs["file"]) if p.exists())
+        def start(node, file=file, attached=attached, others=others):
+            nonlocal alignfree
+            alignfree |= node.tag == "compiler" and node.attrs.get("alignfree") == "true"
+            if node.tag in ("body", "camera", "site") and node.attrs.get("name") and not attached:
+                out.setdefault((node.tag, node.attrs["name"]), (file, node.line))
+            for key, value in node.attrs.items():
+                if node.tag == "compiler" and key in ("meshdir", "texturedir", "assetdir"):
+                    subfolders[value] = None
+                elif key == "file" and node.tag in ("include", "model"):
+                    others.append((value, node.line, node.tag == "model"))
+                elif key.startswith("file"):            # file, y en las texturas también fileright, fileleft...
+                    assets.setdefault(value, (file, node.line))
 
-        data = _read(file)                              # un <include> de una tubería colgaría también a MuJoCo
-        with contextlib.suppress(ModelError):
-            _parse_xml(str(file), data, start)
-    return out
+        try:
+            # sin comentarios: MuJoCo acepta "--" en ellos, y expat no
+            _parse_xml(file, re.sub(rb"<!--.*?-->", lambda c: b"\n" * c[0].count(b"\n"), _read(file), flags=re.S), start)
+        except ModelError:
+            alignfree = True                            # no se sabe (tampoco si no existe)
+        folders[folder] = None
+        for value, line, sub in others:
+            found = opened([os.path.join(folder, value), os.path.join(os.path.dirname(file), value)], file, line)
+            pending.append((found, os.path.dirname(found) if sub else folder, attached or sub))
+    for value, where in assets.items():
+        for name in {value: None, re.split(r"[/\\]", value)[-1]: None}:       # sin carpeta: strippath
+            for folder in folders:
+                for sub in subfolders:
+                    opened([os.path.join(folder, sub, name)], *where)
+    return out, alignfree
