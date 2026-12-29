@@ -983,6 +983,11 @@ menos uno.
 - Si `robot.toml` nombra uno (el `parent` de un `[[frame]]` o el `frame` de un `[[topic]]`),
   `agmen run` no arranca, y el error dice qué `[[frame]]` escribir.
 
+**Un topic que mueve un marco no lleva `frame` (lo decidió Adán el 2026-12-29).** Si un
+`[[frame]]` dice `topic = "/odom"`, ya dice respecto a qué se mide: su `parent`. Un
+`[[topic]] name = "/odom"` con `frame`, aunque coincida, es un error que pide quitarlo: así
+no hay dos respuestas distintas.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |
