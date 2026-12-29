@@ -4683,13 +4683,17 @@ class AgentLink:
             self._peer.lose()
         if channel is None:
             return
-        if esp is not None and esp.channel is channel and not esp.done.is_set():
+        if esp is not None and esp.channel is channel:
             # 4c §5.1: el agente esperaba la prueba de red (no corrió nada allá): el lector de la espera se despide
             # (adios) y cierra; nunca dos lectores
             esp.halt.set()
             if not esp.done.wait(STOP_POLL + BYE_TIMEOUT + 1.0):
                 channel.close()
-            return
+                return
+            if esp.error is not None:
+                return
+            # Su sesion_ok llegó antes de que el lector viera `halt`: terminó sin despedirse. Lo de allá ya corre, así
+            # que el adios se manda aquí (sin él, el agente ni lo detenía hasta perder la conexión y su gracia).
         if not self.lost:
             _bye(channel, self._reader)   # adios, y lee lo que el agente aún mande hasta que cierre
         else:
