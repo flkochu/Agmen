@@ -182,6 +182,15 @@ def _is_ndarray(v) -> bool:
     return hasattr(v, "dtype") and hasattr(v, "shape") and hasattr(v, "tobytes")
 
 
+def short(v, text=repr) -> str:
+    """`v` para un mensaje de error, recortado: un entero de Python puede traer miles de cifras."""
+    try:
+        s = text(v)
+    except ValueError:                         # con más de 4300 cifras, Python ni lo escribe
+        return "un número de miles de cifras"
+    return s if len(s) <= 300 else f"{s[:60]}… ({len(s):,} caracteres)"
+
+
 def mask_text(hint: str) -> str:
     return (f"llegó un arreglo con máscara (np.ma) y la máscara no viaja: se publicaría justo lo que descartaste. "
             f"{hint}")
@@ -254,7 +263,7 @@ class Tensor:
             self.shape = tuple(int(d) for d in shape)
         except (TypeError, ValueError):
             raise S.SchemaError(f"Tensor(forma, datos): la forma es una lista de enteros, ej. (2, 3); llegó "
-                                f"{shape!r}") from None
+                                f"{short(shape)}") from None
         self.data = data
 
     def __repr__(self) -> str:
@@ -316,7 +325,10 @@ class _Writer:
             if _is_ndarray(r):
                 _no_mask(r, where, n.prim)
                 np = np or _np()
-                a = np.ascontiguousarray(r, dtype=_NP_DTYPES[n.prim]).reshape(-1)
+                try:
+                    a = np.ascontiguousarray(r, dtype=_NP_DTYPES[n.prim]).reshape(-1)
+                except OverflowError:          # un arreglo de objetos con un entero enorme
+                    raise _too_large(n.prim, where) from None
                 parts.append(memoryview(a).cast("B"))
                 total += a.size
             else:
@@ -465,6 +477,8 @@ def _scalar(prim: str, v, where: str):
     if prim in ("f32", "f64"):
         try:
             return float(v)
+        except OverflowError:
+            raise _too_large(prim, where) from None
         except (TypeError, ValueError):
             raise S.SchemaError(f"'{where}' debe ser un número, no {type(v).__name__}") from None
     try:
@@ -481,6 +495,10 @@ _RANGES = {"i8": (-(2**7), 2**7 - 1), "u8": (0, 2**8 - 1), "i16": (-(2**15), 2**
            "u64": (0, 2**64 - 1), "time": (-(2**63), 2**63 - 1), "duration": (-(2**63), 2**63 - 1)}
 
 
+def _too_large(prim: str, where: str):
+    return _wire_error(f"'{where}': trae un entero que no cabe en un {prim}")
+
+
 def _check_scalar(prim: str, v, where: str) -> None:
     if prim in _RANGES:
         lo, hi = _RANGES[prim]
@@ -491,6 +509,13 @@ def _check_scalar(prim: str, v, where: str) -> None:
             struct.pack("<f", float(v))
         except (OverflowError, struct.error):
             raise OverflowError(f"'{where}' no cabe en f32") from None
+    elif prim == "f64":
+        try:
+            float(v)
+        except OverflowError:
+            raise _too_large(prim, where) from None
+        except (TypeError, ValueError):        # no es un número: lo dice quien llama
+            pass
 
 
 def _text(v, where: str) -> bytes:
@@ -549,14 +574,14 @@ def _tensor_parts(v, n: _Node, where: str):
         # Quien quería dejarlo vacío (np.array([]), Tensor((), [])) solo olvidó la forma (la misma pista en C++).
         hint = f": para dejarlo vacío, agmen.Tensor({(0,) * n.ndim}, [])" if not shape or 0 in shape else ""
         raise S.SchemaError(f"'{where}' es tensor<{n.child.prim},{n.ndim}> y llegó con {len(shape)} "
-                            f"dimensiones {shape}{hint}")
+                            f"dimensiones {short(shape)}{hint}")
     want = 1
     for d in shape:
         if d < 0:
-            raise S.SchemaError(f"'{where}': forma inválida {shape}")
+            raise S.SchemaError(f"'{where}': forma inválida {short(shape)}")
         want *= d
     if not _shape_ok(shape, S.PRIMITIVES[n.child.prim][1]):
-        raise S.SchemaError(f"'{where}': su forma {shape} tiene más elementos de los que se pueden contar")
+        raise S.SchemaError(f"'{where}': su forma {short(shape)} tiene más elementos de los que se pueden contar")
     got = _seq_len(data, where)
     if got != want:
         raise S.SchemaError(f"'{where}' tiene forma {shape} ({want} elementos) y trae {got} datos")

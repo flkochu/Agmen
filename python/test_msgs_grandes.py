@@ -12,6 +12,7 @@ FrameTransforms y JointTrajectory.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import io
 import json
@@ -953,6 +954,61 @@ class TestMascaras(ConNumpy):
                           [[1.0]], [0], "b"), lambda: LaserScan(ranges=np.ones(3), end_angle=1.0)):
                 self.assertTrue(f().encode_payload())
 
+    def test_una_mascara_mientras_se_importa_numpy_ma(self):
+        """De verdad a medio importar: numpy.ma.core ya hizo la clase y numpy.ma todavía no la tiene. Otro hilo con una
+        máscara recibe su error (la receta espera a que termine el import), y nunca publica lo tapado."""
+        r = subprocess.run([sys.executable, "-c", """
+import importlib.abc, sys, threading
+import numpy as np
+from agmen import arrow, schema, wire
+from agmen.msgs import PointCloud
+dentro, sigue = threading.Event(), threading.Event()
+class Para(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name == "numpy.ma.extras" and not dentro.is_set():
+            dentro.set()
+            sigue.wait(20)
+sys.meta_path.insert(0, Para())
+t = threading.Thread(target=lambda: np.median([1.0, 2.0]))
+t.start()
+assert dentro.wait(20)
+assert not hasattr(sys.modules["numpy.ma"], "MaskedArray"), "ya no está a medias: cambia la prueba"
+a = sys.modules["numpy.ma.core"].masked_array([[1.0, 77.0, 3.0]], mask=[[0, 1, 0]])
+print(schema.is_masked(a), schema.mask_depth([a]))
+dicho = []
+def otro():
+    try:
+        dicho.append(PointCloud.from_array([a[0]]))
+    except Exception as e:
+        dicho.append(f"{type(e).__name__}: {e}")
+o = threading.Thread(target=otro)
+o.start()
+o.join(0.3)
+sigue.set()
+o.join(20)
+t.join(20)
+print(*dicho)
+"""], capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=HERE,
+                           env={**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        vio, dicho = r.stdout.splitlines()
+        self.assertEqual(vio, "True 1")
+        self.assertTrue(dicho.startswith("WireError: PointCloud.from_array: llegó un arreglo con máscara"), dicho)
+        self.assertTrue(dicho.endswith("np.ma.stack(arreglo).filled(np.nan)"), dicho)
+
+    def test_la_receta_no_pasa_de_8_niveles(self):
+        """Más hondo no es un arreglo de nadie: receta corta, y una lista que se contiene a sí misma no la hace crecer."""
+        def honda(niveles):
+            v = np.ma.array([1.0, 2.0], mask=[0, 1])
+            for _ in range(niveles):
+                v = [v]
+            return v
+        texto, _ = agmen.arrow.mask_expr(honda(7))
+        self.assertEqual(texto.count("np.ma.stack"), 7)
+        self.assertEqual(eval(texto, {"np": np, "arreglo": honda(7)}).shape, (1,) * 7 + (2,))
+        for n in (8, 9, 40):
+            self.assertEqual(agmen.arrow.mask_expr(honda(n))[0], "np.ma.stack(arreglo)")
+
     def test_un_valor_suelto(self):
         """bool, enteros, time y enums: el mismo error en compact y en arrow. Un decimal sale como nan."""
         u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
@@ -981,6 +1037,93 @@ class TestMascaras(ConNumpy):
                 m.encode_payload()
         for si in ([True, False, True], np.array([True, False, True]), [np.bool_(True), 0, 1]):
             self.assertEqual(u.Listas.decode_payload(u.Listas(si=si).encode_payload()).si, [True, False, True])
+
+
+class TestValoresRaros(unittest.TestCase):
+    """Un bool que no es un número y un entero que no cabe: un error corto que dice dónde. Con y sin NumPy."""
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_un_bool_a_cualquier_nivel(self):
+        si = np.bool_(True)
+        T = lambda v: JointTrajectory.from_array(v, [0, 1], "b")                 # noqa: E731
+        for v in ([[True, 2.0], [3.0, 4.0]], [[1.0, 2.0], (3.0, si)], [np.array([1.0, 2.0]), np.array([True, False])],
+                  [[1, 2], [3, si]], [collections.deque([1.0, 2.0]), collections.deque([1.0, si])]):
+            with self.subTest(repr(v)), self.assertRaisesRegex(wire.WireError, "positions: se esperaban números y llegó un b"):
+                T(v)
+        for v in ([si, 2.0], (1.0, si), [True, 2], [np.array(True), 2.0]):
+            with self.subTest(repr(v)), self.assertRaisesRegex(wire.WireError, "ranges: se esperaban números y llegó un bool"):
+                LaserScan.from_array(v, 0, 1)
+            with self.assertRaisesRegex(wire.WireError, "ranges: se esperaban números"):
+                LaserScan(ranges=v, end_angle=1.0).points()
+        for v in ([si, False], [True, False], np.array([True, False]), np.array([1.0, si], dtype=object)):
+            with self.subTest(repr(v)), self.assertRaisesRegex(wire.WireError, "se esperaban números y llegó un arreglo de"):
+                LaserScan.from_array(v, 0, 1)
+        for v in ([np.ones(2), [1, np.int8(2)]], [range(2), (1.5, 2)]):          # y lo que sí son números, pasa
+            self.assertEqual(T(v).positions.tolist(), [list(x) for x in v])
+        self.assertEqual(LaserScan.from_array([np.float32(1), 2], 0, 1).ranges.tolist(), [1.0, 2.0])
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_en_nubes_y_mapas_el_bool_no_se_busca(self):
+        """Lo que dice el docstring de _numbers: ahí buscarlo costaría 40 %."""
+        self.assertEqual(PointCloud.from_array([[True, 2.0, 3.0]]).as_array()["x"].tolist(), [1.0])
+        with self.assertRaisesRegex(wire.WireError, "es bool y Foxglove no tiene ese tipo"):
+            PointCloud.from_array([[True, False, True]])
+
+    def test_un_entero_que_no_cabe(self):
+        self.enteros()
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            self.enteros()
+
+    def enteros(self):
+        G = 10**400
+        for donde, m in (("end_angle", LaserScan(end_angle=G)), ("start_angle", LaserScan(start_angle=-G)),
+                         ("ranges[1]", LaserScan(ranges=[1.0, G])), ("intensities[0]", LaserScan(intensities=[G, 1.0])),
+                         ("pose.position.x", PointCloud(pose=Pose(Vector3(G, 0, 0)))),
+                         ("cell_size.y", Grid(cell_size=msgs.Vector2(1, G)))):
+            for f in (m.encode_payload, lambda m=m: wire.encode(m, 1, topic="/x")):
+                with self.subTest(donde), self.assertRaises(wire.WireError) as cm:
+                    f()
+                self.assertEqual(str(cm.exception), f"'{donde}': trae un entero que no cabe en un f64")
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_un_arreglo_de_objetos_que_no_cabe(self):
+        with self.assertRaisesRegex(wire.WireError, "'ranges': trae un entero que no cabe en un f64"):
+            LaserScan(ranges=np.array([10**400, 1], dtype=object)).encode_payload()
+
+    def test_los_errores_no_traen_400_cifras(self):
+        campo, T = msgs.PackedElementField, agmen.Tensor
+        for G in (10**400, -10**400, 10**5000):            # con más de 4300 cifras, Python ni las escribe
+            casos = [LaserScan(ranges=[1.0, 2.0], end_angle=G).points,
+                     LaserScan(ranges=[1.0, 2.0], end_angle=1.0, pose=G).points,
+                     JointTrajectory(joints="b", time_from_start=[G], positions=T((1, 1), [1.0])).check,
+                     JointTrajectory(joints="b", time_from_start=[1], timestamp=abs(G), positions=T((1, 1), [1.0])).check,
+                     JointTrajectory(joints="b", time_from_start=[0], positions=T((1, 1), [G])).check,
+                     JointTrajectory(joints=G, time_from_start=[0]).check,
+                     JointTrajectory(positions=T((G, 1), [])).encode_payload,
+                     JointTrajectory(positions=T((1, 1, G), [])).encode_payload]
+            if np is not None:
+                a = campo("a", 0, 2)
+                celda = {"cell_size": msgs.Vector2(1, 1), "cell_stride": 1, "fields": [a]}
+                casos += [lambda G=G: LaserScan.from_array([1.0], G, 1.0),
+                          lambda G=G: LaserScan.from_array([1.0], 0, 1, intensities=G),
+                          lambda G=G: LaserScan.from_array([1.0], 0, 1, timestamp=[G]),
+                          lambda G=G: PointCloud.from_array([[1.0, 2.0, 3.0]], fields=G),
+                          PointCloud(point_stride=G, fields=[a]).as_array,
+                          PointCloud(point_stride=4, fields=G).as_array, PointCloud(point_stride=4, fields=[G]).as_array,
+                          PointCloud(point_stride=4, fields=[campo("a", G, 2)]).as_array,
+                          PointCloud(point_stride=4, fields=[campo("a", 0, G)]).as_array,
+                          lambda G=G: Grid.from_array([[1]], G), lambda G=G: Grid.from_array([[1]], 1, field=G),
+                          lambda G=G: Grid.from_occupancy([[1]], 1, occupied=G),
+                          Grid(**{**celda, "cell_size": msgs.Vector2(G, 1)}).as_array,
+                          Grid(**celda, column_count=G, row_stride=1).as_array,
+                          Grid(**celda, column_count=1, row_stride=G, data=b"a").as_array]
+            for k, f in enumerate(casos):
+                with self.subTest(k, cifras=5000 if G == 10**5000 else 400, menos=G < 0):
+                    try:
+                        f()
+                    except (wire.WireError, schema.SchemaError) as e:
+                        self.assertNotRegex(str(e), r"\d{80}")
+                        self.assertLess(len(str(e)), 420)
 
 
 class TestDesdeUnAgmen(ConNumpy):

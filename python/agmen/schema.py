@@ -406,8 +406,10 @@ def schema_id(text: str) -> int:
 
 def _masked_class():
     """np.ma.MaskedArray, o None si nadie lo ha cargado: entonces no hay ninguno. NumPy lo importa al usarlo (lo hace
-    np.median), y mientras otro hilo lo importa, numpy.ma ya está en sys.modules pero le faltan cosas."""
-    return getattr(sys.modules.get("numpy.ma"), "MaskedArray", None)
+    np.median). Mientras otro hilo lo importa, a numpy.ma le faltan cosas y la clase ya existe en numpy.ma.core, donde
+    nace: se busca ahí primero, o una máscara de ese momento pasaría como un arreglo normal."""
+    return getattr(sys.modules.get("numpy.ma.core"), "MaskedArray", None) \
+        or getattr(sys.modules.get("numpy.ma"), "MaskedArray", None)
 
 
 def is_masked(v) -> bool:
