@@ -136,9 +136,9 @@ class TestVectores(Comparar):
             elif "note" in p:
                 b.feed(p["topic"]).note = p["note"]
             elif "wrong_type" in p:
-                b.wrong_type(p["topic"], p["wrong_type"])
+                b.wrong_type(p["topic"], p["wrong_type"], p.get("source"), int(p.get("now", 0)))
             elif "sample" in p:
-                valor = [math.nan if x is None else x for x in p.get("pose", p.get("position"))]
+                valor = [math.nan if x is None else float(x) for x in p.get("pose", p.get("position"))]
                 b.add(p["sample"], int(p["t"]), p["clock"], p["source"], pose(valor) if "pose" in p else estado(valor),
                       int(p.get("now", p["t"])))
             elif "on" in p:
@@ -425,10 +425,31 @@ class TestHistorial(unittest.TestCase):
         """10 s de datos con 1 ns entre muestras no caben: hay un tope por marco."""
         h = fb.History(True, fb.HISTORY_NS)
         for i in range(3 * fb.MAX_SAMPLES):
-            h.add(i, 0.0)
-        times, _, start, n, _ = h.view()
+            h.add(i, 0.0, i)
+        times, _, start, n, _, _ = h.view()
         self.assertEqual((n - start, times[n - 1]), (fb.MAX_SAMPLES, 3 * fb.MAX_SAMPLES - 1))
         self.assertLess(n, 2 * fb.MAX_SAMPLES + 2)
+
+    def test_recortar_no_pierde_el_orden_de_llegada(self):
+        """Con el historial ya recortado, un topic que vuelve a empezar todavía separa lo de antes de lo de después."""
+        b = fb.Buffer()
+        b.set_tree(arbol({"frames": [{"name": "map", "kind": 0}, {"name": "odom", "parent": "map", "kind": 1, "topic": "/loc"},
+                                     {"name": "base", "parent": "odom", "kind": 1, "topic": "/odom"}]}))
+        b.lookup("base", "map", 0)
+        paso = SEC // 100
+        for i in range(4000):
+            b.add("/odom", 50 * SEC + i * paso, 0, 1, pose([0, 0, 0, 0, 0, 0, 1]))
+            b.add("/loc", 50 * SEC + i * paso, 0, 2, pose([0, 0, 0, 0, 0, 0, 1]))
+        self.assertLess(len(b.feed("/loc").tracks[0].history.block.orders), 3 * fb.COMPACT)
+        for i in range(10):                                  # /odom retrocede 5 s; /loc sigue
+            b.add("/odom", 85 * SEC + i * paso, 0, 1, pose([1, 0, 0, 0, 0, 0, 1]), 90 * SEC + i * paso)
+        r = b.lookup("base", "map", 85 * SEC + 5 * paso)
+        self.assertEqual(r.reason, "NO_DATA", r)
+        self.assertRegex(r.text, "^/odom volvió a empezar y de /loc, de donde sale odom, no ha llegado nada desde entonces")
+        b.add("/loc", 90 * SEC, 0, 2, pose([0, 0, 0, 0, 0, 0, 1]))
+        b.add("/odom", 90 * SEC, 0, 1, pose([1, 0, 0, 0, 0, 0, 1]))
+        self.assertTrue(b.lookup("base", "map", 90 * SEC))
+        self.assertEqual(b.lookup("base", "map", 89 * SEC).reason, "TOO_OLD")
 
     def test_consultar_mientras_entra(self):
         """Un hilo mete y recorta; otros consultan. Lo que contestan siempre es la línea recta que se metió."""
@@ -917,6 +938,57 @@ class TestEsperar(EnVivo):
                                               r"viejo, por NOT_YET\): sube queue=\. Los que sigan")
         interno = [s.type for s in node.subscriptions() if s.where.startswith("127.")]
         self.assertEqual(interno, ["AgmenInterno"])
+
+    def test_al_cerrar_los_que_esperaban_se_cuentan(self):
+        node, frames, vistos = self.preparar(max_wait=30.0)
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            self.mover(t)
+            for k in range(1, 4):
+                self.escanear(t + k * 1_000_000)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 3))
+
+        self.correr(node, datos)
+        node.close()
+        cuentas = frames.subscriptions()[0]
+        self.assertEqual((cuentas.received, cuentas.delivered, cuentas.waiting, cuentas.dropped), (3, 0, 0, {"NOT_YET": 3}))
+        self.assertEqual(vistos, [])
+
+    def test_un_topic_que_vuelve_a_empezar(self):
+        """@frames.on espera a que los demás topics del camino manden algo nuevo, y entrega con lo nuevo."""
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        vistos = []
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append(r.transform.translation.x), target="map", max_wait=5.0)
+        self.odom, self.laser, loc = (self.abrir(agmen.Publisher(t, n)) for t, n in (
+            (msgs.Odometry, "/odom"), (LaserScan, "/laser"), (msgs.Pose, "/localizacion")))
+
+        def usados(topic, n):
+            return esperar(lambda: {x.topic: x.used for x in frames.topics()}.get(topic) == n)
+
+        def datos():
+            self.assertTrue(esperar(lambda: self.odom.subscribers and self.laser.subscribers and loc.subscribers))
+            t = clock.now_ns()
+            loc.publish(pose([100, 0, 0, 0, 0, 0, 1]), t_data=t)
+            self.mover(t)
+            self.escanear(t)
+            self.assertTrue(esperar(lambda: len(vistos) == 1))
+            self.mover(t - 5 * SEC, 1.0)                     # /odom vuelve a empezar; /localizacion todavía no
+            self.assertTrue(usados("/odom", 2))
+            self.escanear(t - 5 * SEC)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 1))
+            r = frames.lookup(source="laser", target="map", at=t - 5 * SEC)
+            self.assertRegex(f"{r.reason}: {r.text}", "^NO_DATA: /odom volvió a empezar y de /localizacion, ")
+            loc.publish(pose([7, 0, 0, 0, 0, 0, 1]), t_data=t - 5 * SEC)
+            self.assertTrue(usados("/localizacion", 2))      # también retrocedió: ahora falta algo nuevo de /odom
+            self.assertEqual(len(vistos), 1)
+            self.mover(t - 5 * SEC, 1.0)
+            self.assertTrue(esperar(lambda: len(vistos) == 2))
+
+        self.correr(node, datos)
+        self.assertAlmostEqual(vistos[0] - vistos[1], 100 - 8, delta=1e-9)      # 7 + 1, nunca 100 + 1
 
     def test_un_hueco_no_se_espera(self):
         node, frames, vistos = self.preparar(max_wait=30.0)

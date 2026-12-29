@@ -21,6 +21,8 @@
 - Recibe en un hilo suyo. Tu función de @frames.on corre en el grupo de tu nodo, de una en una con las demás: sin candados.
 - Un topic, un dueño: vale el primero que lo publica mientras siga hablando. Nunca se interpola entre dos publicadores, ni
   sobre un hueco de más de 1 s (o de hold_ms, si es mayor): eso contesta NO_DATA.
+- Si la hora de un topic retrocede (su nodo, o la simulación, volvió a empezar), lo que los demás mandaron antes no se junta
+  con lo nuevo: NO_DATA hasta que manden otra vez. Un marco que se publica una sola vez va fijo en robot.toml, o se repite.
 - r.apply() es para puntos; r.apply_vector() para velocidades y normales; r.apply_pose() para una Pose.
 - Lo que se tira se cuenta (frames.subscriptions(), frames.topics()) y se dice una vez por motivo.
 - Se cierra con el nodo (node.close()), o con frames.close().
@@ -45,7 +47,7 @@ from dataclasses import dataclass, field
 
 from . import _mcap, _tcp, clock, msgs, schema, wire
 from . import hubproto as hp
-from .frames_buffer import (LATEST, OTHER_CLOCK, PUBLISH_TREE, SEC, SILENCE_NS, TOO_OLD, TREE_SILENCE_NS, UNKNOWN_FRAME,
+from .frames_buffer import (LATEST, OTHER_CLOCK, PUBLISH_TREE, SEC, TOO_OLD, TREE_SILENCE_NS, UNKNOWN_FRAME,
                             Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts, waits,
                             without_wait)
 from .frames_math import FrameError
@@ -154,7 +156,7 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int) -> 
             from .frames_cmd import _shown
 
             name = _shown(names.get(env.schema_id, "")) or f"un tipo que no conozco ({env.schema_id:016x})"
-            buffer.wrong_type(feed.topic, name + (" con otra forma" if name in feed.needs else ""))
+            buffer.wrong_type(feed.topic, name + (" con otra forma" if name in feed.needs else ""), env.source_id, now)
             return
         size = kind.LAYOUT.size                    # un paquete con varias filas: vale la última (todas, el mismo t_data)
         message = kind.decode_payload(payload if len(payload) <= size or len(payload) % size else payload[-size:])
@@ -281,7 +283,8 @@ class Frames:
         El instante es el `timestamp` del mensaje si lo trae, o su t_data; el marco, su `frame_id`, o el `frame` de su
         [[topic]]. Guarda hasta `queue` mensajes, cada uno hasta `max_wait` segundos (del reloj de Agmen: en pausa no
         corren). Lo que no se pudo entregar se tira, se cuenta con su motivo (QUEUE_FULL, si no cupo) y se dice una
-        vez por motivo."""
+        vez por motivo. Lo que tira antes la cola del nodo, porque tu función va lenta, no llega aquí: sale en
+        node.subscriptions()."""
         if self._closed:
             raise RuntimeError("estos Frames ya se cerraron")
         if not isinstance(target, str) or not target:
@@ -412,6 +415,9 @@ class Frames:
         """Deja de escuchar y termina su hilo. Lo llama node.close()."""
         if self._closed:
             return
+        for o in self._ons:                                    # los que esperaban ya no se entregan
+            for held in o.waiting.drain():
+                o.dropped[self._result(o, held).reason or held.reason] += 1
         self._closed = True
         self._stop.set()
         self._poke()
@@ -675,15 +681,12 @@ class _RecordedFrames(Frames):
         """El tramo que se pidió (None si solo hay uno) y su número. ValueError si hay varios y no se dijo cuál."""
         if segment is not None and (isinstance(segment, bool) or not isinstance(segment, int)):
             raise TypeError(f"from_recording: segment es el número de un tramo, desde 1; llegó {segment!r}")
-        silence = {TREE_TOPIC: TREE_SILENCE_NS}
+        topics = {TREE_TOPIC}
         for _, tree, _ in trees:                               # todos los topics que mueven algo, en cualquiera de los árboles
-            for f in tree.frames:
-                if f.topic:
-                    silence[f.topic] = max(silence.get(f.topic, SILENCE_NS), f.hold_ms * 1_000_000)
-            for g in tree.joints:
-                if g.state:
-                    silence.setdefault(g.state, SILENCE_NS)
-        found = split_restarts(self._stamps(silence, trees[-1][2]), silence) if trees else [Segment({})]
+            topics.update(f.topic for f in tree.frames if f.topic)
+            topics.update(g.state for g in tree.joints if g.state)
+        found = (split_restarts(self._stamps(topics, trees[-1][2]), {TREE_TOPIC: TREE_SILENCE_NS}) if trees else
+                 [Segment({})])
         name = os.path.basename(self._rec.path)
         if segment is None and len(found) > 1:
             shown = [f"{i}, de t = {seconds(x.first)} a t = {seconds(x.last)}" for i, x in enumerate(found[:8], 1)]

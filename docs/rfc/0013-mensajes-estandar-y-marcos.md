@@ -760,7 +760,7 @@ qué hacer:
 | **"Message Filter dropping message… for reason 'Unknown'"**, abierto desde 2021; RViz inunda la consola si un `frame_id` no existe | Cada descarte tiene un motivo de la tabla de §3.8, y se cuenta en vez de repetirse |
 | **Un nombre mal escrito solo falla al consultar** | Los marcos se declaran: `agmen run` revisa el árbol antes de arrancar, y un nombre desconocido se sugiere corregido |
 | **Dos fuentes para la misma transformación** se mezclan sin aviso | Un marco, un topic; si hay dos fuentes, `[[mux]]`; si dos se alternan sin mux, se avisa |
-| **El tiempo retrocede** (reiniciar el simulador o la grabación): `TF_OLD_DATA` | El reloj de Agmen nunca va hacia atrás (RFC 0006), así que no sirve de señal. La biblioteca mira los datos: una muestra un poco más vieja que la última (un paquete UDP que llegó en desorden) se descarta y se cuenta; si retrocede **más de 1 s**, es un reinicio: se vacía el historial de ese marco y se dice una vez. Reiniciar un simulador sin reiniciar los nodos sigue teniendo el límite del RFC 0006 (el reloj se frena hasta que el simulador lo alcanza); con `--loop`, `agmen play` ya suma tiempo en cada vuelta (RFC 0010) y no hay salto |
+| **El tiempo retrocede** (reiniciar el simulador o la grabación): `TF_OLD_DATA` | El reloj de Agmen nunca va hacia atrás (RFC 0006), así que no sirve de señal. La biblioteca mira los datos: una muestra un poco más vieja que la última (un paquete UDP que llegó en desorden) se descarta y se cuenta; si retrocede **más de 1 s**, es un reinicio: se vacía el historial de ese marco y se dice una vez. **En los caminos que pasan por él tampoco se usa lo que los otros topics mandaron antes de ese reinicio**; vale en cuanto manden algo nuevo, y los demás caminos no cambian. Mientras tanto es `NO_DATA`, que dice qué topic volvió a empezar y cuál falta, y `@frames.on` lo espera. Un marco que se publica una sola vez se queda así hasta que lo repitan: va fijo, o se publica una vez por segundo (esta regla la eligió el orquestador y Adán puede revertirla; §5.4). Reiniciar un simulador sin reiniciar los nodos sigue teniendo el límite del RFC 0006 (el reloj se frena hasta que el simulador lo alcanza); con `--loop`, `agmen play` ya suma tiempo en cada vuelta (RFC 0010) y no hay salto |
 | **Relojes de dos computadoras** | El `clock` del sobre separa simulación de real (`OTHER_CLOCK`). Entre computadoras, la diferencia se va a medir desde 0.14.0 (RFC 0011 D10): si pasa de unos milisegundos, las consultas lo dicen. Corregirla es del nivel 11 |
 | **Sin incertidumbre** | Tampoco aquí, por ahora (D13) |
 | **Solo árbol** | También aquí, a propósito: un padre por marco, como REP-105 y Rerun. Se revisa al arrancar |
@@ -1020,12 +1020,36 @@ Python, C++ y JavaScript contesten lo mismo.
 
 | Qué | Votos | Por qué |
 |---|---|---|
-| **Un topic que mueve marcos tiene un dueño**: vale el primero que lo publica mientras siga hablando. Lo del otro se tira, se cuenta (`OTHER_SOURCE`) y se avisa. Si el dueño calla más de 1 s, pasa al otro y se vacía el historial. Nunca se interpola entre dos `source_id` | 3 de 3 | Con uno en x = 0 y otro en x = 100 contestaba x = 50, válida y con `age` 0. Y un `/odom` reiniciado que pasa de x = 8 a x = 0 contestaba x = 4 |
+| **Un topic que mueve marcos tiene un dueño**: vale el primero que lo publica mientras siga hablando. Lo del otro se tira, se cuenta (`OTHER_SOURCE`) y se avisa. Si el dueño calla más de 3 de sus periodos (al menos 1 s, a lo más 3 s), pasa al otro y se vacía el historial. Nunca se interpola entre dos `source_id` | 3 de 3 | Con uno en x = 0 y otro en x = 100 contestaba x = 50, válida y con `age` 0. Y un `/odom` reiniciado que pasa de x = 8 a x = 0 contestaba x = 4 |
 | **No se interpola sobre un hueco** mayor que 1 s, o que el `hold_ms` del marco si es mayor: `NO_DATA`, con el hueco en el texto. `@frames.on` no lo espera. La muestra anterior sí vale hasta su `hold_ms` (`r.held`): la misma pregunta contesta lo mismo en vivo, más tarde y en una grabación | lo propuso un votante; lo aceptó el orquestador | Si `/odom` callaba 5 s y pasaba de x = 0 a x = 10, contestaba x = 5 |
 | **Una grabación donde el tiempo vuelve a empezar** es un error que dice los tramos y pide `segment=`. Cada tramo va con su árbol | 2 de 3 | Un mismo instante pasa dos veces, y contestaba con el tramo equivocado sin decirlo |
 | Lo que `@frames.on` tira por cola llena lleva su propio motivo, `QUEUE_FULL`. `queue=8` se queda | lo propuso un votante; lo aceptó el orquestador | Se arregla subiendo `queue`, no esperando más |
 | `agmen frame echo` sigue la regla de `LATEST` | 3 de 3 | Mostraba lo último de cada topic: una pose hecha con instantes distintos |
 | `r.apply_pose(pose)` y `r.apply_vector(v)`; un arreglo N×2 dice "agrega z = 0" | 2 de 3 | Pasar una velocidad por `apply` le suma la distancia entre los marcos, y no se nota |
+
+**Si un topic vuelve a empezar, lo viejo de los otros no se junta con lo nuevo.** La eligió el
+orquestador, no se votó, y Adán puede revertirla. Con `/odom` y `/loc` en el camino, si la hora de
+`/odom` retrocedía (se reinició el simulador, o alguien ajustó la hora de esa computadora), se
+vaciaba solo lo suyo: la consulta unía el `/odom` nuevo con el `/loc` de la corrida anterior, y
+daba una pose falsa con `age` 0. Ahora:
+
+- En los caminos que pasan por `/odom`, de los demás topics solo vale lo que **llegó** después de
+  ese reinicio. Se compara el orden de llegada, no el `t_data`. Repetir un mensaje cuenta como
+  algo nuevo, aunque traiga el mismo `t_data`.
+- Los caminos que no pasan por `/odom` no cambian: un sensor con la hora loca no borra a los demás.
+- Mientras falte algo es `NO_DATA`, que dice qué topic volvió a empezar, cuál falta y qué hacer.
+  `@frames.on` lo espera.
+- Si todos vuelven a empezar, vale lo que llegó desde el último que lo hizo: se tarda, a lo más, un
+  periodo del más lento. Dos topics que se publican una sola vez tienen que repetirse los dos.
+- También cuenta si `/odom` vuelve con otro `source_id` y una hora de más de 1 s antes.
+- En una grabación no se usa: los tramos ya separan las corridas.
+
+*Un caso se queda sin contestar.* Un localizador que publica una sola vez, o solo cuando el robot
+se mueve, con `hold_ms` grande: si `/odom` retrocede, `map → base_link` contesta `NO_DATA` hasta
+que lo publique otra vez. Se arregla declarándolo como marco fijo, o repitiéndolo, por ejemplo una
+vez por segundo; el texto lo dice. *Descartado:* que lo viejo vuelva a valer pasados unos
+segundos. Siempre contestaría, pero otra vez con la pose falsa: el mensaje no trae con qué saber
+si lo viejo sigue siendo cierto. Es mejor no contestar.
 
 **Lo que se quedó como estaba: 3 votos de 3 en todo, salvo donde se dice.**
 
@@ -1049,15 +1073,29 @@ Python, C++ y JavaScript contesten lo mismo.
 
 **Detalles que eligió quien lo escribió y aceptó el orquestador; no se votaron.**
 
-- El silencio del dueño también espera el `hold_ms` del marco si es mayor que 1 s: con 1 s
-  justo, un `map → odom` de 1 Hz cambiaría de dueño a cada rato. Se mide con la hora en que
-  llegan los mensajes, no con su `t_data`: dos relojes desfasados no parecen un silencio.
-- Un nodo que se reinicia en menos de 1 s todavía no es el dueño: se tira lo suyo hasta que se
-  cumple ese segundo.
+- El dueño puede callar 3 veces su periodo (el promedio de sus últimos 8), entre 1 s y 3 s; 3 s
+  mientras no se conoce. No depende de `hold_ms`: con `hold_ms = 30000`, un nodo reiniciado se
+  ignoraba 30 s. Se mide con la hora en que llegan los mensajes, no con su `t_data`: dos relojes
+  desfasados no parecen un silencio. Medido con dos nodos a la vez, 20 horas simuladas por caso:
+  un `map → odom` de 1 Hz no cambia de dueño con 10 % de temblor y 1 % de pérdida; con 5 % de
+  pérdida, 0.85 veces por hora. Uno de 0.5 Hz sí cambia si pierde un mensaje: 5 veces por hora.
+- Un nodo que se reinicia antes de ese plazo todavía no es el dueño, y se tira lo suyo hasta que
+  se cumple. Desde la mitad del plazo se avisa una vez, y el motivo de la consulta lo dice.
+- Lo que manda otro nodo no cambia lo que se sabe del dueño, aunque llegue con otro reloj o con
+  otro tipo: se cuenta y se avisa. Antes, un solo mensaje así volvía `OTHER_CLOCK` las consultas
+  y `@frames.on` tiraba mensajes buenos.
+- Con dos instantes, si la edad de uno no se sabe (`nan`), la del resultado tampoco.
+- Al cerrar, los mensajes que esperaban en `@frames.on` se cuentan con el motivo que tenían.
+- Unas posiciones tan grandes que la cuenta da infinito contestan `NO_DATA`.
 - En una grabación, un cambio de dueño no borra lo anterior: solo no se unen los dos lados.
 - Los tramos se cuentan desde 1. Uno empieza donde el `t_data` de `/frames`, o de un topic que
-  mueve marcos, retrocede más de 1 s: basta con que retroceda uno. Se leen en el orden en que se grabaron: al reiniciarse
-  una simulación, el `log_time` también vuelve a empezar.
+  mueve marcos, retrocede más de 1 s: basta con que retroceda uno. Se leen en el orden en que se
+  grabaron: al reiniciarse una simulación, el `log_time` también vuelve a empezar.
+- **Límite de los tramos cortos.** Un topic lento se entera después: tiene 5 s para volver a
+  empezar sin abrir otro tramo. Pero si las corridas duran menos de unos 3 s, uno de 1 Hz puede no
+  retroceder más de 1 s, y lo suyo de una corrida queda en el tramo de otra. En 6000 grabaciones
+  simuladas pasó en un tercio de las que tenían corridas de menos de 3 s, y en ninguna de las que
+  las tenían más largas.
 
 **Para después.**
 

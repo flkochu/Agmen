@@ -129,9 +129,14 @@ def interpolate(a: Rigid | float, b: Rigid | float, u: float) -> Rigid | float:
     """Lo que hay a `u` (0 a 1) entre dos muestras: en línea recta la posición y por el camino más corto el giro. Entre
     dos posiciones de una articulación, en línea recta: una rueda no se "envuelve" (§3.2)."""
     if not isinstance(a, tuple):
-        return a + (b - a) * u
+        return _line(a, b, u)
     (ax, ay, az), (bx, by, bz) = a.translation, b.translation
-    return Rigid((ax + (bx - ax) * u, ay + (by - ay) * u, az + (bz - az) * u), slerp(a.rotation, b.rotation, u))
+    return Rigid((_line(ax, bx, u), _line(ay, by, u), _line(az, bz, u)), slerp(a.rotation, b.rotation, u))
+
+
+def _line(a: float, b: float, u: float) -> float:
+    d = b - a
+    return a + d * u if math.isfinite(d) else a * (1.0 - u) + b * u          # la resta de dos muy grandes no cabe
 
 
 def rpy_deg(q: Rotation) -> Vector:
