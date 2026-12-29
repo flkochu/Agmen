@@ -6,7 +6,7 @@ Un robot de dos ruedas como el de §3.11 (odom → base_link → imu, camara →
      tiene en menos de 1 s; `agmen frame list` y `agmen frame echo` lo muestran; un segundo publicador no arranca.
   b) --sim en pausa: /frames sigue llegando, y se graba.
   c) --play de esa grabación: manda el /frames grabado; con otros marcos en robot.toml, avisa qué cambió; con otro
-     orden de articulaciones no arranca (§5.2), y el comando que sugiere sí funciona.
+     orden de articulaciones no arranca (§5.2), aunque solo lo diga su /frames, y el comando que sugiere sí funciona.
   d) agmen frame publish, sin agmen run.
   e) un robot.toml sin marcos: ni un topic, ni una línea de más.
 
@@ -17,6 +17,7 @@ compilado prueba además el núcleo de C++).
 """
 
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -94,21 +95,25 @@ optical = true
 '''
 
 ODOMETRIA = '''\
-"""Dice siempre que el robot está en (1, 2, 0), mirando a la izquierda, y que las ruedas no giran."""
+"""Dice siempre que el robot está en (1, 2, 0), mirando a la izquierda, y (salvo con sin_ruedas) que no giran."""
+import sys
 import time
 
 import agmen
 from agmen import msgs
 
 pub = agmen.Publisher(msgs.Odometry, "/odom")
-ruedas = agmen.Publisher(msgs.JointState[2], "/ruedas/estado", names=["izquierda", "derecha"])
+ruedas = None
+if "sin_ruedas" not in sys.argv:
+    ruedas = agmen.Publisher(msgs.JointState[2], "/ruedas/estado", names=["izquierda", "derecha"])
 o = msgs.Odometry()
 o.pose.position = msgs.Vector3(1.0, 2.0, 0.0)
 o.pose.orientation = msgs.Quaternion(0.0, 0.0, 0.5 ** 0.5, 0.5 ** 0.5)
 try:
     while True:
         pub.publish(o)
-        ruedas.publish(msgs.JointState[2]())
+        if ruedas:
+            ruedas.publish(msgs.JointState[2]())
         time.sleep(0.02)
 except KeyboardInterrupt:
     pass
@@ -214,6 +219,7 @@ def main():
                           ("otro.toml", (SIN_MARCOS + MARCOS).replace("0.08", "0.09")),
                           ("orden.toml", (SIN_MARCOS + MARCOS).replace('["izquierda", "derecha"]',
                                                                        '["derecha", "izquierda"]')),
+                          ("sin_ruedas.toml", (SIN_MARCOS + MARCOS).replace("odometria.py", "odometria.py sin_ruedas")),
                           ("odometria.py", ODOMETRIA), ("recibe.py", RECIBE)):
         (WORK / nombre).write_text(texto, encoding="utf-8")
 
@@ -278,6 +284,29 @@ def main():
               and "--play-topic /frames" not in err and esperar(lambda: publicadores() == ["agmen run"]), err)
     finally:
         stop(p, "c) orden.toml:")
+
+    # Lo mismo con una grabación que trae /odom y /frames, y ningún topic de las ruedas.
+    p = start("run", "sin_ruedas.toml", "--sim", "--record")
+    try:
+        check("c) sin_ruedas.toml: graba", esperar(lambda: publicadores() == ["agmen run"]))
+        time.sleep(2.5)
+    finally:
+        stop(p, "c) sin_ruedas.toml:")
+    sin_ruedas = next(iter(x for x in WORK.rglob("*.mcap") if x != mcap), "no_hay.mcap")
+    code, out, err = correr("-m", "agmen", "run", "orden.toml", "--play", sin_ruedas)
+    check("c) la grabación solo trae el otro orden en su /frames: tampoco arranca, y dice las dos listas", code == 2
+          and not out and "'/ruedas/estado': el /frames de la grabación trae otra lista" in err
+          and "en la grabación: izquierda, derecha\n" in err and "en robot.toml:   derecha, izquierda\n" in err, out + err)
+    sugerido = shlex.split(err.split("con los marcos de robot.toml: ")[-1].splitlines()[0],
+                           posix=os.name != "nt") if code == 2 else []
+    p = start(*(sugerido[1:] or ["version"]), "--skip", "odometria")
+    try:
+        check("c) el comando que sugiere arranca, y /frames lo publica agmen run", sugerido[-2:] == ["--play-topic", "/odom"]
+              and esperar(lambda: publicadores() == ["agmen run"]), str(sugerido))
+        _, out, _ = correr("-m", "agmen", "frame", "list")
+        check("c) y el árbol es el de robot.toml, con su orden", "derecha, izquierda" in out, out)
+    finally:
+        stop(p, "c) lo sugerido:")
 
     print("\n== d) agmen frame publish ==", flush=True)
     p = start("frame", "publish", "robot.toml", "--profile", "sim")
