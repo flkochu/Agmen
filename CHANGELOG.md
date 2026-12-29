@@ -13,12 +13,34 @@ articulaciones, `[[joints]]` en `robot.toml`, los nombres declarados al hub, las
 ganancias de `[[joints]]` para el driver, la herencia de la lista por el `[[mux]]` y el
 aviso de hub anterior (con el capítulo 19
 del tutorial). Del bloque 3 están hechos los marcos en `robot.toml`, `/frames`, `/tf` en
-Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Faltan los
-bloques 4 a 7. El mapeo de los mensajes chicos a Foxglove
+Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Del bloque 4
+están hechas las consultas de marcos en el tiempo, en Python, C++ y JavaScript (con el
+capítulo 22 del tutorial). Faltan los bloques 5 a 7. El mapeo de los mensajes chicos a Foxglove
 pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
 1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
 
 ### Agregado
+- **`agmen.frames`: preguntar dónde estaba algo en un instante** (RFC 0013 §3.8 y §5.4, bloque
+  4). `Frames(nodo)` y `lookup(source=, target=, at=)`, con la hora del dato o con `LATEST`.
+  También entre dos instantes (`source_time`, `target_time` y `fixed`). La respuesta convierte
+  puntos (`apply`), velocidades (`apply_vector`) y poses (`apply_pose`). Guarda 10 s por marco e
+  interpola entre dos muestras. No extrapola, ni rellena un hueco de más de 1 s. Cuando no puede
+  contestar, la respuesta es falsa y dice el motivo (`UNKNOWN_FRAME`, `TOO_OLD`, `NOT_YET`…) y
+  qué hacer. El nodo escucha solo los topics de los caminos que consulta.
+- **`@frames.on(Tipo, topic, target=…)`**: entrega cada mensaje cuando ya se puede transformar.
+  `max_wait` y `queue` limitan la espera, y `group` dice en qué hilo corre. Lo que se tira se
+  cuenta (`frames.subscriptions()`) y se avisa una vez por motivo.
+- **`Frames.from_recording(rec)`**: las mismas consultas sobre una grabación, con todo su
+  historial. Si el tiempo vuelve a empezar dentro de la grabación, pide decir qué tramo
+  (`segment=`).
+- **Lo mismo en C++**: `<agmen/frames.hpp>`, con la biblioteca de CMake `agmen::frames`. Es
+  aparte: solo la lleva el nodo que la pide. No trae `from_recording`.
+- **Lo mismo en JavaScript**: `frames.js`, que el panel sirve en `/frames.js`. El panel todavía
+  no lo usa.
+- **`scripts/marcos_interop.py`**, en el CI: Python y C++ hacen las mismas preguntas en vivo.
+- **Capítulo 22 del tutorial** (`docs/tutorial/22-consultar-marcos.md`), con el robot
+  `examples/tutorial/robot_consulta.toml` y sus nodos. `tutorial_check` corre sus comandos,
+  compila su ejemplo de C++ y compara las salidas.
 - **Marcos de referencia en `robot.toml`** (RFC 0013 §3.6, bloque 3). `[[frame]]` declara
   cada marco con `name` y, salvo la raíz, `parent`. Un marco es fijo (`xyz` con `rpy_deg`,
   `quat` u `optical`), lo mueve un topic (`topic`, con un mensaje `Odometry`, `Pose` o
@@ -42,7 +64,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `imu`). Va una sola vez en `robot.toml`, no en cada mensaje.
 - **`agmen frame list [archivo] [--profile]`, `agmen frame echo ORIGEN DESTINO` y `agmen frame
   publish [archivo]`**: el árbol (de `/frames` o de un `robot.toml`), la pose de un marco vista
-  desde otro, en vivo y con su edad, y `/frames` sin `agmen run`.
+  desde otro, en vivo y con su edad, y `/frames` sin `agmen run`. `echo` usa un mismo instante
+  para todo el camino: si un topic va más de 10 s atrás de otro, dice `TOO_OLD` en vez de
+  juntarlos.
 - **Foxglove recibe el canal `/tf`** (`foxglove.FrameTransforms`) con los marcos, y `/odom`
   como `foxglove.Odometry`. Un marco malo queda fuera con lo que cuelga de él; un árbol
   ilegible se rechaza entero y sigue valiendo el anterior. Lo comprobó el cliente oficial de
@@ -162,6 +186,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **`agmen::TypeInfo` (C++, `<agmen/pubsub.hpp>`) tiene un campo más al final, `any`**, apagado.
+  Lo usa la biblioteca de marcos y no es parte de la API. Si usas `Publisher<M>`, `Subscriber<M>`
+  o `Node`, no tienes que cambiar nada. Vuelve a compilar tus nodos de C++ con la versión nueva.
+- **Algunos errores de C++ al leer un mensaje `arrow` dañado dicen `arrow mal formado: …`**, igual
+  que en Python. Antes decían `arrow: …`. Afecta a quien busca ese texto; el tipo del error es el
+  mismo.
 - **Ahora son error, en `robot.toml`, valores que antes cargaban**: `before = ""` (ahora
   `before` es una lista de comandos), `[web] http = 8080` (un número; `http` es un texto con
   su puerto, también con `enabled = false`), y `name = 1.5` en una entrada de `[[mux.input]]`
@@ -220,6 +250,15 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **El comando que sugiere Agmen para borrar una clave guardada ya sirve tal cual**: lleva tu
+  archivo (`agmen run mi_robot.toml --forget-key robot`). Antes salía sin él, y solo servía si tu
+  archivo se llama `robot.toml` y estás en su carpeta.
+- **`agmen gen --check-files` sugiere el comando con tus `--cpp` y `--python`.** Antes salía sin
+  ellos.
+- **Las rutas con espacios salen con comillas en esos comandos**, para copiarlos y pegarlos. En
+  Windows, si una parte lleva comillas dobles, Agmen dice que no puede dar el comando entero.
+- **El panel ya no borra un U+FEFF (un carácter que no se ve) al principio de un texto** de un
+  mensaje. Ahora lo conserva, igual que Python.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía

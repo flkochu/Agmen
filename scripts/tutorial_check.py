@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 # En Windows, la salida a un archivo/CI usa cp1252 y truena con acentos o "→".
@@ -206,6 +207,7 @@ def run_dataset() -> bool:
 
 CAP19 = ROOT / "docs" / "tutorial" / "19-articulaciones.md"
 CAP20 = ROOT / "docs" / "tutorial" / "20-marcos.md"
+CAP22 = ROOT / "docs" / "tutorial" / "22-consultar-marcos.md"
 CAP19_REL = CAP19.relative_to(ROOT).as_posix()
 _MARCA = re.compile(r"^(\s*)<!-- tutorial_check: (\S+) -->\s*$")
 
@@ -476,7 +478,7 @@ class Capitulo:
         self.listen = f"127.0.0.1:{puerto_libre()}"
         # (en la carpeta queda el archivo del capítulo: agmen run lo lee al arrancar, y luego se deja como estaba)
         toml.write_text(f'{texto.rstrip()}\n\n[web]\nlisten = "{self.listen}"\n', encoding="utf-8")
-        http = f"127.0.0.1:{puerto_libre()}"
+        http = self.http = f"127.0.0.1:{puerto_libre()}"
         try:
             return self.agmen_vivo(["run", archivo, *args, "--no-browser", "--http", http], carpeta, env, listo, tope,
                                    mientras)
@@ -936,6 +938,301 @@ def run_marcos() -> bool:
         shutil.rmtree(work, ignore_errors=True)
 
 
+class Cap22(Capitulo):
+    """Consultar los marcos. Corre los comandos del capítulo, en su orden: los toma de sus bloques bash. Lo que cambia en
+    cada corrida (horas, edades, cuentas) se tapa con tapa(); lo demás se compara entero."""
+
+    ROBOT = "examples/tutorial/robot_consulta.toml"
+    COMANDOS = (                                          # todos los bloques bash del capítulo, en su orden
+        f"agmen run {ROBOT}",
+        "python convertir.py",
+        "python caja_lenta.py",
+        f"agmen run {ROBOT} --sim",
+        "python examples/tutorial/preguntas.py",
+        f"agmen run {ROBOT}",
+        "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release\ncmake --build build --config Release --parallel",
+        "./build/donde_caja",
+        f"agmen run {ROBOT} --record",
+        "python caja_grabada.py examples/tutorial/grabaciones/agmen-FECHA_HORA.mcap",
+        f"agmen run {ROBOT} --sim",
+        "AGMEN_CLOCK=sim python examples/tutorial/preguntas.py",
+        f"agmen run {ROBOT} --play examples/tutorial/grabaciones/agmen-FECHA_HORA.mcap"
+        " --skip odometria --skip vision --skip seguir",
+    )
+    _TAPAS = (
+        (r"\bt = \d+\.\d+ s", "t = T s"),
+        (r"\bes de \d+\.\d+ s", "es de T s"),
+        (r"\(llega a [\d.]+ Hz\)", "(llega a H Hz)"),
+        (r"\bcalló [\d.]+ s", "calló T s"),
+        (r"(¿dónde está el robot\?\n  sí: x = )\d+\.\d{3} m", r"\1X m"),
+        (r"(con LATEST: x = |robot de ahora: x = )\d+\.\d{3} m", r"\1X m"),
+        (r"entregados \d+ de \d+ · ", "entregados N de M · "),
+        (r"\bcorrió \d+ veces", "corrió N veces"),
+        (r"(?m)^\d+ mensajes con pose", "N mensajes con pose"),
+        # (qué motivos salen al arrancar cambia; que sean de verdad motivos de arranque, no)
+        (r"\{(('(NO_TREE|NO_DATA|NOT_YET|TOO_OLD|QUEUE_FULL)': \d+)(, |(?=\})))*\}", "{…}"),
+    )
+
+    def __init__(self, work: Path) -> None:
+        super().__init__(22, CAP22, work)
+        for d in ("tutorial", "sim"):
+            shutil.copytree(ROOT / "examples" / d, work / "examples" / d,
+                            ignore=shutil.ignore_patterns("__pycache__", "grabaciones"))
+        self.usados: set[str] = set()
+
+    def bloque(self, nombre: str) -> Bloque:
+        self.usados.add(nombre)
+        if nombre not in self.b:
+            raise ValueError(f"{self.rel}: falta la marca <!-- tutorial_check: {nombre} -->")
+        return self.b[nombre]
+
+    def tapa(self, texto: str) -> str:
+        for patron, cambio in self._TAPAS:
+            texto = re.sub(patron, cambio, texto)
+        return "\n".join(re.sub(r"\s+│ ", " │ ", t.rstrip()) for t in texto.strip().splitlines())
+
+    def igual(self, que: str, nombre: str, salida: str) -> None:
+        """La salida entera es el bloque, línea por línea."""
+        self.reporta(que, self.tapa(self.bloque(nombre).texto) == self.tapa(salida),
+                     f"  {self.rel}:{self.b[nombre].linea} el bloque '{nombre}' no es lo que salió", salida)
+
+    def mismas(self, que: str, nombre: str, patron: str, salida: str, minimo: int = 1) -> list[str]:
+        """Las líneas de la salida con ese patrón (las que se repiten mientras corre) son, todas, las del bloque. En el
+        bloque no puede haber otras, salvo las de agmen (que revisa compara)."""
+        bloque = [t for t in self.bloque(nombre).lineas if t.strip() and not t.startswith("agmen ")]
+        reales = [t for t in salida.splitlines() if re.search(patron, t)]
+        ok = bool(bloque) and len(reales) >= minimo and {self.tapa(t) for t in bloque} == {self.tapa(t) for t in reales}
+        self.reporta(que, ok, f"  {self.rel}:{self.b[nombre].linea} el bloque '{nombre}': sus líneas con «{patron}» no son las "
+                              f"que salieron ({len(reales)}, y debían ser {minimo} o más)", salida)
+        return reales
+
+    def python(self, que: str, comando: str, env: dict, tope: float = 40) -> str:
+        """`python ARCHIVO ARGS` del capítulo: su stdout. (Los avisos van en stderr: salen si algo falla.)"""
+        r, parcial = correr([sys.executable, *comando.split()[1:]], tope, cwd=self.work, env=env)
+        if r is None or r.returncode != 0:
+            self.reporta(f"{que}: {comando}", False, "  se colgó" if r is None else f"  salió con {r.returncode}",
+                         parcial if r is None else r.stdout + r.stderr)
+            return parcial if r is None else r.stdout
+        return r.stdout
+
+    def corre_robot(self, comando: str, listo, tope: float, mientras=None) -> str:
+        """`agmen run ARCHIVO ARGS`, tal como está en el capítulo."""
+        archivo, *args = comando.split()[2:]
+        return self.agmen_run(self.work, listo, tope, mientras, archivo, tuple(args))
+
+    def codigo(self) -> bool:
+        """Lo que no hay que correr: los comandos, los archivos copiados en el capítulo y los fragmentos."""
+        texto = CAP22.read_text(encoding="utf-8")
+        reales = tuple(m.rstrip("\n") for m in re.findall(r"^```bash\n(.*?)^```", texto, re.S | re.M))
+        ok = self.reporta("los comandos del capítulo son los que se corren aquí, en el mismo orden", reales == self.COMANDOS,
+                          "\n".join(f"  el {i + 1}: el capítulo dice {a!r}\n         y aquí {b!r}" for i, (a, b) in enumerate(
+                              zip([*reales, *[None] * 20], [*self.COMANDOS, *[None] * 20])) if a != b))
+        ejemplos = ROOT / "examples" / "tutorial"
+        for nombre in ("donde_caja.py", "imu_en_odom.py", "seguir.py", "donde_caja.cpp"):
+            ok &= self.reporta(f"el {nombre} del capítulo es examples/tutorial/{nombre}",
+                               self.bloque(nombre).texto == (ejemplos / nombre).read_text(encoding="utf-8"),
+                               "  no son iguales: copia uno en el otro")
+        for parte, nombre in (("parte-vision", "vision.py"), ("parte-instantes", "donde_caja.py")):
+            junto = " ".join((ejemplos / nombre).read_text(encoding="utf-8").split())
+            ok &= self.reporta(f"el fragmento '{parte}' está en {nombre}", " ".join(self.bloque(parte).texto.split()) in junto,
+                               "  el archivo ya no lo tiene así")
+        for nombre in ("convertir.py", "caja_lenta.py", "caja_grabada.py"):
+            (self.work / nombre).write_text(self.bloque(nombre).texto, encoding="utf-8")
+        return ok
+
+    def hold(self) -> None:
+        """Sección 9: el [[frame]] con hold_ms, en lugar del odom fijo."""
+        toml = (self.work / self.ROBOT).read_text(encoding="utf-8")
+        nuevo = toml.replace('[[frame]]\nname = "odom"\nparent = "map"\n', self.bloque("hold-toml").texto)
+        archivo = "examples/tutorial/con_hold.toml"
+        (self.work / archivo).write_text(nuevo, encoding="utf-8")
+        r, parcial = correr([sys.executable, "-m", "agmen", "frame", "list", archivo], 60, cwd=self.work, env=self.env)
+        salida = parcial if r is None else r.stderr + r.stdout
+        self.reporta("un marco con hold_ms (sección 9)", nuevo != toml and r is not None and r.returncode == 0
+                     and "/correccion" in salida, "  agmen frame list no lo aceptó, o no lo muestra", salida)
+
+    def cajas(self, que: str, lineas: list[str]) -> None:
+        """Los números tapados de donde_caja: LATEST se pasa por lo que avanzó el robot, y este se acerca."""
+        n = [[float(x) for x in re.findall(r"x = (\d+\.\d{3}) m", t)] for t in lineas]
+        self.reporta(que, all(10.0 < x[1] <= 10.05 for x in n) and all(b[2] < a[2] < 10 for a, b in zip(n, n[1:])),
+                     "  LATEST debía salir entre 10.000 y 10.050, y la distancia al robot bajar en cada línea", "\n".join(lineas))
+
+    def sin_simulacion(self) -> None:
+        """Secciones 1 a 4: el robot corriendo, y en la otra terminal convertir.py y caja_lenta.py."""
+        vistos: dict[str, str] = {}
+
+        def otra_terminal(env: dict) -> None:
+            vistos["convertir"] = self.python("sección 3", self.COMANDOS[1], env)
+            vistos["lenta"] = self.python("sección 4", self.COMANDOS[2], env)
+            sin_grupo = self.bloque("caja_lenta.py").texto.replace(", group=ia)", ")")
+            (self.work / "sin_grupo.py").write_text(sin_grupo, encoding="utf-8")
+            vistos["sin_grupo"] = self.python("sección 4, sin group", "python sin_grupo.py", env)
+
+        salida = self.corre_robot(self.COMANDOS[0], lambda s: s.count("en odom: x = ") >= 3, 40, otra_terminal)
+        b = self.bloque("ver-run")
+        fijas = Bloque(b.nombre, b.linea, ["" if t.startswith("donde_caja") else t for t in b.lineas])
+        self.compara("agmen run (sección 1)", fijas, salida)
+        self.cajas("... LATEST se equivoca y el robot se acerca (sección 1)",
+                   self.mismas("... la caja, siempre en x = 10.000 m de odom (sección 1)", "ver-run", "^donde_caja.* x = ", salida, 3))
+        self.igual("convertir.py (sección 3)", "ver-convertir", vistos.get("convertir", ""))
+        lenta, sin_grupo = vistos.get("lenta", ""), vistos.get("sin_grupo", "")
+        self.mismas("caja_lenta.py (sección 4)", "ver-caja_lenta", ".", lenta, 4)
+        a, b2 = (re.search(r"corrió (\d+) veces", t) for t in (lenta, sin_grupo))
+        self.reporta("... con group= el control no se frena, y sin él sí (sección 4)",
+                     bool(a and b2) and int(a.group(1)) > 3 * int(b2.group(1)), "", lenta + sin_grupo)
+
+    def simulacion(self) -> None:
+        """Sección 4: la IMU con @frames.on."""
+        salida = self.corre_robot(self.COMANDOS[3], lambda s: s.count("aceleración en odom") >= 3, 60)
+        lineas = self.mismas("imu_en_odom.py con --sim (sección 4)", "ver-imu", "aceleración en odom", salida, 3)
+        tirados = {t.split("tirados")[1] for t in lineas[1:]}
+        self.reporta("... lo que tiró es del arranque: ya no sube (sección 4)", len(tirados) == 1, "", "\n".join(lineas))
+        self.mismas("... y avisa una vez (sección 4)", "ver-imu-aviso", r"^imu_en_odom.*TOO_OLD: ", salida)
+
+    def compila(self) -> Path | None:
+        """Sección 7: el proyecto del capítulo, con la carpeta de Agmen en su lugar (una ruta, en vez de una copia)."""
+        if shutil.which("cmake") is None:
+            falta = bool(os.environ.get("CI"))
+            self.ok &= not falta
+            print(f"{'FALLA' if falta else 'SALTA'} capítulo 22: la sección 7 necesita cmake")
+            self.bloque("CMakeLists.txt"), self.bloque("ver-cpp")
+            return None
+        proyecto = self.work / "mi_robot"
+        proyecto.mkdir()
+        (proyecto / "donde_caja.cpp").write_text(self.bloque("donde_caja.cpp").texto, encoding="utf-8")
+        cmake, n = re.subn(r"add_subdirectory\(agmen\)", lambda m: f'add_subdirectory("{ROOT.as_posix()}" agmen)',
+                           self.bloque("CMakeLists.txt").texto)
+        (proyecto / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        for linea in self.COMANDOS[6].splitlines():
+            r, parcial = correr([*linea.split(), *(["2"] if linea.endswith("--parallel") else [])], 900, cwd=proyecto,
+                                env=self.env)
+            if n != 1 or r is None or r.returncode != 0:
+                self.reporta(f"donde_caja.cpp compila (sección 7): {linea}", False, "",
+                             parcial if r is None else (r.stdout + r.stderr)[-4000:])
+                return None
+        exe = proyecto / "build" / ("Release/donde_caja.exe" if EXE else "donde_caja")
+        if EXE and not exe.exists():                                    # (Ninja o NMake: sin la carpeta Release)
+            exe = proyecto / "build" / "donde_caja.exe"
+        self.reporta("donde_caja.cpp compila con el CMakeLists.txt del capítulo (sección 7)", exe.exists(), f"  no está {exe.name}")
+        return exe if exe.exists() else None
+
+    def en_cpp(self, exe: Path, env: dict) -> str:
+        """./build/donde_caja hasta que diga tres veces dónde está la caja, y Ctrl+C."""
+        grupo = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+        proc = subprocess.Popen([str(exe)], cwd=exe.parent.parent, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **grupo)
+        lineas: list[str] = []
+        lector = threading.Thread(target=lambda: lineas.extend(proc.stdout), daemon=True)
+        lector.start()
+        fin = time.monotonic() + 20
+        while time.monotonic() < fin and proc.poll() is None and "".join(lineas).count("en odom") < 3:
+            time.sleep(0.1)
+        if proc.poll() is None:
+            proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.reporta("donde_caja (C++) no se detuvo con Ctrl+C: lo maté", False)
+        lector.join(5)
+        return "".join(lineas)
+
+    def panel(self, nodo: str, accion: str) -> None:
+        """El botón ■ o ▶ de un nodo en el panel."""
+        peticion = urllib.request.Request(f"http://{self.http}/api/node/{nodo}/{accion}", data=b"", method="POST",
+                                          headers={"X-Agmen": "1"})
+        try:
+            with urllib.request.urlopen(peticion, timeout=10) as r:
+                r.read()
+        except OSError as e:
+            self.reporta(f"el panel: {accion} {nodo}", False, f"  {e}")
+
+    def errores(self) -> None:
+        """Secciones 5 a 7: preguntas.py sin robot y con él, el robot sin /odom, y donde_caja.cpp."""
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
+        self.igual("preguntas.py sin robot (sección 5)", "ver-sin-robot", self.python("sección 5", self.COMANDOS[4], env))
+        exe = self.compila()                               # (antes de arrancar el robot: que no pase la primera caja)
+        vistos: dict[str, str] = {}
+
+        def otra_terminal(env: dict) -> None:
+            vistos["preguntas"] = self.python("sección 5", self.COMANDOS[4], env)
+            self.panel("odometria", "stop")
+            time.sleep(5)
+            self.panel("odometria", "start")
+            time.sleep(4)
+            if exe is not None:
+                vistos["cpp"] = self.en_cpp(exe, env)
+
+        salida = self.corre_robot(self.COMANDOS[5], lambda s: "│ avanzo" in s, 40, otra_terminal)
+        self.igual("preguntas.py con el robot corriendo (sección 5)", "ver-preguntas", vistos.get("preguntas", ""))
+        desde = salida.find("agmen ", max(0, salida.find("panel web: stop") - 20))
+        despues = self.tapa(salida[desde:].split("deteniendo todos los nodos")[0])
+        b = self.bloque("ver-seguir")
+        self.compara("■ y ▶ a odometria: el robot se detiene y vuelve a avanzar (sección 6)",
+                     Bloque(b.nombre, b.linea, [self.tapa(t) for t in b.lineas]), despues)
+        suyas = [[t for t in x.splitlines() if t.startswith("seguir │") and "■" not in t]
+                 for x in (self.tapa(b.texto), despues)]
+        self.reporta("... y seguir.py no dice nada más (sección 6)", suyas[0] == suyas[1], "", despues)
+        if exe is not None:
+            self.mismas("donde_caja en C++ (sección 7)", "ver-cpp", " x = ", vistos.get("cpp", ""), 3)
+
+    def grabacion(self) -> None:
+        """Secciones 8 y 9: grabar, preguntarle a la grabación, el otro reloj y reproducir."""
+        salida = self.corre_robot(self.COMANDOS[8], lambda s: s.count("en odom: x = ") >= 4, 40)
+        grabadas = sorted((self.work / "examples" / "tutorial" / "grabaciones").glob("*.mcap"))
+        if not self.reporta("--record dejó la grabación en examples/tutorial/grabaciones (sección 8)", len(grabadas) == 1,
+                            f"  hay {len(grabadas)}", salida):
+            return
+        con_nombre = [c.replace("agmen-FECHA_HORA.mcap", grabadas[0].name) for c in self.COMANDOS]
+        self.igual("caja_grabada.py (sección 8)", "ver-grabada", self.python("sección 8", con_nombre[9], self.env))
+        vistos: dict[str, str] = {}
+
+        def otra_terminal(env: dict) -> None:
+            vistos["otro"] = self.python("sección 9", self.COMANDOS[4], env)
+            vistos["sim"] = self.python("sección 9", self.COMANDOS[11].split(" ", 1)[1], {**env, "AGMEN_CLOCK": "sim"})
+
+        self.corre_robot(self.COMANDOS[10], lambda s: "│ avanzo" in s, 60, otra_terminal)
+        self.igual("preguntas.py a mano, con --sim (sección 9)", "ver-otro-reloj", vistos.get("otro", ""))
+        self.reporta("... y con AGMEN_CLOCK=sim sí contesta (sección 9)",
+                     vistos.get("sim", "").startswith("¿dónde está el robot?\n  sí: x = "), "", vistos.get("sim", ""))
+        salida = self.corre_robot(con_nombre[12], lambda s: s.count("en odom: x = ") >= 3, 40)
+        self.mismas("agmen run --play: contesta lo mismo (sección 9)", "ver-run", "^donde_caja.* x = ", salida, 3)
+
+
+def run_consultar() -> bool:
+    """Capítulo 22 (RFC 0013 §3.8): agmen.frames, <agmen/frames.hpp> y @frames.on."""
+    import importlib.util
+    import tempfile
+
+    work = Path(tempfile.mkdtemp(prefix="agmen-cap22-"))
+    t0 = time.monotonic()
+    try:
+        cap = Cap22(work)
+        cap.codigo()
+        if importlib.util.find_spec("mujoco") is None:
+            falta = bool(os.environ.get("CI"))
+            print(f"{'FALLA' if falta else 'SALTA'} capítulo 22: lo demás necesita MuJoCo (pip install mujoco)")
+            return cap.ok and not falta
+        if shutil.which("python", path=cap.env["PATH"]) is None:
+            print("FALLA capítulo 22: robot_consulta.toml corre 'python odometria.py' y no hay ningún 'python' en el PATH")
+            return False
+        cap.hold()
+        cap.sin_simulacion()
+        cap.simulacion()
+        cap.errores()
+        cap.grabacion()
+        cap.reporta("cada bloque marcado se revisa", cap.usados == set(cap.b),
+                    f"  sin revisar: {', '.join(sorted(set(cap.b) - cap.usados))}")
+        print(f"     capítulo 22: {time.monotonic() - t0:.1f} s en total")
+        return cap.ok
+    except (OSError, ValueError) as e:
+        print(f"FALLA capítulo 22: {e}")
+        return False
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _cap3():
     destino = f"127.0.0.1:{puerto_libre()}"
     return ([sys.executable, str(ROOT / "examples" / "tutorial" / "cerebro.py"), "40", "--destino", destino], 40,
@@ -954,6 +1251,7 @@ def main():
         run_dataset(),
         run_articulaciones(),
         run_marcos(),
+        run_consultar(),
     ]
     sys.exit(0 if all(results) else 1)
 

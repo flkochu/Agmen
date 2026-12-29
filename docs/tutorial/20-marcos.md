@@ -701,12 +701,12 @@ quieres reproducir `/imu` y `/odom`: sin `/frames`, el árbol que usa es el de t
 | `el paquete mujoco … Instálalo aquí: pip install "agmen[sim]"` | Instala MuJoCo en esa computadora, o usa un URDF. |
 | `error en …: …toml está guardado en UTF-16` | Guarda el archivo en UTF-8 (en el Bloc de notas: Guardar como, codificación UTF-8). |
 
-## 13. Lo que todavía no existe
+## 13. Lo que sigue: preguntar desde tu código
 
-Por ahora, tus nodos no pueden **preguntar** un marco desde su propio código
-(`agmen.frames`). Eso llega en el siguiente bloque de la 0.15.0. Mientras tanto,
-`agmen frame echo ORIGEN DESTINO` te da la respuesta en la terminal, y `/frames`
-y `/odom` te dan los datos crudos.
+`agmen frame echo ORIGEN DESTINO` te da la respuesta en la terminal. Tus nodos hacen
+la misma pregunta con `agmen.frames` (Python) o `<agmen/frames.hpp>` (C++), y además
+pueden preguntar por un instante del pasado: el de la foto, no el de ahora. Está en el
+[capítulo 22](22-consultar-marcos.md).
 
 ## Lo que aprendiste
 
