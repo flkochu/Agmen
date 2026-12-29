@@ -8,13 +8,13 @@
 #include <map>
 #include <utility>
 
+#include "unicode.hpp"
+
 namespace agmen::frames::text {
 
 namespace {
 
-struct Range {
-    char32_t first, last;
-};
+using unicode::Range;
 struct Class {
     char32_t first, last;
     int value;
@@ -253,8 +253,6 @@ std::string encode(std::u32string_view text) {
     }
     return out;
 }
-
-bool printable(char32_t c) { return in_range(kNotPrintable, c) == nullptr; }
 
 std::u32string nfc(std::u32string_view text) {
     std::u32string out;

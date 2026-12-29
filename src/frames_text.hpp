@@ -11,13 +11,15 @@
 #include <string_view>
 #include <vector>
 
+#include "unicode.hpp"
+
 namespace agmen::frames::text {
 
 /// UTF-8 → códigos. Un byte que no es UTF-8 sale como U+FFFD (Python no tiene ese caso: su str siempre es texto).
 [[nodiscard]] std::u32string decode(std::string_view text);
 [[nodiscard]] std::string encode(std::u32string_view text);
 
-[[nodiscard]] bool printable(char32_t c);
+using unicode::printable;
 /// Cada letra y su tilde en un solo carácter (Unicode NFC), como lo escribe un teclado.
 [[nodiscard]] std::u32string nfc(std::u32string_view text);
 [[nodiscard]] std::string nfc(std::string_view text);

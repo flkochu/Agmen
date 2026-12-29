@@ -62,6 +62,8 @@ struct Line {
 /// Nombres válidos: "/imu", "/arca9/articulaciones". Lanza std::invalid_argument
 /// con una explicación si no lo es.
 void check_topic(std::string_view topic);
+/// Esa explicación, entera (what() se corta en un '\0', y un nombre que llega por la red lo puede traer); "" si vale.
+[[nodiscard]] std::string topic_name_problem(std::string_view topic);
 
 // --- Los nombres de las articulaciones (RFC 0013 §3.4, D6 = d) ----------------
 // Campo opcional `names=a,b,c` al final de las líneas `pub` y `sub` (antes de net=1). Sin lista, la

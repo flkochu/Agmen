@@ -3,11 +3,15 @@
 #include "agmen/log.hpp"
 #include "agmen/platform.hpp"
 
+#include "unicode.hpp"
+
+#include <algorithm>
 #include <mutex>
 
 #include <cstdio>
 #include <charconv>
 #include <cstdlib>
+#include <iterator>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -15,6 +19,22 @@
 #else
 #  include <unistd.h>
 #endif
+
+namespace agmen::unicode {
+
+namespace {
+
+#include "unicode_printable.inc"
+
+}  // namespace
+
+bool printable(char32_t c) {
+    const Range* it = std::upper_bound(std::begin(kNotPrintable), std::end(kNotPrintable), c,
+                                       [](char32_t x, const Range& r) { return x < r.first; });
+    return it == std::begin(kNotPrintable) || c > (it - 1)->last;
+}
+
+}  // namespace agmen::unicode
 
 namespace agmen::hub {
 
@@ -124,7 +144,7 @@ std::vector<Line> parse(wire::ByteView data) {
     return out;
 }
 
-void check_topic(std::string_view topic) {
+std::string topic_name_problem(std::string_view topic) {
     bool ok = topic.size() >= 2 && topic.front() == '/' && topic.back() != '/';
     for (std::size_t i = 0; ok && i < topic.size(); ++i) {
         const char c = topic[i];
@@ -135,11 +155,13 @@ void check_topic(std::string_view topic) {
                  c == '_';
         }
     }
-    if (!ok) {
-        throw std::invalid_argument("nombre de topic inválido '" + std::string(topic) +
-                                    "': empieza con '/' y usa letras, dígitos y '_' separados por "
-                                    "'/', ej. /imu o /arca9/articulaciones");
-    }
+    if (ok) return {};
+    return "nombre de topic inválido '" + std::string(topic) +
+           "': empieza con '/' y usa letras, dígitos y '_' separados por '/', ej. /imu o /arca9/articulaciones";
+}
+
+void check_topic(std::string_view topic) {
+    if (const std::string problem = topic_name_problem(topic); !problem.empty()) throw std::invalid_argument(problem);
 }
 
 // --- Los nombres de las articulaciones (RFC 0013 §3.4, D6 = d): los mismos textos que
@@ -180,18 +202,7 @@ std::pair<char32_t, std::size_t> utf8_at(std::string_view text, std::size_t i) {
     return {cp, len};
 }
 
-/// ¿Python lo da por imprimible (str.isprintable)? Aproximado fuera de los controles: los espacios
-/// raros, los invisibles de formato y los de uso privado más comunes no lo son.
-bool printable(char32_t cp) {
-    if (cp < 0x20 || (cp >= 0x7F && cp <= 0xA0) || cp == 0xAD) return false;
-    if (cp == 0x061C || cp == 0x1680 || cp == 0x180E || cp == 0x3000 || cp == 0xFEFF) return false;
-    if ((cp >= 0x2000 && cp <= 0x200F) || (cp >= 0x2028 && cp <= 0x202F) || (cp >= 0x205F && cp <= 0x206F)) {
-        return false;
-    }
-    if ((cp >= 0xFFF9 && cp <= 0xFFFB) || (cp >= 0xE000 && cp <= 0xF8FF) || cp >= 0xF0000) return false;
-    if (cp >= 0xE0000 && cp <= 0xE0FFF) return false;
-    return true;
-}
+using unicode::printable;
 
 std::string hex_text(unsigned value, int width, bool upper) {
     char buf[16];

@@ -252,11 +252,7 @@ bool same_list(const std::vector<T>& a, const std::vector<T>& b, Name name, Same
 }  // namespace
 
 std::string topic_problem(const std::string& topic) {
-    try {
-        hub::check_topic(topic);
-    } catch (const std::invalid_argument& e) {
-        return clip(e.what(), 300);
-    }
+    if (const std::string problem = hub::topic_name_problem(topic); !problem.empty()) return clip(problem, 300);
     // Los de Agmen (builtin_type de python/agmen/hub.py).
     const bool ours = topic == "/clock" || topic == "/frames" || topic == "/tf" || topic.starts_with("/mux/");
     return ours ? "'" + topic + "' es un topic de Agmen" : "";

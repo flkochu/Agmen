@@ -1,5 +1,5 @@
-"""Genera src/frames_unicode.inc: las tablas de Unicode con las que la biblioteca de marcos de C++ revisa y compara los
-nombres igual que Python (str.isprintable, unicodedata.normalize("NFC"), str.casefold). C++ no las trae.
+"""Genera src/unicode_printable.inc (del núcleo) y src/frames_unicode.inc: las tablas de Unicode con las que C++ revisa y
+compara los nombres igual que Python (str.isprintable, unicodedata.normalize("NFC"), str.casefold). C++ no las trae.
 
     python scripts/generar_unicode.py
 
@@ -13,7 +13,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent.parent / "src" / "frames_unicode.inc"
+SRC = Path(__file__).resolve().parent.parent / "src"
 SURROGATES = range(0xD800, 0xE000)
 HANGUL = range(0xAC00, 0xD7A4)                       # las sílabas del coreano: se arman con una fórmula
 ALL = range(sys.maxunicode + 1)
@@ -92,21 +92,24 @@ def table(kind: str, name: str, rows, comment: str) -> str:
     return f"// {comment}\nconstexpr {kind} {name}[] = {{\n" + "\n".join(lines) + "\n};\n"
 
 
+def write(name: str, who: str, *tables: str) -> None:
+    head = (f"// Lo escribe scripts/generar_unicode.py: no lo cambies a mano.\n"
+            f"// Unicode {unicodedata.unidata_version}. Lo incluye src/{who}.\n")
+    (SRC / name).write_text("\n".join((head, *tables)), encoding="utf-8", newline="\n")
+    print(f"{SRC / name}: {(SRC / name).stat().st_size} bytes")
+
+
 def main() -> None:
     one, many = folds()
-    parts = [
-        "// Lo escribe scripts/generar_unicode.py: no lo cambies a mano.\n"
-        f"// Unicode {unicodedata.unidata_version}. Lo incluye src/frames_text.cpp.\n",
-        table("Range", "kNotPrintable", ranges(lambda cp: not chr(cp).isprintable()), "str.isprintable() dice que no."),
-        table("Range", "kLatin", ranges(lambda cp: cp > 127 and unicodedata.name(chr(cp), "").startswith("LATIN")),
-              "Los que se llaman LATIN …, fuera de ASCII."),
-        table("Class", "kClasses", classes(), "La clase de los signos que se combinan (las tildes sueltas)."),
-        table("Parts", "kParts", decompositions(), "Lo que se parte en dos (o en uno), y si se vuelve a unir."),
-        table("Fold", "kFolds", one, "str.casefold(), de uno a uno."),
-        table("LongFold", "kLongFolds", many, "str.casefold(), de uno a varios."),
-    ]
-    OUT.write_text("\n".join(parts), encoding="utf-8", newline="\n")
-    print(f"{OUT}: {OUT.stat().st_size} bytes")
+    write("unicode_printable.inc", "hubproto.cpp",
+          table("Range", "kNotPrintable", ranges(lambda cp: not chr(cp).isprintable()), "str.isprintable() dice que no."))
+    write("frames_unicode.inc", "frames_text.cpp",
+          table("Range", "kLatin", ranges(lambda cp: cp > 127 and unicodedata.name(chr(cp), "").startswith("LATIN")),
+                "Los que se llaman LATIN …, fuera de ASCII."),
+          table("Class", "kClasses", classes(), "La clase de los signos que se combinan (las tildes sueltas)."),
+          table("Parts", "kParts", decompositions(), "Lo que se parte en dos (o en uno), y si se vuelve a unir."),
+          table("Fold", "kFolds", one, "str.casefold(), de uno a uno."),
+          table("LongFold", "kLongFolds", many, "str.casefold(), de uno a varios."))
 
 
 if __name__ == "__main__":

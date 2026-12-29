@@ -165,7 +165,8 @@ def casos():
     yield con("el nombre de su articulación", *(por_joint(f"a{i}", n) for i, n in enumerate((
         "", "a b", "a,b", "a=b", "a\nb", "a\x7f", "a\u200bb", "á", "-a", ".a", "/a", ":a"))), por_joint("b", "x" * 64), por_joint("c", "3/_.-:A"))
     yield con("más nombres de articulación", *(por_joint(f"a{i}", n) for i, n in enumerate((
-        "x" * 65, "it's", "\u0301", "🤖", "\U000e0001", "a\xa0", "😀😀", "__proto__ "))))
+        "x" * 65, "it's", "\u0301", "🤖", "\U000e0001", "a\xa0", "😀😀", "__proto__ ", "a\u0600", "\ufdd0", "\ue0ff", "a\U000e0100"))))
+    yield con("un topic con un cero adentro: el aviso sale entero", por_topic("a", "/a\x00b"), topics=[("/c\x00", "a")])
     yield con("en ningún grupo: se queda, y la consulta dirá que no hay datos", por_joint("a", "k"), joints=[grupo()])
     yield con("en dos grupos: no se sabe cuál lo mueve", por_joint("a", "j"), por_joint("b", "k"), fijo("c", "a"),
               joints=[grupo("g1", "/1", ["j", "k"]), grupo("g2", "/2", ["j"])])
