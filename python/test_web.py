@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -1456,6 +1457,75 @@ class TestFoxglove(PanelCase):
         self.assertEqual((op, sub), (1, 7))
         self.assertGreater(stamp, 1_600_000_000 * 10**9)
         self.assertEqual(json.loads(m[13:]), {"q": [0.5, -1.0, 4.0], "modo": 2})
+
+    def test_marcos_con_el_arbol_que_llega_despues(self):
+        """RFC 0013 §3.10, por la red de verdad: Foxglove ya está conectado cuando llega /frames; /odom pasa a
+        foxglove.Odometry y aparece /tf, sin reconectar. Las cuentas, en test_foxglove_marcos.py."""
+        from agmen import msgs
+
+        odom, frames = self.pub(msgs.Odometry, "/odom"), self.pub(msgs.FrameTree, "/frames")
+        c = self.connect(protocol="foxglove.websocket.v1")
+        odom.publish(msgs.Odometry())
+        tipos, retirados, datos = {}, [], []
+
+        def leer(cond):
+            def ver(m):
+                if isinstance(m, bytes):
+                    sid = struct.unpack_from("<BIQ", m)[1]
+                    datos.append((sid, json.loads(m[13:])))
+                else:
+                    m = json.loads(m)
+                    retirados.extend(m.get("channelIds", ()))
+                    for ch in m.get("channels", ()):
+                        tipos[ch["topic"], ch["schemaName"]] = ch["id"]
+                        c.send_text(json.dumps({"op": "subscribe", "subscriptions": [
+                            {"id": ch["id"] + 100, "channelId": ch["id"]}]}))
+                return cond()
+            self.recv_until(c, ver)
+
+        leer(lambda: ("/odom", "Odometry") in tipos)
+        frames.publish(msgs.FrameTree(frames=[
+            msgs.Frame(name="odom"),
+            msgs.Frame(name="base_link", parent="odom", kind=msgs.FrameKind.TOPIC, topic="/odom"),
+            msgs.Frame(name="imu", parent="base_link", translation=msgs.Vector3(0.05, 0, 0.03))]))
+        leer(lambda: len({k for k in tipos if k[1] in ("foxglove.Odometry", "foxglove.FrameTransforms")}) == 2)
+        self.assertEqual(retirados, [tipos["/odom", "Odometry"]])
+        leer(lambda: datos and datos[-1][0] == tipos["/tf", "foxglove.FrameTransforms"] + 100)
+        self.assertEqual([x["child_frame_id"] for x in datos[-1][1]["transforms"]], ["imu"], "los fijos, al suscribirse")
+        time.sleep(0.2)
+        odom.publish(msgs.Odometry(msgs.Pose(msgs.Vector3(1, 2, 0))))
+        leer(lambda: datos[-1][0] == tipos["/odom", "foxglove.Odometry"] + 100)
+        self.assertEqual((datos[-1][1]["frame_id"], datos[-1][1]["body_frame_id"]), ("odom", "base_link"))
+        self.assertIn("base_link", [x["child_frame_id"] for _, m in datos for x in m.get("transforms", ())])
+
+    def test_un_foxglove_que_no_lee_no_frena_al_panel(self):
+        from agmen import msgs
+        from agmen.panel import foxglove_live
+
+        frames = [msgs.Frame(name="r")] + [msgs.Frame(name=f"marco_{i}", parent="r") for i in range(400)]
+        fp, qp = self.pub(msgs.FrameTree, "/frames"), self.pub(Articulaciones, "/arca9/q")
+        with mock.patch.object(foxglove_live, "FIXED_PERIOD_S", 0.005):       # 400 marcos, 200 veces por segundo
+            fp.publish(msgs.FrameTree(frames=frames))
+            time.sleep(0.3)
+            c = self.connect(protocol="foxglove.websocket.v1")
+            adv = json.loads([c.recv(), c.recv()][1])
+            c.send_text(json.dumps({"op": "subscribe", "subscriptions": [
+                {"id": 1, "channelId": next(x["id"] for x in adv["channels"] if x["topic"] == "/tf")}]}))
+            # …y no vuelve a leer.
+            nav = self.connect()
+            nav.send_text(json.dumps({"op": "subscribe", "topic": "/arca9/q", "max_hz": 0}))
+            end = time.monotonic() + 15
+            while not self.panel.bridge.info()["dropped"] and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertGreater(self.panel.bridge.info()["dropped"], 0, "la cola del que no lee se llenó")
+            t0 = time.monotonic()
+            for k in range(50):
+                qp.publish(Articulaciones([k, 0, 0], 1))
+                time.sleep(0.002)
+            llegan = []
+            self.recv_until(nav, lambda m: isinstance(m, bytes) and wire.parse(m)[0].encoding != wire.ENC_SCHEMA
+                            and (llegan.append(m) or len(llegan) >= 50))
+            self.assertLess(time.monotonic() - t0, 3.0)
 
     def test_foxglove_desde_pagina_ajena_no(self):
         with self.assertRaises(ws.WebSocketError):
