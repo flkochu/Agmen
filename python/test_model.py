@@ -914,6 +914,46 @@ class TestMJCF(Base):
                           f'<body name="c" pos="1 2 3"><geom size="1"/>{dentro}</body></body></worldbody></mujoco>')
             self.assertEqual(marcos(m)["c"].translation, (1, 2, 3))
 
+        # align="true" en su articulación cuenta igual que alignfree
+        texto = ('<mujoco><compiler fusestatic="true"/><worldbody><body name="b"><freejoint{}/><geom size="1"/><body name="c">'
+                 '<geom size="1"/></body></body></worldbody></mujoco>')
+        self.falla(texto.format(' align="true"'), "junto con fusestatic", nombre="robot.xml")
+        self.leer(texto.format(' align="false"')).check()
+
+    def test_inertiafromgeom_en_un_submodelo(self):
+        """El centro de masa coincide con el origen, pero nadie pidió align: la malla que falta no hace falta."""
+        for geom in ('size="1"', 'type="capsule" size="1" fromto="0 0 -1 0 0 1"'):
+            self.archivo('<mujoco><compiler inertiafromgeom="true"/><asset><mesh name="m" file="no.stl"/></asset><worldbody>'
+                         f'<body name="h"><freejoint/><geom {geom}/><geom type="mesh" mesh="m" mass="0"/><site name="s"/></body>'
+                         '</worldbody></mujoco>', "sub.xml")
+            m = self.leer('<mujoco><asset><model name="u" file="sub.xml"/></asset><worldbody><attach model="u" body="h" '
+                          'prefix="p-"/></worldbody></mujoco>')
+            self.assertEqual([f.name for f in m.frames], ["world", "p-h", "p-s"])
+
+    def test_musculo_por_tendon(self):
+        """MuJoCo simula para saber cuánto se estira un músculo, y a veces no acaba: aquí no hace falta saberlo."""
+        m = self.leer(
+            '<mujoco><option gravity="0 0 0"/><worldbody><site name="w" pos="0.0206 0 0.2363"/><body name="b"><joint name="j" '
+            'axis="0 1 0" range="-60 60" limited="true"/><geom type="capsule" size="0.0483" fromto="0 0 0 0 0 -.3"/><site name="s" '
+            'pos="0.0158 0 -.2"/><body name="c" pos="0 0 -.3"><joint name="k" axis="0 1 0"/><geom type="capsule" size="0.0483" '
+            'fromto="0 0 0 0 0 -.3"/><site name="e" pos="0.0211 0 -.1"/></body></body></worldbody><tendon><spatial name="t">'
+            '<site site="w"/><site site="s"/><site site="e"/></spatial></tendon><actuator><muscle name="m" tendon="t"/></actuator>'
+            '</mujoco>')
+        self.assertEqual(m.joints, ("j", "k"))
+
+    def test_linea_de_lo_que_viene_de_otro_archivo(self):
+        """MuJoCo dice la línea y no de qué archivo: si no se sabe, no se da ninguna."""
+        self.archivo("<mujoco><worldbody>" + "\n" * 30 + '<body name="h"><joint type="ball"/><geom size="1"/></body></worldbody>'
+                     '</mujoco>', "sub.xml")
+        m = self.leer('<mujoco><asset><model name="u" file="sub.xml"/></asset><worldbody>\n<body name="b"/>\n'
+                      '<attach model="u" body="h" prefix="p-"/></worldbody></mujoco>')
+        self.assertEqual((marcos(m)["b"].line, marcos(m)["p-h"].line), (2, 0))
+
+    def test_comentarios_sin_cerrar(self):
+        t0 = time.monotonic()
+        self.falla(b"<mujoco/>" + b"<!--" * 200_000, nombre="robot.xml")
+        self.assertLess(time.monotonic() - t0, 10)
+
     def test_include_que_no_sirve(self):
         """Buscar en qué línea está cada cosa no tumba nada: si el modelo está mal, lo dice MuJoCo."""
         for d in ("rob", "ok/sub", "sub", "dir/sub/b.xml"):

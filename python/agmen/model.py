@@ -527,11 +527,11 @@ def _load_mjcf(path: str, data: bytes) -> Model:
                          "Actualízalo: pip install --upgrade \"agmen[sim]\"")
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         raise ModelError(path, 0, "está en UTF-16, y MuJoCo solo lee UTF-8", "Guárdalo en UTF-8")
-    lines, alignfree = _named_lines(path)
+    lines, alignfree, alone = _named_lines(path)
     try:
         with _quiet(mujoco):
             m, spec = _compile(mujoco, path, lines, alignfree)
-            return _MjcfReader(mujoco, path, m, spec, lines).read()
+            return _MjcfReader(mujoco, path, m, spec, lines, alone).read()
     except UnicodeDecodeError:                          # MuJoCo no convierte el texto, aunque el XML diga su encoding
         try:
             data.decode("utf-8")
@@ -603,6 +603,8 @@ def _check_fused(mujoco, path: str, spec, alignfree: bool) -> None:
     """Con fusestatic, MuJoCo 4 mueve a su centro de masa también al cuerpo libre que se queda sin hijos al fundirlos; las
     versiones de antes no. Aquí no se funde nada, así que no se vería."""
     for body in spec.bodies if spec.compiler.fusestatic else ():
+        if hasattr(body, "compiler"):                   # MuJoCo 3.8: el suyo, aunque venga de un submodelo
+            alignfree = bool(body.compiler.alignfree)
         if not any(j.type == mujoco.mjtJoint.mjJNT_FREE and (int(j.align) == 1 or (int(j.align) == 2 and alignfree))
                    for j in body.joints):
             continue
@@ -619,6 +621,8 @@ def _easy_to_compile(mujoco, spec) -> None:
     """Lo que no cambia dónde está cada marco y puede impedir compilar (aquí no se simula nada)."""
     spec.compiler.fusestatic = False                    # con true, los cuerpos que no se mueven desaparecen
     spec.memory = mujoco.MjSpec().memory                # la que haga falta
+    for actuator in spec.actuators:
+        actuator.lengthrange = [0, 1]                   # sin él, MuJoCo simula para saber cuánto se estira cada músculo
     for body in spec.bodies:
         for joint in body.joints:                         # dos articulaciones sobre el mismo eje, sin esto, no compilan
             joint.armature = 1.0
@@ -657,14 +661,19 @@ def _without_files(mujoco, spec) -> None:
             skin.vertid, skin.vertweight = [[0, 1, 2]], [[1, 1, 1]]
     for body in spec.bodies:
         if body.name != "world":
-            # con ipos escrito, MuJoCo no saca la masa de los geoms. El de los cuerpos libres no es 0: _moved_to_center
+            # con ipos escrito, MuJoCo no saca la masa de los geoms
             free = any(j.type == mujoco.mjtJoint.mjJNT_FREE for j in body.joints)
             body.explicitinertial, body.mass, body.inertia = True, 1.0, [1.0, 1.0, 1.0]
-            body.ipos, body.iquat, body.fullinertia = [0.31, 0.17, 0.73] if free else [0, 0, 0], [1, 0, 0, 0], [math.nan] * 6
+            body.ipos, body.iquat, body.fullinertia = [2, 3, 4] if free else [0, 0, 0], [1, 0, 0, 0], [math.nan] * 6
+            for geom in body.geoms if free else ():     # y si un submodelo dice que sí la saque, tampoco queda en 0
+                if math.isnan(geom.fromto[0]):
+                    geom.pos = [2, 3, 4]
+                else:
+                    geom.fromto = [2, 3, 4, 3, 4, 5]
 
 
 class _MjcfReader:
-    def __init__(self, mujoco, path: str, m, spec, lines):
+    def __init__(self, mujoco, path: str, m, spec, lines, alone: bool):
         self.mj, self.path, self.m = mujoco, path, m
         self.frames: list[Frame] = []
         self.notes: list[str] = []
@@ -674,11 +683,14 @@ class _MjcfReader:
         self.lines = lines
         self.names = {self.name(tag, i) for tag, n in (("body", m.nbody), ("camera", m.ncam), ("site", m.nsite))
                       for i in range(n)}
-        self.spec = spec
+        self.spec, self.alone = spec, alone
 
     @functools.cached_property
     def spec_lines(self) -> dict[tuple[str, int], int]:
-        """La línea de los que no tienen nombre (o vienen de un attach), si esta versión de MuJoCo la dice."""
+        """La línea de los que no tienen nombre, si esta versión de MuJoCo la dice. No dice de qué archivo: si hay más de
+        uno, no se sabe."""
+        if not self.alone:
+            return {}
         return {(tag, item.id): int(found[1])
                 for tag, items in (("body", self.spec.bodies), ("camera", self.spec.cameras), ("site", self.spec.sites))
                 for item in items if hasattr(item, "id") and (found := re.search(r"line (\d+)", item.info or ""))}
@@ -826,13 +838,18 @@ class _MjcfReader:
         return Frame(name, parent, JOINT, *_compose(fixed, back), joint, joint_type, axis, file=file, line=line)
 
 
-def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], bool]:
-    """{(elemento, nombre): (archivo, línea)} del modelo y de lo que incluye, solo para los errores; y si algún <compiler>,
-    también el de un submodelo, puede tener alignfree. Lo que no se pueda leer se queda sin línea: si está mal, lo dirá
-    MuJoCo. El único error de aquí es que el modelo pida algo que no es un archivo (una tubería, un dispositivo), porque
-    MuJoCo se quedaría esperándolo para siempre."""
+def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], bool, bool]:
+    """Lo que se necesita del modelo y de lo que incluye, y MuJoCo no dice:
+
+    - {(elemento, nombre): (archivo, línea)}, solo para los errores. Lo que no se pueda leer se queda sin línea: si está
+      mal, lo dirá MuJoCo.
+    - si algún <compiler>, también el de un submodelo, puede tener alignfree
+    - si el modelo es un solo archivo
+
+    El único error de aquí es que el modelo pida algo que no es un archivo (una tubería, un dispositivo), porque MuJoCo
+    se quedaría esperándolo para siempre."""
     out: dict = {}
-    alignfree = False
+    alignfree, alone = False, True
     pending, seen = [(path, os.path.dirname(path), False)], set()
     assets: dict[str, tuple[str, int]] = {}             # mallas, texturas... → quién las pide
     folders, subfolders = {}, {"": None}                # dict y no set: siempre en el mismo orden
@@ -866,10 +883,12 @@ def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], boo
 
         try:
             # sin comentarios: MuJoCo acepta "--" en ellos, y expat no
-            _parse_xml(file, re.sub(rb"<!--.*?-->", lambda c: b"\n" * c[0].count(b"\n"), _read(file), flags=re.S), start)
+            data = re.sub(rb"<!--.*?(?:-->|\Z)", lambda c: b"\n" * c[0].count(b"\n"), _read(file), flags=re.S)
+            _parse_xml(file, data, start)
         except ModelError:
-            alignfree = True                            # no se sabe (tampoco si no existe)
+            alignfree, alone = True, False              # no se sabe (tampoco si no existe)
         folders[folder] = None
+        alone = alone and not others
         for value, line, sub in others:
             found = opened([os.path.join(folder, value), os.path.join(os.path.dirname(file), value)], file, line)
             pending.append((found, os.path.dirname(found) if sub else folder, attached or sub))
@@ -878,4 +897,4 @@ def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], boo
             for folder in folders:
                 for sub in subfolders:
                     opened([os.path.join(folder, sub, name)], *where)
-    return out, alignfree
+    return out, alignfree, alone
