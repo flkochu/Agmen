@@ -68,18 +68,22 @@ class _CtrlC:
         self.stop = stop
         self.pressed = False
         self.cut = False     # interruptible() ya lanzó su KeyboardInterrupt
-        self.term = False    # la que llegó primero fue SIGTERM (kill, systemd), no Ctrl+C
+        self.term: bool | None = None   # la PRIMERA que llegó fue SIGTERM (kill, systemd), no Ctrl+C; las demás no cuentan
+
+    def _first(self, signum) -> None:
+        if self.term is None:
+            self.term = signum == signal.SIGTERM
 
     def _note(self, signum, frame) -> None:
-        if not self.pressed:
-            self.term = signum == signal.SIGTERM
+        self._first(signum)
         self.pressed = True
         self.stop.ask()      # nunca stop.set() (ver _signals)
 
     def _interrupt(self, signum, frame) -> None:
         if self.cut:         # ya se está limpiando por la primera: cortar eso dejaría procesos vivos
             return
-        self.cut, self.term = True, signum == signal.SIGTERM
+        self.cut = True
+        self._first(signum)
         raise KeyboardInterrupt
 
     def catch(self) -> None:
@@ -115,7 +119,7 @@ def _finish_all(remotes: dict) -> str:
     return " (les avisé a las otras computadoras)" if told else ""
 
 
-def _cancelled(when: str, what: str, term: bool = False) -> int:
+def _cancelled(when: str, what: str, term: bool | None = False) -> int:
     print(f"\nagmen │ cancelado ({'SIGTERM' if term else 'Ctrl+C'}) {when}: {what}", file=sys.stderr)
     return 143 if term else 130
 
@@ -450,8 +454,10 @@ def _run(args) -> int:
         launcher.start_all()
         if not ctrl_c.pressed:
             launcher.say("todo arrancado. Ctrl+C para detener todo.")
+    resume = None
     if player is not None and not ctrl_c.pressed:   # que los nodos alcancen a suscribirse antes del primer mensaje
-        threading.Timer(2.0, player.resume).start()
+        resume = threading.Timer(2.0, player.resume)
+        resume.start()
 
     def close_recording():
         if recording.rec is not None:
@@ -465,6 +471,8 @@ def _run(args) -> int:
             frames = FramesPublisher(tree, launcher.say).start()
         _wait_for_ctrl_c(stop)
     finally:
+        if resume is not None:
+            resume.cancel()      # si no, Ctrl+C recién arrancado espera a que se cumplan los 2 s
         if frames is not None:
             frames.close()
         if bridge is not None:

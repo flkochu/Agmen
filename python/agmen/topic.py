@@ -244,13 +244,17 @@ def cmd_hz(args) -> int:
             if args.count and total >= args.count:
                 stop.set()
 
-    worker = threading.Thread(target=loop, daemon=True)
+    def work():
+        try:
+            loop()
+        finally:
+            if args.count:
+                stop.set()       # ya llegaron todos, o falló: que nadie espere a un hilo que terminó
+
+    worker = threading.Thread(target=work, daemon=True)
     worker.start()
     try:
-        if args.count:
-            worker.join()
-        else:
-            _wait_for_ctrl_c(stop)
+        _wait_for_ctrl_c(stop)   # también con --count: con worker.join(), Ctrl+C sale con traceback (o no sale: Windows)
     finally:
         stop.set()
         worker.join(1)

@@ -129,6 +129,94 @@ class TestSinCandados(Base):
                 assert not armado               # la segunda sí salió
         """)))
 
+    def test_segunda_senal_dentro_de_la_primera_mientras_arranca(self):
+        """El manejador de agmen run mientras arranca (_CtrlC): ni él toma el candado, ni lo necesita si ya está tomado."""
+        self.bien(self.corre(DENTRO_DE_SET + textwrap.dedent("""
+            from agmen._signals import StopEvent
+            for primera in (lambda c: signal.raise_signal(signal.SIGINT),     # la segunda llegaría dentro del set() del manejador
+                            lambda c: c.stop.set()):                          # o dentro de un set() de agmen run
+                c = cli._CtrlC(StopEvent())
+                c.catch()
+                armado[:] = [signal.SIGINT]
+                primera(c)
+                assert c.pressed and c.stop.is_set()
+            assert not armado                                                 # en el set() de agmen run sí salió
+        """)))
+
+    def test_cuenta_la_primera_senal(self):
+        """El código de salida y el mensaje son los de la primera: 143 si fue SIGTERM, aunque después haya un Ctrl+C."""
+        for s in cli._RUN_SIGNALS:
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+        INT, TERM = signal.SIGINT, signal.SIGTERM
+        for una, otra in ((TERM, INT), (INT, TERM)):
+            with self.subTest(primera=una.name):
+                class Dos(threading.Event):                       # las dos llegan en la misma vuelta de la espera
+                    def wait(self, timeout=None, una=una, otra=otra):
+                        signal.raise_signal(una)
+                        signal.raise_signal(otra)
+                        return super().wait(timeout)
+
+                got = []
+                cli._wait_for_ctrl_c(Dos(), got)
+                self.assertEqual(got, [una])
+
+                c = cli._CtrlC(StopEvent())                       # las dos anotadas
+                c.catch()
+                self.assertFalse(c.term)
+                signal.raise_signal(una)
+                signal.raise_signal(otra)
+                self.assertEqual(c.term, una == TERM)
+
+                c = cli._CtrlC(StopEvent())                       # la primera corta una fase; la otra, ya fuera de ella
+                with self.assertRaises(KeyboardInterrupt), c.interruptible():
+                    signal.raise_signal(una)
+                signal.raise_signal(otra)
+                self.assertEqual(c.term, una == TERM)
+
+                c = cli._CtrlC(StopEvent())                       # la primera anotada; la otra, al entrar a una fase
+                c.catch()
+                signal.raise_signal(una)
+                with self.assertRaises(KeyboardInterrupt):
+                    c._interrupt(otra, None)
+                self.assertEqual(c.term, una == TERM)
+
+    def test_responde_pronto(self):
+        """Quien espera mira cada SLICE_S: una señal no debe tardar en notarse. (La mejor de 3: el CI puede estar cargado.)"""
+        self.bien(self.corre(DENTRO_DE_SET + textwrap.dedent("""
+            import time
+            from agmen._signals import StopEvent
+            def tarda(espera):
+                t0 = time.monotonic()
+                espera()
+                return time.monotonic() - t0
+            def con_senal():
+                threading.Timer(0.05, de_fuera, [signal.SIGINT]).start()
+                cli._wait_for_ctrl_c(threading.Event())
+            def con_ask():
+                e = StopEvent()
+                threading.Timer(0.05, e.ask).start()
+                assert e.wait(30)
+            for espera in (con_senal, con_ask):
+                mejor = min(tarda(espera) for _ in range(3))
+                assert mejor < 1, f"{espera.__name__}: tardó {mejor:.2f} s"
+        """)))
+
+    def test_count_y_ctrl_c(self):
+        """echo y hz con --count, sin datos: Ctrl+C los termina en orden, no con un traceback."""
+        for args in (["topic", "hz", "/nada"], ["topic", "echo", "/nada"], ["echo", "127.0.0.1:0"]):
+            with self.subTest(args=args):
+                self.bien(self.corre(DENTRO_DE_SET + textwrap.dedent("""
+                    import time
+                    def senal():
+                        end = time.monotonic() + 10
+                        while signal.getsignal(signal.SIGINT) is signal.default_int_handler and time.monotonic() < end:
+                            time.sleep(0.02)
+                        time.sleep(0.2)
+                        de_fuera(signal.SIGINT)
+                    threading.Thread(target=senal, daemon=True).start()
+                    sys.exit(cli.main([*sys.argv[1:], "--count", "3"]))
+                """), *args, AGMEN_HUB="127.0.0.1:9"))
+
     def test_stop_event(self):
         e = StopEvent()
         t = time.monotonic()
@@ -248,6 +336,49 @@ class TestAgmenRun(Base):
                 """), *play))
                 self.assertIn("listo. ¡Hasta luego!", texto)
                 self.nadie_vivo("lento", "rapido")
+
+    def test_ctrl_c_antes_de_que_empiece_la_reproduccion(self):
+        """agmen run --play empieza a reproducir a los 2 s: si se cierra antes, no se queda esperando a que se cumplan."""
+        import test_play
+
+        test_play.grabacion_de_patas(str(self.dir / "g.mcap"), 40)
+        self.bien(self.corre(DENTRO_DE_SET + self.ESPERA_NODOS + textwrap.dedent("""
+            relojes = []
+            class Reloj(threading.Timer):
+                def __init__(self, *a, **k):
+                    super().__init__(3600, *a[1:], **k)      # sin cancelarlo, no terminaría nunca
+                    relojes.append((a[0], self))
+            threading.Timer = Reloj
+            def pronto(stop, *a):
+                nodos("lento", "rapido")
+                threading.Thread(target=lambda: (time.sleep(0.2), de_fuera(signal.SIGINT))).start()
+                espera(stop, *a)
+            cli._wait_for_ctrl_c = pronto
+            codigo = cli.main(["run", "robot.toml", "--play", "g.mcap"])
+            de_play = [r for s, r in relojes if s == 2.0]
+            assert de_play, relojes
+            assert all(r.finished.is_set() for r in de_play), "quedó pendiente empezar a reproducir"
+            sys.exit(codigo)
+        """)))
+        self.nadie_vivo("lento", "rapido")
+
+    def test_senal_mientras_lee_robot_toml(self):
+        """Leerlo puede tardar (carga el modelo de MuJoCo): la señal lo corta, no espera a que termine."""
+        for senal, codigo, nombre in ((signal.SIGINT, 130, "Ctrl+C"), (signal.SIGTERM, 143, "SIGTERM")):
+            with self.subTest(senal=nombre):
+                texto = self.bien(self.corre(DENTRO_DE_SET + textwrap.dedent(f"""
+                    from agmen import run
+                    lee = run.load_config
+                    def load_config(*a, **k):
+                        signal.raise_signal({int(senal)})
+                        print("siguió leyendo")
+                        return lee(*a, **k)
+                    run.load_config = load_config
+                    sys.exit(cli.main(["run", "robot.toml"]))
+                """)), codigo)
+                self.assertIn(f"cancelado ({nombre}) mientras leía robot.toml: no arrancó nada", texto)
+                self.assertNotIn("siguió leyendo", texto)
+                self.nadie_vivo()
 
     def test_mas_senales_mientras_cierra(self):
         texto = self.bien(self.corre(DENTRO_DE_SET + self.ESPERA_NODOS + textwrap.dedent("""
