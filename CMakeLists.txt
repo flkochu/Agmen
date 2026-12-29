@@ -425,6 +425,10 @@ if(AGMEN_BUILD_TESTS)
     target_include_directories(test_frames_vivo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     agmen_set_warnings(test_frames_vivo)
     add_test(NAME frames_vivo COMMAND test_frames_vivo)
+    # Destruir Frames desde su propio hilo: el programa dice qué pasó y termina.
+    add_test(NAME frames_en_su_hilo COMMAND test_frames_vivo destruir_en_su_hilo)
+    set_tests_properties(frames_en_su_hilo PROPERTIES
+        PASS_REGULAR_EXPRESSION "destruiste Frames en su propio hilo .*usa close" FAIL_REGULAR_EXPRESSION "terminate called;FALLA")
 
     # Los ejemplos del encabezado y del RFC 0013 §5.4, tal cual: solo se compilan.
     find_package(Python3 COMPONENTS Interpreter REQUIRED)

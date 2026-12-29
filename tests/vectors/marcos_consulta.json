@@ -355,6 +355,32 @@
 {"lookup": {"source": "nuevo", "target": "sombra", "at": "2500000000", "now": null}, "translation": [3.5, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "age": 0.0, "held": false},
 {"lookup": {"source": "sombra", "target": "base", "at": "14000000000", "now": null}, "reason": "NOT_YET"}
 ]},
+{"nombre": "lo malo de antes no es del marco nuevo, y lo de después sí", "grabacion": false, "clock": 0, "pasos": [
+{"tree": {"frames": [{"name": "mapa", "parent": "", "kind": 0}, {"name": "odom", "parent": "mapa", "kind": 0}, {"name": "base", "parent": "odom", "kind": 1, "topic": "/odom"}]}},
+{"lookup": {"source": "base", "target": "odom", "at": "0", "now": null}},
+{"sample": "/odom", "t": "1000000000", "clock": 0, "source": 1, "pose": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+{"lookup": {"source": "base", "target": "odom", "at": "1000000000", "now": null}, "reason": "NO_DATA", "text": "lo que llega por /odom, de donde sale base, no sirve: su cuaternión mide 0 y una rotación mide 1"},
+{"tree": {"frames": [{"name": "mapa", "parent": "", "kind": 0}, {"name": "odom", "parent": "mapa", "kind": 0}, {"name": "base", "parent": "mapa", "kind": 1, "topic": "/odom"}]}},
+{"lookup": {"source": "base", "target": "mapa", "at": "1000000000", "now": null}, "reason": "NO_DATA", "text": "acabo de empezar a escuchar /odom, de donde sale base, y todavía no llega nada. Pregunta otra vez en un momento, o usa @frames.on, que espera"},
+{"sample": "/odom", "t": "2000000000", "clock": 0, "source": 1, "pose": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+{"lookup": {"source": "base", "target": "mapa", "at": "2000000000", "now": null}, "reason": "NO_DATA", "text": "lo que llega por /odom, de donde sale base, no sirve: su cuaternión mide 0 y una rotación mide 1"}
+]},
+{"nombre": "un topic pasa de pose a articulaciones, y de una a dos", "grabacion": false, "clock": 0, "pasos": [
+{"tree": {"frames": [{"name": "o", "parent": "", "kind": 0}, {"name": "a", "parent": "o", "kind": 1, "topic": "/x"}]}},
+{"lookup": {"source": "a", "target": "o", "at": "0", "now": null}},
+{"sample": "/x", "t": "5000000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+{"counts": "/x", "received": 1, "used": 1, "discarded": {}},
+{"tree": {"frames": [{"name": "o", "parent": "", "kind": 0}, {"name": "a", "parent": "o", "kind": 2, "joint": "a", "axis": [0.0, 0.0, 1.0]}], "joints": [{"name": "g", "state": "/x", "names": ["a"]}]}},
+{"counts": "/x", "received": 0, "used": 0, "discarded": {}},
+{"sample": "/x", "t": "4500000000", "clock": 0, "source": 1, "position": [0.5]},
+{"lookup": {"source": "a", "target": "o", "at": "4500000000", "now": null}, "translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.247403959255, 0.968912421711], "age": 0.0, "held": false},
+{"counts": "/x", "received": 1, "used": 1, "discarded": {}},
+{"tree": {"frames": [{"name": "o", "parent": "", "kind": 0}, {"name": "a", "parent": "o", "kind": 2, "joint": "a", "axis": [0.0, 0.0, 1.0]}, {"name": "b", "parent": "o", "kind": 2, "joint": "b", "axis": [0.0, 0.0, 1.0]}], "joints": [{"name": "g", "state": "/x", "names": ["a", "b"]}]}},
+{"counts": "/x", "received": 0, "used": 0, "discarded": {}},
+{"sample": "/x", "t": "4000000000", "clock": 0, "source": 1, "position": [0.5, 0.5]},
+{"lookup": {"source": "a", "target": "o", "at": "4000000000", "now": null}, "translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.247403959255, 0.968912421711], "age": 0.0, "held": false},
+{"counts": "/x", "received": 1, "used": 1, "discarded": {}}
+]},
 {"nombre": "el tiempo casi no avanza: se guardan las 20 000 últimas", "grabacion": false, "clock": 0, "pasos": [
 {"tree": {"frames": [{"name": "map", "parent": "", "kind": 0}, {"name": "odom", "parent": "map", "kind": 1, "topic": "/localizacion", "hold_ms": 1500}, {"name": "base_link", "parent": "odom", "kind": 1, "topic": "/odom"}, {"name": "laser", "parent": "base_link", "kind": 0, "translation": [0.1, 0.0, 0.2]}, {"name": "FR_hip", "parent": "base_link", "kind": 2, "translation": [0.2, -0.05, 0.0], "joint": "FR_hip", "axis": [1.0, 0.0, 0.0]}, {"name": "FR_calf", "parent": "FR_hip", "kind": 2, "translation": [0.0, 0.0, -0.2], "joint": "FR_calf", "axis": [0.0, 1.0, 0.0]}, {"name": "mesa", "parent": "", "kind": 0}], "joints": [{"name": "patas", "state": "/patas/estado", "names": ["FR_hip", "FR_calf"]}], "topics": [{"topic": "/laser", "frame": "laser"}]}},
 {"lookup": {"source": "base_link", "target": "odom", "at": "0", "now": null}},

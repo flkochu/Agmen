@@ -8,14 +8,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -434,11 +437,11 @@ void test_wakes_soon() {
 
 /// Un paquete de `topic` armado a mano: de otro reloj, o con varias filas.
 template <class M>
-wire::Bytes packet(const std::string& topic, std::vector<M> rows, std::int64_t t, wire::Clock clock) {
+wire::Bytes packet(const std::string& topic, std::vector<M> rows, std::int64_t t, wire::Clock clock, std::uint64_t source = 42) {
     wire::Bytes payload;
     for (const auto& m : rows) m.encode_payload(payload);
     wire::Envelope env;
-    env.schema_id = wire::schema_id_v<M>, env.topic_id = wire::topic_id(topic), env.source_id = 42, env.t_data = env.t_pub = t;
+    env.schema_id = wire::schema_id_v<M>, env.topic_id = wire::topic_id(topic), env.source_id = source, env.encoding = wire::encoding_v<M>, env.t_data = env.t_pub = t;
     env.payload_len = static_cast<std::uint32_t>(payload.size()), env.clock = clock;
     wire::Bytes out;
     env.write_to(out);
@@ -555,6 +558,68 @@ void test_a_tree_that_never_stops_changing() {
     const auto start = std::chrono::steady_clock::now();
     CHECK(until([&] { return seen.size() == 4; }, next));
     CHECK(std::chrono::steady_clock::now() - start > 900ms);   // tres más, cada uno 500 ms después del otro
+}
+
+/// Varios publicadores de /frames mandan a la vez, y el que se usa, uno nuevo en medio de los demás. Da qué árbol valía al
+/// revisar el primero de los otros: 1 el de antes, 2 el nuevo.
+double tree_when_others_are_checked(std::uint64_t before, std::uint64_t after) {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    const auto send = [&](std::uint64_t who, double x) {
+        m::FrameTree t;
+        t.frames = {frame("odom"), frame("laser", "odom", {x, 0.0, 0.0})};
+        h.send("/frames", packet<m::FrameTree>("/frames", {t}, 1, wire::Clock::Real, who));
+    };
+    const auto x = [&] {
+        const FrameResult r = frames.lookup({.source = "laser", .target = "odom", .at = LATEST});
+        return r ? r.transform->translation.x : 0.0;
+    };
+    CHECK(until([&] { return h.listened("/frames"); }));
+    CHECK(until([&] { return x() == 1.0; }, [&] { send(1, 1.0); }));
+
+    std::atomic<bool> held{false}, sent{false};
+    std::atomic<double> at_the_notice{0.0};
+    agmen::log::set_sink([&](std::string_view line) {   // en el hilo que recibe: lo detiene mientras llega todo
+        if (line.find("no uso un /frames") != std::string_view::npos) {
+            held = true;
+            CHECK(until([&] { return sent.load(); }));
+        }
+        if (line.find("hay dos publicadores de /frames") != std::string_view::npos) at_the_notice = x();
+    });
+    h.send("/frames", packet<Simple>("/frames", {{}}, 1, wire::Clock::Real, 99));
+    CHECK(until([&] { return held.load(); }));
+    std::this_thread::sleep_for(600ms);   // al que se usa ya le toca otra revisión
+    for (std::uint64_t i = 0; i < before; ++i) send(100 + i, 3.0);
+    send(1, 2.0);   // una sola vez
+    for (std::uint64_t i = 0; i < after; ++i) send(200 + i, 3.0);
+    sent = true;
+    CHECK(until([&] { return at_the_notice != 0.0; }));
+    CHECK(until([&] { return x() == 2.0; }));   // y lo suyo no se pierde
+    frames.close();
+    agmen::log::set_sink({});
+    return at_the_notice;
+}
+
+void test_the_one_in_use_goes_first() {
+    bool first = false;   // si la máquina se detiene a media lectura, los otros pueden adelantarse: hasta 3 intentos
+    for (int i = 0; i < 3 && !first; ++i) first = tree_when_others_are_checked(10, 0) == 2.0;
+    CHECK(first);
+    (void)tree_when_others_are_checked(2, 40);   // de más de 16 se tira lo que esperaba, pero no lo del que se usa
+}
+
+/// Destruir Frames desde su propio hilo no se puede: el programa lo dice y termina. En otro proceso (CMakeLists.txt).
+int destroy_from_its_own_thread() {
+    std::signal(SIGABRT, [](int) { std::_Exit(0); });
+    FakeHub h;
+    agmen::Node node("prueba");
+    auto frames = std::make_unique<Frames>(node);
+    agmen::log::set_sink([&](std::string_view line) {
+        if (line.find("no uso un /frames") != std::string_view::npos) frames.reset();
+    });
+    agmen::Publisher<Simple> bad("/frames");
+    CHECK(until([] { return false; }, [&] { (void)bad.publish({}); }));
+    return 1;
 }
 
 /// Mil marcos sobre un mismo topic comparten su historial, que crece sin copiarse.
@@ -692,7 +757,8 @@ void test_threads() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "destruir_en_su_hilo") return destroy_from_its_own_thread();
     std::puts("test_frames_vivo");
     std::fflush(stdout);
     test_lookup();
@@ -701,6 +767,7 @@ int main() {
     test_who_reads_the_notices();
     test_wakes_soon();
     test_a_tree_that_never_stops_changing();
+    test_the_one_in_use_goes_first();
     test_one_history_per_topic();
     test_who_publishes_the_tree();
     test_control_loop();
