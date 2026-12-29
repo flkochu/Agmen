@@ -251,9 +251,17 @@ PROFILES = ("real", "sim", "replay")
 _PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
+def _show(value) -> str:
+    """Un valor de robot.toml para un error, acotado."""
+    try:
+        return _clip(repr(value), 60)
+    except ValueError:                   # un entero con más cifras de las que Python escribe
+        return "un entero demasiado grande"
+
+
 def _check_profile_name(name, where: str) -> str:
     if not isinstance(name, str) or not _PROFILE_NAME.fullmatch(name):
-        raise ConfigError(f"{where}: {name!r} no es un nombre de perfil válido. Usa letras (sin acentos), dígitos, "
+        raise ConfigError(f"{where}: {_show(name)} no es un nombre de perfil válido. Usa letras (sin acentos), dígitos, "
                           f"'_' o '-', ej. \"real\", \"sim\" o \"mesa\"")
     return name
 
@@ -618,6 +626,16 @@ def _parse_joints(data: dict, topics: list[TopicConfig]) -> list[JointsConfig]:
     return out
 
 
+def _web_uses(web: WebConfig, table: str = "web") -> list[tuple[str, str, str]]:
+    """A dónde manda el panel: (qué tabla, topic o dirección, tipo). `table`: "web" o "profile.sim.web"."""
+    uses = []
+    if web.teleop is not None:
+        uses.append((f"[{table}.teleop]", web.teleop.target, "MotorCommand"))
+    for c in web.commands:
+        uses.append((f"[[{table}.command]] '{c.name}'", c.target, c.layout.name))
+    return uses
+
+
 def _check_joints_web(joints: list[JointsConfig], web: WebConfig, table: str = "web", note: str = "",
                       carries: dict | None = None) -> list[str]:
     """Un topic de [[joints]] que el panel usa con otro tipo ([web.teleop] manda MotorCommand; cada
@@ -629,11 +647,7 @@ def _check_joints_web(joints: list[JointsConfig], web: WebConfig, table: str = "
     También el número de articulaciones (RFC 0013 D6 = d): un [[web.command]] cuyo tipo dice N (`f32[N] position`,
     como JointCommand[N]) hacia un topic con una lista de otro largo se publica sin lista (pubsub.declared_names).
     Devuelve ese aviso; si el topic exige la lista (require_names), ConfigError: el hub lo rechazaría siempre."""
-    uses = []
-    if web.teleop is not None:
-        uses.append((f"[{table}.teleop]", web.teleop.target, "MotorCommand"))
-    for c in web.commands:
-        uses.append((f"[[{table}.command]] '{c.name}'", c.target, c.layout.name))
+    uses = _web_uses(web, table)
     for j in joints:
         for key, kind in _JOINT_KIND.items():
             topic = getattr(j, key)
@@ -1150,6 +1164,11 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                 _, carries_x, _ = inherit_joint_names([m for m in mux_all if _runs_in(m.profiles, x)], joints_x)
             except ConfigError:
                 carries_x = None
+        if places is not None:   # el topic de un marco, contra lo que mandan el panel y los [[mux]]
+            from .frames_config import check_sources, frames_of
+
+            check_sources(frames_of(frames_all, x), _web_uses(web_x, f"profile.{x}.web" if own else "web"),
+                          carries_x or {}, note)
         joints_web_x = _check_joints_web(joints_x, web_x, f"profile.{x}.web" if own else "web", note, carries_x)
         if x == profile:   # los avisos, del perfil que corre (los errores, de todos)
             joints_web_warnings = joints_web_x
@@ -1355,6 +1374,7 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
         args += ["--expect", f"{t.name}={t.type}" if t.type else t.name]
         if t.required:
             args += ["--require", t.name]
+    frame_topics: list[str] = []
     if config.topics:
         # Los topics de [[joints]] también están declarados (RFC 0013 §3.4), con su tipo. El hub compara el
         # NOMBRE del tipo, y es "JointState" o "JointCommand" para cualquier N. Solo si hay [[topic]]: sin
@@ -1366,9 +1386,9 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
         # Los que mueven un [[frame]] (RFC 0013 §3.6) también: sin tipo, porque vale Odometry, Pose o Transform (y si
         # [[topic]] ya lo declara, con el suyo).
         named = {t.name for t in config.topics}
-        for f in config.frames:
-            if f.topic and f.topic not in named:
-                args += ["--expect", f.topic]
+        frame_topics = [f.topic for f in config.frames if f.topic and f.topic not in named]
+        for topic in frame_topics:
+            args += ["--expect", topic]
     # D6 = d: la lista de cada [[joints]] para sus topics, SIEMPRE (haya o no [[topic]]): no es un --expect, así
     # que no enciende el aviso de "no declarado" de los demás topics. require_names, para su command.
     from . import hubproto as hp
@@ -1388,9 +1408,12 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
     size = sum(len(a) + 1 for a in [sys.executable, *args])
     if size > HUB_CMD_MAX:
         also = " (y las entradas de [[mux]] que heredan su lista)" if config.inherited else ""
-        raise ConfigError(f"los nombres de [[joints]]{also} no caben en la línea de comandos del agmen hub: ocupan "
+        what = [f"los nombres de [[joints]]{also}"] if config.joints else []
+        if frame_topics or not what:
+            what.append("los topics de [[topic]]" + (" y de los [[frame]]" if frame_topics else ""))
+        raise ConfigError(f"{' y '.join(what)} no caben en la línea de comandos del agmen hub: ocupan "
                           f"{size} caracteres y el máximo es {HUB_CMD_MAX} (lo que admite Windows, con margen). Usa "
-                          f"nombres más cortos o menos grupos")
+                          f"nombres más cortos o menos {'grupos' if len(what) == 1 and config.joints else 'topics'}")
     hub_node = NodeConfig(name="hub", cmd=[sys.executable, *args], restart="always",
                           env={"PYTHONPATH": os.pathsep.join(
                               [str(Path(__file__).resolve().parent.parent),

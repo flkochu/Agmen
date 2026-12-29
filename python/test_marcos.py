@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from agmen import frames_config as fc  # noqa: E402
-from agmen.run import ConfigError, JointsConfig, joints_lines, load_config, prepare_hub  # noqa: E402
+from agmen.run import ConfigError, JointsConfig, TopicConfig, joints_lines, load_config, prepare_hub  # noqa: E402
 
 try:
     import numpy as np
@@ -286,10 +286,19 @@ class TestClaves(Caso):
 
     def test_enteros_enormes_en_hexadecimal(self):
         """Python no escribe en decimal un entero de más de 4300 dígitos: el error tampoco se cae por eso."""
-        enorme = "0x" + "f" * 5000
-        self.error(BASE + marco() + f"xyz = {enorme}\n", "xyz son 3 números", "entero demasiado grande")
-        self.error(BASE + marco() + f"xyz = [{enorme}, 0, 0]\n", "no es un número finito")
-        self.error(BASE + marco(topic="/odom") + f"hold_ms = {enorme}\n", "hold_ms", "entero demasiado grande")
+        enorme = 16 ** 5000
+        for clave, valor, texto in (("xyz", enorme, "xyz son 3 números"), ("xyz", [enorme, 0, 0], "no es un número finito"),
+                                    ("profile", enorme, "profile es un perfil"),
+                                    ("profile", [enorme], "un entero demasiado grande no es un nombre de perfil válido"),
+                                    ("zzz", enorme, "clave desconocida 'zzz'"), ("parent", enorme, "un entero demasiado")):
+            with self.subTest(clave), self.assertRaises(ConfigError) as ctx:
+                fc._parse_frame({"name": "imu", "parent": "base_link", clave: valor}, "[[frame]] #1")
+            self.assertIn(texto, str(ctx.exception))
+            self.assertLess(len(str(ctx.exception)), 400)
+        with self.assertRaisesRegex(ConfigError, "un entero demasiado grande"):
+            fc._parse_frame({"name": "imu", "parent": "b", "topic": "/odom", "hold_ms": enorme}, "[[frame]] #1")
+        with self.assertRaisesRegex(ConfigError, "^robot.toml:"):
+            self.load(BASE + marco() + "profile = [0x" + "f" * 4000 + "]\n")
 
     def test_menos_cero(self):
         f = self.marcos(BASE + marco(xyz=[-0.0, 0, 0], quat=[-0.0, 0, 0, 1]))["imu"]
@@ -542,12 +551,21 @@ class TestArbol(Caso):
     def test_modelo(self):
         """Los marcos del modelo del robot (D18) pasan por la misma revisión; override los reemplaza en su perfil."""
         F = fc.FrameConfig
-        modelo = [F("base"), F("brazo", "base"), F("mano", "brazo")]
+        modelo = [F("base"), F("brazo", "base"), F("mano", "brazo", file="brazo.xml", line=7)]
+
         def check(declarados, profile="real"):
             return fc.check_frames(declarados, profile, ("real", "sim"), [], [], model=modelo)[0]
         self.assertEqual([f.name for f in check([F("imu", "mano")])], ["base", "brazo", "mano", "imu"])
-        with self.assertRaisesRegex(ConfigError, "'mano' está declarado dos veces"):
-            check([F("mano", "base")])
+        with self.assertRaises(ConfigError) as ctx:
+            check([F("mano", "base", file="robot.toml", line=9)])
+        self.assertEqual(str(ctx.exception),
+                         "robot.toml:9: el marco 'mano' ya viene del modelo del robot (brazo.xml:7), donde cuelga de "
+                         "'brazo': un marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = "
+                         "true, y este reemplaza al del modelo")
+        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz"):
+            check([F("base", "mano")])
+        with self.assertRaisesRegex(ConfigError, r"^brazo.xml:3: modelo del robot: el nombre .*u0301"):
+            fc.check_frames([], "real", ("real",), [], [], model=[F("ca\u0301mara", file="brazo.xml", line=3)])
         otra = F("mano", "base", override=True, profiles=("sim",))
         self.assertEqual({f.name: f.parent for f in check([otra], "sim")}, {"base": "", "brazo": "base", "mano": "base"})
         self.assertEqual({f.name: f.parent for f in check([otra])}["mano"], "brazo")
@@ -555,6 +573,126 @@ class TestArbol(Caso):
             check([F("mno", "base", override=True)])
         with self.assertRaisesRegex(ConfigError, "'mano' y 'base' forman|'base', 'mano' y 'brazo' forman"):
             check([F("base", "mano", override=True)])
+
+
+class TestTopicConOtroTipo(Caso):
+    """El topic de un marco que ya lleva otro tipo, por el panel o por un [[mux]] de [[joints]]: antes de arrancar."""
+    ODOM = BASE + marco("b", topic="/odom")
+
+    def test_teleop(self):
+        self.error(self.ODOM + '[web.teleop]\ntarget = "/odom"\n', "el marco 'b' dice topic = \"/odom\", y [web.teleop] "
+                   "manda MotorCommand a ese topic. La pose de un marco llega en Odometry, Pose o Transform", linea=11)
+        self.assertTrue(self.load(self.ODOM + '[web.teleop]\ntarget = "/cmd"\n').frames)
+
+    def test_mandos(self):
+        agmen_file = json.dumps(str(HERE / "agmen" / "msgs.agmen"))
+        v, q = "{ x = 0, y = 0, z = 0 }", "{ x = 0, y = 0, z = 0, w = 1 }"
+        pose = f"{{ position = {v}, orientation = {q} }}"
+        valores = {"Twist": f"{{ linear = {v}, angular = {v} }}", "Pose": pose,
+                   "Transform": f"{{ translation = {v}, rotation = {q} }}",
+                   "Odometry": f"{{ pose = {pose}, linear_velocity = {v}, angular_velocity = {v} }}"}
+        for tipo, valor in valores.items():
+            texto = (f'{self.ODOM}[[web.command]]\nname = "a"\ntarget = "/odom"\ntype = "{tipo}"\n'
+                     f'messages = {agmen_file}\n[[web.command.button]]\nlabel = "x"\nvalue = {valor}\n')
+            with self.subTest(tipo):
+                if tipo == "Twist":
+                    self.error(texto, "[[web.command]] 'a' manda Twist a ese topic", linea=11)
+                else:
+                    self.assertEqual(len(self.load(texto).frames), 2)
+
+    def test_en_otro_perfil(self):
+        texto = self.ODOM + '[profile.sim.web.teleop]\ntarget = "/odom"\n'
+        self.error(texto, "[profile.sim.web.teleop] manda MotorCommand a ese topic (en el perfil 'sim', que se revisa "
+                          "aunque ahora uses 'real')", linea=11)
+        self.error(texto, "a ese topic. La pose", linea=11, profile="sim")
+        self.load(BASE + marco("b", topic="/odom", profile="real") + '[profile.sim.web.teleop]\ntarget = "/odom"\n')
+
+    MUX = '\n[[mux]]\nname = "m"\noutput = "{}"\n[[mux.input]]\nname = "p"\ntopic = "{}"\npriority = 1\n'
+
+    def test_entrada_de_un_mux_con_lista(self):
+        mux = self.MUX.format("/patas/cmd", "/odom")
+        self.error(self.ODOM + PATAS + mux, "que es la entrada 'p' del [[mux]] 'm' (que escribe en '/patas/cmd') y lleva "
+                   "el JointCommand del [[joints]] 'patas'", linea=11)
+        encadenado = self.MUX.format("/patas/cmd", "/medio") + self.MUX.format("/medio", "/odom").replace('"m"', '"n"')
+        self.error(self.ODOM + PATAS + encadenado, "la entrada 'p' del [[mux]] 'n'", linea=11)
+
+    def test_salida_de_un_mux_con_lista(self):
+        self.error(self.ODOM.replace("/odom", "/patas/cmd") + PATAS + self.MUX.format("/patas/cmd", "/x"),
+                   "el command del [[joints]] 'patas'", linea=11)
+
+    def test_un_mux_puede_elegir_quien_mueve_el_marco(self):
+        """§3.7, un marco, un dueño: dos formas de localizarse, y un [[mux]] en el topic del marco."""
+        self.assertEqual(len(self.load(self.ODOM + PATAS + self.MUX.format("/odom", "/odom/ruedas")).frames), 2)
+
+
+class TestTopicQueMueveUnMarcoNoLlevaFrame(Caso):
+    """§5.2: su parent ya dice respecto a qué se mide."""
+    TOPIC = '\n[[topic]]\nname = "/odom"\nframe = "{}"\n'
+
+    def test_error(self):
+        for otro in ("base_link", "b", "no_existe"):         # el padre, él mismo o cualquiera
+            texto = BASE + marco("b", topic="/odom") + self.TOPIC.format(otro)
+            self.assertEqual(self.error(texto), "robot.toml:16: el topic '/odom' no puede llevar frame: mueve al marco 'b' "
+                             f"([[frame]], línea 11) y se mide respecto a su padre, 'base_link'. Quita la línea frame = "
+                             f"\"{otro}\" de este [[topic]]")
+
+    def test_por_perfiles(self):
+        marco_real = BASE + marco("b", topic="/odom", profile="real")
+        solo_sim = marco_real + self.TOPIC.format("base_link") + 'profile = "sim"\n'
+        for perfil in ("real", "sim"):                       # nunca corren juntos: vale
+            self.load(solo_sim, perfil)
+        siempre = marco_real + self.TOPIC.format("base_link")
+        self.error(siempre, "no puede llevar frame (en el perfil 'real'): mueve", linea=17)
+        self.error(siempre, "no puede llevar frame (en el perfil 'real', que se revisa aunque ahora uses 'sim')", linea=17,
+                   profile="sim")
+
+    def test_un_marco_del_modelo_reemplazado(self):
+        F, topics = fc.FrameConfig, [TopicConfig("/odom", frame="mapa")]
+        modelo = [F("mapa"), F("base", "mapa")]
+        self.assertEqual(len(fc.check_frames([], "real", ("real", "sim"), [], topics, model=modelo)[0]), 2)
+        nuevo = F("base", "mapa", "topic", topic="/odom", override=True)
+        with self.assertRaisesRegex(ConfigError, "'/odom' no puede llevar frame: mueve al marco 'base' .*padre, 'mapa'"):
+            fc.check_frames([nuevo], "real", ("real", "sim"), [], topics, model=modelo)
+        solo_sim = dataclasses.replace(nuevo, profiles=("sim",))
+        with self.assertRaisesRegex(ConfigError, "no puede llevar frame .en el perfil 'sim', que se revisa"):
+            fc.check_frames([solo_sim], "real", ("real", "sim"), [], topics, model=modelo)
+        real = [TopicConfig("/odom", frame="mapa", profiles=("real",))]
+        self.assertEqual(len(fc.check_frames([solo_sim], "sim", ("real", "sim"), [], real, model=modelo)[0]), 2)
+
+
+class TestNombresQueSeVenIguales(Caso):
+    JUNTA, SUELTA = "c\u00e1mara", "ca\u0301mara"
+
+    def test_la_tilde_suelta_no_vale_en_un_nombre(self):
+        self.assertIn(self.JUNTA, self.marcos(BASE + marco(self.JUNTA)))
+        self.error(BASE + marco(self.SUELTA), "en un carácter aparte: es 'ca\\u0301mara', y se ve igual que "
+                   "'c\\xe1mara'", "Vuelve a escribirlo con el teclado", linea=11)
+        self.error(BASE + marco(self.JUNTA) + marco(self.SUELTA), "en un carácter aparte", linea=15)
+
+    def test_nombrar_un_marco_con_la_tilde_suelta(self):
+        casos = (marco("x", self.SUELTA), f'\n[[topic]]\nname = "/x"\nframe = "{self.SUELTA}"\n')
+        for caso in casos:
+            msg = self.error(BASE + marco(self.JUNTA) + caso, "Hay uno que se ve igual, pero está escrito con otros "
+                             "caracteres: aquí es 'ca\\u0301mara' y en su [[frame]] es 'c\\xe1mara'", linea=15)
+            self.assertNotIn("¿Quisiste decir", msg)
+
+    def test_letra_de_otro_alfabeto(self):
+        self.error(BASE + marco("camara") + marco("x", "c\u0430mara"), "¿Quisiste decir 'camara'? Pueden verse iguales y "
+                   "no lo son: aquí es 'c\\u0430mara' y allá, 'camara'", linea=15)
+
+    def test_otras_escrituras_sin_forma_compuesta(self):
+        for nombre in ("カメラ", "ガ", "привет", "q\u0301"):   # q con tilde no existe en un solo carácter: vale
+            self.assertIn(nombre, self.marcos(BASE + marco(nombre)))
+
+
+class TestLineaDeComandosDelHub(Caso):
+    def test_los_topics_de_los_marcos_se_mencionan(self):
+        muchos = "".join(marco(f"objeto_{i}", topic=f"/objetos/numero_{i}/pose") for i in range(900))
+        topic = '\n[[topic]]\nname = "/a"\n'
+        with self.assertRaisesRegex(ConfigError, r"^los topics de \[\[topic\]\] y de los \[\[frame\]\] no caben .*menos topics$"):
+            prepare_hub(self.load(BASE + muchos + topic), ping=lambda _: None)
+        with self.assertRaisesRegex(ConfigError, r"^los nombres de \[\[joints\]\] y los topics de \[\[topic\]\] y de los "):
+            prepare_hub(self.load(BASE + PATAS + muchos + topic), ping=lambda _: None)
 
 
 class TestPerfiles(Caso):
