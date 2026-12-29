@@ -35,6 +35,10 @@ def show(name) -> str:
     return f"'{_clip(name, 60)}'"
 
 
+def clip(text, n: int) -> str:
+    return _clip(text, n)
+
+
 def show_some(names: list) -> str:
     more = f" y {len(names) - _SHOWN} más" if len(names) > _SHOWN else ""
     return ", ".join(map(show, names[:_SHOWN])) + more
@@ -95,6 +99,8 @@ class Tree:
     # topic del estado → lo que mueve: (el marco, cuál articulación del grupo, head)
     joint_frames: dict[str, list[tuple[Frame, int, str]]] = field(default_factory=dict)
     left_out: dict[str, str] = field(default_factory=dict)              # topic → su marco o su [[joints]], si no sirvió
+    names: set[str] = field(default_factory=set)                        # los marcos que sirven, con las raíces
+    declared: set[str] = field(default_factory=set)                     # todos los que llegaron, también los que no sirven
     fixed: int = 0                                                      # cuántos marcos fijos (sin las raíces)
     problems: list[str] = field(default_factory=list)                   # qué quedó fuera y por qué, una frase cada uno
     _fixed_parts: list[str] = field(default_factory=list)
@@ -140,6 +146,8 @@ def read_tree(payload: bytes) -> Tree:
     math = fm.Tree(checked)
     tree = Tree(frame_of={t.topic: t.frame for t in checked.topics},
                 joints={g.state: g.names for g in checked.joints if g.state}, problems=problems)
+    tree.names = {f.name for f in checked.frames}
+    tree.declared = tree.names
     lost = []
     for f in checked.frames:
         if not f.parent:
@@ -162,6 +170,7 @@ def read_tree(payload: bytes) -> Tree:
                         f"(no están en ningún [[joints]] con state)")
     if problems:                           # los topics que nombraban algo de lo que quedó fuera
         sent = FrameTree.decode_payload(payload)
+        tree.declared = {f.name for f in sent.frames}
         pairs = [(f.topic, f.name) for f in sent.frames if f.kind == fm.TOPIC and f.topic not in tree.moved]
         pairs += [(t.topic, t.frame) for t in sent.topics if t.topic not in tree.frame_of]
         pairs += [(g.state, g.name) for g in sent.joints if g.state not in tree.joints]

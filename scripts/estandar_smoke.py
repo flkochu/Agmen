@@ -2,7 +2,8 @@
 
 1. C++ publica Odometry e Imu (con NaN en la orientación) y Python los recibe, con el núcleo de
    C++ (`agmen._core`) y con Python puro. Los valores, los bits (NaN incluidos) y el t_data del
-   sobre llegan intactos.
+   sobre llegan intactos. Lo mismo con dos mensajes grandes, PointCloud y JointTrajectory (RFC 0013
+   §3.5), que van por TCP o memoria compartida (necesitan NumPy).
 2. Python publica (los dos núcleos) y C++ los recibe: mismos bytes.
 3. `agmen topic echo` (texto y --json) con una Imu sin orientación: nada falla y el JSON es
    válido (sin la palabra NaN).
@@ -48,6 +49,18 @@ T0 = 5_000_000_000
 def make(kind: str, i: int):
     from agmen import msgs
 
+    if kind == "pointcloud":
+        import numpy as np
+
+        k = np.arange(1000)
+        puntos = 0.5 * np.stack([k, -k, np.full(1000, i), np.full(1000, 7)], axis=1)
+        return msgs.PointCloud.from_array(puntos.astype("f4"), timestamp=1000 + i, frame_id="lidar",
+                                          pose=msgs.Pose(msgs.Vector3(0.0, 0.0, 0.25)))
+    if kind == "trajectory":
+        import numpy as np
+
+        return msgs.JointTrajectory.from_array(np.array([[i, 0.5], [i, 0.25], [i, -0.5]]), [0, 20_000_000, 40_000_000],
+                                               "brazo", velocities=[[1, 2], [3, 4], [5, 6]], timestamp=1000 + i)
     if kind == "odometry":
         return msgs.Odometry(
             pose=msgs.Pose(position=msgs.Vector3(i + 0.5, -float(i), 0.25),
@@ -124,12 +137,13 @@ def worker_joints() -> int:
 
 
 def worker() -> int:
-    """`--py pub|sub odometry|imu /topic N`: el lado de Python (el núcleo lo elige AGMEN_BACKEND)."""
+    """`--py pub|sub TIPO /topic N`: el lado de Python (el núcleo lo elige AGMEN_BACKEND). TIPO: ver make()."""
     import agmen
     from agmen import msgs
 
     mode, kind, topic, n = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
-    cls = msgs.Odometry if kind == "odometry" else msgs.Imu
+    cls = {"odometry": msgs.Odometry, "imu": msgs.Imu, "pointcloud": msgs.PointCloud,
+           "trajectory": msgs.JointTrajectory}[kind]
     print("backend", agmen.backend() if hasattr(agmen, "backend") else "?", flush=True)
     if mode == "pub":
         pub = agmen.Publisher(cls, topic)
@@ -154,6 +168,12 @@ def worker() -> int:
 
 
 # --------------------------------------------------------------------------------------------
+try:
+    import numpy  # noqa: F401
+
+    GRANDES = ("pointcloud", "trajectory")      # por TCP o memoria compartida (RFC 0013 §3.5)
+except ImportError:
+    GRANDES = ()
 REQUIRED = "--required" in sys.argv     # en el CI: sin núcleo de C++, estandar_peer, Node o pyarrow, falla
 failures = 0
 
@@ -548,6 +568,8 @@ def main() -> int:
     else:
         missing(f"el núcleo de C++ (agmen._core no está compilado: {_backend.WHY or 'sin módulo'}): solo Python puro")
         backends = ("pure",)
+    if not GRANDES:
+        missing("NumPy: PointCloud y JointTrajectory entre C++ y Python")
     hub = Proc("agmen hub", py + ["-m", "agmen", "hub", "--listen", hub_addr], env0)
     procs = [hub]
     tmp = tempfile.mkdtemp(prefix="agmen-estandar-")
@@ -558,7 +580,7 @@ def main() -> int:
         n = 40
         for backend in backends:
             env = {**env0, "AGMEN_BACKEND": backend}
-            for kind in ("odometry", "imu"):
+            for kind in ("odometry", "imu", *GRANDES):
                 topic = f"/{kind}_{backend}"
                 # 1) C++ -> Python
                 sub = Proc("receptor de Python", py + [str(Path(__file__)), "--py", "sub", kind, topic, str(n)], env)

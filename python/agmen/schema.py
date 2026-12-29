@@ -38,7 +38,10 @@ from __future__ import annotations
 import math
 import re
 import struct
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain
 
 from . import _backend
 
@@ -401,6 +404,67 @@ def schema_id(text: str) -> int:
 # Codificar y decodificar (layout compact)
 # ---------------------------------------------------------------------------
 
+def _masked_class():
+    """np.ma.MaskedArray, o None si nadie lo ha cargado: entonces no hay ninguno. NumPy lo importa al usarlo (lo hace
+    np.median). Mientras otro hilo lo importa, a numpy.ma le faltan cosas y la clase ya existe en numpy.ma.core, donde
+    nace: se busca ahí primero, o una máscara de ese momento pasaría como un arreglo normal."""
+    return getattr(sys.modules.get("numpy.ma.core"), "MaskedArray", None) \
+        or getattr(sys.modules.get("numpy.ma"), "MaskedArray", None)
+
+
+def is_masked(v) -> bool:
+    """¿Es un arreglo o un valor con máscara de NumPy (np.ma)?"""
+    masked = _masked_class()
+    return masked is not None and isinstance(v, masked)
+
+
+_PLAIN = frozenset({float, int, bool, str, bytes, type(None)})      # no traen nada adentro
+
+
+def mask_depth(v) -> int | None:
+    """¿Trae máscaras de NumPy (np.ma)? 0: es un np.ma; 1: una lista de ellos; 2: una lista de listas... None: ninguno.
+    Con varias, la más honda. NumPy pierde la máscara sin avisar al hacer un arreglo con la lista, así que se miran
+    todos los niveles."""
+    masked = _masked_class()
+    if masked is None:
+        return None
+    if isinstance(v, masked):
+        return 0
+    if getattr(v, "dtype", object) != object:
+        return None                        # un arreglo de números
+    found, level = None, [v]
+    for depth in range(65):                # NumPy no pasa de 64 dimensiones (y una lista puede contenerse a sí misma)
+        types = set(map(type, level))      # por tipos, no número por número: una lista enorme casi no lo nota
+        kinds = types - _PLAIN
+        if not kinds:
+            break
+        if any(issubclass(k, masked) for k in kinds):
+            found = depth
+        deeper = {k for k in kinds if issubclass(k, Sequence) and not issubclass(k, (str, bytes, bytearray, memoryview))}
+        # Cada objeto, una vez por nivel: una lista que se contiene dos veces crecería al doble en cada uno. De los
+        # arreglos, solo los de objetos pueden traer un np.ma adentro.
+        if len(set(map(id, level))) < len(level):
+            level = list({id(x): x for x in level}.values())
+        if types != deeper:
+            level = [x if type(x) in deeper else x.tolist() for x in level
+                     if type(x) in deeper or (getattr(x, "dtype", None) == object and getattr(x, "ndim", 0))]
+        level = list(chain.from_iterable(level))
+    return found
+
+
+def no_masked_value(v, where: str) -> None:
+    """Un bool o un entero con máscara no puede decir "no se sabe" (un decimal sí: nan): error. También lo llama el
+    núcleo de C++ (python/src/core.cpp)."""
+    if is_masked(v) and (v.mask.dtype.names is not None or v.mask.any()):
+        raise SchemaError(f"'{where}': llegó un valor con máscara (np.ma): es un dato que descartaste, y un bool o un "
+                          f"entero no puede decir «no se sabe». Pon tú el valor que va ahí, o no publiques este mensaje")
+
+
+def plain_bool(v, where: str) -> bool:
+    no_masked_value(v, where)              # bool() de un valor con máscara da True o False, sin avisar
+    return bool(v)
+
+
 class Layout:
     """El codificador de un esquema, sin código generado.
 
@@ -473,11 +537,15 @@ class Layout:
     def _flatten(t: Type, value, out: list, where: str) -> None:
         if isinstance(t, Prim):
             if t.name == "bool":
-                out.append(bool(value))
+                out.append(value if value is True or value is False else plain_bool(value, where))
             elif t.name in ("f32", "f64"):
                 out.append(float(value))
             else:
-                out.append(int(value))
+                try:
+                    out.append(int(value))
+                except Exception:              # el de NumPy (MaskError) no dice en qué campo ni qué hacer
+                    no_masked_value(value, where)
+                    raise
         elif isinstance(t, Array):
             if len(value) != t.n:
                 raise SchemaError(f"'{where}' debe tener {t.n} elementos, tiene {len(value)}")

@@ -132,6 +132,7 @@
   .insp .row { display: flex; gap: 10px; }
   .insp .f { color: var(--muted); white-space: pre; }
   .insp .val { margin-left: auto; text-align: right; white-space: nowrap; }
+  .insp .val.wrap { white-space: normal; overflow-wrap: anywhere; }
   .insp .env { color: var(--muted); border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 6px; }
   .topicsec { display: grid; gap: 10px; }
   .topicsec > h3 { margin: 4px 0 0; font: 600 13px var(--mono); display: flex; gap: 10px; align-items: baseline; }
@@ -238,6 +239,7 @@
     <div class="banner warn" id="warnbox"></div>
     <div class="banner error" id="errbox"></div>
     <div class="banner warn" id="gapbox"></div>
+    <div class="banner warn" id="latebox" style="white-space:pre-line"></div>
     <div class="chips topics" id="topicchips"></div>
     <div class="schema" id="schema"></div>
     <div class="note" id="topichint"></div>
@@ -318,18 +320,19 @@ function connect() {
   const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws` + (t ? `?t=${encodeURIComponent(t)}` : "");
   ws = new WebSocket(url, ["agmen.ws.v1"]);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { connected = true; retry = 500; resubscribe(); };
+  ws.onopen = () => { connected = true; retry = 500; late = { at: 0, ms: 0 }; slowNote = {}; resubscribe(); };
   ws.onclose = () => {
-    connected = false; allStop();
+    connected = false; allStop(); showLate();
     setStatus("bad", "sin conexión con Agmen · reintentando…");
     setTimeout(connect, retry); retry = Math.min(retry * 2, 5000);
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") { onPacket(ev.data); return; }
     const m = JSON.parse(ev.data);
-    if (m.op === "state") onState(m);
+    if (m.op === "state") { late = { at: performance.now(), ms: m.late_ms }; onState(m); showLate(); }
     else if (m.op === "logs") appendLogs(m.lines);
-    else if (m.op === "error") toast(m.msg);
+    else if (m.op === "summary") onSummary(m);
+    else if (m.op === "error") { toast(m.msg); if (m.topic) onSlow(m); }
     else if (m.op === "hello") {
       $("ver").textContent = "v" + m.version;
       if (connect.session && connect.session !== m.session) {   // el panel se reinició: sus logs empiezan de 0
@@ -338,6 +341,31 @@ function connect() {
       connect.session = m.session;
     }
   };
+}
+
+// ---------- ¿lo que se ve es de ahora? ----------
+// El estado llega dos veces por segundo, y `late_ms` dice cuánto tarda en llegar lo que manda el panel: lo mide él, con sus
+// pings, así que no se comparan relojes. Si el estado deja de llegar, también va atrasado.
+const LATE_MS = 1000, STATE_MS = 500;
+let late = { at: 0, ms: 0 }, slowNote = {};     // slowNote: topic → por qué no se nos manda (tu red no alcanza)
+function lateNow(l, now) { return l.at ? Math.max(l.ms, now - l.at - STATE_MS) : 0; }
+function lateText(ms) {
+  return ms > LATE_MS ? `⚠ Lo que ves va atrasado ${(ms / 1000).toFixed(1)} s: el robot ya no está ahí. La red entre el robot y ` +
+                        "esta página no alcanza: quita una cámara o un topic, o acércate al WiFi" : "";
+}
+function showLate() {
+  const on = connected && !rec, text = on ? lateText(lateNow(late, performance.now())) : "";
+  const notes = on ? [...selected].filter((t) => slowNote[t]).map((t) => "⚠ " + slowNote[t]) : [];
+  $("latebox").textContent = [text, ...notes].filter(Boolean).join("\n");
+  $("latebox").style.display = $("latebox").textContent ? "block" : "none";
+}
+setInterval(showLate, 250);
+// Un topic que no se nos manda porque tardaría demasiado: lo que se ve de él es viejo.
+function onSlow(m) {
+  slowNote[m.topic] = m.msg;
+  const cam = T(m.topic).cam;
+  if (cam) cam.meta.textContent = "⚠ imagen detenida: tu red no alcanza";
+  showLate();
 }
 
 // ---------- nodos ----------
@@ -816,7 +844,9 @@ function T(topic) {
   return tstate[topic];
 }
 function liveSend(obj) { if (!rec) send(obj); }    // viendo una grabación no se le pide nada al robot
-function resubscribe() { for (const t of selected) liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t) }); }
+// summary: de un mensaje grande (una nube, un mapa) llega un resumen para el inspector, y no los megas.
+function subscribe(t) { delete slowNote[t]; liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t), summary: true }); }
+function resubscribe() { for (const t of selected) subscribe(t); }
 function toggleTopic(t, ev) {
   if (selected.has(t) && focus === t) {               // clic al que ya tiene el foco: lo quita
     selected.delete(t); liveSend({ op: "unsubscribe", topic: t });
@@ -825,7 +855,7 @@ function toggleTopic(t, ev) {
   } else if (selected.has(t)) {
     focus = t;                                        // clic a otro elegido: solo cambia el foco
   } else {
-    selected.add(t); focus = t; liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t) });
+    selected.add(t); focus = t; subscribe(t);
   }
   lastTopicsKey = ""; layoutCharts(); renderInspector(true);
   if (rec) recSeek(rec.pos);                          // la historia del topic nuevo, desde el archivo
@@ -905,7 +935,7 @@ function onState(m) {
     const pct = 100 * (m.cpu_s - onState.cpu[0]) / ((now - onState.cpu[1]) / 1000);
     $("cpu").textContent = pct.toFixed(1) + " %";
     const br = m.bridge || {};
-    $("cpu").parentElement.title = `CPU que usa el panel en el robot. Navegadores: ${br.clients} · Foxglove: ${br.foxglove} · mensajes descartados por navegadores lentos: ${br.dropped}`;
+    $("cpu").parentElement.title = `CPU que usa el panel en el robot. Navegadores: ${br.clients} · Foxglove: ${br.foxglove} · mensajes que no se mandaron (no dieron tiempo, no cabían o Foxglove no puede usarlos): ${br.dropped} · problemas en lo que va a Foxglove: ${br.foxglove_notices || 0} (cuáles, en los logs)`;
   }
   onState.cpu = [m.cpu_s, now];
   const bad = m.nodes.filter((n) => n.state === "falló").length;
@@ -941,13 +971,32 @@ function onPacket(buf) {
   try { m = dec.feed(new Uint8Array(buf)); } catch (e) { onPacket.lastError = "panel: " + e.message; return; }
   if (m.kind === "data") handleData(m, performance.now());
 }
+// Con dos emisores en un topic se muestra uno solo, mientras no se calle.
+function follow(ts, src, srcNow) {
+  ts.lastSeen[src] = srcNow;
+  if (ts.followSrc === null || srcNow - (ts.lastSeen[ts.followSrc] || 0) > 500) { ts.followSrc = src; ts.buf.length = 0; }
+  return src === ts.followSrc;
+}
+// Los mensajes grandes de agmen.msgs, por su schema_id (summaries.BIG_SCHEMAS), y cuáles dibuja Foxglove (los marcos,
+// solo en /tf).
+const BIG = new Set(["0xde0034a32f1e5e0c", "0x09ac145efc4b2b42", "0xbb40b4446256d96f", "0x1828de147188788b",
+                     "0x288813c49b0df461", "0x5138fada51a98b70"]);
+function foxDraws(type, topic) { return type !== "JointTrajectory" && (type !== "FrameTransforms" || topic === "/tf"); }
+// Un mensaje grande, resumido por el panel (summaries.py): sus renglones van al inspector.
+function onSummary(m) {
+  if (rec || !selected.has(m.topic)) return;
+  const ts = T(m.topic), now = performance.now();
+  if (!follow(ts, m.source, now)) return;
+  ts.last = { sum: m, at: now };
+  if (ts.groupsKey !== "summary|" + m.type) layoutCharts();
+  lastData = now;
+}
 // srcNow: el tiempo con que se decide a qué emisor seguir (en vivo, el de ahora; en una grabación, el suyo).
 function handleData(m, srcNow) {
   if (!selected.has(m.topic)) return;
-  const ts = T(m.topic), now = performance.now(), src = Agmen.hex64(m.env.sourceId);
-  ts.lastSeen[src] = srcNow;
-  if (ts.followSrc === null || srcNow - (ts.lastSeen[ts.followSrc] || 0) > 500) { ts.followSrc = src; ts.buf.length = 0; }
-  if (src !== ts.followSrc) return;
+  delete slowNote[m.topic];
+  const ts = T(m.topic), now = performance.now();
+  if (!follow(ts, Agmen.hex64(m.env.sourceId), srcNow)) return;
   const row = m.rows[m.rows.length - 1];
   const kind = imageKind(m.layout);
   if (kind) {                                          // una cámara: a la tarjeta, no a las gráficas
@@ -1073,6 +1122,15 @@ function layoutCharts() {
     const ts = T(topic), last = ts.buf[ts.buf.length - 1];
     const sec = document.createElement("div"); sec.className = "topicsec panel wide";
     const st = (stats.topics || {})[topic] || {};
+    if (ts.last && ts.last.sum) {                      // un mensaje grande: sus números, en el inspector
+      const type = ts.last.sum.type;
+      sec.innerHTML = `<h3>${esc(topic)} <small>${esc(type)}</small></h3><div class="empty">Es un mensaje grande: su resumen ` +
+        "está en el inspector" + (topic === focus ? "" : " (clic en el topic, arriba)") + "." +
+        (foxDraws(type, topic) ? " Para verlo dibujado, conecta Foxglove." : "") + "</div>";
+      ts.groups = []; ts.groupsKey = "summary|" + type; ts.cam = null;
+      box.appendChild(sec);
+      continue;
+    }
     const camKind = ts.last && imageKind(ts.last.m.layout);
     if (camKind) {                                     // una cámara: la imagen, no gráficas
       const mb = st.bytes_s ? ` · ${(st.bytes_s / 1e6).toFixed(1)} MB/s` : "";
@@ -1157,7 +1215,8 @@ function treeRows(value, depth, name, out) {
       out.push(`<div class="row"><span class="f">${pad}${esc(name)}</span><span class="val">[${value.length} números]</span></div>`);
     } else {
       out.push(`<div class="row"><span class="f">${pad}${esc(name)}</span><span class="val">[${value.length}]</span></div>`);
-      value.forEach((v, k) => treeRows(v, depth + 1, `[${k}]`, out));
+      value.slice(0, 64).forEach((v, k) => treeRows(v, depth + 1, `[${k}]`, out));
+      if (value.length > 64) out.push(`<div class="row"><span class="f">${pad}  …</span><span class="val">y ${value.length - 64} más</span></div>`);
     }
   } else if (value !== null && typeof value === "object") {
     if (name) out.push(`<div class="row"><span class="f">${pad}${esc(name)}</span></div>`);
@@ -1172,10 +1231,21 @@ function renderInspector(force) {
   $("insptopic").textContent = focus ? `· ${focus}` : "";
   const ts = focus && tstate[focus];
   if (!ts || !ts.last) { box.innerHTML = '<div class="empty">' + (focus ? "esperando mensajes de " + esc(focus) + "…" : "Elige un topic arriba: aquí aparece el último mensaje con todos sus campos.") + "</div>"; return; }
+  if (ts.last.sum) {
+    const s = ts.last.sum;
+    box.innerHTML = `<div class="env">${esc(s.type)} · seq ${esc(s.seq)} · emisor ${esc(s.source)} · ${fmtTime(BigInt(s.t_data))} · ` +
+      `${fmtBytes(s.bytes)}, resumidos por el panel<br>${esc(s.schema)}</div>` +
+      s.lines.map(([depth, name, text]) => `<div class="row"><span class="f">${"  ".repeat(depth)}${esc(name)}</span>` +
+                                           `<span class="val${name === "⚠" ? " wrap" : ""}">${esc(text)}</span></div>`).join("");
+    return;
+  }
   const { m, row } = ts.last, e = m.env;
   const out = [`<div class="env">${esc(m.layout.name)} · seq ${e.seq} · emisor ${Agmen.hex64(e.sourceId)} · ` +
                `${fmtTime(e.tData)} · ${e.payloadLen + e.headerLen} bytes` +
                (m.rows.length > 1 ? ` · ${m.rows.length} filas (se muestra la última)` : "") + `<br>${esc(m.layout.text)}</div>`];
+  if (rec && BIG.has(Agmen.hex64(e.schemaId)))
+    out.push('<div class="row"><span class="val wrap">Es un mensaje grande, y su resumen solo sale en vivo: aquí van sus campos, ' +
+             'recortados. Para verlo completo en Foxglove: agmen export ARCHIVO.mcap --foxglove SALIDA.mcap</span></div>');
   treeRows(row, 0, "", out);
   box.innerHTML = out.join("");
 }

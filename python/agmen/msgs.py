@@ -6,7 +6,10 @@ geometría, velocidad, odometría e IMU (RFC 0013): `Vector2`, `Vector3`,
 `Quaternionf` e `Imu`. El estado y el comando de N articulaciones,
 `JointState[N]` y `JointCommand[N]` (RFC 0013 §3.4; viven en agmen.joints). Y
 lo que va en `/frames` (RFC 0013 §3.7): `FrameTree`, con `Frame`, `JointGroup`,
-`TopicFrame`, `FrameKind` y `JointType`.
+`TopicFrame`, `FrameKind` y `JointType`. Y los mensajes grandes, con los campos de
+Foxglove (RFC 0013 §3.5): `LaserScan`, `PointCloud`, `Grid` (con
+`PackedElementField` y `NumericType`), `PosesInFrame`, `FrameTransforms` (con
+`FrameTransform`) y `JointTrajectory`.
 
     from agmen.msgs import Imagen, ImagenComprimida, MuxEstado, Pose, Quaternion
 
@@ -16,6 +19,11 @@ lo que va en `/frames` (RFC 0013 §3.7): `FrameTree`, con `Frame`, `JointGroup`,
     q = Quaternion.from_wxyz(data.qpos[3:7])             # MuJoCo pone w primero
     w, x, y, z = q.wxyz()
 
+    nube = PointCloud.from_array(puntos)                 # (N, 3) o (N, 4); ver agmen/_arrays.py
+    nube.as_array()["x"]                                 # sin copiar
+    mapa = Grid.from_occupancy(celdas, 0.05, occupied=1) # -1 no se sabe, 0 libre, 1 ocupado; con por cientos, occupied=100
+    trayectoria.check()                                  # antes de mover el robot
+
 Los tipos salen de `msgs.agmen` (el mismo archivo que importa tu `.agmen` con
 `import "agmen/msgs.agmen"` y que genera `agmen::msgs::Imagen` en C++).
 """
@@ -24,7 +32,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import gen, joints, wire
+from . import _arrays, gen, joints, wire
 
 PATH = Path(__file__).with_name("msgs.agmen")
 
@@ -75,7 +83,7 @@ def _from_array(cls, array, encoding: str | None = None, *, timestamp: int | Non
     4 → "bgra8", 1 u8 → "mono8", u16 → "mono16", f32 → "32FC1"."""
     import numpy as np
 
-    a = np.asarray(array)
+    a = _arrays._array(np, array, "Imagen.from_array", _arrays._fill_pixel)
     if a.ndim == 2:
         a = a.reshape(a.shape[0], a.shape[1], 1)
     if a.ndim != 3:
@@ -96,7 +104,7 @@ def _from_array(cls, array, encoding: str | None = None, *, timestamp: int | Non
     if c != channels:
         raise wire.WireError(f"Imagen.from_array: '{encoding}' tiene {channels} canales y el arreglo trae {c}")
     data = np.ascontiguousarray(a, dtype=dtype)
-    return cls(timestamp=wire.now_ns() if timestamp is None else int(timestamp), frame_id=frame_id,
+    return cls(timestamp=_arrays._time(timestamp, "Imagen.from_array"), frame_id=frame_id,
                width=w, height=h, encoding=encoding, step=w * bpp, data=data.reshape(-1).view("u1"))
 
 
@@ -140,6 +148,7 @@ def types(numpy: bool = False):
         for q in (mod.Quaternion, mod.Quaternionf):
             q.wxyz = _wxyz
             q.from_wxyz = classmethod(_from_wxyz)
+        _arrays.attach(mod)                     # PointCloud, Grid, LaserScan y JointTrajectory
         # JointState[12], JointCommand[12] (RFC 0013 §3.4): con numpy=True, los arreglos llegan como numpy.ndarray.
         mod.JointState = joints.JointState if not numpy else joints.JointFamily("JointState", numpy=True)
         mod.JointCommand = joints.JointCommand if not numpy else joints.JointFamily("JointCommand", numpy=True)
@@ -167,15 +176,28 @@ Frame = _mod.Frame
 JointGroup = _mod.JointGroup
 TopicFrame = _mod.TopicFrame
 FrameTree = _mod.FrameTree
+LaserScan = _mod.LaserScan
+NumericType = _mod.NumericType
+PackedElementField = _mod.PackedElementField
+PointCloud = _mod.PointCloud
+Grid = _mod.Grid
+PosesInFrame = _mod.PosesInFrame
+FrameTransform = _mod.FrameTransform
+FrameTransforms = _mod.FrameTransforms
+JointTrajectory = _mod.JointTrajectory
 JointState = joints.JointState          # JointState[12]: la clase para 12 articulaciones
 JointCommand = joints.JointCommand
 gains = joints.gains                    # gains("/patas/cmd", 12): kp y kd de [[joints]] (RFC 0013 §5.1, B2)
 # Que se llamen agmen.msgs.Imagen (en repr y en pickle) y no agmen_msgs.msgs.Imagen:
 # así otro proceso los encuentra con solo importar agmen.
 for _cls in (Imagen, ImagenComprimida, MuxEstado, Vector2, Vector3, Quaternion, Pose, Transform, Twist, Odometry,
-             Vector3f, Quaternionf, Imu, FrameKind, JointType, Frame, JointGroup, TopicFrame, FrameTree):
+             Vector3f, Quaternionf, Imu, FrameKind, JointType, Frame, JointGroup, TopicFrame, FrameTree,
+             LaserScan, NumericType, PackedElementField, PointCloud, Grid, PosesInFrame, FrameTransform,
+             FrameTransforms, JointTrajectory):
     _cls.__module__ = __name__
 
-__all__ = ["ENCODINGS", "Frame", "FrameKind", "FrameTree", "Imagen", "ImagenComprimida", "Imu", "JointCommand",
-           "JointGroup", "JointState", "JointType", "MuxEstado", "Odometry", "PATH", "Pose", "Quaternion", "Quaternionf",
-           "TopicFrame", "Transform", "Twist", "Vector2", "Vector3", "Vector3f", "gains", "types"]
+__all__ = ["ENCODINGS", "Frame", "FrameKind", "FrameTransform", "FrameTransforms", "FrameTree", "Grid", "Imagen",
+           "ImagenComprimida", "Imu", "JointCommand", "JointGroup", "JointState", "JointTrajectory", "JointType",
+           "LaserScan", "MuxEstado", "NumericType", "Odometry", "PATH", "PackedElementField", "PointCloud", "Pose",
+           "PosesInFrame", "Quaternion", "Quaternionf", "TopicFrame", "Transform", "Twist", "Vector2", "Vector3",
+           "Vector3f", "gains", "types"]

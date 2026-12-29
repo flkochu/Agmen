@@ -121,8 +121,10 @@ class _Cpp:
 
     def default(self, fd: FieldDef) -> str:
         """Inicializador del miembro: ' = …', '{…}' o '{}' (cero)."""
-        if fd.kind in ("struct", "bytes", "tensor"):
-            return "{}"            # los valores por defecto del struct; bytes y tensor empiezan vacíos
+        if fd.kind == "tensor":    # vacío, con su forma (N ceros, como en Python): se puede publicar sin llenarlo
+            return "{{" + ", ".join("0" * fd.type.tensor[1]) + "}, {}}"
+        if fd.kind in ("struct", "bytes"):
+            return "{}"            # los valores por defecto del struct; bytes empieza vacío
         dims = fd.type.dims
         if fd.kind == "string":
             return f" = {_cpp_string(fd.default)}" if fd.default and not dims else "{}"
@@ -227,7 +229,7 @@ class _Cpp:
     def _numeric(fd: FieldDef) -> bool:
         return fd.kind == "prim" and fd.prim != "bool"
 
-    def to_value(self, fd: FieldDef, expr: str, dims: list) -> str:
+    def to_value(self, fd: FieldDef, expr: str, dims: list, depth: int = 0) -> str:
         """Expresión agmen::arrow::Value de `expr` (un campo o parte de él)."""
         V = "agmen::arrow::Value"
         if not dims:
@@ -251,8 +253,9 @@ class _Cpp:
             t = _CPP_PRIM[fd.prim]
             span = f"std::span<const {t}>({expr})" if dims == [None] else f"agmen::arrow::flat({expr})"
             return f"{V}::raw<{t}>({span})"
-        inner = self.to_value(fd, "_e", dims[1:])
-        return f"agmen::arrow::list_of({expr}, [&](const auto& _e) {{ return {inner}; }})"
+        e = f"_e{depth}" if depth else "_e"           # otro nombre por nivel: con -Wshadow, repetirlo no compila
+        inner = self.to_value(fd, e, dims[1:], depth + 1)
+        return f"agmen::arrow::list_of({expr}, [&](const auto& {e}) {{ return {inner}; }})"
 
     def from_value(self, fd: FieldDef, x: str, target: str, dims: list, depth: int = 0) -> list[str]:
         """Sentencias que dejan en `target` el valor `x` (un agmen::arrow::Value)."""

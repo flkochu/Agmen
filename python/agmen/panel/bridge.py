@@ -6,7 +6,9 @@ subprotocolo que pida el cliente:
 - **`agmen.ws.v1`** (el panel de Agmen). El puente reenvía los **bytes de Agmen
   sin tocarlos** (sobre + payload, el mismo datagrama que llegó por UDP) y el
   navegador los decodifica con `agmen.js`. El robot no convierte nada: solo
-  copia bytes y descarta los que sobran (`max_hz`).
+  copia bytes y descarta los que sobran (`max_hz`). La excepción, si el navegador
+  la pide: de los mensajes grandes (una nube, un mapa) recibe un resumen, y no
+  los megas (summaries.py).
 - **`foxglove.websocket.v1`** (Foxglove, Lichtblick). Solo lectura. Foxglove no
   conoce el formato `compact`, así que para sus clientes (y solo para ellos)
   el puente convierte cada mensaje a JSON y anuncia el esquema como JSON
@@ -34,10 +36,12 @@ from dataclasses import dataclass, field
 
 from .. import hubproto, schema, wire
 from .._version import __version__
-from ..ws import WebSocket
+from ..ws import BIG, MAX_DATA, Waiting, WebSocket
 from .command import show_value
-from .foxglove import foxglove_name, foxglove_row, foxglove_schema  # noqa: F401 — se importan también de aquí
+from .foxglove import Notices, foxglove_name, foxglove_row, foxglove_schema, slow_notice, too_big_notice  # noqa: F401
 from .foxglove_live import FoxgloveClient, FoxgloveFeed
+from .summaries import MAX_HZ as SUMMARY_HZ
+from .summaries import Summaries, is_big
 
 AGMEN_PROTOCOL = "agmen.ws.v1"
 FOXGLOVE_PROTOCOL = "foxglove.websocket.v1"
@@ -137,6 +141,7 @@ class AgmenClient:
     ws: WebSocket
     peer: str
     subs: dict = field(default_factory=dict)          # topic_id (o "*") → max_hz
+    summary: set = field(default_factory=set)         # las suscripciones que prefieren un resumen de lo grande
     last_sent: dict = field(default_factory=dict)     # (topic_id, source_id) → time.monotonic()
     announced: set = field(default_factory=set)       # (topic_id, source_id, schema_id)
     teleop_at: float = 0.0                            # último comando distinto de alto
@@ -148,6 +153,9 @@ class AgmenClient:
             return self.subs[topic_id]
         return self.subs.get("*")
 
+    def wants_summary(self, topic_id: int) -> bool:
+        return (topic_id if topic_id in self.subs else "*") in self.summary
+
 
 class Bridge:
     """Lo que el panel conoce del sistema y a quién reenviarlo."""
@@ -158,9 +166,14 @@ class Bridge:
         self.agmen: list[AgmenClient] = []
         self.announcements: dict[tuple[int, int], _Announcement] = {}    # (topic_id, source_id)
         self.foxglove = FoxgloveFeed(self.lock, lambda text: panel.logs.add("agmen", f"panel: {text}", "agmen"))
+        self.summaries = Summaries(self.lock)
         self.fox = self.foxglove.clients     # los Foxglove conectados (la misma lista)
+        self.notices = Notices(self.foxglove._warn)
+        self.waiting = Waiting()             # lo que espera en todas las conexiones, con un tope
         self.session = uuid.uuid4().hex[:12]
         self.total_dropped = 0
+        self.too_big: set[str] = set()       # topics de los que ya se dijo que no caben (100, como mucho)
+        self.mute: set[str] = set()          # de quién ya se dijo que no contesta los pings (100, como mucho)
         self.clock = time.monotonic          # el tiempo de los avisos de rechazos (las pruebas lo reemplazan)
 
     # ------------------------------------------------------------------
@@ -188,11 +201,15 @@ class Bridge:
 
     def on_data(self, data: bytes, env: wire.Envelope, payload: bytes, layout: schema.Layout | None) -> None:
         now = time.monotonic()
+        big, short, notice = is_big(env.schema_id), [], ""
         with self.lock:
             for c in self.agmen:
                 max_hz = c.wants(env.topic_id)
                 if max_hz is None:
                     continue
+                summary = big and c.wants_summary(env.topic_id)
+                if summary:
+                    max_hz = min(max_hz or SUMMARY_HZ, SUMMARY_HZ)
                 key = (env.topic_id, env.source_id)
                 if max_hz > 0:
                     # Con margen: una cámara a 30 fps y max_hz = 30 debe pasar entera aunque un
@@ -202,15 +219,27 @@ class Bridge:
                         continue
                 c.last_sent[key] = now
                 self._announce_to(c, key)
-                if c.ws.send_binary(data):
+                if summary:
+                    short.append(c.ws)
+                elif c.ws.send_binary(data, key=key):
                     c.sent += 1
+                elif len(data) > MAX_DATA and (ann := self.announcements.get(key)) and len(self.too_big) < 100 \
+                        and ann.topic not in self.too_big:
+                    self.too_big.add(ann.topic)
+                    notice = too_big_notice(ann.topic, len(data), "al navegador")
+                    c.ws.send_text(json.dumps({"op": "error", "msg": notice}))
+            if short and layout is not None and (ann := self.announcements.get((env.topic_id, env.source_id))):
+                self.summaries.put_locked(ann.topic, layout, env, payload, short)
             self.foxglove.data_locked(env, payload, layout)
+        if notice:
+            self.panel.logs.add("agmen", f"panel: {notice}", "agmen")
 
     # ------------------------------------------------------------------
     # Conexiones
     # ------------------------------------------------------------------
     def serve(self, ws: WebSocket, protocol: str | None, peer: str) -> None:
         """Atiende una conexión hasta que se cierra (corre en el hilo de esa petición HTTP)."""
+        ws.waiting = self.waiting              # antes de mandar nada
         try:
             if protocol == FOXGLOVE_PROTOCOL:
                 self._serve_foxglove(ws, peer)
@@ -224,9 +253,11 @@ class Bridge:
 
     def _serve_agmen(self, ws: WebSocket, peer: str) -> None:
         c = AgmenClient(ws, peer)
+        ws.on_slow = lambda *a: self._slow(c, *a)
+        ws.on_mute = lambda: self._mute(c, lambda text: {"op": "error", "msg": text})
         ws.send_text(json.dumps({"op": "hello", "protocol": AGMEN_PROTOCOL, "version": __version__,
                                  "robot": self.panel.robot_name, "session": self.session}))
-        ws.send_text(json.dumps({"op": "state", **self.panel.state()}))
+        ws.send_text(self._state(self._state_json(), ws), ping=True)
         lines, _ = self.panel.logs.since(0)
         if lines:
             ws.send_text(json.dumps({"op": "logs", "lines": lines[-INITIAL_LOGS:]}))
@@ -249,6 +280,26 @@ class Bridge:
             if c.teleop_at:
                 self._stop_driving(c, "se cerró la conexión con el navegador")
             ws.close()
+
+    def _slow(self, c: AgmenClient, key: tuple[int, int], size: int, took: float, wait: float) -> None:
+        """La red de este navegador no alcanza para un topic: se le dice a él, que es quien no lo ve."""
+        with self.lock:
+            ann = self.announcements.get(key)
+        if ann:
+            c.ws.send_text(json.dumps({"op": "error", "topic": ann.topic,
+                                       "msg": slow_notice(ann.topic, ann.schema_id, size, took, wait)}))
+
+    def _mute(self, c: AgmenClient | FoxgloveClient, message) -> None:
+        """Un cliente que no contesta los pings: casi siempre un script, porque los navegadores contestan solos."""
+        text = ("no contestas los pings del WebSocket, y sin eso no se sabe si ya te llegó lo anterior: no te mando mensajes "
+                f"de {BIG >> 10} KiB o más (imágenes, nubes) hasta que contestes. Lee la conexión sin parar y contesta cada "
+                "ping con un pong que traiga los mismos bytes (RFC 6455 §5.5.3; las librerías de WebSocket lo hacen solas)")
+        c.ws.send_text(json.dumps(message(text)))
+        with self.lock:
+            again = c.peer in self.mute or len(self.mute) >= 100
+            self.mute.add(c.peer)
+        if not again:
+            self.panel.logs.add("agmen", f"panel: a {c.peer}: {text}", "agmen")
 
     def _stop_driving(self, c: AgmenClient, why: str) -> None:
         c.teleop_at = 0.0
@@ -292,6 +343,7 @@ class Bridge:
             with self.lock:
                 if op == "unsubscribe":
                     c.subs.pop(key, None)
+                    c.summary.discard(key)
                     return None
                 try:
                     max_hz = client_number(m.get("max_hz", 0), "max_hz")
@@ -299,10 +351,14 @@ class Bridge:
                     return f"{e} (0 = sin límite)"
                 if not 0 <= max_hz <= MAX_HZ_LIMIT:
                     return f"max_hz fuera de rango (0 a {MAX_HZ_LIMIT:g})"
+                new = key not in c.subs          # cambiar max_hz o summary no es pedirlo otra vez
                 c.subs[key] = max_hz
+                (c.summary.add if m.get("summary") is True else c.summary.discard)(key)
                 for akey in list(self.announcements):
                     if key == "*" or akey[0] == key:
                         self._announce_to(c, akey)
+                        if new:
+                            c.ws.retry(akey)
             return None
         if op == "teleop":
             if self.panel.teleop is None:
@@ -334,9 +390,12 @@ class Bridge:
 
     def _serve_foxglove(self, ws: WebSocket, peer: str) -> None:
         f = FoxgloveClient(ws, peer)
+        ws.on_slow = lambda *a: self.foxglove.slow(f, *a)
+        ws.on_mute = lambda: self._mute(f, lambda text: {"op": "status", "level": 1, "message": text})
         ws.send_text(json.dumps({"op": "serverInfo", "name": f"agmen {__version__}", "capabilities": [],
                                  "supportedEncodings": ["json"], "sessionId": self.session,
-                                 "metadata": {"robot": self.panel.robot_name or "", "agmen": __version__}}))
+                                 "metadata": {"robot": self.panel.robot_name or "", "agmen": __version__}}),
+                     ping=True)              # hasta que conteste uno, no se le manda nada grande
         self.foxglove.connect(f)
         self.panel.logs.add("agmen", f"panel: se conectó un visor Foxglove ({peer}), solo lectura", "agmen")
         try:
@@ -389,7 +448,25 @@ class Bridge:
     def info(self) -> dict:
         with self.lock:
             return {"clients": len(self.agmen), "foxglove": len(self.fox),
-                    "dropped": self.total_dropped + sum(c.ws.dropped for c in self.agmen + self.fox)}
+                    "dropped": self.total_dropped + self.foxglove.skipped + sum(c.ws.dropped for c in self.agmen + self.fox),
+                    "foxglove_notices": self.foxglove.notices.total}      # cuántas veces, no cuántos avisos
+
+    def _state_json(self) -> str:
+        return json.dumps({"op": "state", **self.panel.state()})
+
+    @staticmethod
+    def _state(text: str, ws: WebSocket) -> str:
+        """El estado, con cuánto tarda en llegarle lo que se le manda (`late_ms`), para que la página lo diga."""
+        return f'{text[:-1]}, "late_ms": {ws.late_s() * 1000:.0f}}}'
+
+    def _full(self) -> None:
+        """¿No cupo algo grande por lo que esperan todas las conexiones juntas? Se dice, y otra vez si se arregló y volvió."""
+        refused, self.waiting.refused = self.waiting.refused, 0
+        with self.lock:
+            self.notices.once("memoria", "" if not refused else
+                f"hay {self.waiting.limit >> 20} MB esperando a navegadores o Foxglove que no leen (red lenta, o una pestaña "
+                f"dormida): no guardo más mensajes grandes (imágenes, nubes) hasta que haya lugar; lo chico sigue "
+                f"llegando. Cierra las páginas que no uses")
 
     def ticker(self, stop: threading.Event) -> None:
         _, log_idx = self.panel.logs.since(10**18)
@@ -397,6 +474,7 @@ class Bridge:
         while not stop.wait(LOGS_EVERY_S):
             with self.lock:
                 clients = list(self.agmen)
+            self._full()
             lines, log_idx = self.panel.logs.since(log_idx)
             if lines and clients:
                 msg = json.dumps({"op": "logs", "lines": lines})
@@ -409,6 +487,6 @@ class Bridge:
             if now >= next_state:
                 next_state = now + STATE_EVERY_S
                 if clients:
-                    msg = json.dumps({"op": "state", **self.panel.state()})
+                    msg = self._state_json()
                     for c in clients:
-                        c.ws.send_text(msg)
+                        c.ws.send_text(self._state(msg, c.ws), ping=True)

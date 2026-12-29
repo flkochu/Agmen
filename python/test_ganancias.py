@@ -287,6 +287,41 @@ class TestFill(Caso):
         cmd = JointCommand[3](kp=np.array([1, 2, 3]))                      # enteros: no hay NaN que cambiar
         self.assertEqual(list(self.g.fill(cmd).kp), [1, 2, 3])
 
+    @unittest.skipIf(np is None, "NumPy no está instalado: las máscaras no se revisaron")
+    def test_con_mascara_no_se_manda_nada(self):
+        """np.ma: NumPy pierde la máscara al copiar, y al motor le llegaría lo que se descartó (999)."""
+        m = np.ma
+        for campo in ("position", "velocity", "effort", "kp", "kd"):
+            for v in (m.array([5.0, 999.0, 7.0], mask=[0, 1, 0]), m.array([5, 999, 7], mask=[0, 1, 0]),
+                      m.array([5.0, 999.0, 7.0], mask=[0, 1, 0], dtype="f4"), [5.0, m.masked, 7.0],
+                      [5.0, m.array(999.0, mask=True), 7.0], m.array([5.0, 6.0, 7.0]),      # sin nada tapado, igual
+                      np.array([5.0, m.array(999.0, mask=True), 7.0], dtype=object)):
+                for cls in (JointCommand[3], msgs.types(numpy=True).JointCommand[3]):
+                    cmd = cls(**{campo: v})
+                    with self.subTest(campo=campo, v=repr(v)), self.assertRaises(J.GainsError) as ctx:
+                        self.g.fill(cmd)
+                    texto = str(ctx.exception)
+                    self.assertTrue(texto.startswith(f"fill: '{campo}': llegó un arreglo con máscara (np.ma)"), texto)
+                    # Lo que dice el error funciona copiado tal cual.
+                    lleno = eval(texto.rsplit("va en nan: ", 1)[1], {"np": np, "arreglo": v})
+                    out = self.g.fill(cls(**{campo: lleno}))
+                    got = getattr(cls.decode_payload(out.encode_payload()), campo)
+                    self.assertNotIn(999.0, list(got))
+                    tapado = "sin nada tapado" if isinstance(v, m.MaskedArray) and not v.mask.any() else "tapado"
+                    if tapado == "tapado" and campo in ("kp", "kd"):
+                        self.assertEqual(list(got), [5.0, getattr(self.g, campo)[1], 7.0])
+                    elif tapado == "tapado":
+                        self.assertTrue(math.isnan(got[1]) and got[0] == 5.0)
+
+    @unittest.skipIf(np is None, "NumPy no está instalado: las máscaras no se revisaron")
+    def test_respaldo_con_mascara(self):
+        for v in (np.ma.array([1.0, 999.0], mask=[0, 1]), np.ma.array([1.0, 2.0]), np.ma.array(999.0, mask=True),
+                  [1.0, np.ma.masked], np.ma.masked):
+            for args in ({"kp": v, "kd": 1}, {"kp": 1, "kd": v}):
+                with self.subTest(repr(v)), self.assertRaisesRegex(J.GainsError, r"trae una máscara \(np.ma\), y una "
+                                                                                r"ganancia no puede faltar"):
+                    gains("/a", 2, **args)
+
 
 # --- lo que agmen run le pone a cada nodo --------------------------------------------------------------------------
 
