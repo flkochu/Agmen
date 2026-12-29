@@ -357,14 +357,14 @@ separadas por punto y coma.
 **Qué hacer:**
 
 1. Haz `git pull` en las dos computadoras, o copia el mismo `robot.toml` a las dos.
-2. Si cambiaste el `robot.toml` de la laptop, vuelve a correr `agmen run`. Lo lee
-   solo al arrancar. Si cambiaste solo el del robot, no hace falta: el agente lo lee
-   cada vez que alguien se conecta.
+2. Vuelve a correr `agmen run`: con ese error ya terminó. El `agmen agent` del robot no
+   hay que reiniciarlo, porque lee su `robot.toml` en cada sesión nueva.
 
 La comparación se hace al abrir la sesión. Si cambias el `robot.toml` del robot con todo
 corriendo, no pasa nada hasta la siguiente sesión: por ejemplo, si reinicias `agmen agent`.
-Entonces la laptop dice qué difiere y vuelve a intentar cada 5 s. Cuando coinciden,
-reconecta solo.
+Entonces la laptop dice qué difiere y vuelve a intentar cada 5 s. Si corriges el del robot,
+reconecta solo. Si corriges el de la laptop, vuelve a correr `agmen run`: solo lo lee al
+arrancar.
 
 **Los `names`.** La misma regla vale para los nombres de `[[joints]]`. Si la lista de
 nombres, o su orden, no es igual en las dos computadoras, `agmen run` **no arranca
