@@ -290,9 +290,9 @@ process.stdout.write(JSON.stringify(box.innerHTML));"""
 
     def test_la_pagina_pide_el_resumen_y_la_camara_no(self):
         pide = self.js("function subscribe(t)", "function resubscribe()", """
-const mandado = [], liveSend = (m) => mandado.push(m), rateFor = () => 30;
-subscribe("/nube"); out(mandado);""")
-        self.assertEqual(pide, [{"op": "subscribe", "topic": "/nube", "max_hz": 30, "summary": True}])
+const mandado = [], liveSend = (m) => mandado.push(m), rateFor = () => 30, slowNote = { "/nube": "tu red" };
+subscribe("/nube"); out([slowNote, ...mandado]);""")
+        self.assertEqual(pide, [{}, {"op": "subscribe", "topic": "/nube", "max_hz": 30, "summary": True}])
 
     ATRASO = ("const LATE_MS", "// ---------- nodos ----------")
     FALSA = """

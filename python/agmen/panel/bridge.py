@@ -290,10 +290,10 @@ class Bridge:
                                        "msg": slow_notice(ann.topic, ann.schema_id, size, took, wait)}))
 
     def _mute(self, c: AgmenClient | FoxgloveClient, message) -> None:
-        """Un cliente que no contesta los pings: un script, porque los navegadores contestan solos."""
+        """Un cliente que no contesta los pings: casi siempre un script, porque los navegadores contestan solos."""
         text = ("no contestas los pings del WebSocket, y sin eso no se sabe si ya te llegó lo anterior: no te mando mensajes "
-                f"de {BIG >> 10} KiB o más (imágenes, nubes). Lee la conexión sin parar y contesta cada ping con un pong que "
-                "traiga los mismos bytes (RFC 6455 §5.5.3; las librerías de WebSocket lo hacen solas)")
+                f"de {BIG >> 10} KiB o más (imágenes, nubes) hasta que contestes. Lee la conexión sin parar y contesta cada "
+                "ping con un pong que traiga los mismos bytes (RFC 6455 §5.5.3; las librerías de WebSocket lo hacen solas)")
         c.ws.send_text(json.dumps(message(text)))
         with self.lock:
             again = c.peer in self.mute or len(self.mute) >= 100
@@ -356,6 +356,7 @@ class Bridge:
                 for akey in list(self.announcements):
                     if key == "*" or akey[0] == key:
                         self._announce_to(c, akey)
+                        c.ws.retry(akey)
             return None
         if op == "teleop":
             if self.panel.teleop is None:

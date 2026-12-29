@@ -453,7 +453,8 @@ def slow_notice(topic: str, schema_id: int, size: int, took: float, wait: float)
         schema_id, ("", "Publica menos datos por mensaje"))
     mb = lambda n: f"{n / 1e6:.{1 if n >= 1e6 else 2}f} MB"          # noqa: E731
     return (f"tu red no alcanza para {what}{ff.show(topic)} ({mb(size / took)}/s, y un mensaje mide {mb(size)}): no se te "
-            f"manda, para que lo demás no te llegue tarde. {fix}. Pruebo otra vez en {wait:.0f} s")
+            f"manda, para que lo demás no te llegue tarde. {fix}. Pruebo otra vez en {wait:.0f} s; si tu red ya "
+            "mejoró, quita el topic y vuelve a ponerlo, o recarga la página")
 
 
 def too_big_notice(topic: str, size: int, to: str) -> str:

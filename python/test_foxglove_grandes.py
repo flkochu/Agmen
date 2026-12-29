@@ -442,13 +442,21 @@ class TestHiloGrandes(_Hilo):
             self.fg._step(time.monotonic())
         self.assertEqual(self.b.info()["dropped"], 1)
 
+    def test_volver_a_suscribirse_es_pedir_que_se_intente(self):
+        f = self.quieto("/nube")
+        sid, cid = next(iter(f.subs)), next(iter(f.c.subs.values()))
+        self.fg.unsubscribe(f.c, [sid])
+        self.fg.subscribe(f.c, [(sid + 5, cid)])
+        self.assertEqual(f.ws.pedidos[-2:], [-sid, sid + 5])
+
     def test_una_red_que_no_alcanza_se_le_dice_a_ese_foxglove(self):
         self.anunciar("/tf", msgs.FrameTransforms)
         f, otro = self.quieto("/nube", "/imagen", "/tf"), self.quieto("/nube")
         textos = {f.subs[sid]: (self.fg.slow(f.c, sid, 6_000_000, 1.2, 10.0), f.estados()[-1])[1] for sid in f.subs}
         self.assertEqual(textos["/imagen"], "tu red no alcanza para la imagen cruda de '/imagen' (5.0 MB/s, y un mensaje mide "
                                             "6.0 MB): no se te manda, para que lo demás no te llegue tarde. Usa JPEG "
-                                            "(ImagenComprimida) o baja la resolución. Pruebo otra vez en 10 s")
+                                            "(ImagenComprimida) o baja la resolución. Pruebo otra vez en 10 s; si tu red ya "
+                                            "mejoró, quita el topic y vuelve a ponerlo, o recarga la página")
         self.assertIn("no alcanza para '/nube' (5.0", textos["/nube"])
         self.assertIn("no alcanza para '/tf' (5.0", textos["/tf"])
         self.fg.slow(f.c, 99, 1, 1.0, 1.0)             # ya se fue: nada

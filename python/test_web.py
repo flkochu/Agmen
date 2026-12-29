@@ -307,13 +307,13 @@ class TestLoGrande(unittest.TestCase):
         self.assertEqual(self.ws._slow, {})
 
     def test_en_camino_va_lo_que_se_transmite_en_un_momento(self):
-        """A 50 MB/s, cinco megas (y no más de MAX_FLIGHT); a 5 MB/s, medio."""
-        for velocidad, cuantos in ((50e6, 4), (12e6, 1)):
+        """A 50 MB/s, cinco megas; a 12, uno. Nunca más de MAX_FLIGHT."""
+        for velocidad, cuantos in ((500e6, 8), (55e6, 5), (12e6, 1)):
             with self.subTest(velocidad):
                 self.setUp()
                 self.transmitir(100_000, 0.1, 100_000 / velocidad)
                 antes = len(self.salidos(1))
-                for k in range(8):
+                for k in range(10):
                     self.ws.send_binary(bytes(1_000_000), key=k)
                     time.sleep(0.01)
                 self.salidos(antes + cuantos)
@@ -381,14 +381,55 @@ class TestLoGrande(unittest.TestCase):
         self.esperar(lambda: self.dicho)
         self.assertEqual(self.dicho[0][3], ws.MAX_SLOW_WAIT_S)
 
-    def test_si_ya_se_sabe_que_tardaria_no_se_intenta(self):
-        self.transmitir(100_000, 0, 0.2)                     # medio mega por segundo
-        self.ahora += 1
-        self.assertFalse(self.ws.send_binary(bytes(6_000_000), key="cruda"))
+    def test_lo_que_tarda_uno_chico_no_dice_que_no_cabe_uno_grande(self):
+        """Un JPEG de 100 KB por un WiFi rápido que varía 30 ms: parece de 3 MB/s, y la cámara cruda no salía nunca."""
+        for _ in range(20):
+            self.transmitir(100_000, 0.01, 0.03)
+            self.ahora += 0.1
+        self.assertTrue(self.ws.takes("cruda", 6_000_000))
+        time.sleep(0.02)
+        self.assertEqual(self.dicho, [])
+
+    def test_la_otra_camara_igual_no_se_intenta(self):
+        """A medio mega por segundo, cada intento congela todo 12 s: basta con uno."""
+        self.transmitir(6_000_000, 0, 12)
         self.esperar(lambda: self.dicho)
-        self.assertEqual([(k, round(t, 3)) for k, _, t, _ in self.dicho], [("cruda", 12)])
-        self.assertTrue(self.ws.takes("cam", 100_000))
-        self.assertTrue(self.ws.takes("otra", 400_000), "0.8 s: se prueba")
+        self.assertEqual([self.ws.takes(*x) for x in (("b", 6_000_000), ("c", 12_100_000), ("d", 400_000))],
+                         [False, True, True])
+        self.esperar(lambda: self.dicho[1:])
+        self.assertEqual([(k, round(t, 3)) for k, _, t, _ in self.dicho], [("cam", 12), ("b", 12)])
+        self.ahora += 601
+        self.assertTrue(self.ws.takes("e", 6_000_000))
+
+    def test_la_pausa_termina_si_lo_demas_demuestra_que_ya_cabe(self):
+        self.transmitir(6_000_000, 0, 12)
+        self.ahora += 1                                      # el descanso
+        for n, segundos, cabe in ((5, 0.001, False), (30, 0.02, False), (29, 0.005, False), (120, 0.005, True)):
+            for _ in range(n):                               # JPEG de 100 KB: a 5 MB/s no cabe, a 20 sí
+                self.ws.send_binary(bytes(100_000), key="jpeg")
+                self.esperar(lambda: self.ws._flying)
+                self.esperar(lambda: len(self.pings()) == sum(len(p) >= ws.BIG for p in self.sock.partes))
+                ultimo = self.ws._last_ping
+                for numero, t in ((ultimo - 1, 0), (ultimo, segundos)):
+                    self.ahora += t
+                    self.ws._pong(struct.pack("!Q", numero))
+                self.ahora += 0.1
+            self.assertEqual(self.ws.takes("cam", 6_000_000), cabe, (n, segundos))
+        self.assertLess(self.ws._proof[0], ws.PROOF + 100_000)
+
+    def test_volver_a_pedirlo_quita_la_pausa(self):
+        self.ws.retry("cam")
+        self.assertEqual(self.ws._slow, {}, "sin pausas no hay nada que apuntar")
+        self.transmitir(6_000_000, 0, 12)
+        self.assertFalse(self.ws.takes("cam", 6_000_000))
+        self.ahora += 1
+        self.ws.retry("cam")
+        self.ws.retry("nueva")
+        self.assertEqual([self.ws.takes(k, 6_000_000) for k in ("cam", "nueva")], [True, True])
+        self.transmitir(6_000_000, 0, 12)
+        self.assertFalse(self.ws.takes("cam", 6_000_000))
+        self.ws.forget("cam")
+        self.assertTrue(self.ws.takes("cam", 6_000_000))
 
     def test_la_red_resulto_lenta_y_el_que_esperaba_se_tira(self):
         self.ws.send_binary(bytes(6_000_000), key="cam")
@@ -410,6 +451,41 @@ class TestLoGrande(unittest.TestCase):
         self.assertTrue(self.ws.send_binary(b"chico"))
         self.contestar()
         self.assertTrue(self.ws.takes("cam", ws.BIG), "volvió a leer")
+
+    def test_una_red_lejana_no_es_alguien_que_no_lee(self):
+        """Por satélite la respuesta tarda 1.2 s, siempre."""
+        self.transmitir(180_000, 1.2, 0.01)
+        self.ws.send_binary(bytes(180_000), key="cam")
+        self.salidos(2)
+        self.ahora += 1.3
+        self.assertTrue(self.ws.takes("cam", 180_000))
+        self.ahora += 1
+        self.assertFalse(self.ws.takes("cam", 180_000))
+
+    def test_quien_se_calla_despues_de_contestar_tambien_se_entera(self):
+        dicho = []
+        self.ws.on_mute = lambda: dicho.append(1)
+        self.transmitir(100_000, 0, 0.01)
+        self.ws.send_binary(bytes(100_000), key="cam")
+        self.salidos(2)
+        self.ahora += 5
+        self.ws.takes("cam", 100_000)
+        time.sleep(0.02)
+        self.assertEqual(dicho, [])
+        self.ahora += 0.2                                    # 5 s y 10 veces lo que tarda
+        self.ws.takes("cam", 100_000)
+        self.esperar(lambda: dicho)
+
+    def test_una_red_muy_lenta_no_es_alguien_que_se_callo(self):
+        """6 MB a medio mega por segundo: 12 s sin contestar nada, y sí está leyendo."""
+        dicho = []
+        self.ws.on_mute = lambda: dicho.append(1)
+        self.ws.send_binary(bytes(6_000_000), key="cam")
+        self.salidos(1)
+        self.ahora += 60
+        self.assertFalse(self.ws.takes("cam", 6_000_000))
+        time.sleep(0.02)
+        self.assertEqual(dicho, [])
 
     def test_un_pong_que_no_es_nuestro_no_cuenta(self):
         """RFC 6455 permite pongs sueltos, con lo que sea. Uno con un número que no se ha mandado no libera nada."""
@@ -649,7 +725,7 @@ class TestPuente(PanelCase):
         self.assertLess(statistics.median(tarde), 300)
         self.assertEqual(error["topic"], "/camara")
         self.assertRegex(error["msg"], r"^tu red no alcanza para la imagen cruda de '/camara' \([345]\.\d MB/s, y un mensaje mide 6\.2 MB\).*"
-                                       r"Usa JPEG \(ImagenComprimida\) o baja la resolución\. Pruebo otra vez en \d\d s$")
+                                       r"Usa JPEG \(ImagenComprimida\) o baja la resolución\. Pruebo otra vez en \d\d s; si tu")
         self.assertGreater(max(e["late_ms"] for e in estados), 500, "la página puede decir que algo tardó")
         self.assertLess(statistics.median(e["late_ms"] for e in estados), 300)
 
@@ -666,6 +742,39 @@ class TestPuente(PanelCase):
         list(self.panel.bridge.fox)[0].ws.on_slow(7, 6_220_800, 1.2, 60.0)
         self.assertIn("tu red no alcanza para la imagen cruda de '/camara'",
                       self.recv_until(c, lambda m: isinstance(m, str) and '"status"' in m))
+
+    def test_volver_a_suscribirse_quita_la_pausa(self):
+        from agmen.msgs import Imagen
+
+        pub = self.pub(Imagen, "/camara")
+        for protocolo in ("agmen.ws.v1", "foxglove.websocket.v1"):
+            c = self.connect(protocolo)
+            if protocolo.startswith("agmen"):
+                pedir = [{"op": "subscribe", "topic": "/camara", "max_hz": 0}]
+                clientes = self.panel.bridge.agmen
+            else:
+                canales = json.loads(self.recv_until(c, lambda m: '"advertise"' in m))["channels"]
+                pedir = [{"op": "unsubscribe", "subscriptionIds": [7]},
+                         {"op": "subscribe", "subscriptions": [{"id": 7, "channelId": canales[0]["id"]}]}]
+                clientes = self.panel.bridge.fox
+            c.send_text(json.dumps(pedir[-1]))
+            fin = time.monotonic() + 5
+            while not list(clientes) and time.monotonic() < fin:
+                time.sleep(0.01)
+            servidor = list(clientes)[0].ws
+            pub.publish(Imagen(1, "camara", 1, 1, "bgr8", 3, bytes(3)))
+            time.sleep(0.3)
+            llave = 7 if protocolo.startswith("fox") else next(
+                k for k in self.panel.bridge.announcements if k[0] == wire.topic_id("/camara"))
+            with servidor._cv:
+                servidor._slow[llave] = servidor._slow["otra"] = (1, time.perf_counter() + 600, 6_000_000, 12.0)
+            self.assertFalse(servidor.takes(llave, 6_000_000), protocolo)
+            for m in pedir:
+                c.send_text(json.dumps(m))
+            fin = time.monotonic() + 5
+            while not servidor.takes(llave, 6_000_000) and time.monotonic() < fin:
+                time.sleep(0.01)
+            self.assertTrue(servidor.takes(llave, 6_000_000), protocolo)
 
     def test_a_quien_no_contesta_los_pings_se_le_dice(self):
         from agmen.msgs import Imagen

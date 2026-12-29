@@ -845,7 +845,7 @@ function T(topic) {
 }
 function liveSend(obj) { if (!rec) send(obj); }    // viendo una grabación no se le pide nada al robot
 // summary: de un mensaje grande (una nube, un mapa) llega un resumen para el inspector, y no los megas.
-function subscribe(t) { liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t), summary: true }); }
+function subscribe(t) { delete slowNote[t]; liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t), summary: true }); }
 function resubscribe() { for (const t of selected) subscribe(t); }
 function toggleTopic(t, ev) {
   if (selected.has(t) && focus === t) {               // clic al que ya tiene el foco: lo quita

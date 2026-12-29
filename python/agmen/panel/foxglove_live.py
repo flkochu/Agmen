@@ -52,6 +52,7 @@ class FoxgloveClient:
     def drop(self, sid: int) -> None:
         if (cid := self.subs.pop(sid, None)) is not None:
             del self.by_channel[cid]
+            self.ws.forget(sid)
 
     def send(self, sid: int, t: int, data: bytes) -> None:
         # Nunca espera: si no lee, se pierde. `data` no se copia si es grande.
@@ -387,6 +388,7 @@ class FoxgloveFeed:
                     repeated += 1
                 else:
                     c.subs[sid], c.by_channel[cid] = cid, sid
+                    c.ws.retry(sid)
             self.subs_changed_locked()
         # Un canal que existió y se retiró no es un error de quien lo pide: el aviso ya va en camino.
         return [cid for cid in wanted if cid not in known and not 0 < cid < newest], repeated

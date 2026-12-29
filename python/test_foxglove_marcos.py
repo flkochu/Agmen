@@ -108,6 +108,12 @@ class FalsoWS:
     def send_text(self, t):
         self.textos.append(json.loads(t))
 
+    def retry(self, key):
+        self.pedidos = [*getattr(self, "pedidos", ()), key]
+
+    def forget(self, key):
+        self.pedidos = [*getattr(self, "pedidos", ()), -key]
+
     def takes(self, key, n):
         return self.cabe
 

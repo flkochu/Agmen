@@ -17,11 +17,15 @@ red de 5 MB/s, más de un segundo. Por eso el servidor:
 - manda un ping antes y otro después de cada grande. Entre un pong y el otro pasa lo que tardó en transmitirse, sin
   contar la latencia. Es la única medida que sirve en todas partes: el sistema puede aceptar megas que el otro no ha
   leído (en Windows, el mensaje entero);
-- con eso sabe la velocidad, y deja en camino lo que se transmite en WINDOW_S;
+- con eso calcula la velocidad, y deja en camino lo que se transmite en WINDOW_S;
 - si uno tardó, descansa otro tanto: la red queda libre la mitad del tiempo para lo chico;
-- si uno tarda más de SLOW_S, deja de mandar los de esa clave y lo dice (`on_slow`): esa red no alcanza;
+- si uno tarda más de SLOW_S, deja de mandar los de esa clave y lo dice (`on_slow`): esa red no alcanza. Solo cuenta lo
+  que tardó uno de tamaño parecido: con un WiFi que varía 30 ms, un JPEG de 100 KB tarda como si la red fuera de 3 MB/s;
 - guarda uno solo en espera por clave (por topic), el más nuevo, y salen por turnos;
 - a quien no contesta los pings no le manda nada grande, y lo dice (`on_mute`).
+
+Límites conocidos, sin arreglar: un cliente que contesta los pings en desorden (los navegadores no) recibe menos de lo
+grande; y con ~80 conexiones que contestaron y luego se durmieron, lo que tienen a medio mandar puede pasar de MAX_WAITING.
 """
 
 from __future__ import annotations
@@ -49,17 +53,20 @@ BIG = 64 << 10                 # desde aquí un mensaje es grande: espera aparte
 # Lo grande que puede ir en camino, sin que el navegador haya dicho que llegó: lo que se transmite en WINDOW_S, porque eso
 # es lo que espera lo chico. Siempre cabe uno. FIRST_FLIGHT: mientras no se sabe la velocidad.
 WINDOW_S = 0.1
-FIRST_FLIGHT, MAX_FLIGHT = 512 << 10, 4 << 20
+FIRST_FLIGHT, MAX_FLIGHT = 512 << 10, 8 << 20
 # Los tiempos se miden con perf_counter: en Windows, hasta Python 3.12, monotonic avanza a saltos de 15.6 ms.
 SLOW_S = 0.4                   # si uno grande tarda más en llegar, atrasa todo lo demás
 REST_FROM_S = 0.05             # si tardó más que esto, el siguiente espera otro tanto
 # Uno que tardó de más: la primera vez puede ser un tropiezo del WiFi, y se prueba otra vez en STUMBLE_S. Si se repite, o
 # tardó más de HOPELESS_S, es la red: se dice, y se espera SLOW_REST veces lo que tardó (probar no atrasa más del 2 % del
-# tiempo). Uno que por la velocidad ya medida tardaría más de HOPELESS_S ni se intenta.
+# tiempo). Mientras, otra clave que por eso mismo tardaría más de HOPELESS_S ni se intenta. La pausa termina antes si lo
+# demás, sumado, demuestra que ya cabe, o si alguien se vuelve a suscribir (`retry`).
 HOPELESS_S = 1.0
+PROOF = 8 << 20                # cuánto de lo último que llegó se suma para eso
 STUMBLE_S, SLOW_REST, MAX_SLOW_WAIT_S = 1.0, 50, 600.0
-STUCK_S = 1.0                  # sin respuesta en este tiempo: no se le guarda nada grande a quien no lee
-MUTE_S = 5.0                   # si nunca contestó un ping en este tiempo, se dice
+STUCK_S = 1.0                  # sin respuesta en este tiempo, más la latencia: no se le guarda nada grande a quien no lee
+MUTE_S = 5.0                   # sin contestar los pings en este tiempo, más 10 veces lo que tarde lo que va en camino: se dice
+MUTE_PACE = 1e-6               # y si no se sabe cuánto tarda: 1 MB/s
 MAX_WAITING = 128 << 20        # lo que esperan todas las conexiones juntas, antes de tirar lo grande
 MAX_CONTROL = 1000             # mensajes de control pendientes: más = cliente atorado, se cierra
 
@@ -219,11 +226,12 @@ class WebSocket:
         self._flying = 0                         # bytes de los grandes que van en camino
         self._answered = 0.0                     # cuándo llegó la última respuesta (0: nunca ha contestado)
         self._round_trip = 0.0                   # cuánto tardó
-        self._pace = 0.0                         # segundos por byte (0: no se sabe)
+        self._pace = 0.0                         # segundos por byte (0: no se sabe). Con mensajes chicos, exagera
+        self._proof = (0, 0.0)                   # desde la última pausa: (bytes que llegaron, segundos que tardaron)
         self._rest_until = 0.0
-        self._slow: dict = {}                    # clave → (veces seguidas, hasta cuándo, el tamaño que sí llegaría)
+        self._slow: dict = {}                    # clave → (veces seguidas, hasta cuándo, bytes, segundos que tardó)
         # Los llama el hilo de escritura, sin candados: on_slow(clave, bytes, segundos que tarda, segundos hasta otra
-        # prueba), y on_mute() una vez, si nunca contestó los pings.
+        # prueba), y on_mute() una vez, si no contesta los pings.
         self.on_slow = lambda key, size, took, wait: None
         self.on_mute = lambda: None
         self._told_mute = False
@@ -300,28 +308,46 @@ class WebSocket:
 
     def _takes(self, key, n: int) -> bool:
         now = time.perf_counter()
-        if not self._answered:                   # antes de mandarle nada grande, que conteste un ping
-            if not self._pings:
-                self._control.append(self._ping())
-                self._cv.notify()
-            elif now - self._pings[0][1] > MUTE_S and not self._told_mute:
-                self._told_mute = True
-                self._tell(self.on_mute)
-        if self._pings and now - max(self._pings[0][1], self._answered) > STUCK_S:
+        if not self._answered and not self._pings:      # antes de mandarle nada grande, que conteste un ping
+            self._control.append(self._ping())
+            self._cv.notify()
+        quiet = now - max(self._pings[0][1], self._answered) if self._pings else 0.0
+        if quiet > MUTE_S + 10 * self._flying * (self._pace or MUTE_PACE) and not self._told_mute:
+            self._told_mute = True
+            self._tell(self.on_mute)
+        if quiet > STUCK_S + min(self._round_trip, MUTE_S):
             for k in list(self._bigs):           # ya son viejos
                 self._forget_big(k)
                 self.dropped += 1
             return False
-        if key not in self._slow and n * self._pace > HOPELESS_S:
-            self._too_slow(key, n, n * self._pace, now)
-        _, until, fits = self._slow.get(key, (0, 0.0, 0))
-        return now >= until or n <= fits
+        if key not in self._slow:
+            for _, until, size, took in self._slow.values():
+                if now < until and size * 2 >= n and n * took / size > HOPELESS_S:
+                    self._too_slow(key, n, n * took / size, now)
+                    return False
+            return True
+        _, until, size, took = self._slow[key]
+        done, spent = self._proof
+        return now >= until or n * took <= size * SLOW_S or done * 2 >= n and n * spent <= done * SLOW_S
+
+    def retry(self, key) -> None:
+        """Alguien pidió esto otra vez: se intenta, aunque la red no alcanzara hace poco."""
+        with self._cv:
+            if self._slow:
+                self._slow[key] = (self._slow.get(key, (0,))[0], 0.0, 1, 0.0)
+
+    def forget(self, key) -> None:
+        """Esa clave ya no se usa."""
+        with self._cv:
+            self._slow.pop(key, None)
+            self._turn.pop(key, None)
 
     def _too_slow(self, key, n: int, took: float, now: float) -> None:
         times = self._slow.get(key, (0,))[0] + 1
         stumble = times == 1 and (took <= HOPELESS_S or 0 < n * self._pace <= SLOW_S)
         wait = STUMBLE_S if stumble else min(SLOW_REST * took, MAX_SLOW_WAIT_S)
-        self._slow[key] = (times, now + wait, int(n * SLOW_S / took))
+        self._slow[key] = (times, now + wait, n, took)
+        self._proof = (0, 0.0)
         if key in self._bigs:
             self._forget_big(key)
             self.dropped += 1
@@ -439,6 +465,8 @@ class WebSocket:
                 if not n:
                     continue
                 self._flying -= n
+                done, spent = self._proof if self._proof[0] < PROOF else (self._proof[0] // 2, self._proof[1] / 2)
+                self._proof = (done + n, spent + took)
                 if took > SLOW_S:
                     self._too_slow(key, n, took, now)
                 else:
