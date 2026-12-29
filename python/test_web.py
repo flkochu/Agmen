@@ -415,6 +415,15 @@ class TestLoGrande(unittest.TestCase):
         self.ws.forget("cam")
         self.assertTrue(self.ws.takes("cam", 6_000_000))
 
+    def test_volver_a_pedirlo_no_borra_cuantas_veces_van(self):
+        """0.6 s la primera vez es un tropiezo y no se dice; si ya había fallado, sí."""
+        self.transmitir(6_000_000, 0, 12)
+        self.ahora += 1
+        self.ws.retry("cam")
+        self.transmitir(6_000_000, 0, 0.6)
+        self.esperar(lambda: self.dicho[1:])
+        self.assertAlmostEqual(self.dicho[1][3], 30)
+
     def test_la_red_resulto_lenta_y_el_que_esperaba_se_tira(self):
         self.ws.send_binary(bytes(6_000_000), key="cam")
         self.salidos(1)
@@ -734,12 +743,14 @@ class TestPuente(PanelCase):
         for protocolo in ("agmen.ws.v1", "foxglove.websocket.v1"):
             c = self.connect(protocolo)
             if protocolo.startswith("agmen"):
-                pedir = [{"op": "subscribe", "topic": "/camara", "max_hz": 0}]
+                pedir = [{"op": "unsubscribe", "topic": "/camara"}, {"op": "subscribe", "topic": "/camara", "max_hz": 0}]
+                cambios = [{**pedir[1], "max_hz": 10}, {**pedir[1], "summary": True}]
                 clientes = self.panel.bridge.agmen
             else:
                 canales = json.loads(self.recv_until(c, lambda m: '"advertise"' in m))["channels"]
                 pedir = [{"op": "unsubscribe", "subscriptionIds": [7]},
                          {"op": "subscribe", "subscriptions": [{"id": 7, "channelId": canales[0]["id"]}]}]
+                cambios = [pedir[1]]
                 clientes = self.panel.bridge.fox
             c.send_text(json.dumps(pedir[-1]))
             fin = time.monotonic() + 5
@@ -752,6 +763,9 @@ class TestPuente(PanelCase):
                 k for k in self.panel.bridge.announcements if k[0] == wire.topic_id("/camara"))
             with servidor._cv:
                 servidor._slow[llave] = servidor._slow["otra"] = (1, time.perf_counter() + 600, 6_000_000, 12.0)
+            for m in cambios:                                # la página pide 10 por segundo cuando ve que es una cámara
+                c.send_text(json.dumps(m))
+            time.sleep(0.3)
             self.assertFalse(servidor.takes(llave, 6_000_000), protocolo)
             for m in pedir:
                 c.send_text(json.dumps(m))
