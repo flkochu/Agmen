@@ -125,6 +125,8 @@ TRAYECTORIAS = [
     ("completa", COMPLETA, ""),
     ("un_instante", tray([5], tensor([[1.0]])), ""),
     ("vacio_con_columnas", tray(T3, P32, {"shape": [0, 2], "data": []}), ""),
+    ("sin_grupo", tray(T3, P32, joints=""),
+     J + "no dice qué articulaciones mueve (joints está vacío): pon el nombre de su grupo de [[joints]]"),
     ("sin_nada", tray([], VACIO), J + "no trae ningún instante (time_from_start está vacío)"),
     ("sin_tiempos", tray([], P32), J + "no trae ningún instante (time_from_start está vacío)"),
     ("sin_posiciones", tray(T3, VACIO),

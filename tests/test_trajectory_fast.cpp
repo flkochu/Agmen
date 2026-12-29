@@ -12,6 +12,7 @@ int main(int argc, char**) {
     for (const std::uint32_t bits : {0x7FC00000U, 0x7F800001U, 0xFFC00000U, 0x7F800000U, 0xFF800000U}) {
         for (const bool en_velocidad : {false, true}) {
             agmen::msgs::JointTrajectory t;
+            t.joints = "brazo";
             t.time_from_start = {0, 1};
             t.positions = {{2, 1}, {0.5f, 1.0f}};
             t.velocities = {{2, 1}, {0.5f, 1.0f}};

@@ -16,10 +16,12 @@ import json
 import math
 import os
 import pickle
+import re
 import struct
 import subprocess
 import sys
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -165,7 +167,7 @@ class TestTrayectoria(unittest.TestCase):
 
     def setUp(self):
         self.casos = load_vectors()[2]
-        self.assertGreaterEqual(len(self.casos), 18)
+        self.assertGreaterEqual(len(self.casos), 19)
 
     def revisa(self, t) -> str:
         try:
@@ -196,13 +198,14 @@ class TestTrayectoria(unittest.TestCase):
                          [e or "-" for _, _, e in self.casos] + ["PointCloud.as_array() necesita NumPy: pip install numpy"])
 
     def test_armada_a_mano(self):
-        t = JointTrajectory(time_from_start=[0, 1.5], positions=agmen.Tensor((2, 1), [1.0, 2.0]))
+        t = JointTrajectory(joints="b", time_from_start=[0, 1.5], positions=agmen.Tensor((2, 1), [1.0, 2.0]))
         self.assertIn("time_from_start[1] es 1.5: va en nanosegundos enteros", self.revisa(t))
-        t = JointTrajectory(time_from_start=[0], positions=agmen.Tensor((1, 2), [1.0]))
+        t = JointTrajectory(joints="b", time_from_start=[0], positions=agmen.Tensor((1, 2), [1.0]))
         self.assertIn("trae 1 datos", self.revisa(t))
-        t = JointTrajectory(time_from_start=[0], positions=[[1.0]])
+        t = JointTrajectory(joints="b", time_from_start=[0], positions=[[1.0]])
         self.assertIn("pásale un numpy.ndarray", self.revisa(t))
-        self.assertEqual(self.revisa(JointTrajectory(time_from_start=[0], positions=agmen.Tensor((1, 1), [1.0]))), "")
+        t = JointTrajectory(joints="b", time_from_start=[0], positions=agmen.Tensor((1, 1), [1.0]))
+        self.assertEqual(self.revisa(t), "")
 
     @unittest.skipIf(np is None, "sin NumPy")
     def test_as_array_y_from_array(self):
@@ -216,8 +219,8 @@ class TestTrayectoria(unittest.TestCase):
         self.assertTrue(np.shares_memory(a, np.frombuffer(payload, "u1")))
         self.assertEqual(JointTrajectory.decode_payload(payload).effort.shape, (0, 0))
         f4 = q.astype("f4")
-        self.assertTrue(np.shares_memory(JointTrajectory.from_array(f4, range(4)).as_array(), f4))
-        np.testing.assert_array_equal(JointTrajectory.from_array(q.astype(">f4"), range(4)).as_array(), q)
+        self.assertTrue(np.shares_memory(JointTrajectory.from_array(f4, range(4), "b").as_array(), f4))
+        np.testing.assert_array_equal(JointTrajectory.from_array(q.astype(">f4"), range(4), "b").as_array(), q)
         for texto, args, kw in (
                 ("nanosegundos enteros", (q, [0, 0.02, 0.04, 0.06]), {}),
                 ("nanosegundos enteros", (q, 20_000_000), {}),
@@ -228,10 +231,14 @@ class TestTrayectoria(unittest.TestCase):
                 ("effort tiene forma [3, 3]", (q, range(4)), {"effort": q[:3]}),
                 ("se esperaban números", (q.astype("U3"), range(4)), {})):
             with self.subTest(texto), self.assertRaises(wire.WireError) as cm:
-                JointTrajectory.from_array(*args, **kw)
+                JointTrajectory.from_array(*args, "brazo", **kw)
             self.assertIn(texto, str(cm.exception))
+        with self.assertRaisesRegex(wire.WireError, "joints está vacío"):
+            JointTrajectory.from_array(q, range(4), "")
+        with self.assertRaises(TypeError):
+            JointTrajectory.from_array(q, range(4))             # el grupo no se adivina
         with self.assertRaisesRegex(wire.WireError, "no trae ningún instante"):
-            JointTrajectory().as_array()                        # as_array() la revisa: nunca sale una incoherente
+            JointTrajectory(joints="b").as_array()              # as_array() la revisa: nunca sale una incoherente
 
 
 @unittest.skipIf(np is None, "sin NumPy")
@@ -363,11 +370,44 @@ class TestGrid(ConNumpy):
         self.falla("hay una celda en 101", f, [[0, 101]], 1)
         self.falla("hay una celda en -2", f, [[0, -2]], 1)
         self.falla("hay una celda en 255", f, np.full((2, 2), 255, "u1"), 1)    # el "no se sabe" de un PGM: no es -1
-        self.falla("Si tienes probabilidades", f, [[0.5, math.nan]], 1)
-        self.falla("se esperaban enteros", f, [[True, False]], 1)
-        p = np.array([[0.5, np.nan]])                                          # la receta del error funciona
-        np.testing.assert_array_equal(
-            f(np.where(np.isnan(p), -1, np.round(p * 100)).astype(np.int8), 1).occupancy(), [[50, -1]])
+        for vale in ([[0, 0]], [[-1, -1]], [[-1, 0]], [[0, 2]], [[0, 100]]):
+            self.assertEqual(f(vale, 1).occupancy().tolist(), vale)
+
+    def receta(self, a) -> str:
+        """La receta que da el error (lo que hay entre "np." y "int8)", la primera), o ""."""
+        with self.assertRaises(wire.WireError) as cm:
+            Grid.from_occupancy(a, 1)
+        m = re.search(r"np\..*?astype\(np\.int8\)", str(cm.exception))
+        return m.group(0) if m else ""
+
+    def test_las_recetas_no_danan_el_mapa(self):
+        """Lo que dice el error, copiado y pegado, da el mapa correcto: una pared nunca queda libre."""
+        nan = math.nan
+        for a, bien in (
+                (np.array([[0.0, 100.0, 0.0]]), [[0, 100, 0]]),                  # np.zeros() lleno de 0 y 100
+                (np.array([[-1.0, 0.0, 99.6, 1.5]]), [[-1, 0, 100, 2]]),
+                (np.array([[nan, 0.0, 100.0]]), [[-1, 0, 100]]),
+                (np.array([[0.5, nan, 1.0, 0.0, -1.0]]), [[50, -1, 100, 0, -1]]),
+                (np.array([[0.0, 1.0]], dtype="f2"), [[0, 100]]),
+                (np.zeros((1, 2)), [[0, 0]]), (np.full((1, 2), -1.0), [[-1, -1]]), (np.full((1, 2), nan), [[-1, -1]]),
+                (np.array([[True, False]]), [[100, 0]]),
+                (np.array([[0, 1, -1]]), [[0, 100, -1]]), (np.array([[0, 1, -1]], dtype="i1"), [[0, 100, -1]]),
+                (np.array([[1, 1]], dtype="u1"), [[100, 100]]), (np.array([[0, 1]], dtype="u8"), [[0, 100]])):
+            with self.subTest(a=a.tolist(), dtype=str(a.dtype)):
+                receta = self.receta(a)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")                              # ni desborda ni convierte un NaN
+                    b = eval(receta, {"np": np, "a": a})
+                self.assertEqual(b.dtype, np.int8)
+                self.assertEqual(Grid.from_occupancy(b, 1).occupancy().tolist(), bien)
+        # Lo que no se entiende no lleva receta: dice qué llegó.
+        for a in ([[0.0, 255.0]], [[-2.0, 1.0]], [[0.0, math.inf]], [[-0.5, 1.0]], [[-0.5, 50.0]]):
+            self.assertEqual(self.receta(a), "", a)
+        self.falla("Van de 0 a 255: no son por cientos", Grid.from_occupancy, [[0.0, 255.0]], 1)
+        self.assertEqual(self.receta([["a", "b"]]), "")
+        # Un 1 % de verdad se puede mandar, diciéndolo.
+        self.falla("aquí es 1 % ocupado (casi libre)", Grid.from_occupancy, [[0, 1]], 1)
+        self.assertEqual(Grid.from_array(np.array([[0, 1]], "i1"), 1, "occupancy").occupancy().tolist(), [[0, 1]])
 
     def test_occupancy_de_otra_cosa(self):
         self.falla("este trae 'altura' (FLOAT32)", Grid.from_array(np.zeros((2, 2), "f4"), 1, "altura").occupancy)
@@ -445,6 +485,8 @@ class TestLaserScan(ConNumpy):
         np.testing.assert_array_equal(got.as_array(), r)                        # inf y NaN tienen significado: tal cual
         np.testing.assert_allclose(got.angles(), [-1, -0.5, 0, 0.5, 1])
         self.assertEqual(LaserScan.from_array([1.0], 0, 0).angles().tolist(), [0.0])
+        for rayos, algo in (([1.0, -math.inf], True), ([1.0, math.nan, math.inf], False), ([0.4, math.nan], True)):
+            self.assertEqual((LaserScan.from_array(rayos, 0, 1).as_array() < 0.5).any(), algo)   # el ejemplo de as_array()
         self.assertEqual(LaserScan().as_array().shape, (0,))
         np.testing.assert_array_equal(LaserScan.from_array(np.arange(8, dtype=">f4")[::2], 0, 1).as_array(), [0, 2, 4, 6])
 
@@ -452,6 +494,7 @@ class TestLaserScan(ConNumpy):
         payload = LaserScan.from_array(np.arange(100.0), 0, 1).encode_payload()
         got = msgs.types(numpy=True).LaserScan.decode_payload(payload)
         self.assertTrue(np.shares_memory(got.as_array(), np.frombuffer(payload, "u1")))
+        self.assertFalse(got.as_array().flags.writeable)
 
     def test_errores(self):
         f = LaserScan.from_array

@@ -8,8 +8,8 @@
     trayectoria.check()                          # antes de mover nada: ¿es coherente?
     trayectoria.as_array()                       # JointTrajectory → positions, (T, N), ya revisada
 
-as_array() apunta a la memoria del mensaje, sin copiar (lo que llega de la red es
-de solo lectura). La excepción es LaserScan: en agmen.msgs, un `f64[]` llega como
+as_array() apunta a la memoria del mensaje, sin copiar. Lo que llega de la red es de
+solo lectura: para cambiarlo, .copy(). La excepción es LaserScan: en agmen.msgs, un `f64[]` llega como
 lista de Python y pasarlo a arreglo lo copia; con agmen.msgs.types(numpy=True)
 llega como arreglo y no se copia.
 
@@ -200,7 +200,8 @@ def grid_as_array(self):
     """El mapa como numpy.ndarray de (renglones, columnas), sin copiar. Con un solo campo, sus números; con
     varios, un arreglo con campos con nombre (mapa["elevation"]).
 
-    El renglón 0 es el de y = 0 (el de abajo, junto a `pose`): una imagen va al revés (numpy.flipud)."""
+    El renglón 0 es el de y = 0 (el de abajo, junto a `pose`): una imagen va al revés (numpy.flipud).
+    Para navegar con un mapa de ocupación usa occupancy(), que además revisa que lo sea."""
     np = _np("Grid.as_array()")
     dt = _dtype(np, self.fields, self.cell_stride, "Grid", "cell_stride")
     _check_cell(self.cell_size.x, self.cell_size.y, "Grid")
@@ -265,14 +266,36 @@ def _check_occupancy(a, what: str) -> None:
         raise wire.WireError(f"{what}: hay una celda en {bad}: van de -1 a 100 ({_VALORES})")
 
 
+def _occupancy_recipe(np, a) -> str:
+    """Cómo pasar `a` (que no trae enteros) a un mapa de ocupación, según lo que trae. Solo da una receta si es la que
+    le toca: con la otra, una pared podría quedar libre. Ninguna se sale de int8."""
+    if a.dtype.kind == "b":
+        return ". Si True es ocupado: np.where(a, 100, 0).astype(np.int8)"
+    if a.dtype.kind != "f":
+        return ""
+    known = a[~np.isnan(a)]
+    low, high = (float(known.min()), float(known.max())) if known.size else (0.0, 0.0)
+    if low < -1 or high > 100 or ((known < 0) & (known != -1)).any():
+        return f". Van de {low:g} a {high:g}: no son por cientos (0 a 100) ni probabilidades (0 a 1), con -1 en lo que no se sabe"
+    # -1 y NaN: no se sabe.
+    if high <= 1:
+        return ". Van de 0 a 1, como probabilidades: np.where(a >= 0, np.round(a * 100), -1).astype(np.int8)"
+    if known.size < a.size:
+        return ". Ya van de -1 a 100, con NaN: np.where(np.isnan(a), -1, np.round(a)).astype(np.int8)"
+    return ". Ya van de -1 a 100: np.round(a).astype(np.int8)"
+
+
 def _grid_from_occupancy(mod, cls, array, cell_size, *, timestamp=None, frame_id="", pose=None):
     what = "Grid.from_occupancy"
     np = _np(what)
     a = _array(np, array, what)
     if a.dtype.kind not in "iu":
-        raise wire.WireError(f"{what}: se esperaban enteros ({_VALORES}) y llegó {a.dtype}. Si tienes probabilidades "
-                             f"de 0 a 1: np.where(np.isnan(p), -1, np.round(p * 100)).astype(np.int8)")
+        raise wire.WireError(f"{what}: se esperaban enteros ({_VALORES}) y llegó {a.dtype}{_occupancy_recipe(np, a)}")
     _check_occupancy(a, what)
+    if a.size and a.max() == 1:            # casi siempre es 0/1 = libre/ocupado, y se leería como 1 % ocupado
+        raise wire.WireError(f"{what}: el valor más alto es 1, que aquí es 1 % ocupado (casi libre). Si 1 es ocupado: "
+                             f"np.where(a == 1, 100, a).astype(np.int8). Si de verdad es 1 %: "
+                             f"Grid.from_array(a.astype(np.int8), cell_size, \"{OCCUPANCY}\")")
     return _grid_from_array(mod, cls, a.astype("i1", copy=False), cell_size, OCCUPANCY, timestamp=timestamp,
                             frame_id=frame_id, pose=pose, what=what)
 
@@ -310,7 +333,16 @@ def scan_as_array(self):
     """Las distancias (m) como numpy.ndarray de f64, una por rayo; los ángulos, en angles().
     +inf = sin eco, -inf = demasiado cerca, NaN = lectura mala: se entregan tal cual.
 
-    No copia si `ranges` es un arreglo (agmen.msgs.types(numpy=True)); si es una lista, sí."""
+        r, a = laser.as_array(), laser.angles()
+        (r < 0.5).any()                                   # ¿hay algo a menos de 0.5 m?
+        ok = np.isfinite(r)                               # solo para dibujar: los puntos, en el marco del láser
+        x, y = r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok])
+
+    r < 0.5 cuenta los -inf e ignora los NaN. No filtres antes con isfinite para saber si algo estorba: borra
+    justo lo que está demasiado cerca.
+
+    No copia si `ranges` es un arreglo (agmen.msgs.types(numpy=True)), y lo que llegó de la red es de solo lectura:
+    para cambiarlo, .copy(). Si es una lista, sí copia."""
     np = _np("LaserScan.as_array()")
     ranges = _numbers(np, self.ranges, "LaserScan: ranges", "<f8")
     _check_scan(self.start_angle, self.end_angle, ranges, self.intensities, "LaserScan")
@@ -366,15 +398,20 @@ def _first(data, bad):
 
 
 def trajectory_check(self) -> None:
-    """Revisa que la trayectoria sea coherente; si no, wire.WireError dice por qué. Llámala antes de mover el robot
-    (la misma revisión que agmen::msgs::check() en C++, <agmen/trajectory.hpp>):
+    """Revisa que la trayectoria sea coherente; si no, wire.WireError dice por qué. Quien mueve el robot la llama con
+    cada trayectoria que recibe, antes de moverlo: decodificar no la revisa. (La misma revisión que
+    agmen::msgs::check() en C++, <agmen/trajectory.hpp>.)
 
+    - joints dice de qué grupo de [[joints]] es;
     - positions es [T, N], con T instantes en time_from_start y al menos uno;
     - velocities, accelerations y effort son [T, N] o están vacíos;
     - los instantes van en orden, sin repetirse, desde 0 o después;
     - ninguna posición es NaN ni infinita; en los demás, NaN es "no lo mando" e infinito es un error.
 
     No revisa que N ni los límites sean los de tu robot: eso lo sabe quien lo mueve."""
+    if not self.joints:
+        raise wire.WireError("JointTrajectory: no dice qué articulaciones mueve (joints está vacío): pon el nombre de "
+                             "su grupo de [[joints]]")
     times = self.time_from_start
     T = len(times)
     if T == 0:
@@ -419,17 +456,20 @@ def _check_finite(name: str, data, columns: int, nan_ok: bool) -> None:
 
 
 def trajectory_as_array(self):
-    """Las posiciones como numpy.ndarray f32 de (T, N), sin copiar, después de revisar la trayectoria con check()."""
+    """Las posiciones como numpy.ndarray f32 de (T, N), sin copiar, después de revisar la trayectoria con check().
+    Lo que llegó de la red es de solo lectura: para cambiarlo, .copy(). Quien mueve el robot sin pasar por aquí llama a
+    check()."""
     np = _np("JointTrajectory.as_array()")
     trajectory_check(self)
     shape, data = _matrix(self.positions, "positions")
     return np.asarray(data, dtype="<f4").reshape(shape)
 
 
-def trajectory_from_array(cls, positions, time_from_start, joints="", *, velocities=None, accelerations=None,
+def trajectory_from_array(cls, positions, time_from_start, joints, *, velocities=None, accelerations=None,
                           effort=None, timestamp=None):
     """Arma una JointTrajectory y la revisa con check(). `positions` es (T, N); `time_from_start`, los T instantes en
-    nanosegundos desde `timestamp` (cada 20 ms: np.arange(T) * 20_000_000); lo que no des queda vacío."""
+    nanosegundos desde `timestamp` (cada 20 ms: np.arange(T) * 20_000_000); `joints`, el nombre de su grupo de
+    [[joints]] en robot.toml (ej. "brazo"). Lo que no des queda vacío. Quien la recibe y mueve el robot llama a check()."""
     what = "JointTrajectory.from_array"
     np = _np(what)
     times = _array(np, time_from_start, f"{what}: time_from_start")
@@ -464,7 +504,8 @@ def attach(mod) -> None:
 
     def occupancy(cls, array, cell_size, *, timestamp=None, frame_id="", pose=None):
         """Arma un mapa de ocupación desde enteros de (renglones, columnas), con el renglón 0 en y = 0: -1 no se sabe,
-        0 libre, 100 ocupado, y lo de en medio, qué tan probable es que esté ocupado, en por ciento."""
+        0 libre, 100 ocupado, y lo de en medio, qué tan probable es que esté ocupado, en por ciento. Con decimales, con
+        bool o si el valor más alto es 1 (0/1 = libre/ocupado) da un error que dice cómo convertirlo."""
         return _grid_from_occupancy(mod, cls, array, cell_size, timestamp=timestamp, frame_id=frame_id, pose=pose)
 
     for f, name in ((cloud, "from_array"), (grid, "from_array"), (occupancy, "from_occupancy")):

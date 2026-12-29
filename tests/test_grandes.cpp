@@ -203,7 +203,7 @@ void check_a_mano() {
 }
 
 void check_trayectorias() {
-    CHECK(g_trayectorias.size() >= 18);
+    CHECK(g_trayectorias.size() >= 19);
     for (const Caso& c : g_trayectorias) {
         const auto t = m::JointTrajectory::decode_payload(c.payload);
         const std::string got = error_of([&] { m::check(t); });
@@ -215,6 +215,7 @@ void check_trayectorias() {
     }
     // Lo que no puede llegar por la red, pero sí armarse mal en C++.
     m::JointTrajectory t;
+    t.joints = "brazo";
     t.time_from_start = {0};
     t.positions = {{1, 3}, {1.0f, 2.0f}};
     CHECK(error_of([&] { m::check(t); }) == "JointTrajectory: positions tiene forma [1, 3] y trae 2 datos");

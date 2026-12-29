@@ -67,7 +67,9 @@ inline void check_finite(std::string_view name, const Tensor<float>& m, bool nan
 
 }  // namespace trajectory_detail
 
-/// Revisa que la trayectoria sea coherente; si no, WireError (BadValue) dice por qué:
+/// Revisa que la trayectoria sea coherente; si no, WireError (BadValue) dice por qué. Quien mueve el robot la llama
+/// con cada trayectoria que recibe, antes de moverlo: decodificar no la revisa.
+///   - joints dice de qué grupo de [[joints]] es;
 ///   - positions es [T, N], con T instantes en time_from_start y al menos uno;
 ///   - velocities, accelerations y effort son [T, N] o están vacíos;
 ///   - los instantes van en orden, sin repetirse, desde 0 o después;
@@ -76,6 +78,9 @@ inline void check_finite(std::string_view name, const Tensor<float>& m, bool nan
 inline void check(const JointTrajectory& t) {
     using trajectory_detail::fail;
     using trajectory_detail::show;
+    if (t.joints.empty()) {
+        fail("no dice qué articulaciones mueve (joints está vacío): pon el nombre de su grupo de [[joints]]");
+    }
     const std::string instantes = std::to_string(t.time_from_start.size());
     if (t.time_from_start.empty()) fail("no trae ningún instante (time_from_start está vacío)");
     trajectory_detail::check_shape("positions", t.positions);
