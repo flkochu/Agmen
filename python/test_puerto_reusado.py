@@ -7,10 +7,16 @@ tipo distinto en su propio topic sigue siendo el error de siempre.
 
 No espera a que el sistema repita un puerto: le dice al hub que el muerto estaba en el puerto del nuevo.
 Con los dos núcleos; en C++, test_puerto_reusado de tests/test_red.cpp.
+
+El hub de ahora quita al muerto en cuanto late quien tiene su puerto (TestElHub): los casos del receptor usan uno que no lo
+hace, como los de antes de 0.15.0.
 """
 
 import io
+import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -46,12 +52,15 @@ def hasta(cond, cada=lambda: None, tope=10.0):
     return False
 
 
-class _Casos:
+class _Base:
     Sub = Pub = None
+    HUB_DE_ANTES = True
 
     def setUp(self):
         self.addr = f"127.0.0.1:{puerto_libre()}"
         self.hub = H.Hub(self.addr, [], log=lambda _t: None, grace_s=0.3)
+        if self.HUB_DE_ANTES:
+            self.hub._retire_previous = lambda _f, _src: set()
         self.stop = threading.Event()
         hilo = threading.Thread(target=self.hub.serve, args=(self.stop,), daemon=True)
         hilo.start()
@@ -75,6 +84,8 @@ class _Casos:
         self.control.sendto(linea, ("127.0.0.1", int(self.addr.rsplit(":", 1)[1])))
         self.assertTrue(hasta(lambda: any(e.node == "muerto" for e in list(self.hub.endpoints.values()))))
 
+
+class _Casos(_Base):
     def test_otro_tipo_no_tumba_al_nodo(self):
         """Lo del CI: el Subscriber de Imagen en el puerto UDP que era de /viejo, de ChicoPuerto."""
         err = io.StringIO()
@@ -208,6 +219,77 @@ class _Casos:
         self.assertEqual(sub.rejected, 0)
 
 
+FORK = r"""
+import os, sys, time
+import agmen
+from agmen import pubsub
+from test_puerto_reusado import Chico
+Sub = getattr(pubsub, sys.argv[1])
+a = Sub(Chico, "/f")
+listo, w = os.pipe()
+pid = os.fork()
+yo = a if pid else Sub(Chico, "/f")
+if pid == 0:
+    os.write(w, b"x")
+else:
+    os.read(listo, 1)
+    pub = agmen.Publisher(Chico, "/f")
+    while pub.subscribers < 2:
+        pub.publish(Chico(0)); time.sleep(0.02)
+n, k, fin = [], 0, time.monotonic() + 3      # varios latidos de los dos
+while time.monotonic() < fin:
+    if pid and k < 200:
+        k += 1
+        pub.publish(Chico(k)); time.sleep(0.01)
+    s = yo.receive(0.02)
+    if s is not None and s.message.n:
+        n.append(s.message.n)
+if pid == 0:
+    os._exit(0 if n == list(range(1, 201)) else 1)
+print("hijo", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), "padre", n == list(range(1, 201)), flush=True)
+"""
+
+
+class _ElHub(_Base):
+    """El hub quita al muerto en cuanto late quien tiene su puerto, sin esperar EXPIRE_S."""
+    HUB_DE_ANTES = False
+
+    def nodos(self):
+        return [(e.node, e.topic) for e in list(self.hub.endpoints.values()) if e.kind == "sub"]
+
+    def test_mismo_topic_una_sola_vez(self):
+        """Reiniciar el nodo en el mismo puerto: cada mensaje llegaba dos veces."""
+        sub, pub = self.abre(self.Sub(Chico, "/m")), self.abre(self.Pub(Chico, "/m"))
+        self.assertTrue(hasta(lambda: pub.subscribers == 1, lambda: pub.publish(Chico(0))))
+        self.muerto("/m", Chico, sub)                      # todavía sin que `sub` vuelva a latir
+        while sub.receive(0.1) is not None:
+            pass
+        for n in range(1, 101):
+            pub.publish(Chico(n))
+        llegaron = []
+        while (s := sub.receive(0.3)) is not None:
+            llegaron.append(s.message.n)
+        self.assertEqual(llegaron, list(range(1, 101)))
+        self.assertTrue(hasta(lambda: len(self.nodos()) == 1, lambda: sub.receive(0.05), tope=2.5), self.nodos())
+        self.assertNotEqual(self.nodos()[0][0], "muerto")
+
+    def test_otro_topic_deja_de_llegar(self):
+        with redirect_stderr(io.StringIO()):
+            sub = self.abre(self.Sub(Chico, "/nuevo"))
+            self.muerto("/viejo", Chico, sub)
+            pub = self.abre(self.Pub(Chico, "/viejo"))
+            self.assertTrue(hasta(lambda: self.nodos() and all(t == "/nuevo" for _, t in self.nodos()),
+                                  lambda: sub.receive(0.05), tope=2.5), self.nodos())
+            self.assertTrue(hasta(lambda: pub.subscribers == 0, lambda: pub.publish(Chico(1)), tope=1.0))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "sin fork")
+    def test_fork_padre_e_hijo(self):
+        """El hijo cierra lo que heredó y abre lo suyo: al Subscriber vivo del padre no lo quita nadie."""
+        r = subprocess.run([sys.executable, "-W", "ignore", "-c", FORK, self.Sub.__name__], capture_output=True, text=True,
+                           timeout=60, cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(r.stdout.strip(), "hijo 0 padre True", r.stderr)
+
+
 def _comparte() -> bool:
     from agmen import _shm
     return _shm.enabled()
@@ -237,6 +319,15 @@ class TestNativo(_Casos, unittest.TestCase):
 @unittest.skipUnless(_backend.NATIVE, "sin núcleo de C++ (AGMEN_BACKEND=pure o sin compilar)")
 class TestNativoRecibeDePuro(_Casos, unittest.TestCase):
     Sub, Pub = getattr(pubsub, "_NativeSubscriber", None), pubsub._PurePublisher
+
+
+class TestElHubPuro(_ElHub, unittest.TestCase):
+    Sub, Pub = pubsub._PureSubscriber, pubsub._PurePublisher
+
+
+@unittest.skipUnless(_backend.NATIVE, "sin núcleo de C++ (AGMEN_BACKEND=pure o sin compilar)")
+class TestElHubNativo(_ElHub, unittest.TestCase):
+    Sub, Pub = getattr(pubsub, "_NativeSubscriber", None), getattr(pubsub, "_NativePublisher", None)
 
 
 if __name__ == "__main__":

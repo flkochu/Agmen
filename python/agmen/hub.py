@@ -575,8 +575,9 @@ class Hub:
     def _push_subs(self, pub: Endpoint) -> None:
         # RFC 0011 §9.2: un Subscriber de otra computadora con `solo` es destino solo de los Publisher de su lista.
         subs = [s for s in self.subscribers_of(pub.topic) if s.solo is None or pub.id in s.solo]
-        to = ",".join(f"{s.addr[0]}:{s.addr[1]}" for s in subs)
-        tcp = ",".join(f"{s.addr[0]}:{s.tcp}" for s in subs if s.tcp)
+        # Cada dirección una vez: con dos iguales (una es de alguien que murió), cada mensaje llegaba dos veces.
+        to = ",".join(dict.fromkeys(f"{s.addr[0]}:{s.addr[1]}" for s in subs))
+        tcp = ",".join(dict.fromkeys(f"{s.addr[0]}:{s.tcp}" for s in subs if s.tcp))
         self._send(hp.encode("subs", id=pub.id, topic=pub.topic, to=to, tcp=tcp), pub.addr)
 
     def _push_topic(self, topic: str) -> None:
@@ -745,13 +746,38 @@ class Hub:
                 if e.kind == "sub":
                     self._push_topic(e.topic)
         elif op in ("pub", "sub"):
-            self._register(op, f, addr, now, repeated)
+            retired = self._retire_previous(f, addr) if op == "sub" else set()
+            try:
+                self._register(op, f, addr, now, repeated)
+            finally:                        # después: el publicador del mismo topic no se queda un momento sin nadie
+                for t in retired:
+                    self._push_topic(t)
         elif op == "stat":
             # Cuentas de un agmen.Node (RFC 0006): temporizadores y colas.
             key = (f["node"], f.get("pid", ""), f["kind"], f["name"])
             self.stats[key] = (dict(f), now)
         else:
             raise hp.ProtocolError(f"operación desconocida '{op}'")
+
+    def _retire_previous(self, f: dict[str, str], src: tuple[str, int]) -> set[str]:
+        """Quita a los Subscriber que estaban en el puerto de quien manda este `sub`, y devuelve sus topics.
+
+        Un nodo que muere sin despedirse se queda aquí EXPIRE_S; si el sistema le da su puerto a otro, los publicadores
+        del muerto le mandaban a él. Que el puerto ya es del nuevo no se le cree por decirlo (`port` puede ser
+        cualquiera): lo prueba que el `sub` salió de ese mismo puerto, que solo puede tener abierto un proceso. Por
+        eso solo vale entre los de esta computadora: a los de otra los registra el puente, desde el suyo. Dos `sub`
+        del mismo proceso en topics distintos se dejan: un socket puede escuchar dos topics."""
+        if f.get("machine") or f.get("port") != str(src[1]) or src[0] not in (hp.LOCALHOST, self.net_ip):
+            return set()
+        old = [e for e in self.endpoints.values()
+               if e.kind == "sub" and not e.machine and e.addr == src and e.id != f["id"]
+               and (e.pid != f.get("pid", "") or e.topic == f["topic"])]
+        for e in old:
+            del self.endpoints[e.id]
+            self._forget(e)
+            self.log(f"✖ {self._who(e.node)} se quita de {e.topic}: murió sin despedirse, y su puerto "
+                     f"({src[1]}) ya es de {self._who(f.get('node', '?'))}")
+        return {e.topic for e in old}
 
     def _register(self, kind: str, f: dict[str, str], addr: tuple[str, int], now: float,
                   repeated: frozenset[str] = frozenset()) -> None:

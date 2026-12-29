@@ -156,6 +156,11 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   despedirse y el sistema le da su puerto a otro `Subscriber`, los publicadores del topic
   viejo seguían mandando ahí hasta 3 s. Si el tipo era otro, el nodo nuevo se detenía con
   `TIPO INCOMPATIBLE`; si era el mismo, los recibía como si fueran suyos. En Python y C++.
+- **Un nodo que se reinicia en el mismo puerto ya no recibe cada mensaje dos veces.** Si
+  moría sin despedirse, el hub guardaba el registro viejo 3 s, con la misma dirección que el
+  nuevo. Ahora el hub quita el viejo en cuanto se registra quien tiene su puerto, y avisa a
+  los publicadores. Solo lo hace si el registro sale de ese mismo puerto: nadie puede sacar
+  a un nodo vivo diciendo que su puerto es suyo.
 - **Un nodo ya no le quita el puerto al hub.** Si `AGMEN_HUB` usa un puerto de los que
   reparte el sistema (en Linux, de fábrica, del 32768 al 60999), un nodo que abría antes que
   el hub podía tomarlo, y el robot se quedaba sin topics. Con el puerto de fábrica, el 7390,

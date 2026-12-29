@@ -338,6 +338,45 @@ class TestModoRed(unittest.TestCase):
         fields.update(extra)
         return self.send("sub", src=src, now=now, **fields)
 
+    def test_a_un_vivo_no_lo_saca_nadie(self):
+        """Solo quita a otro quien manda el `sub` DESDE ese puerto (un proceso lo tiene). `port` lo puede decir
+        cualquiera."""
+        self.red()
+        dueno = ("127.0.0.1", 6000)
+        self.sub("vivo", src=dueno)
+        self.sub("lejos", machine="robot", addr=f"{ROBOT}:6000")
+        for i, (src, extra) in enumerate([
+                (("127.0.0.1", 40001), dict(pid=2)),                             # dice el puerto de otro
+                ((ROBOT, 6000), dict(pid=2)),                                    # otra IP
+                (dueno, dict(pid=2, machine="robot", addr=f"{ROBOT}:6000")),     # una entrada del puente
+                (dueno, dict(pid=1, topic="/otro"))]):                           # el mismo proceso, otro topic
+            with self.subTest(src=src, extra=extra):
+                self.sub(f"x{i}", src=src, **extra)
+                self.assertIn("vivo", self.hub.endpoints)
+                self.assertIn("lejos", self.hub.endpoints)
+
+    def test_quien_tiene_el_puerto_quita_al_muerto(self):
+        dueno = ("127.0.0.1", 6000)
+        self.pub()
+        self.sub("muerto", src=dueno)
+        self.pub("p2", topic="/otro", src=("127.0.0.1", 40002))
+        enviado = self.sub("nuevo", src=dueno, pid=2, topic="/otro")
+        self.assertEqual({e for e in self.hub.endpoints}, {"p1", "p2", "nuevo"})
+        subs = {f["id"]: f["to"] for (op, f), _ in enviado if op == "subs"}
+        self.assertEqual(subs, {"p1": "", "p2": "127.0.0.1:6000"})       # a los publicadores de los dos topics
+        self.assertTrue(any("murió sin despedirse" in t for t in self.logs), self.logs)
+        # Aunque a quien llega se le rechace (otro tipo): el puerto sigue siendo suyo.
+        enviado = self.sub("tercero", src=dueno, pid=3, schema="00000000000000bb")
+        self.assertEqual(sorted(op for (op, _), _ in enviado), ["error", "subs"])
+        self.assertNotIn("nuevo", self.hub.endpoints)
+
+    def test_una_direccion_repetida_sale_una_vez(self):
+        self.sub("a")
+        self.sub("b", pid=2, tcp=6000)
+        self.sub("c", pid=3, tcp=6000)
+        ((_, f), _), = self.pub()
+        self.assertEqual((f["to"], f["tcp"]), ("127.0.0.1:6000", "127.0.0.1:6000"))
+
     def pub(self, eid="p1", topic="/cmd", now=0.0, src=("127.0.0.1", 40000), schema="00000000000000aa", **extra):
         return self.send("pub", src=src, now=now, id=eid, node="n_" + eid, pid=1, topic=topic,
                          schema=schema, type="Cmd", text="Cmd{f32 a}", **extra)
