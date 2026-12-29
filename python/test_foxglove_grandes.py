@@ -18,7 +18,7 @@ import time
 import unittest
 from unittest import mock
 
-from agmen import Tensor, msgs, schema, wire
+from agmen import Tensor, arrow, msgs, schema, wire
 from agmen.frames_tree import LIST_MAX
 from agmen.panel import foxglove as fox
 from agmen.panel import foxglove_big as big
@@ -62,6 +62,11 @@ def tf(*marcos, t=T0) -> msgs.FrameTransforms:
 GRANDES = {"/laser": laser(), "/nube": nube(), "/mapa": mapa(), "/camino": camino(), "/objetos": tf(("odom", "caja"))}
 PLAN = msgs.JointTrajectory(timestamp=T0, joints="brazo", time_from_start=[0, MS],
                             positions=Tensor((2, 2), [0.0, 1.0, math.nan, 3.0]))
+
+
+PLAN_JSON = {"timestamp": T0, "joints": "brazo", "time_from_start": [0, MS],
+             "positions": {"shape": [2, 2], "data": [0.0, 1.0, None, 3.0]},
+             **{k: {"shape": [0, 0], "data": []} for k in ("velocities", "accelerations", "effort")}}
 
 
 class CasoGrande(Caso):
@@ -133,7 +138,23 @@ class TestMensajesGrandes(CasoGrande):
     def test_la_trayectoria_va_con_su_tipo_de_agmen(self):
         f, (m,) = self.ver("/plan", PLAN)
         self.assertEqual(f.tipo("/plan"), "JointTrajectory")
-        self.assertEqual(m, schema.jsonable(wire_row(PLAN)))
+        self.assertEqual(m, PLAN_JSON)
+
+    def test_un_tensor_es_lo_que_dice_su_esquema_con_y_sin_numpy(self):
+        """Antes, con NumPy, salía como listas anidadas y el esquema anunciado decía {"shape", "data"}."""
+        lay = schema.Layout("Red{tensor<f32,2> a;Capa{tensor<u8,1> t;f32[] v}[] capas;tensor<f64,3> vacio}")
+        fila = {"a": Tensor((2, 3), [0.0, math.nan, 2.0, 3.0, math.inf, 5.0]), "capas": [{"t": Tensor((2,), [1, 2]), "v": [0.5]}],
+                "vacio": Tensor((0, 4, 2), [])}
+        raw = lay.pack(fila)
+        for np in (arrow._np(), None):
+            with mock.patch.object(arrow, "_np", lambda np=np: np):
+                view, (row,) = fox.view_of("/red", lay, None), lay.unpack_rows(raw)
+                m = json_estricto(view.json(row, 0))
+                self.assertEqual(m, {"a": {"shape": [2, 3], "data": [0, None, 2, 3, None, 5]},
+                                     "capas": [{"t": {"shape": [2], "data": [1, 2]}, "v": [0.5]}],
+                                     "vacio": {"shape": [0, 4, 2], "data": []}})
+                self.assertEqual(m, fox.foxglove_row(lay, row))
+                self.assertEqual(errores({**m, "a": {"shape": [1, 1], "data": [1.5]}}, view.schema), [])
 
     def test_un_mensaje_que_no_se_puede_leer_se_dice(self):
         f = self.pedir("/nube", msgs.PointCloud)
@@ -494,6 +515,7 @@ class TestExportGrandes(_Export):
             self.assertEqual(errores(x, oficial(tipos[t][0])), [])
             row = wire_row(m)
             self.assertEqual(x, json_estricto(fox.view_of(t, type(m).LAYOUT, None).json(row, 0)))
+        self.assertEqual(datos["/plan"][0][1], PLAN_JSON)
         marcos = {x["child_frame_id"]: x for _, m in datos["/tf"] for x in m["transforms"]}
         self.assertEqual(set(marcos), {"imu", "camara", "camara_optical", "caja", "tapa"})
         self.assertEqual(marcos["imu"]["translation"]["x"], 0.05, "gana robot.toml")

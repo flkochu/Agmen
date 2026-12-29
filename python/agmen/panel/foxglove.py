@@ -62,9 +62,9 @@ def foxglove_schema(layout: schema.Layout) -> dict:
 
 
 def foxglove_row(layout: schema.Layout, row: dict) -> dict:
-    """Una fila decodificada → el JSON que entiende Foxglove, sin árbol (bytes en base64; en los tipos de
-    Foxglove, el tiempo como {sec, nsec})."""
-    out = schema.jsonable(row)
+    """Una fila decodificada → el JSON que entiende Foxglove, sin árbol (bytes en base64; tensores como
+    {"shape", "data"}; en los tipos de Foxglove, el tiempo como {sec, nsec})."""
+    out = big.jsonable(row)
     if foxglove_name(layout) != layout.name:
         out["timestamp"] = _time(int(row.get("timestamp", 0)))
     return out

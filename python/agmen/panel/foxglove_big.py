@@ -29,18 +29,30 @@ MAX_TF_BYTES = ff.MAX_TREE_BYTES           # el mismo límite que /frames
 # JSON
 # ----------------------------------------------------------------------
 def to_json(value, no_number: str = "null") -> bytes:
-    """Un mensaje decodificado → su JSON, con los bytes en base64. `no_number`: lo que se escribe en las listas de
+    """Un mensaje decodificado → su JSON, con los bytes en base64 y los tensores como {"shape", "data"}. `no_number`: lo que se escribe en las listas de
     decimales donde hay un NaN o un infinito, que JSON no tiene (los infinitos negativos, con su signo si es un número)."""
     out: list[bytes] = []
     _write(value, out, no_number)
     return b"".join(out)
 
 
+def jsonable(value):
+    """schema.jsonable, con los tensores siempre como los anuncia Layout.json_schema: {"shape", "data"}. En lo que da
+    Layout.unpack_rows, un arreglo de NumPy es un tensor (un T[] es una lista)."""
+    if isinstance(value, dict):
+        return {k: jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(v) for v in value]
+    if schema._is_ndarray(value):
+        return {"shape": list(value.shape), "data": schema.jsonable(value.reshape(-1))}
+    return schema.jsonable(value)
+
+
 def _dumps(value) -> str:
     try:
         return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError):        # trae bytes, tensores, NaN...
-        return json.dumps(schema.jsonable(value), separators=(",", ":"), ensure_ascii=False)
+        return json.dumps(jsonable(value), separators=(",", ":"), ensure_ascii=False)
 
 
 def _write(v, out: list[bytes], no_number: str) -> None:
@@ -56,10 +68,23 @@ def _write(v, out: list[bytes], no_number: str) -> None:
         out.append(b'"')
         out += (b64encode(data[k:k + _CHUNK_BYTES]) for k in range(0, len(data), _CHUNK_BYTES))
         out.append(b'"')
-    elif isinstance(v, (list, tuple)) and len(v):
+    elif hasattr(v, "shape") and hasattr(v, "data"):       # un tensor: numpy.ndarray, o agmen.Tensor sin NumPy
+        data = v.reshape(-1) if schema._is_ndarray(v) else v.data
+        out.append(b'{"shape":' + _dumps(list(v.shape)).encode() + b',"data":')
+        _list(data, out, no_number)
+        out.append(b"}")
+    elif isinstance(v, (list, tuple)):
+        _list(v, out, no_number)
+    else:
+        out.append(_dumps(v).encode())
+
+
+def _list(v, out: list[bytes], no_number: str) -> None:
+    if len(v):
         sep = b"["
         for k in range(0, len(v), _CHUNK):
             part = v[k:k + _CHUNK]
+            part = part.tolist() if hasattr(part, "tolist") else list(part)
             if isinstance(part[0], float) and not all(map(math.isfinite, part)):
                 text = json.dumps(part, separators=(",", ":")).replace("NaN", "Infinity")
                 if no_number == "null":
@@ -71,7 +96,7 @@ def _write(v, out: list[bytes], no_number: str) -> None:
             sep = b","
         out.append(b"]")
     else:
-        out.append(_dumps(v).encode())
+        out.append(b"[]")
 
 
 # ----------------------------------------------------------------------
