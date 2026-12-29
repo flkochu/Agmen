@@ -190,7 +190,7 @@ def mask_text(hint: str) -> str:
 def mask_expr(v) -> tuple:
     """(cómo escribir el arreglo en una receta, su dtype). `v` es un np.ma o una lista que trae alguno, a cualquier
     nivel: np.ma.stack solo ve las máscaras del primero, así que va uno por nivel."""
-    ma = sys.modules["numpy.ma"]
+    import numpy.ma as ma                      # con import: espera a que termine de cargarse
 
     def text(name: str, depth: int) -> str:
         if depth <= 1:
@@ -201,11 +201,13 @@ def mask_expr(v) -> tuple:
     def stack(x, depth: int):
         return x if depth == 0 else ma.stack(x if depth == 1 else [stack(y, depth - 1) for y in x])
 
-    depth = S.mask_depth(v) or 0
+    depth = min(S.mask_depth(v) or 0, 8)       # más hondo no es un arreglo de nadie: una lista que se contiene a sí misma
     try:
+        if depth == 8:
+            raise ValueError
         dtype = stack(v, depth).dtype
     except (TypeError, ValueError):            # renglones de distinto largo...: no es un arreglo, y sin receta exacta
-        dtype = sys.modules["numpy"].dtype("f8")
+        depth, dtype = min(depth, 1), _np().dtype("f8")
     return text("arreglo", depth), dtype
 
 

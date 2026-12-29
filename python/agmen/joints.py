@@ -334,7 +334,7 @@ def _has_mask(v) -> bool:
     """¿Es un arreglo con máscara (np.ma), o trae alguno dentro? NumPy la pierde sin avisar al copiarlo a otro arreglo,
     y al motor le llegaría justo lo que se descartó.
 
-    Lo que le cuesta a fill() con 12 articulaciones, en una PC: menos de 1 µs con arreglos; con listas, unos 10 µs si
+    Lo que le cuesta a fill() con 12 articulaciones, en una PC: menos de 1 µs con arreglos; con listas, unos 15 µs si
     algo del programa cargó numpy.ma, y si no, menos de 1 µs."""
     return schema.mask_depth(v) is not None
 

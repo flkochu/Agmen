@@ -404,10 +404,16 @@ def schema_id(text: str) -> int:
 # Codificar y decodificar (layout compact)
 # ---------------------------------------------------------------------------
 
+def _masked_class():
+    """np.ma.MaskedArray, o None si nadie lo ha cargado: entonces no hay ninguno. NumPy lo importa al usarlo (lo hace
+    np.median), y mientras otro hilo lo importa, numpy.ma ya está en sys.modules pero le faltan cosas."""
+    return getattr(sys.modules.get("numpy.ma"), "MaskedArray", None)
+
+
 def is_masked(v) -> bool:
     """¿Es un arreglo o un valor con máscara de NumPy (np.ma)?"""
-    ma = sys.modules.get("numpy.ma")       # NumPy lo carga al usarlo: si no está, no hay ninguno
-    return ma is not None and isinstance(v, getattr(ma, "MaskedArray", ()))
+    masked = _masked_class()
+    return masked is not None and isinstance(v, masked)
 
 
 _PLAIN = frozenset({float, int, bool, str, bytes, type(None)})      # no traen nada adentro
@@ -415,24 +421,31 @@ _PLAIN = frozenset({float, int, bool, str, bytes, type(None)})      # no traen n
 
 def mask_depth(v) -> int | None:
     """¿Trae máscaras de NumPy (np.ma)? 0: es un np.ma; 1: una lista de ellos; 2: una lista de listas... None: ninguno.
-    NumPy pierde la máscara sin avisar al hacer un arreglo con la lista, así que se miran todos los niveles."""
-    if "numpy.ma" not in sys.modules:
+    Con varias, la más honda. NumPy pierde la máscara sin avisar al hacer un arreglo con la lista, así que se miran
+    todos los niveles."""
+    masked = _masked_class()
+    if masked is None:
         return None
-    if is_masked(v):
+    if isinstance(v, masked):
         return 0
     if getattr(v, "dtype", object) != object:
         return None                        # un arreglo de números
-    masked, found, level = sys.modules["numpy.ma"].MaskedArray, None, [v]
+    found, level = None, [v]
     for depth in range(65):                # NumPy no pasa de 64 dimensiones (y una lista puede contenerse a sí misma)
-        kinds = set(map(type, level)) - _PLAIN       # por tipos, no número por número: una lista enorme casi no lo nota
+        types = set(map(type, level))      # por tipos, no número por número: una lista enorme casi no lo nota
+        kinds = types - _PLAIN
         if not kinds:
             break
         if any(issubclass(k, masked) for k in kinds):
             found = depth
         deeper = {k for k in kinds if issubclass(k, Sequence) and not issubclass(k, (str, bytes, bytearray, memoryview))}
-        # De los arreglos, solo los de objetos pueden traer un np.ma adentro.
-        level = [x if type(x) in deeper else x.tolist() for x in level
-                 if type(x) in deeper or (getattr(x, "dtype", None) == object and getattr(x, "ndim", 0))]
+        # Cada objeto, una vez por nivel: una lista que se contiene dos veces crecería al doble en cada uno. De los
+        # arreglos, solo los de objetos pueden traer un np.ma adentro.
+        if len(set(map(id, level))) < len(level):
+            level = list({id(x): x for x in level}.values())
+        if types != deeper:
+            level = [x if type(x) in deeper else x.tolist() for x in level
+                     if type(x) in deeper or (getattr(x, "dtype", None) == object and getattr(x, "ndim", 0))]
         level = list(chain.from_iterable(level))
     return found
 

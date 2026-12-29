@@ -27,6 +27,7 @@ import math
 import operator
 import struct
 import sys
+from collections.abc import Sequence
 
 from . import arrow, schema, wire
 
@@ -123,6 +124,13 @@ def _array(np, value, what: str, hint=_fill_nan):
 def _numbers(np, value, what: str, dtype: str, hint=_fill_nan):
     """`value` como arreglo de `dtype` (en little-endian). Solo números reales: ni textos, ni bool, ni complejos."""
     a = _array(np, value, what, hint)
+    if isinstance(value, (list, tuple)) and bool in set(map(type, value)):       # con decimales, NumPy los hace 1.0 y 0.0
+        raise wire.WireError(f"{what}: se esperaban números y llegó un bool")
+    if a.dtype == object and a.size and set(map(type, a.flat)) <= {int, float}:  # enteros que no caben en un i64
+        try:
+            a = a.astype("<f8")
+        except OverflowError:
+            raise wire.WireError(f"{what}: trae un entero que no cabe en un f64") from None
     if a.size and a.dtype.kind not in "iuf":
         raise wire.WireError(f"{what}: se esperaban números y llegó un arreglo de {a.dtype}")
     with np.errstate(over="ignore"):       # un f64 que no cabe en f32 queda en inf, y check() lo dice
@@ -447,23 +455,17 @@ def grid_occupancy(self):
 # ---------------------------------------------------------------------------
 
 def _origin(pose):
-    """La `pose` de un láser → (posición, los tres renglones de su rotación), o None si es "sin mover"."""
+    """La `pose` de un láser, revisada (RFC 0013 §3.7), como un frames_math.Rigid."""
+    from . import frames_math as fm        # aquí: un nodo que no usa marcos no lo carga
+
     try:
-        p, q = pose.position, pose.orientation
-        t = (float(p.x), float(p.y), float(p.z))
-        q = (float(q.x), float(q.y), float(q.z), float(q.w))
-    except (AttributeError, TypeError, ValueError):
+        return fm.rigid(pose.position, pose.orientation)
+    except fm.BadSample as e:
+        raise wire.WireError(f"LaserScan: pose no dice dónde está el láser: {e}. Es {pose!r}") from None
+    except OverflowError:
+        raise wire.WireError("LaserScan: pose no dice dónde está el láser: trae un entero que no cabe en un f64") from None
+    except (AttributeError, TypeError):
         raise wire.WireError(f"LaserScan: pose es {pose!r}: debe ser una Pose") from None
-    length = math.hypot(*q)
-    if not all(map(math.isfinite, t + q)) or abs(length - 1.0) > 1e-3:       # la tolerancia de RFC 0013 §3.7
-        raise wire.WireError(f"LaserScan: pose no dice dónde está el láser: su posición es {t} y su orientación "
-                             f"(x, y, z, w) es {q}, que mide {length:g} y una rotación mide 1 (sin girar: 0, 0, 0, 1)")
-    if t == (0.0, 0.0, 0.0) and q[:3] == (0.0, 0.0, 0.0):
-        return None
-    x, y, z, w = (v / length for v in q)
-    return t, ((1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
-               (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
-               (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)))
 
 
 def scan_points(self, *, keep_invalid: bool = False):
@@ -476,48 +478,61 @@ def scan_points(self, *, keep_invalid: bool = False):
     Solo trae los rayos con una distancia: los inf y NaN se quitan. Con keep_invalid=True se quedan como (nan, nan, nan)
     y el punto k es el del rayo k. Ojo: -inf es "demasiado cerca" y no tiene punto. Para saber si algo estorba, usa
     as_array()."""
-    origin = _origin(self.pose)
+    from .frames_math import rotate
+
+    (tx, ty, tz), q = _origin(self.pose)
+    # Un punto del láser es (x, y, 0): x veces hacia dónde apunta su eje x, más y veces su eje y.
+    (ax, ay, az), (bx, by, bz) = rotate(q, (1.0, 0.0, 0.0)), rotate(q, (0.0, 1.0, 0.0))
     try:
         import numpy as np
     except ImportError:
-        return _scan_points_list(self, origin, keep_invalid)
+        out = []
+        for k, (r, a) in enumerate(_scan_rays(self)):
+            if math.isfinite(r):
+                x, y = r * math.cos(a), r * math.sin(a)
+                point = (x * ax + y * bx + tx, x * ay + y * by + ty, x * az + y * bz + tz)
+                if not all(map(math.isfinite, point)):
+                    raise _too_far(k, r)
+                out.append(point)
+            elif keep_invalid:
+                out.append((math.nan,) * 3)
+        return out
     r, a = scan_as_array(self), scan_angles(self)
     ok = np.isfinite(r)
-    if keep_invalid:
-        r = np.where(ok, r, np.nan)
-    else:
-        r, a = r[ok], a[ok]
-    out = np.zeros((len(r), 3))
-    out[:, 0], out[:, 1] = r * np.cos(a), r * np.sin(a)
-    if origin is not None:
-        out = out @ np.array(origin[1]).T + origin[0]
-    out[np.isnan(r)] = np.nan
-    return out
+    out = np.full((len(r), 3), np.nan)
+    with np.errstate(over="ignore", invalid="ignore"):         # si algo se desborda, se dice abajo
+        x, y = r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok])
+        out[ok] = np.stack([x * ax + y * bx + tx, x * ay + y * by + ty, x * az + y * bz + tz], axis=1)
+    bad = ok & ~np.isfinite(out).all(axis=1)
+    if bad.any():
+        k = int(bad.argmax())
+        raise _too_far(k, float(r[k]))
+    return out if keep_invalid else out[ok]
 
 
-def _scan_points_list(self, origin, keep_invalid: bool) -> list:
-    """points() en un robot sin NumPy."""
-    ranges, start, end = self.ranges, self.start_angle, self.end_angle
-    if not isinstance(ranges, (list, tuple)) or not all(isinstance(r, (int, float)) for r in ranges):
+def _too_far(k: int, r: float):
+    return wire.WireError(f"LaserScan: ranges[{k}] es {r:g} m: su punto, en el marco del mensaje, no cabe en un f64. Una "
+                          f"distancia así no es de un láser: \"sin eco\" es inf")
+
+
+def _scan_rays(self) -> list:
+    """[(distancia, ángulo)] de cada rayo, en un robot sin NumPy: lo mismo que as_array() y angles()."""
+    ranges = self.ranges
+    if not isinstance(ranges, Sequence) or isinstance(ranges, (str, bytes, bytearray)) \
+            or not all(type(r) is not bool and isinstance(r, (int, float)) for r in ranges):
         raise wire.WireError("LaserScan: ranges: se esperaba una lista de números")
-    _check_scan(start, end, ranges, self.intensities, "LaserScan")
-    step = (end - start) / (len(ranges) - 1) if len(ranges) > 1 else 0.0
-    out = []
-    for k, r in enumerate(ranges):
-        if not math.isfinite(r):
-            if keep_invalid:
-                out.append((math.nan,) * 3)
-            continue
-        a = end if k and k == len(ranges) - 1 else start + k * step
-        x, y = r * math.cos(a), r * math.sin(a)
-        if origin is None:
-            out.append((x, y, 0.0))
-        else:
-            out.append(tuple(t + row[0] * x + row[1] * y for t, row in zip(*origin)))
-    return out
+    try:
+        ranges = [float(r) for r in ranges]
+    except OverflowError:
+        raise wire.WireError("LaserScan: ranges: trae un entero que no cabe en un f64") from None
+    start, end = _check_scan(self.start_angle, self.end_angle, ranges, self.intensities, "LaserScan")
+    last = len(ranges) - 1
+    step = (end - start) / last if last > 0 else 0.0
+    return [(r, end if 0 < k == last else start + k * step) for k, r in enumerate(ranges)]      # el último, exacto
 
 
-def _check_scan(start, end, ranges, intensities, what: str) -> None:
+def _check_scan(start, end, ranges, intensities, what: str) -> tuple[float, float]:
+    """Revisa un láser y da sus dos ángulos como float."""
     if getattr(ranges, "ndim", 1) != 1:
         raise wire.WireError(f"{what}: ranges debe ser una lista de distancias, no de forma {ranges.shape}")
     try:
@@ -532,11 +547,17 @@ def _check_scan(start, end, ranges, intensities, what: str) -> None:
         finite = math.isfinite(start) and math.isfinite(end)
     except (TypeError, OverflowError):
         finite = False
+    if finite:
+        start, end = float(start), float(end)
+        if not math.isfinite(end - start):             # -1.7e308 y 1.7e308
+            raise wire.WireError(f"{what}: start_angle es {start:g} y end_angle es {end:g}: su diferencia no cabe en un "
+                                 f"f64. Van en radianes: una vuelta son 6.28")
     if not finite:
         raise wire.WireError(f"{what}: start_angle es {start} y end_angle es {end}: deben ser números (en radianes)")
     if len(ranges) > 1 and start == end:
         raise wire.WireError(f"{what}: start_angle y end_angle valen lo mismo ({start:g}) y hay {len(ranges)} rayos: "
                              f"no se sabe hacia dónde apunta cada uno")
+    return start, end
 
 
 def scan_as_array(self):
@@ -561,8 +582,9 @@ def scan_as_array(self):
 
 def scan_angles(self):
     """El ángulo de cada rayo (rad), del primero (start_angle) al último (end_angle), los dos incluidos."""
-    n = len(scan_as_array(self))               # también revisa los ángulos
-    return _np("LaserScan.angles()").linspace(float(self.start_angle), float(self.end_angle), n)
+    ranges = scan_as_array(self)
+    start, end = _check_scan(self.start_angle, self.end_angle, ranges, self.intensities, "LaserScan")
+    return _np("LaserScan.angles()").linspace(start, end, len(ranges))
 
 
 def scan_from_array(cls, ranges, start_angle, end_angle, *, intensities=None, timestamp=None, frame_id="", pose=None):
@@ -574,7 +596,7 @@ def scan_from_array(cls, ranges, start_angle, end_angle, *, intensities=None, ti
     i = _numbers(np, () if intensities is None else intensities, f"{what}: intensities", "<f8")
     try:
         start, end = float(start_angle), float(end_angle)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise wire.WireError(f"{what}: start_angle y end_angle son números (en radianes); llegaron {start_angle!r} y "
                              f"{end_angle!r}") from None
     if i.ndim != 1:
