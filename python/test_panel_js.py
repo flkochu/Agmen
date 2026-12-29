@@ -36,6 +36,7 @@ MCAP_JS = PANEL / "mcap.js"
 MCAP_VECTOR = HERE.parent / "tests" / "vectors" / "grabacion.mcap"
 VECTORS = HERE.parent / "tests" / "vectors" / "v1.txt"
 VECTORS_ESTANDAR = HERE.parent / "tests" / "vectors" / "estandar.txt"
+VECTORS_GRANDES = HERE.parent / "tests" / "vectors" / "grandes.txt"
 SAFE = 2**53 - 1
 
 NODE_SCRIPT = r"""
@@ -236,6 +237,30 @@ process.stdout.write(JSON.stringify(out));
         for c, res in zip(valores, got, strict=True):
             with self.subTest(c[2]):
                 self.assertEqual(res, {"text": tipo[3], "id": tipo[4], "encoding": 2, "rows": [_norm(json.loads(c[3]))]})
+
+    def test_vectores_grandes(self):
+        """Los mensajes estándar grandes (RFC 0013 §3.5, tests/vectors/grandes.txt): agmen.js da el mismo texto y
+        schema_id, y lee lo mismo que Python (nubes, mapas, láser, trayectorias; vacíos y llenos)."""
+        import math
+
+        cols = [line.split("\t") for line in VECTORS_GRANDES.read_text(encoding="utf-8").splitlines()]
+        tipos = {c[1]: c for c in cols if c[0] == "tipo"}
+        valores = [c for c in cols if c[0] == "valor"]
+        self.assertEqual((len(tipos), len(valores)), (8, 21))
+        got = self._run([{"kind": "arrow", "input": tipos[c[1]][3], "payload": c[4]} for c in valores])
+
+        def json_de_js(v):
+            """JSON no tiene NaN ni infinitos: JSON.stringify los escribe como null."""
+            if isinstance(v, float) and not math.isfinite(v):
+                return None
+            if isinstance(v, list):
+                return [json_de_js(x) for x in v]
+            return {k: json_de_js(x) for k, x in v.items()} if isinstance(v, dict) else v
+
+        for c, res in zip(valores, got, strict=True):
+            with self.subTest(f"{c[1]} {c[2]}"):
+                rows = _norm(schema.Layout(tipos[c[1]][3]).unpack_rows(bytes.fromhex(c[4])))
+                self.assertEqual(res, {"text": tipos[c[1]][3], "id": tipos[c[1]][4], "encoding": 2, "rows": json_de_js(rows)})
 
     def test_inspector_muestra_nan(self):
         """El inspector del panel (fmtVal en index.html) escribe NaN, no null ni un error."""

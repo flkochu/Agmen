@@ -276,7 +276,8 @@ class TestFrameTree(unittest.TestCase):
                 self.assertEqual(getattr(msgs, name).__module__, "agmen.msgs")
         self.assertEqual({k: int(v) for k, v in msgs.FrameKind.__members__.items()}, {"FIXED": 0, "TOPIC": 1, "JOINT": 2})
         self.assertEqual({k: int(v) for k, v in msgs.JointType.__members__.items()}, {"REVOLUTE": 0, "PRISMATIC": 1})
-        self.assertEqual({e.name: e.base for e in idl.parse_file(msgs.PATH).enums}, {"FrameKind": "u8", "JointType": "u8"})
+        self.assertEqual({e.name: e.base for e in idl.parse_file(msgs.PATH).enums},
+                         {"FrameKind": "u8", "JointType": "u8", "NumericType": "u8"})
         t = msgs.FrameTree
         self.assertEqual(self.tipo, ["FrameTree", "message", t.SCHEMA_TEXT, f"{t.SCHEMA_ID:#018x}"])
         self.assertEqual(t.LAYOUT.encoding, wire.ENC_ARROW)

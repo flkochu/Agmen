@@ -1,0 +1,491 @@
+"""Los mensajes estándar grandes de agmen.msgs (RFC 0013 §3.5, bloque 5): LaserScan, PointCloud, Grid, PosesInFrame,
+FrameTransforms y JointTrajectory.
+
+- Los tipos contra los vectores compartidos (tests/vectors/grandes.txt), que también revisan C++
+  (tests/test_grandes.cpp) y JavaScript (python/test_panel_js.py); y los que ya existían, sin cambios.
+- as_array(): sin copiar, y con un error claro (nunca una lectura fuera de `data`) si los datos no cuadran.
+- from_array(): lo normal (N×3, N×4, con nombres, no contiguo, big-endian) y lo que no se puede.
+- El mapa de ocupación (D17) y la revisión de una trayectoria (D16), con y sin NumPy.
+
+    python -m unittest discover -s python
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import pickle
+import struct
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import agmen  # noqa: E402
+from agmen import idl, msgs, schema, wire  # noqa: E402
+from agmen.msgs import (Grid, JointTrajectory, LaserScan, NumericType, PackedElementField, PointCloud, Pose,  # noqa: E402
+                        Vector2, Vector3)
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+ROOT = HERE.parent
+VECTORS = ROOT / "tests" / "vectors" / "grandes.txt"
+GENERADOR = ROOT / "tests" / "vectors" / "generar_grandes.py"
+DEFS = {s.name: s for s in idl.parse_file(msgs.PATH).structs}
+N = NumericType
+
+# RFC 0013 §3.5: los campos en orden, tal como están ahí (los de Foxglove, menos JointTrajectory).
+RFC = {
+    "LaserScan": "time timestamp;string frame_id;Pose pose;f64 start_angle;f64 end_angle;f64[] ranges;f64[] intensities",
+    "PackedElementField": "string name;u32 offset;NumericType type",
+    "PointCloud": "time timestamp;string frame_id;Pose pose;u32 point_stride;PackedElementField[] fields;bytes data",
+    "Grid": "time timestamp;string frame_id;Pose pose;u32 column_count;Vector2 cell_size;u32 row_stride;u32 cell_stride;"
+            "PackedElementField[] fields;bytes data",
+    "PosesInFrame": "time timestamp;string frame_id;Pose[] poses",
+    "FrameTransform": "time timestamp;string parent_frame_id;string child_frame_id;Vector3 translation;Quaternion rotation",
+    "FrameTransforms": "FrameTransform[] transforms",
+    "JointTrajectory": "time timestamp;string joints;duration[] time_from_start;tensor<f32,2> positions;"
+                       "tensor<f32,2> velocities;tensor<f32,2> accelerations;tensor<f32,2> effort",
+}
+
+
+def load_vectors():
+    """{nombre: (clase, canónico, schema_id)}, [(nombre, etiqueta, valores, payload)], [(etiqueta, payload, error)]."""
+    tipos, valores, trayectorias = {}, [], []
+    for line in VECTORS.read_text(encoding="utf-8").splitlines():
+        c = line.split("\t")
+        if c[0] == "tipo":
+            tipos[c[1]] = (c[2], c[3], int(c[4], 16))
+        elif c[0] == "valor":
+            valores.append((c[1], c[2], json.loads(c[3]), bytes.fromhex(c[4])))
+        elif c[0] == "trayectoria":
+            trayectorias.append((c[1], bytes.fromhex(c[2]), "" if c[3] == "-" else c[3]))
+    return tipos, valores, trayectorias
+
+
+def plano(v):
+    """Lo decodificado, en la forma del archivo de vectores, con NaN comparable."""
+    if isinstance(v, float) and math.isnan(v):
+        return "nan"
+    if isinstance(v, (bytes, memoryview)):
+        return bytes(v).hex()
+    if isinstance(v, dict):
+        return {k: plano(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [plano(x) for x in v]
+    if hasattr(v, "shape"):                        # numpy.ndarray o agmen.Tensor
+        data = v.data if isinstance(v, agmen.Tensor) else v.reshape(-1)
+        return {"shape": list(v.shape), "data": [plano(float(x)) for x in data]}
+    return v
+
+
+class TestVectores(unittest.TestCase):
+    def setUp(self):
+        self.tipos, self.valores, self.trayectorias = load_vectors()
+        self.assertEqual(list(self.tipos), list(RFC))
+        self.assertGreaterEqual(len(self.valores), 21)
+
+    def payload(self, tipo, etiqueta):
+        return next(p for n, e, _, p in self.valores if (n, e) == (tipo, etiqueta))
+
+    def test_el_archivo_sale_del_generador(self):
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        out = subprocess.run([sys.executable, str(GENERADOR)], capture_output=True, env=env, check=True).stdout
+        self.assertEqual(out.decode("utf-8").replace("\r\n", "\n"), VECTORS.read_text(encoding="utf-8"),
+                         "corre: python tests/vectors/generar_grandes.py > tests/vectors/grandes.txt")
+
+    def test_los_del_rfc(self):
+        for name, campos in RFC.items():
+            with self.subTest(name):
+                d = DEFS[name]
+                self.assertEqual(";".join(
+                    f"{'tensor<%s,%d>' % f.type.tensor if f.type.tensor else f.type.name}{'[]' * len(f.type.dims)} {f.name}"
+                    for f in d.fields), campos)
+                self.assertTrue(d.arrow)
+                self.assertEqual(self.tipos[name], (d.kind, d.text, d.schema_id))
+                self.assertEqual(getattr(msgs, name).__module__, "agmen.msgs")
+        self.assertEqual({k: int(v) for k, v in N.__members__.items()},
+                         {"UNKNOWN": 0, "UINT8": 1, "INT8": 2, "UINT16": 3, "INT16": 4, "UINT32": 5, "INT32": 6,
+                          "FLOAT32": 7, "FLOAT64": 8, "FLOAT16": 9})
+
+    def test_los_que_ya_existian_no_cambian(self):
+        """schema_id de todo lo que había en agmen.msgs antes de este bloque (calculados en d44a1d9)."""
+        antes = json.loads((VECTORS.parent / "schema_ids_d44a1d9.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(antes), 17)
+        self.assertEqual({n: f"{DEFS[n].schema_id:#018x}" for n in antes}, antes)
+        self.assertEqual(set(DEFS) - set(antes), set(RFC))
+
+    def test_valores(self):
+        """Con el texto del esquema (como agmen topic echo) y con las clases, normales y numpy=True."""
+        for name, etiqueta, valores, payload in self.valores:
+            layout = schema.Layout(self.tipos[name][1])
+            with self.subTest(f"{name} {etiqueta}"):
+                self.assertEqual(plano(layout.unpack(payload)), plano(valores))
+                self.assertEqual(layout.pack(layout.unpack(payload)), payload)
+                if etiqueta == "por_defecto":
+                    self.assertEqual(layout.pack(getattr(msgs, name)()), payload)
+            for numpy in (False, True) if np is not None else (False,):
+                with self.subTest(f"{name} {etiqueta} numpy={numpy}"):
+                    cls = getattr(msgs.types(numpy), name)
+                    m = cls.decode_payload(payload) if issubclass(cls, wire.Message) else cls.from_dict(layout.unpack(payload))
+                    self.assertEqual(layout.pack(m), payload)
+                    self.assertEqual(layout.pack(pickle.loads(pickle.dumps(m))) if not numpy else payload, payload)
+
+    def test_un_tipo_que_no_existe_no_se_acepta(self):
+        campo = PackedElementField("x", 0, N.FLOAT32)
+        nube = PointCloud(point_stride=4, fields=[campo], data=b"\0" * 4)
+        campo.type = 10
+        with self.assertRaisesRegex(wire.WireError, "'type' llegó con 10, que no es un NumericType"):
+            PointCloud.decode_payload(nube.encode_payload())
+
+    def test_tensores_sin_llenar(self):
+        """Los mismos bytes que en C++ (tests/test_grandes.cpp), y el codificador sigue estricto."""
+        u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
+        r = u.Red(capas=[u.Capa("a"), u.Capa()])
+        self.assertEqual(u.Red.decode_payload(r.encode_payload()).encode_payload(), r.encode_payload())
+        r.capas[1].pesos = agmen.Tensor((), [])
+        with self.assertRaisesRegex(schema.SchemaError, r"llegó con 0 dimensiones \(\): para dejarlo vacío, "
+                                                        r"agmen.Tensor\(\(0, 0, 0\), \[\]\)"):
+            r.encode_payload()
+        r.capas[1].pesos = agmen.Tensor((1, 2), [1.0, 2.0])
+        with self.assertRaisesRegex(schema.SchemaError, r"llegó con 2 dimensiones \(1, 2\)$"):
+            r.encode_payload()
+
+
+class TestTrayectoria(unittest.TestCase):
+    """JointTrajectory.check(): los mismos casos y los mismos textos que C++."""
+
+    def setUp(self):
+        self.casos = load_vectors()[2]
+        self.assertGreaterEqual(len(self.casos), 18)
+
+    def revisa(self, t) -> str:
+        try:
+            t.check()
+        except wire.WireError as e:
+            return str(e)
+        return ""
+
+    def test_los_mismos_casos_que_cpp(self):
+        for etiqueta, payload, error in self.casos:
+            for numpy in (False, True) if np is not None else (False,):
+                with self.subTest(etiqueta, numpy=numpy):
+                    self.assertEqual(self.revisa(msgs.types(numpy).JointTrajectory.decode_payload(payload)), error)
+
+    def test_sin_numpy(self):
+        """En un robot sin NumPy, los mismos errores."""
+        script = ("import sys; sys.modules['numpy'] = None\n"
+                  "from agmen.msgs import JointTrajectory, PointCloud\nfrom agmen import wire\n"
+                  "for line in sys.stdin:\n"
+                  "    try:\n        JointTrajectory.decode_payload(bytes.fromhex(line)).check(); print('-')\n"
+                  "    except wire.WireError as e: print(e)\n"
+                  "try: PointCloud().as_array()\nexcept ImportError as e: print(e)\n")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(HERE)}
+        r = subprocess.run([sys.executable, "-c", script], input="".join(p.hex() + "\n" for _, p, _ in self.casos),
+                           capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(),
+                         [e or "-" for _, _, e in self.casos] + ["PointCloud.as_array() necesita NumPy: pip install numpy"])
+
+    def test_armada_a_mano(self):
+        t = JointTrajectory(time_from_start=[0, 1.5], positions=agmen.Tensor((2, 1), [1.0, 2.0]))
+        self.assertIn("time_from_start[1] es 1.5: va en nanosegundos enteros", self.revisa(t))
+        t = JointTrajectory(time_from_start=[0], positions=agmen.Tensor((1, 2), [1.0]))
+        self.assertIn("trae 1 datos", self.revisa(t))
+        t = JointTrajectory(time_from_start=[0], positions=[[1.0]])
+        self.assertIn("pásale un numpy.ndarray", self.revisa(t))
+        self.assertEqual(self.revisa(JointTrajectory(time_from_start=[0], positions=agmen.Tensor((1, 1), [1.0]))), "")
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_as_array_y_from_array(self):
+        q = np.arange(12.0).reshape(4, 3)                       # f64, como sale de casi todo
+        t = JointTrajectory.from_array(q, np.arange(4) * 20_000_000, "brazo", velocities=q * 2, timestamp=7)
+        self.assertEqual((t.timestamp, t.joints, t.time_from_start), (7, "brazo", [0, 20_000_000, 40_000_000, 60_000_000]))
+        payload = t.encode_payload()
+        a = JointTrajectory.decode_payload(payload).as_array()
+        self.assertEqual((a.dtype, a.shape), (np.dtype("<f4"), (4, 3)))
+        np.testing.assert_array_equal(a, q)
+        self.assertTrue(np.shares_memory(a, np.frombuffer(payload, "u1")))
+        self.assertEqual(JointTrajectory.decode_payload(payload).effort.shape, (0, 0))
+        f4 = q.astype("f4")
+        self.assertTrue(np.shares_memory(JointTrajectory.from_array(f4, range(4)).as_array(), f4))
+        np.testing.assert_array_equal(JointTrajectory.from_array(q.astype(">f4"), range(4)).as_array(), q)
+        for texto, args, kw in (
+                ("nanosegundos enteros", (q, [0, 0.02, 0.04, 0.06]), {}),
+                ("nanosegundos enteros", (q, 20_000_000), {}),
+                ("time_from_start trae 3 instantes", (q, range(3)), {}),
+                ("llegó con 1 dimensiones", (q[0], range(3)), {}),
+                ("positions[0, 0] es infinito", (np.full((4, 3), 1e300), range(4)), {}),    # no cabe en f32
+                ("positions[0, 0] es NaN", (np.full((4, 3), np.nan), range(4)), {}),
+                ("effort tiene forma [3, 3]", (q, range(4)), {"effort": q[:3]}),
+                ("se esperaban números", (q.astype("U3"), range(4)), {})):
+            with self.subTest(texto), self.assertRaises(wire.WireError) as cm:
+                JointTrajectory.from_array(*args, **kw)
+            self.assertIn(texto, str(cm.exception))
+        with self.assertRaisesRegex(wire.WireError, "no trae ningún instante"):
+            JointTrajectory().as_array()                        # as_array() la revisa: nunca sale una incoherente
+
+
+@unittest.skipIf(np is None, "sin NumPy")
+class ConNumpy(unittest.TestCase):
+    def falla(self, texto, f, *args, **kw):
+        with self.subTest(texto):
+            with self.assertRaises(wire.WireError) as cm:
+                f(*args, **kw)
+            self.assertIn(texto, str(cm.exception))
+
+
+class TestPointCloud(ConNumpy):
+    def test_sin_copiar(self):
+        puntos = np.random.default_rng(1).random((1000, 4)).astype("f4")
+        nube = PointCloud.from_array(puntos, frame_id="lidar", timestamp=5, pose=Pose(Vector3(1, 2, 3)))
+        self.assertTrue(np.shares_memory(nube.data, puntos), "contiguo y little-endian: tampoco se copia al armarla")
+        payload = nube.encode_payload()
+        got = PointCloud.decode_payload(payload)
+        self.assertEqual((got.timestamp, got.frame_id, got.pose.position.z, got.point_stride), (5, "lidar", 3.0, 16))
+        self.assertEqual([(f.name, f.offset, f.type) for f in got.fields],
+                         [("x", 0, N.FLOAT32), ("y", 4, N.FLOAT32), ("z", 8, N.FLOAT32), ("intensity", 12, N.FLOAT32)])
+        a = got.as_array()
+        self.assertTrue(np.shares_memory(a, np.frombuffer(payload, "u1")))
+        self.assertFalse(a.flags.writeable)
+        self.assertEqual(a.shape, (1000,))
+        for k, name in enumerate(("x", "y", "z", "intensity")):
+            np.testing.assert_array_equal(a[name], puntos[:, k])
+
+    def test_todos_los_tipos(self):
+        """Con campos desordenados, huecos y float16: cada número es el que puso struct.pack en el vector."""
+        payload = next(p for n, e, _, p in load_vectors()[1] if e == "todos_los_tipos")
+        a = PointCloud.decode_payload(payload).as_array()
+        self.assertEqual(a.dtype["half"], np.dtype("<f2"))
+        self.assertEqual([a[0][n].item() for n in ("u8", "i8", "u16", "i16", "half", "u32", "i32", "x", "y", "f64")],
+                         [200, -100, 60000, -30000, 1.5, 4_000_000_000, -2_000_000_000, 1.25, -2.5, 1e-300])
+        self.assertTrue(np.isnan(a["y"][1]) and np.isinf(a["f64"][1]))       # NaN: un punto sin medida, tal cual
+        # Y de regreso: los mismos campos, huecos y bytes.
+        otra = PointCloud.from_array(a, timestamp=1)
+        self.assertEqual((otra.point_stride, bytes(otra.data)), (32, bytes(PointCloud.decode_payload(payload).data)))
+        self.assertEqual([(f.name, f.offset, f.type) for f in otra.fields],
+                         [(f.name, f.offset, f.type) for f in PointCloud.decode_payload(payload).fields])
+
+    def test_cada_tipo_de_ida_y_vuelta(self):
+        for dt in ("u1", "i1", "u2", "i2", "u4", "i4", "f2", "f4", "f8"):
+            for orden in "<>":
+                with self.subTest(orden + dt):
+                    x = np.array([[0, 1, 2], [3, 4, 100]], dtype=orden + dt)
+                    got = PointCloud.decode_payload(PointCloud.from_array(x).encode_payload()).as_array()
+                    self.assertEqual(got.dtype["x"], np.dtype("<" + dt))
+                    np.testing.assert_array_equal(np.stack([got["x"], got["y"], got["z"]], 1), x)
+
+    def test_from_array_no_contiguo_y_big_endian(self):
+        base = np.arange(60, dtype="f4").reshape(10, 6)
+        for etiqueta, a in (("columnas", base[:, 1:4]), ("salteado", base[::2, :3]), ("al revés", base[::-1, 2::-1]),
+                            ("fortran", np.asfortranarray(base[:, :3])), ("big-endian", base[:, :3].astype(">f4")),
+                            ("lista", base[:, :3].tolist())):
+            with self.subTest(etiqueta):
+                got = PointCloud.decode_payload(PointCloud.from_array(a).encode_payload()).as_array()
+                np.testing.assert_array_equal(np.stack([got["x"], got["y"], got["z"]], 1), np.asarray(a))
+        s = np.zeros(6, dtype=[("x", ">f4"), ("n", ">u2"), ("y", "<f8")])
+        s["x"], s["n"], s["y"] = np.arange(6), 258, 0.5
+        got = PointCloud.from_array(s[::2]).as_array()
+        self.assertEqual((got["x"].tolist(), got["n"].tolist(), got["y"].tolist()), ([0, 2, 4], [258] * 3, [0.5] * 3))
+        self.assertEqual(got.dtype.itemsize, 14)
+
+    def test_vacia_y_campos_a_mano(self):
+        got = PointCloud.decode_payload(PointCloud.from_array(np.zeros((0, 3), "f4")).encode_payload())
+        self.assertEqual(got.as_array().shape, (0,))
+        nube = PointCloud.from_array(np.zeros((2, 5), "f4"), ("x", "y", "z", "ring", "intensity"))
+        self.assertEqual(nube.as_array().dtype.names, ("x", "y", "z", "ring", "intensity"))
+        self.assertEqual(PointCloud.from_array(np.zeros((2, 2), "f4"), ("x", "y")).as_array().dtype.names, ("x", "y"))
+
+    def test_as_array_datos_que_no_cuadran(self):
+        def nube(fields, stride, n):
+            return PointCloud(point_stride=stride, fields=[PackedElementField(*f) for f in fields], data=bytes(n))
+        x, y = ("x", 0, N.FLOAT32), ("y", 4, N.FLOAT32)
+        for texto, args in (
+                ("fields está vacío", ([], 12, 12)),
+                ("point_stride es 0", ([x], 0, 12)),
+                ("point_stride es 4294967295", ([x], 2**32 - 1, 0)),
+                ("no es un número entero de puntos de 8 bytes", ([x, y], 8, 20)),
+                ("el campo 'y' (FLOAT32) va del byte 4 al 8 y point_stride es 7: se sale", ([x, y], 7, 7)),
+                ("va del byte 4294967295 al 4294967303", ([("x", 2**32 - 1, N.FLOAT64)], 8, 8)),
+                ("los campos 'x' y 'b' se enciman ('b' empieza en el byte 3 y 'x' termina en el 4)",
+                 ([("b", 3, N.UINT8), x], 8, 8)),
+                ("el campo 'x' está dos veces", ([x, ("x", 4, N.FLOAT32)], 8, 8)),
+                ("un campo no tiene nombre", ([("", 0, N.UINT8)], 1, 1)),
+                ("el campo 'x' es de tipo UNKNOWN", ([("x", 0, N.UNKNOWN)], 4, 4)),
+                ("el campo 'x' es de tipo 10, que no es un NumericType", ([("x", 0, 10)], 4, 4))):
+            self.falla(texto, nube(*args).as_array)
+        self.assertEqual(nube([("x", 0, 7)], 4, 8).as_array().dtype["x"], np.dtype("<f4"))   # el entero también vale
+        self.falla("'data' debe ser bytes", PointCloud(point_stride=4, fields=[PackedElementField(*x)],
+                                                       data="hola").as_array)
+
+    def test_from_array_que_no_se_puede(self):
+        f = PointCloud.from_array
+        for texto, args in (
+                ("usa arreglo.reshape(-1, 3)", (np.zeros((4, 5, 3), "f4"),)),
+                ("no de forma (3,)", (np.zeros(3, "f4"),)),
+                ("con 5 columnas no sé cómo se llaman", (np.zeros((2, 5), "f4"),)),
+                ("fields trae 2 nombres y el arreglo 3 columnas", (np.zeros((2, 3), "f4"), ("x", "y"))),
+                ("al menos dos de x, y, z", (np.zeros((2, 3), "f4"), ("a", "b", "x"))),
+                ("el campo 'x' está dos veces", (np.zeros((2, 3), "f4"), ("x", "x", "y"))),
+                ("es int64 y Foxglove no tiene ese tipo", (np.zeros((2, 3), "i8"),)),
+                ("es bool y Foxglove", (np.zeros((2, 3), bool),)),
+                ("es complex64 y Foxglove", (np.zeros((2, 3), "c8"),)),
+                ("no pude hacer un arreglo", ([[1, 2, 3], [4]],)),
+                ("no pases fields=", (np.zeros(2, [("x", "f4"), ("y", "f4")]), ("x", "y"))),
+                ("usa arreglo.reshape(-1)", (np.zeros((2, 2), [("x", "f4"), ("y", "f4")]),)),
+                ("el campo 'p' trae varios números", (np.zeros(2, [("x", "f4"), ("y", "f4"), ("p", "f4", 3)]),)),
+                ("se enciman", (np.zeros(2, np.dtype({"names": ["x", "y"], "formats": ["<f4", "<f4"],
+                                                      "offsets": [0, 2]})),))):
+            self.falla(texto, f, *args)
+
+
+class TestGrid(ConNumpy):
+    def test_ocupacion(self):
+        celdas = np.array([[-1, 0, 100], [50, -1, 1]])
+        mapa = Grid.from_occupancy(celdas, 0.05, frame_id="map", pose=Pose(Vector3(-1, -2, 0)))
+        self.assertEqual([(f.name, f.offset, f.type) for f in mapa.fields], [("occupancy", 0, N.INT8)])
+        self.assertEqual((mapa.column_count, mapa.row_stride, mapa.cell_stride, mapa.cell_size), (3, 3, 1, Vector2(0.05, 0.05)))
+        payload = mapa.encode_payload()
+        got = Grid.decode_payload(payload)
+        for a in (got.occupancy(), got.as_array()):
+            self.assertEqual(a.dtype, np.int8)
+            np.testing.assert_array_equal(a, celdas)
+            self.assertTrue(np.shares_memory(a, np.frombuffer(payload, "u1")))
+        f = Grid.from_occupancy
+        self.falla("hay una celda en 101", f, [[0, 101]], 1)
+        self.falla("hay una celda en -2", f, [[0, -2]], 1)
+        self.falla("hay una celda en 255", f, np.full((2, 2), 255, "u1"), 1)    # el "no se sabe" de un PGM: no es -1
+        self.falla("Si tienes probabilidades", f, [[0.5, math.nan]], 1)
+        self.falla("se esperaban enteros", f, [[True, False]], 1)
+        p = np.array([[0.5, np.nan]])                                          # la receta del error funciona
+        np.testing.assert_array_equal(
+            f(np.where(np.isnan(p), -1, np.round(p * 100)).astype(np.int8), 1).occupancy(), [[50, -1]])
+
+    def test_occupancy_de_otra_cosa(self):
+        self.falla("este trae 'altura' (FLOAT32)", Grid.from_array(np.zeros((2, 2), "f4"), 1, "altura").occupancy)
+        self.falla("este trae ninguno", Grid().occupancy)
+        self.falla("hay una celda en -100", Grid.from_array(np.full((2, 2), -100, "i1"), 1, "occupancy").occupancy)
+
+    def test_un_campo_y_varios(self):
+        alturas = np.arange(6, dtype="f4").reshape(2, 3)
+        g = Grid.decode_payload(Grid.from_array(alturas, (0.5, 0.25), "elevation").encode_payload())
+        self.assertEqual((g.cell_size, g.row_stride, g.fields[0].name), (Vector2(0.5, 0.25), 12, "elevation"))
+        np.testing.assert_array_equal(g.as_array(), alturas)
+        self.assertEqual(Grid.from_array(alturas, 1).fields[0].name, "value")
+        np.testing.assert_array_equal(Grid.from_array(alturas.T, 1).as_array(), alturas.T)          # no contiguo
+        np.testing.assert_array_equal(Grid.from_array(alturas.astype(">f8"), 1).as_array(), alturas)
+        color = np.zeros((2, 3), [(c, "u1") for c in ("red", "green", "blue", "alpha")])
+        color["blue"] = [[1, 2, 3], [4, 5, 6]]
+        g = Grid.decode_payload(Grid.from_array(color, 1).encode_payload())
+        self.assertEqual((g.as_array().shape, g.cell_stride), ((2, 3), 4))
+        np.testing.assert_array_equal(g.as_array()["blue"], color["blue"])
+
+    def test_renglones_con_relleno(self):
+        payload = next(p for n, e, _, p in load_vectors()[1] if e == "con_relleno")
+        a = Grid.decode_payload(payload).as_array()
+        self.assertTrue(np.shares_memory(a, np.frombuffer(payload, "u1")))
+        self.assertEqual((a["clase"].tolist(), a["elevation"].tolist()),
+                         ([[1, 2], [3, 4], [5, 6]], [[1.5, -1.0], [3.5, -3.0], [5.5, -5.0]]))
+
+    def test_datos_que_no_cuadran(self):
+        def g(**kw):
+            base = {"column_count": 3, "cell_size": Vector2(1, 1), "row_stride": 12, "cell_stride": 4,
+                    "fields": [PackedElementField("v", 0, N.FLOAT32)], "data": bytes(24)}
+            return Grid(**{**base, **kw}).as_array
+        self.assertEqual(g()().shape, (2, 3))
+        self.assertEqual(g(data=b"")().shape, (0, 3))
+        for texto, kw in (
+                ("column_count es 0", {"column_count": 0}),
+                ("row_stride es 0 y un renglón de 3 columnas", {"row_stride": 0}),
+                ("row_stride es 11 y un renglón de 3 columnas de 4 bytes mide 12", {"row_stride": 11}),
+                ("mide 17179869180", {"column_count": 2**32 - 1}),
+                ("cell_stride es 0", {"cell_stride": 0}),
+                ("cell_stride es 3: se sale", {"cell_stride": 3}),
+                ("no es un número entero de renglones de 12 bytes", {"data": bytes(23)}),
+                ("fields está vacío", {"fields": []}),
+                ("de tipo UNKNOWN", {"fields": [PackedElementField("v")]}),
+                ("se enciman", {"fields": [PackedElementField("v", 0, N.FLOAT32), PackedElementField("w", 2, N.INT8)]}),
+                ("cell_size es (0, 0)", {"cell_size": Vector2()}),
+                ("cell_size es (nan, 1)", {"cell_size": Vector2(math.nan, 1)}),
+                ("cell_size es (inf, 1)", {"cell_size": Vector2(math.inf, 1)}),
+                ("cell_size es (1, -1)", {"cell_size": Vector2(1, -1)})):
+            self.falla(texto, g(**kw))
+
+    def test_from_array_que_no_se_puede(self):
+        f = Grid.from_array
+        for texto, args in (
+                ("no de forma (4,)", (np.zeros(4), 1)),
+                ("usa un arreglo con campos con nombre", (np.zeros((2, 2, 3)), 1)),
+                ("0 columnas", (np.zeros((2, 0)), 1)),
+                ("cell_size es (nan, nan)", (np.zeros((2, 2)), math.nan)),
+                ("cell_size es (0, 0)", (np.zeros((2, 2)), 0)),
+                ("cell_size son los metros por celda", (np.zeros((2, 2)), "0.05 m")),
+                ("cell_size son los metros por celda", (np.zeros((2, 2)), (1, 2, 3))),
+                ("cell_size son los metros por celda", (np.zeros((2, 2)), None)),
+                ("el campo 'value' es int64", (np.zeros((2, 2), "i8"), 1)),
+                ("no pases field=", (np.zeros((2, 2), [("a", "u1")]), 1, "b"))):
+            self.falla(texto, f, *args)
+
+
+class TestLaserScan(ConNumpy):
+    def test_ida_y_vuelta(self):
+        r = np.array([1.0, math.inf, -math.inf, math.nan, 2.5], dtype="f4")
+        scan = LaserScan.from_array(r, -1, 1, intensities=[1, 2, 3, 4, 5], frame_id="laser", timestamp=9)
+        payload = scan.encode_payload()
+        got = LaserScan.decode_payload(payload)
+        self.assertEqual((got.timestamp, got.frame_id, got.start_angle, got.intensities), (9, "laser", -1.0, [1, 2, 3, 4, 5]))
+        np.testing.assert_array_equal(got.as_array(), r)                        # inf y NaN tienen significado: tal cual
+        np.testing.assert_allclose(got.angles(), [-1, -0.5, 0, 0.5, 1])
+        self.assertEqual(LaserScan.from_array([1.0], 0, 0).angles().tolist(), [0.0])
+        self.assertEqual(LaserScan().as_array().shape, (0,))
+        np.testing.assert_array_equal(LaserScan.from_array(np.arange(8, dtype=">f4")[::2], 0, 1).as_array(), [0, 2, 4, 6])
+
+    def test_sin_copiar_con_numpy(self):
+        payload = LaserScan.from_array(np.arange(100.0), 0, 1).encode_payload()
+        got = msgs.types(numpy=True).LaserScan.decode_payload(payload)
+        self.assertTrue(np.shares_memory(got.as_array(), np.frombuffer(payload, "u1")))
+
+    def test_errores(self):
+        f = LaserScan.from_array
+        for texto, args, kw in (
+                ("hay 3 distancias y 2 intensidades", ([1, 2, 3], 0, 1), {"intensities": [1, 2]}),
+                ("start_angle es nan", ([1, 2], math.nan, 1), {}),
+                ("end_angle es inf", ([1, 2], 0, math.inf), {}),
+                ("valen lo mismo (0) y hay 2 rayos", ([1, 2], 0, 0), {}),
+                ("son números (en radianes)", ([1, 2], "0", None), {}),
+                ("no de forma (2, 2)", ([[1, 2], [3, 4]], 0, 1), {}),
+                ("se esperaban números", (["a", "b"], 0, 1), {}),
+                ("intensities debe ser una lista", ([1], 0, 1), {"intensities": [[1]]})):
+            self.falla(texto, f, *args, **kw)
+        self.falla("hay 2 distancias y 1 intensidades", LaserScan(end_angle=1.0, ranges=[1, 2], intensities=[1]).as_array)
+        self.falla("valen lo mismo", LaserScan(ranges=[1, 2]).angles)
+
+
+class TestDesdeUnAgmen(ConNumpy):
+    def test_import_y_numpy(self):
+        """Quien importa agmen/msgs.agmen, y quien usa numpy=True, tiene las mismas ayudas y sus propias clases."""
+        for numpy in (False, True):
+            t = msgs.types(numpy)
+            self.assertIs(type(t.PointCloud.from_array(np.zeros((1, 3), "f4")).fields[0]), t.PackedElementField)
+            g = t.Grid.from_occupancy([[0]], 1)
+            self.assertIs(type(g.cell_size), t.Vector2)
+            self.assertEqual(g.occupancy().tolist(), [[0]])
+        u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
+        self.assertIs(type(u.Red().plan), JointTrajectory)
+
+    def test_sin_numpy_el_error_es_claro(self):
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            with self.assertRaisesRegex(ImportError, "necesita NumPy: pip install numpy"):
+                LaserScan().as_array()
+
+
+if __name__ == "__main__":
+    unittest.main()
