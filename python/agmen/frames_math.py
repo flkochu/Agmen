@@ -178,9 +178,15 @@ def similar(name: str, options) -> str | None:
     return close[0] if close else None
 
 
+def _show(name: str, limit: int = 96) -> str:
+    """Un nombre para un texto: acotado y sin lo que no se ve. Lo pudo mandar cualquiera."""
+    text = "".join(c if c.isprintable() else "?" for c in name[:limit + 1])
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _some(names, limit: int = 8) -> str:
     names = list(names)
-    return ", ".join(names[:limit]) + (f" y {len(names) - limit} más" if len(names) > limit else "")
+    return ", ".join(map(_show, names[:limit])) + (f" y {len(names) - limit} más" if len(names) > limit else "")
 
 
 @dataclass(frozen=True)
@@ -228,8 +234,8 @@ class Path:
 
 
 class Tree:
-    """Un `FrameTree` (el mensaje de /frames), listo para consultarlo. No supone que esté bien armado: lo pudo publicar
-    cualquiera."""
+    """Un `FrameTree` (el mensaje de /frames), listo para consultarlo. El que llega por la red pasa antes por
+    frames_tree.checked_tree. Uno mal armado da un FrameError, nunca un bucle."""
 
     def __init__(self, message) -> None:
         self.message = message
@@ -242,8 +248,8 @@ class Tree:
         frame = self.frames.get(name)
         if frame is None:
             near = similar(name, self.frames)
-            raise FrameError("UNKNOWN_FRAME", f"'{name}' no está en /frames. " + (
-                f"¿Quisiste decir '{near}'?" if near is not None else
+            raise FrameError("UNKNOWN_FRAME", f"'{_show(name)}' no está en /frames. " + (
+                f"¿Quisiste decir '{_show(near)}'?" if near is not None else
                 f"Marcos: {_some(self.frames)}" if self.frames else "Ese árbol no tiene ningún marco"))
         return frame
 
@@ -253,9 +259,9 @@ class Tree:
         while out[-1].parent:
             parent = out[-1].parent
             if parent in seen or parent not in self.frames:
-                why = "cuelga de sí mismo (un ciclo)" if parent in seen else f"cuelga de '{parent}', que no está"
-                raise FrameError("NO_PATH", f"el árbol de /frames está mal armado: '{out[-1].name}' {why}. Revisa a "
-                                            f"quien lo publica")
+                why = "cuelga de sí mismo (un ciclo)" if parent in seen else f"cuelga de '{_show(parent)}', que no está"
+                raise FrameError("NO_PATH", f"el árbol de /frames está mal armado: '{_show(out[-1].name)}' {why}. "
+                                            f"Revisa a quien lo publica")
             seen.add(parent)
             out.append(self.frames[parent])
         return out
@@ -265,8 +271,8 @@ class Tree:
         sin quien diga dónde está."""
         ups, downs = self.ancestry(source), self.ancestry(target)
         if ups[-1].name != downs[-1].name:
-            raise FrameError("NO_PATH", f"'{source}' y '{target}' no están en el mismo árbol: uno llega a la raíz "
-                                        f"'{ups[-1].name}' y el otro a '{downs[-1].name}'")
+            raise FrameError("NO_PATH", f"'{_show(source)}' y '{_show(target)}' no están en el mismo árbol: uno llega a "
+                                        f"la raíz '{_show(ups[-1].name)}' y el otro a '{_show(downs[-1].name)}'")
         while len(ups) > 1 and len(downs) > 1 and ups[-2].name == downs[-2].name:
             ups.pop()
             downs.pop()
@@ -280,7 +286,8 @@ class Tree:
             return frame.topic
         group = self.joints.get(frame.joint, (None, 0))[0]
         if group is None or not group.state:
-            what = f"[[joints]] '{group.name}' no tiene state" if group is not None else "no está en ningún [[joints]]"
-            raise FrameError("NO_DATA", f"nadie dice dónde está la articulación '{frame.joint}', de donde sale "
-                                        f"'{frame.name}': {what}")
+            what = f"[[joints]] '{_show(group.name)}' no tiene state" if group is not None else \
+                "no está en ningún [[joints]]"
+            raise FrameError("NO_DATA", f"nadie dice dónde está la articulación '{_show(frame.joint)}', de donde sale "
+                                        f"'{_show(frame.name)}': {what}")
         return group.state

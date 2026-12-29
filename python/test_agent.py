@@ -3150,7 +3150,7 @@ class TestMarcosEnLaSesion(JointsCase):
         self.write_toml(marcos())
         campo = self.mensaje()["marcos"]
         self.assertEqual(campo.pop("version"), agent._frame_tree(load_config(self.toml)).version)
-        self.assertEqual(campo, {"robot": "r", "joints": {}, "topics": {}, "frames": {
+        self.assertEqual(campo, {"joints": {}, "topics": {}, "frames": {
             "base_link": {}, "camara": {"parent": "base_link", "translation": [0.1, 0.0, 0.08]}}})
 
     def test_iguales_abre(self):
@@ -3200,7 +3200,7 @@ class TestMarcosEnLaSesion(JointsCase):
                                       f'xyz = [{x}, 0.123456789, {i}]\nrpy_deg = [1, 2, {i % 90}]\n' for i in range(600))
         self.start_server()
         self.write_toml(enorme(1))
-        self.assertEqual(set(self.mensaje()["marcos"]), {"version", "robot"})
+        self.assertEqual(set(self.mensaje()["marcos"]), {"version"})
         self.abre(enorme(1), enorme(1))
         self.rechaza(enorme(1), enorme(2), "robot: su robot.toml tiene otros marcos u otras articulaciones (no digo "
                                            "cuáles", "agmen frame list robot.toml")
@@ -3222,7 +3222,7 @@ class TestMarcosEnLaSesion(JointsCase):
                                lambda c, m, real=agent.written_nodes: {k: {**v, "env": relleno} if k == "motor" else v
                                                                        for k, v in real(c, m).items()}):
             llena = self.mensaje()
-        self.assertEqual(set(llena["marcos"]), {"version", "robot"})
+        self.assertEqual(set(llena["marcos"]), {"version"})
         cli, fin = self.sesion(msg=llena)
         self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "distinto"), fin)   # llegó: difiere en env
         self.assertNotIn("marcos", fin["texto"])
@@ -3241,9 +3241,9 @@ class TestMarcosEnLaSesion(JointsCase):
         self.assertNotIn("marcos", self.avisos(cli)[0], "solo [[joints]]: su aviso ya dice qué puede pasar")
 
     def test_mal_formados_son_protocolo_con_texto_limpio(self):
-        malos = [None, 7, True, "m", [], {"version": 1}, {"version": "1", "robot": "r"},
-                 {"version": 5, "robot": "r", "frames": {}}, {"version": 5, "robot": "r", "\x1b[2J" * 5000: 1},
-                 {"version": 5, "robot": "r", "joints": {}, "topics": {}, "frames": {"\x1b[31m\n" * 5000: 7}}]
+        malos = [None, 7, True, "m", [], {"version": 0}, {"version": "1"},
+                 {"version": 5, "frames": {}}, {"version": 5, "\x1b[2J" * 5000: 1},
+                 {"version": 5, "joints": {}, "topics": {}, "frames": {"\x1b[31m\n" * 5000: 7}}]
         for malo in malos:
             with self.subTest(malo=repr(malo)[:80]):
                 cli, fin = self.abrir("", marcos(), marcos=malo)
@@ -3254,14 +3254,14 @@ class TestMarcosEnLaSesion(JointsCase):
                 self.assertTrue(self.espera(lambda: self.server.session is None, 30))
         # nombres raros y larguísimos, bien formados: difieren, y el texto sale limpio y corto
         raros = {f"\x1b[31m\r\nagmen │ FALSO {i}" * 40: {"parent": "\x07" * 300} for i in range(9)}
-        cli, fin = self.abrir("", marcos(), marcos={"version": 5, "robot": "\x1b", "joints": {}, "topics": {"\n": "\n"},
+        cli, fin = self.abrir("", marcos(), marcos={"version": 5, "joints": {}, "topics": {"\n": "\n"},
                                                     "frames": {**raros, "base_link": {}, "camara": {"parent": "\x07" * 2000}}})
         self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "distinto"), fin)
         self.assertFalse([c for c in fin["texto"] if not c.isprintable()], repr(fin["texto"]))
         self.assertLess(len(fin["texto"]), 2500)
         self.assertTrue(self.espera(lambda: self.server.session is None, 30))
         cli = self.conectar()   # medio carácter, con su escape JSON
-        cli.ch.send_body("sesion", json.dumps(self.mensaje(marcos={"version": 5, "robot": "\ud800", "joints": {},
+        cli.ch.send_body("sesion", json.dumps(self.mensaje(marcos={"version": 5, "joints": {},
                                                                    "topics": {}, "frames": {"\ud800": {}}})))
         self.assertTrue(cli.wait(cli.hay("sesion_error", codigo="distinto")), cli.msgs)
         self.sin_arrancar_nada()
