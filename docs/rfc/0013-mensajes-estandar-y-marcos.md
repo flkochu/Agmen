@@ -709,7 +709,8 @@ if not r:
 - **Guarda 10 s** de cada marco que escucha (como tf2) e **interpola** entre
   las dos muestras que rodean el instante pedido: en línea recta la posición y
   por el camino más corto la rotación (interpolación esférica, *slerp*). Un
-  marco fijo sirve para cualquier instante. **No extrapola.**
+  marco fijo sirve para cualquier instante. **No extrapola**, y tampoco
+  interpola sobre un hueco de más de 1 s ni entre dos publicadores (§5.4).
 - **Marcos lentos**: un marco puede declarar `hold_ms` (§3.6): su última
   muestra sigue valiendo ese tiempo. Es para transformaciones que cambian
   despacio, como `map → odom`, que llega una vez por segundo; sin esto, toda
@@ -729,7 +730,10 @@ if not r:
   responde "dónde está, visto desde el robot de ahora, lo que la cámara vio
   hace 80 ms" (lo que tf2 llama viajar en el tiempo).
 - **Sin red**: `Frames.from_recording(rec)` contesta las mismas consultas
-  sobre un `agmen.Recording`, para exportar datasets (requisito c).
+  sobre un `agmen.Recording`, para exportar datasets (requisito c). Si en la
+  grabación el tiempo vuelve a empezar, pide `segment=` (§5.4).
+- **`r.apply(puntos)` es para puntos**; `r.apply_vector(v)`, para velocidades,
+  fuerzas y normales (solo gira); `r.apply_pose(pose)`, para una `Pose`.
 
 **Nunca falla en silencio.** `r.reason` es uno de estos, con un texto que dice
 qué hacer:
@@ -743,6 +747,7 @@ qué hacer:
 | `UNKNOWN_FRAME` | `'lasr' no está en /frames. ¿Quisiste decir 'laser'?` |
 | `NO_TREE` | `nadie publica /frames: arranca con agmen run, o corre agmen frame publish robot.toml` |
 | `OTHER_CLOCK` | `/odom llega con reloj de simulación y este nodo usa el real` |
+| `QUEUE_FULL` (solo en lo que tira `@frames.on`) | `se juntaron más de 8 mensajes esperando (el más viejo, por NOT_YET): sube queue=` |
 
 ### 3.9 Los problemas conocidos de tf2, uno por uno
 
@@ -1003,6 +1008,60 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
 - Una grabación sin `/frames` se reproduce con un aviso: no hay con qué comparar. Un topic que
   ya no está en `[[joints]]` se reproduce declarando la lista de la grabación. Si solo cambian
   los marcos, es un aviso.
+
+### 5.4 Lo que quedó por decidir al consultar los marcos (bloque 4)
+
+Lo votó un consejo de tres agentes, por delegación de Adán, que puede revertirlo. Leyeron el
+código y probaron el historial: hallaron poses falsas que salían como buenas, y de ahí vienen
+las tres primeras reglas. Los casos están en `tests/vectors/marcos_consulta.json`, para que
+Python, C++ y JavaScript contesten lo mismo.
+
+**Lo que cambió.**
+
+| Qué | Votos | Por qué |
+|---|---|---|
+| **Un topic que mueve marcos tiene un dueño**: vale el primero que lo publica mientras siga hablando. Lo del otro se tira, se cuenta (`OTHER_SOURCE`) y se avisa. Si el dueño calla más de 1 s, pasa al otro y se vacía el historial. Nunca se interpola entre dos `source_id` | 3 de 3 | Con uno en x = 0 y otro en x = 100 contestaba x = 50, válida y con `age` 0. Y un `/odom` reiniciado que pasa de x = 8 a x = 0 contestaba x = 4 |
+| **No se interpola sobre un hueco** mayor que 1 s, o que el `hold_ms` del marco si es mayor: `NO_DATA`, con el hueco en el texto. `@frames.on` no lo espera | lo halló un votante; lo aceptó el orquestador | Si `/odom` callaba 5 s y pasaba de x = 0 a x = 10, contestaba x = 5 |
+| **Una grabación donde el tiempo vuelve a empezar** es un error que dice los tramos y pide `segment=`. Cada tramo va con su árbol | 2 de 3 | Un mismo instante pasa dos veces, y contestaba con el tramo equivocado sin decirlo |
+| Lo que `@frames.on` tira por cola llena lleva su propio motivo, `QUEUE_FULL`. `queue=8` se queda | sí (sin conteo anotado) | Se arregla subiendo `queue`, no esperando más |
+| `agmen frame echo` sigue la regla de `LATEST` | sí (sin conteo anotado) | Mostraba lo último de cada topic: una pose hecha con instantes distintos |
+| `r.apply_pose(pose)` y `r.apply_vector(v)`; un arreglo N×2 dice "agrega z = 0" | 2 de 3 | Pasar una velocidad por `apply` le suma la distancia entre los marcos, y no se nota |
+
+**Lo que se quedó como estaba: 3 votos de 3 en todo, salvo donde se dice.**
+
+- La función de `@frames.on` se despierta en su grupo con un datagrama local, para no cambiar
+  `Node`. En las cuentas del nodo sale como `AgmenInterno`.
+- `r.age` va del instante pedido (con `LATEST`, ahora) al dato más viejo que se usó: 0 si se
+  interpoló, `nan` si no se pudo contestar.
+- `LATEST` es un solo instante para todo el camino: el último que todos sus topics pueden
+  contestar, contando `hold_ms`.
+- De dos muestras con el mismo `t_data` vale la segunda.
+- Los 10 s se cuentan desde la última muestra de cada topic, con un tope de 20 000 por marco.
+- Al escuchar un topic se guarda el historial de todas sus articulaciones.
+- El `frame_id` del mensaje gana al `frame` de `robot.toml`, y su `timestamp`, a `t_data`. Si
+  no coinciden se avisa una vez y se cuentan (`frames.subscriptions()`).
+- `@frames.on` espera solo con `NO_TREE`, `NO_DATA` y `NOT_YET`; lo demás se tira enseguida.
+  Si su tiempo ya venció pero la transformación ya está, el mensaje se entrega.
+- `r.apply` devuelve lo mismo que recibe, y los arreglos en `float64`.
+- Con varios árboles en una grabación (o en un tramo) vale el último para todo, y el aviso dice
+  qué cambió (2 de 3; el tercero pedía que lo anterior a ese árbol fallara).
+- Un topic sin `frame`, con mensajes sin `frame_id`, da `UNKNOWN_FRAME`.
+
+**Detalles que salieron al escribirlo; no se han votado.**
+
+- El silencio del dueño también espera el `hold_ms` del marco si es mayor que 1 s: con 1 s
+  justo, un `map → odom` de 1 Hz cambiaría de dueño a cada rato. Se mide con la hora en que
+  llegan los mensajes, no con su `t_data`: dos relojes desfasados no parecen un silencio.
+- Dentro de un hueco tampoco vale `hold_ms`: es `NO_DATA` desde la muestra anterior.
+- En una grabación, un cambio de dueño no borra lo anterior: solo no se unen los dos lados.
+- Los tramos se cuentan desde 1. Uno empieza donde el `t_data` de `/frames`, o de un topic que
+  mueve marcos, retrocede más de 1 s. Se leen en el orden en que se grabaron: al reiniciarse
+  una simulación, el `log_time` también vuelve a empezar.
+
+**Para después.**
+
+- `max_age=` en `lookup`, para rechazar un `LATEST` demasiado viejo.
+- Una espera con tope para scripts, que no tienen `node.spin()`.
 
 ## 6. Las partes difíciles
 
