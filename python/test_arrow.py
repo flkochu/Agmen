@@ -366,6 +366,29 @@ class TestNumpyAlCrear(unittest.TestCase):
                "from agmen.clock import Clock\n"
                "assert 'numpy' not in sys.modules, 'numpy ya estaba importado antes de crear nada'\n")
 
+    @staticmethod
+    def _puertos(n: int) -> list[int]:
+        """`n` puertos distintos y libres en UDP y en TCP (un Subscriber usa los dos). Uno fijo no sirve: el sistema
+        se lo puede haber dado ya a otra conexión."""
+        import socket
+
+        abiertos, out = [], []
+        try:
+            while len(out) < n:
+                tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                abiertos += [tcp, udp]   # abiertos hasta tener todos: así no se repite ninguno
+                tcp.bind(("127.0.0.1", 0))
+                try:
+                    udp.bind(tcp.getsockname())
+                except OSError:
+                    continue
+                out.append(tcp.getsockname()[1])
+        finally:
+            for s in abiertos:
+                s.close()
+        return out
+
     def _numpy_tras(self, codigo: str) -> bool:
         import subprocess
 
@@ -375,19 +398,21 @@ class TestNumpyAlCrear(unittest.TestCase):
         return r.stdout.strip().splitlines()[-1] == "True"
 
     def test_arrow_lo_importa(self):
+        a, b, c = self._puertos(3)
         casos = {
-            "Subscriber": "s = agmen.Subscriber(Imagen, '127.0.0.1:47961'); s.close()",
-            "Publisher": "p = agmen.Publisher(Imagen, '127.0.0.1:47962'); p.close()",
-            "Node.on": "n = agmen.Node('x'); n.on(Imagen, '127.0.0.1:47963', lambda s: None); n.close()",
+            "Subscriber": f"s = agmen.Subscriber(Imagen, '127.0.0.1:{a}'); s.close()",
+            "Publisher": f"p = agmen.Publisher(Imagen, '127.0.0.1:{b}'); p.close()",
+            "Node.on": f"n = agmen.Node('x'); n.on(Imagen, '127.0.0.1:{c}', lambda s: None); n.close()",
         }
         for nombre, codigo in casos.items():
             with self.subTest(objeto=nombre):
                 self.assertTrue(self._numpy_tras(codigo), f"{nombre} de un tipo arrow no importó numpy")
 
     def test_compact_no_lo_importa(self):
-        codigo = ("s = agmen.Subscriber(Clock, '127.0.0.1:47964')\n"
-                  "p = agmen.Publisher(Clock, '127.0.0.1:47964')\n"
-                  "n = agmen.Node('x'); n.on(Clock, '127.0.0.1:47965', lambda s: None)\n"
+        a, b = self._puertos(2)
+        codigo = (f"s = agmen.Subscriber(Clock, '127.0.0.1:{a}')\n"
+                  f"p = agmen.Publisher(Clock, '127.0.0.1:{a}')\n"
+                  f"n = agmen.Node('x'); n.on(Clock, '127.0.0.1:{b}', lambda s: None)\n"
                   "p.publish(Clock(t=1)); s.receive(1.0)\n"
                   "n.close(); p.close(); s.close()")
         self.assertFalse(self._numpy_tras(codigo), "un tipo compact importó numpy")
