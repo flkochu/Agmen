@@ -19,7 +19,6 @@ import json
 import math
 import os
 import random
-import re
 import subprocess
 import sys
 import tempfile
@@ -34,7 +33,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import agmen  # noqa: E402
-from agmen import clock, frames as fr, frames_buffer as fb, frames_cmd as fc, frames_math as fm, frames_pub, msgs, pubsub, wire  # noqa: E402
+from agmen import clock, frames as fr, frames_buffer as fb, frames_cmd as fc, frames_math as fm  # noqa: E402
+from agmen import frames_pub, msgs, pubsub, wire  # noqa: E402
 from agmen import hub as hubmod  # noqa: E402
 from agmen.clock import Clock  # noqa: E402
 from agmen.frames import LATEST, FrameError, Frames  # noqa: E402
@@ -139,7 +139,19 @@ class TestVectores(Comparar):
                 b.wrong_type(p["topic"], p["wrong_type"])
             elif "sample" in p:
                 valor = [math.nan if x is None else x for x in p.get("pose", p.get("position"))]
-                b.add(p["sample"], int(p["t"]), p["clock"], p["source"], pose(valor) if "pose" in p else estado(valor))
+                b.add(p["sample"], int(p["t"]), p["clock"], p["source"], pose(valor) if "pose" in p else estado(valor),
+                      int(p.get("now", p["t"])))
+            elif "on" in p:
+                on = p["on"]
+                lista = fb.Waiting(int(on["max_wait"]), on["queue"],
+                                   lambda held, on=on: b.lookup(on["source"], on["target"], held.at))
+            elif "out" in p:
+                now = int(p.get("pump", p.get("now")))
+                if "message" in p:
+                    lista.add(p["message"], int(p["at"]), now)
+                salen = [{"id": h.item, "reason": r.reason, "text": r.text} for h, r in lista.pump(lambda now=now: now)]
+                self.assertEqual([{k: x[k] for k in y} for x, y in zip(salen, p["out"])] + salen[len(p["out"]):], p["out"],
+                                 donde)
             elif "counts" in p:
                 f = b.feed(p["counts"])
                 self.assertEqual((f.received, f.used, dict(f.discarded)), (p["received"], p["used"], p["discarded"]), donde)
@@ -156,7 +168,29 @@ class TestVectores(Comparar):
                     self.assertTrue(r.text.startswith(p.get("starts", "")), f"{donde}\n{r}")
                 elif "translation" in p:
                     self.igual(r, p["translation"], p["rotation"], p["age"], p["held"], donde, tol)
+                    self.usos(r, p, donde, tol)
         return motivos
+
+    def usos(self, r, p, donde, tol):
+        for que in ("apply", "apply_vector"):
+            if que in p:
+                for x, y in zip(getattr(r, que)(tuple(p[que][0])), p[que][1], strict=True):
+                    self.assertAlmostEqual(x, y, delta=tol, msg=donde)
+        if "apply_pose" in p:
+            entra, sale = p["apply_pose"]
+            q = r.apply_pose(pose(entra))
+            self.assertIsInstance(q, msgs.Pose)
+            t = msgs.Transform(translation=q.position, rotation=q.orientation)
+            self.igual(fb.FrameResult(fm.pose_of(t), 0.0), sale[:3], sale[3:], 0.0, False, donde, tol)
+
+    def test_tramos(self):
+        data = json.loads((VECTORS / "marcos_consulta.json").read_text(encoding="utf-8"))
+        self.assertGreater(len(data["tramos"]), 8)
+        for caso in data["tramos"]:
+            with self.subTest(caso["nombre"]):
+                entran = [(t, None if x is None else int(x), f, int(now)) for t, x, f, now in caso["mensajes"]]
+                self.assertEqual([{"ranges": x.ranges, "first": str(x.first), "last": str(x.last)}
+                                  for x in fb.split_restarts(entran, caso["silence"])], caso["tramos"])
 
     @staticmethod
     def preguntar(b, source, target, now, at=None, source_time=None, target_time=None, fixed=None):
@@ -182,9 +216,9 @@ class TestVectores(Comparar):
                 return [parecido(x, y, f"{donde}[{i}]") for i, (x, y) in enumerate(zip(a, b))]
             self.assertEqual(a, b, donde)
 
-        hechos = json.loads(json.dumps([c.caso for c in generador().casos()]))
-        parecido(json.loads((VECTORS / "marcos_consulta.json").read_text(encoding="utf-8"))["casos"], hechos,
-                 "corre: python tests/vectors/generar_marcos.py")
+        g, archivo = generador(), json.loads((VECTORS / "marcos_consulta.json").read_text(encoding="utf-8"))
+        for clave, hechos in (("casos", [c.caso for c in g.casos()]), ("tramos", list(g.tramos()))):
+            parecido(archivo[clave], json.loads(json.dumps(hechos)), "corre: python tests/vectors/generar_marcos.py")
 
 
 @unittest.skipIf(np is None, "necesita NumPy")
@@ -200,11 +234,16 @@ class TestContraElOraculo(Comparar):
             o, b = g.Oraculo(tree, grabacion), fb.Buffer(keep=None if grabacion else fb.HISTORY_NS, recorded=grabacion)
             b.set_tree(arbol(tree))
             nombres, relojes = [f["name"] for f in tree["frames"]], {t: 0 for t in g.topics(tree)}
+            fuentes = {t: 1 for t in relojes}
             for n in nombres:
                 b.lookup(n, "m0", 0)
             for vuelta in range(300):
                 for topic in relojes:
-                    relojes[topic] += rng.choice((2, 10, 40, 120)) * 1_000_000
+                    relojes[topic] += rng.choice((2, 10, 40, 120)) * 1_000_000 if rng.random() < 0.99 else rng.choice(
+                        (SEC, SEC + 1, 700_000_000, 1_600_000_000))
+                    if rng.random() < 0.01:                  # otro nodo lo publica desde ahora: el de antes calló
+                        fuentes[topic] += 1
+                    otra = rng.random() < 0.05               # uno de más, con su propio reloj
                     atras = 0
                     if rng.random() < 0.1:                   # desorden, justo en el borde de 1 s, o un reinicio
                         atras = rng.choice((1, SEC, SEC + 1, rng.randrange(SEC))) if rng.random() < 0.2 else rng.randrange(
@@ -213,13 +252,15 @@ class TestContraElOraculo(Comparar):
                     if atras > SEC:
                         relojes[topic] = t
                     valor = g.valor_al_azar(rng, tree, topic, 0.03)
-                    o.add(topic, t, valor)
-                    b.add(topic, t, 0, 1, pose(valor) if topic != "/estado" else estado(valor))
+                    fuente, ahora = 1000 if otra else fuentes[topic], relojes[topic]
+                    t += rng.choice((0, 100 * SEC, -100 * SEC)) if otra else 0
+                    o.add(topic, t, valor, fuente, ahora)
+                    b.add(topic, t, 0, fuente, pose(valor) if topic != "/estado" else estado(valor), ahora)
                 if vuelta % 60 == 59:
                     for _ in range(12):
                         contestadas += self.comparar(rng, o, b, nombres, max(relojes.values(), default=SEC), motivos)
         self.assertGreater(contestadas, 700)
-        self.assertGreater(min(motivos["NOT_YET"], motivos["TOO_OLD"]), 50)
+        self.assertGreater(min(motivos["NOT_YET"], motivos["TOO_OLD"], motivos["NO_DATA"]), 50)
 
     def comparar(self, rng, o, b, nombres, fin, motivos) -> bool:
         source, target = rng.choice(nombres), rng.choice(nombres)
@@ -273,6 +314,28 @@ class TestResultado(unittest.TestCase):
         for malo in [(1, 2)], [(1, 2, 3, 4)], (1, 2):
             with self.assertRaisesRegex(ValueError, "3 números"):
                 self.r.apply(malo)
+        with self.assertRaisesRegex(ValueError, r"\(1, 2\). Agrega z = 0"):
+            self.r.apply([(1, 2)])
+
+    def test_vectores_y_poses(self):
+        """Una velocidad solo gira; una pose se compone."""
+        self.cerca(self.r.apply_vector((1, 0, 0)), (0, 1, 0))
+        self.cerca(self.r.apply_vector([(1, 0, 0), (0, 0, 2)])[1], (0, 0, 2))
+        v = self.r.apply_vector(msgs.Vector3(1.0, 0.0, 0.0))
+        self.assertIsInstance(v, msgs.Vector3)
+        self.cerca((v.x, v.y, v.z), (0, 1, 0))
+        p = self.r.apply(msgs.Vector3(1.0, 0.0, 0.0))
+        self.cerca((p.x, p.y, p.z), (1, 3, 3))
+        aqui = pose([1, 0, 0, 0, 0, math.sqrt(0.5), math.sqrt(0.5)])
+        for entra in (aqui, msgs.Odometry(pose=aqui), msgs.Transform(aqui.position, aqui.orientation)):
+            q = self.r.apply_pose(entra)
+            self.assertIsInstance(q, msgs.Pose)
+            self.cerca((q.position.x, q.position.y, q.position.z), (1, 3, 3))
+            self.assertAlmostEqual(abs(q.orientation.z), 1.0)              # 90° + 90°
+        with self.assertRaisesRegex(ValueError, "NaN"):
+            self.r.apply_pose(pose([math.nan, 0, 0, 0, 0, 0, 1]))
+        with self.assertRaisesRegex(TypeError, "va una Pose"):
+            self.r.apply_pose((1, 2, 3))
 
     @unittest.skipIf(np is None, "necesita NumPy")
     def test_apply_con_numpy(self):
@@ -288,6 +351,9 @@ class TestResultado(unittest.TestCase):
         for malo in (np.zeros((3, 2)), np.zeros(4), np.array(1.0)):
             with self.assertRaisesRegex(ValueError, "última dimensión"):
                 self.r.apply(malo)
+        with self.assertRaisesRegex(ValueError, r"mide \(3, 2\).*Agrega z = 0: np.column_stack"):
+            self.r.apply(np.zeros((3, 2)))
+        np.testing.assert_allclose(self.r.apply_vector(np.eye(3)), [[0, 1, 0], [-1, 0, 0], [0, 0, 1]], atol=1e-12)
 
     def test_sin_respuesta(self):
         r = fb.FrameResult(reason="NO_PATH", text="no hay camino")
@@ -295,6 +361,9 @@ class TestResultado(unittest.TestCase):
         self.assertIsNone(r.transform)
         with self.assertRaisesRegex(FrameError, "NO_PATH: no hay camino"):
             r.apply([(0, 0, 0)])
+        for f in (r.apply_vector, r.apply_pose):
+            with self.assertRaises(FrameError):
+                f((0, 0, 0))
         self.assertIn("NO_PATH", repr(r))
         self.assertEqual((self.r.reason, self.r.text), ("", ""))
         self.assertIsInstance(self.r.transform, msgs.Transform)
@@ -357,7 +426,7 @@ class TestHistorial(unittest.TestCase):
         h = fb.History(True, fb.HISTORY_NS)
         for i in range(3 * fb.MAX_SAMPLES):
             h.add(i, 0.0)
-        times, _, start, n = h.view()
+        times, _, start, n, _ = h.view()
         self.assertEqual((n - start, times[n - 1]), (fb.MAX_SAMPLES, 3 * fb.MAX_SAMPLES - 1))
         self.assertLess(n, 2 * fb.MAX_SAMPLES + 2)
 
@@ -614,6 +683,36 @@ class TestEnVivo(EnVivo):
         self.assertIn("/odom llega con reloj de simulación y este nodo usa el real", frames.lookup(**q).text)
         self.assertEqual(frames.topics()[0].discarded.keys(), {"WRONG_TYPE", "OTHER_CLOCK"})
 
+    def test_dos_nodos_mueven_el_mismo_marco(self):
+        """Uno en x = 0 y otro en x = 100: antes contestaba 50, con age 0."""
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        q = dict(source="base_link", target="odom")
+        uno, dos = (self.abrir(agmen.Publisher(msgs.Odometry, "/odom")) for _ in range(2))
+        self.assertTrue(esperar(lambda: (frames.lookup(at=LATEST, **q), uno.subscribers and dos.subscribers)[1]))
+        fin, xs = time.monotonic() + 0.6, set()
+        while time.monotonic() < fin:
+            uno.publish(msgs.Odometry())
+            time.sleep(0.005)
+            dos.publish(msgs.Odometry(pose=pose([100, 0, 0, 0, 0, 0, 1])))
+            time.sleep(0.005)
+            for at in (LATEST, clock.now_ns() - 15_000_000):
+                r = frames.lookup(at=at, **q)
+                if r:
+                    xs.add(r.transform.translation.x)
+        self.assertEqual(xs, {0.0})
+        self.assertIn("dos nodos publican /odom, de donde sale base_link: uso el primero que llegó", self.err.getvalue())
+        self.assertGreater(frames.topics()[0].discarded["OTHER_SOURCE"], 10)
+        # Se calla el primero: pasa al otro después de 1 s, con el historial vacío
+        def seguir():
+            dos.publish(msgs.Odometry(pose=pose([100, 0, 0, 0, 0, 0, 1])))
+            r = frames.lookup(at=LATEST, **q)
+            return r.transform.translation.x == 100.0
+        t0 = time.monotonic()
+        self.assertTrue(esperar(seguir))
+        self.assertGreater(time.monotonic() - t0, 0.9)
+        self.assertIn("ahora lo publica otro: vacié el historial de base_link", self.err.getvalue())
+
     def test_un_arbol_que_mando_cualquiera(self):
         """"0.0.0.0:7999" abriría un puerto, y "*" escucharía todo: ese marco queda fuera, con lo que cuelga, y se dice."""
         _, frames = self.nodo()
@@ -813,8 +912,26 @@ class TestEsperar(EnVivo):
             self.assertEqual([v[0] for v in vistos], [t + k * 1_000_000 for k in range(13, 21)])   # los más nuevos
 
         self.correr(node, datos)
-        self.assertEqual(frames.subscriptions()[0].dropped, {"NOT_YET": 12})
-        self.assertIn("se juntaron más de 8 mensajes", self.err.getvalue())
+        self.assertEqual(frames.subscriptions()[0].dropped, {"QUEUE_FULL": 12})
+        self.assertRegex(self.err.getvalue(), r"tiró un mensaje. QUEUE_FULL: se juntaron más de 8 mensajes esperando \(el más "
+                                              r"viejo, por NOT_YET\): sube queue=\. Los que sigan")
+        interno = [s.type for s in node.subscriptions() if s.where.startswith("127.")]
+        self.assertEqual(interno, ["AgmenInterno"])
+
+    def test_un_hueco_no_se_espera(self):
+        node, frames, vistos = self.preparar(max_wait=30.0)
+
+        def datos():
+            self.listo(frames)
+            t = clock.now_ns()
+            self.mover(t)
+            self.mover(t + 5 * SEC)
+            self.escanear(t + 2 * SEC)
+            self.assertTrue(esperar(lambda: frames.subscriptions()[0].dropped == {"NO_DATA": 1}, 2))
+
+        self.correr(node, datos)
+        self.assertEqual(vistos, [])
+        self.assertRegex(self.err.getvalue(), r"NO_DATA: entre t = .* no llegó nada que sirva de /odom \(5\.0 s\)")
 
     def test_lo_que_no_se_arregla_esperando(self):
         """Un marco que no existe no se guarda max_wait: se tira ya, con la sugerencia."""
@@ -867,6 +984,7 @@ class TestEsperar(EnVivo):
         dicho = self.err.getvalue()
         self.assertIn("su timestamp y su t_data difieren 1000.0 ms", dicho)
         self.assertIn("el mensaje dice frame_id = 'camara' y robot.toml dice frame = 'laser'", dicho)
+        self.assertEqual(frames.subscriptions()[0].warnings, {"TIMESTAMP": 1, "FRAME_ID": 1})
         self.assertIn("/frames no dice en qué marco están medidos los datos de /sin_marco", dicho)
 
     def test_en_el_grupo_del_usuario(self):
@@ -987,8 +1105,9 @@ class TestEsperar(EnVivo):
 
 
 class TestGrabacion(EnVivo):
-    def grabar(self, eventos) -> str:
-        """Un .mcap con `eventos` [(topic, t, mensaje, reloj, fuente)], en ese orden. log_time: un segundo entre cada uno."""
+    def grabar(self, eventos, horas=None) -> str:
+        """Un .mcap con `eventos` [(topic, t, mensaje, reloj, fuente)], en ese orden. `horas`: el log_time de cada uno (si no,
+        un segundo entre cada uno)."""
         from agmen import _mcap
 
         d = tempfile.TemporaryDirectory()
@@ -999,13 +1118,56 @@ class TestGrabacion(EnVivo):
             c = type(m)
             if topic not in canales:
                 canales[topic] = w.add_channel(topic, "agmen", w.add_schema(c.LAYOUT.name, "agmen", c.SCHEMA_TEXT.encode()))
-            w.add_message(canales[topic], (i + 1) * SEC, t, i, paquete(m, topic, t, *resto))
+            w.add_message(canales[topic], horas[i] if horas else (i + 1) * SEC, t, i, paquete(m, topic, t, *resto))
         w.close()
         return path
 
-    def abrir_grabacion(self, eventos):
+    def abrir_grabacion(self, eventos, segment=None):
         rec = self.abrir(agmen.Recording(self.grabar(eventos)))
-        return Frames.from_recording(rec)
+        return Frames.from_recording(rec, segment)
+
+    def test_el_tiempo_vuelve_a_empezar(self):
+        """La simulación se reinició a media grabación: el mismo instante pasa dos veces. No contesta el tramo equivocado."""
+        otro = json.loads(json.dumps(ROBOT))
+        otro["frames"][3]["translation"], otro["version"] = [7.0, 0.0, 0.0], 2
+        eventos = []
+        for d, x, n in ((ROBOT, 0, 20), (otro, 50, 10)):
+            for k in range(n):
+                if k % 5 == 0:
+                    eventos.append(("/frames", k * SEC // 5, arbol(d), 1))
+                eventos.append(("/odom", k * SEC // 5, msgs.Odometry(pose=pose([x + k, 0, 0, 0, 0, 0, 1])), 1))
+        eventos.insert(-10, ("/imu", 0, msgs.Imu(), 1))
+        for hora in ("vuelve", "sigue"):                     # el log_time de quien grabó con el reloj del robot, o con otro
+            with self.subTest(hora):
+                path = self.grabar(eventos, horas=[t for _, t, *_ in eventos] if hora == "vuelve" else None)
+                rec = self.abrir(agmen.Recording(path))
+                with self.assertRaises(ValueError) as e:
+                    Frames.from_recording(rec)
+                self.assertEqual(str(e.exception), "en r.mcap el tiempo vuelve a empezar y trae 2 tramos: 1, de t = 0.000 s a "
+                                                   "t = 3.800 s; 2, de t = 0.000 s a t = 1.800 s. Di cuál quieres: "
+                                                   "Frames.from_recording(rec, segment=1)")
+                for i, x0, laser, fin in ((1, 0, 0.1, 19), (2, 50, 7.0, 9)):
+                    g = Frames.from_recording(rec, segment=i)
+                    r = g.lookup(source="laser", target="odom", at=SEC // 10)
+                    self.assertAlmostEqual(r.transform.translation.x, x0 + 0.5 + laser)
+                    r = g.lookup(source="base_link", target="odom", at=LATEST)
+                    self.assertEqual(r.transform.translation.x, x0 + fin)
+                    self.assertEqual(g.topics()[0].discarded, {})
+                self.assertEqual(self.err.getvalue(), "")
+                for malo, error in ((0, ValueError), (3, ValueError), (True, TypeError), ("1", TypeError)):
+                    with self.assertRaises(error):
+                        Frames.from_recording(rec, segment=malo)
+        g = self.abrir_grabacion(eventos[:10], segment=1)
+        self.assertTrue(g.lookup(source="base_link", target="odom", at=0))
+        with self.assertRaisesRegex(ValueError, "trae un solo tramo: 1"):
+            self.abrir_grabacion(eventos[:10], segment=2)
+
+    def test_un_tramo_sin_arbol(self):
+        g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/odom", 9 * SEC, msgs.Odometry()),
+                                  ("/odom", SEC, msgs.Odometry())], segment=2)
+        r = g.lookup(source="base_link", target="odom", at=SEC)
+        self.assertEqual(r.reason, "NO_TREE")
+        self.assertIn("el tramo 2 de la grabación no trae /frames", r.text)
 
     def test_una_grabacion_en_simulacion(self):
         """El reloj de la grabación es el de su /frames. Y no hay tope de 10 s."""
@@ -1028,7 +1190,8 @@ class TestGrabacion(EnVivo):
         q = dict(source="laser", target="base_link", at=0)
         g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/frames", SEC, arbol(otro))])
         self.assertEqual(g.lookup(**q).transform.translation.x, 7.0)
-        self.assertIn("la grabación trae 2 árboles distintos en /frames: uso el último", self.err.getvalue())
+        self.assertRegex(self.err.getvalue(), "la grabación trae 2 árboles distintos en /frames: uso el último para todas las "
+                                              "consultas. Cambió: .*'laser'")
         g = self.abrir_grabacion([("/frames", 0, arbol(d), 0, f) for d, f in ((ROBOT, 1), (otro, 2), (ROBOT, 1), (otro, 2))])
         self.assertEqual(g.lookup(**q).transform.translation.x, 0.1)
 

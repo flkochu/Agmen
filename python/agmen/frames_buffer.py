@@ -11,12 +11,22 @@ y se comparan con tests/vectors/marcos_consulta.json.
 Reglas del historial, por topic (todo con el t_data de los mensajes, en ns):
 
 - Se guardan `HISTORY_NS` hasta la última muestra, y la anterior a ese borde, para poder interpolar justo en él.
+- Un topic tiene un dueño: el primer source_id que llegó, mientras siga hablando. Lo de otro se descarta y se cuenta. Si el
+  dueño calla más de `SILENCE_NS` (o del hold_ms del marco, si es mayor), pasa al otro y se vacía el historial. Eso se mide
+  con la hora en que llegan (`now`), no con el t_data: dos relojes desfasados no parecen un silencio.
 - Con el mismo t que la última, la reemplaza. Un poco más vieja (hasta `RESTART_NS`): se descarta y se cuenta. Más vieja que
   eso: quien publica se reinició, se vacía el historial del topic y entra.
 - Un número que no vale (NaN, un cuaternión que no mide 1) no entra; en un JointState, solo en el marco de esa articulación.
+- Se interpola entre dos muestras seguidas del mismo dueño, si no hay entre ellas un hueco mayor que `GAP_NS` (o que el
+  hold_ms del marco, si es mayor). En una muestra exacta siempre se contesta.
+- Con una grabación (`keep` = None) no se tira lo anterior cuando cambia el dueño: queda una marca que no se interpola.
 
 Un hilo mete muestras (add, set_tree) y cualquiera consulta. Consultar no toma ningún candado, salvo la primera vez que se
 pide un camino: el historial solo crece por el final, y cuando se recorta o se vacía se cambia por otro entero.
+
+EN C++ ESO NO BASTA: aquí funciona porque el GIL ordena cada append, y porque quien lee la lista vieja la mantiene viva. En
+C++, `add` y la consulta toman el mismo candado, corto: solo lo que tarda en copiar las muestras que rodean el instante (dos
+por marco del camino). La cuenta y los textos van fuera de él.
 """
 
 from __future__ import annotations
@@ -32,22 +42,28 @@ from dataclasses import dataclass, field
 from . import frames_math as fm
 from . import wire
 from .frames_math import FrameError
-from .msgs import Quaternion, Transform, Vector3
+from .msgs import Pose, Quaternion, Transform, Vector3
 
 SEC = 1_000_000_000
 HISTORY_NS = 10 * SEC             # cuánto se guarda de cada marco (como tf2)
 RESTART_NS = 1 * SEC              # retroceder más que esto es un reinicio; menos, un paquete en desorden (§3.9)
 MAX_SAMPLES = 20_000              # tope por marco, por si el tiempo casi no avanza: 10 s a 2 kHz
 COMPACT = 1024                    # muestras ya vencidas que se juntan antes de recortar la lista
+GAP_NS = 1 * SEC                  # entre dos muestras más separadas que esto no se interpola (o que hold_ms, si es mayor)
+SILENCE_NS = 1 * SEC              # el dueño de un topic que calla más que esto lo pierde (o que hold_ms, si es mayor)
+TREE_SILENCE_NS = 2_500_000_000   # lo mismo para /frames, que sale una vez por segundo
+SETTLE_NS = 5 * SEC               # tramos: cuánto tardan todos en volver a empezar después del primero
 RATE_SAMPLES = 50                 # con cuántas de las últimas se calcula a qué ritmo llega
 STOPPED_NS = 1 * SEC              # sin llegar más que esto (y que 5 periodos): se detuvo
 SLOW_HZ = 5.0                     # a este ritmo o menos, el texto sugiere hold_ms
-SOURCES = 8                       # cuántos source_id anteriores se recuerdan por topic
 
 NO_TREE, UNKNOWN_FRAME, NO_PATH = "NO_TREE", "UNKNOWN_FRAME", "NO_PATH"
 NO_DATA, OTHER_CLOCK, TOO_OLD, NOT_YET = "NO_DATA", "OTHER_CLOCK", "TOO_OLD", "NOT_YET"
+WAITING = (NO_TREE, NO_DATA, NOT_YET)     # los motivos que se pueden arreglar esperando (menos un hueco: ver waits)
+QUEUE_FULL = "QUEUE_FULL"         # un mensaje de @frames.on que se tiró porque su cola se llenó
 # Por qué se descarta una muestra (además de OTHER_CLOCK): TopicStats.discarded
-OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE = "OUT_OF_ORDER", "BAD_SAMPLE", "WRONG_TYPE"
+OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE, OTHER_SOURCE = "OUT_OF_ORDER", "BAD_SAMPLE", "WRONG_TYPE", "OTHER_SOURCE"
+COUNTED = " Los que sigan se cuentan sin repetirlo (frames.topics())"     # cómo termina el aviso de algo descartado
 
 CLOCK_NAMES = {wire.CLOCK_REAL: "real", wire.CLOCK_SIM: "de simulación", wire.CLOCK_REPLAY: "de reproducción"}
 # Cómo termina el texto cuando la salida es esperar. A quien ya está en @frames.on se le quita (without_wait).
@@ -81,25 +97,39 @@ def without_wait(text: str) -> str:
     return text
 
 
+class _Gap(FrameError):
+    """NO_DATA por un hueco en los datos: no se arregla esperando."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(NO_DATA, text)
+
+
+def waits(e: "FrameError | FrameResult") -> bool:
+    """¿Se puede arreglar esperando?"""
+    return e.reason in WAITING and not (isinstance(e, _Gap) or getattr(e, "_gap", False))
+
+
 # --- El resultado -----------------------------------------------------------------------------------------------
 
 class FrameResult:
     """Lo que contesta una consulta. Es verdadero si se pudo contestar:
 
-        transform   lleva los puntos de source a target (agmen.msgs.Transform); None si no se pudo
-        apply(p)    los puntos, vistos desde target
-        age         segundos entre el instante pedido (con LATEST, ahora) y el dato más viejo que se usó. 0 si se
-                    interpoló o todo el camino es fijo; nan si no se pudo contestar
-        held        True si un marco con hold_ms usó su última muestra, ya pasada
-        reason      "" o el motivo: NOT_YET, TOO_OLD, NO_DATA, NO_PATH, UNKNOWN_FRAME, NO_TREE, OTHER_CLOCK
-        text        el motivo en palabras, y qué hacer
+        transform        lleva los puntos de source a target (agmen.msgs.Transform); None si no se pudo
+        apply(p)         puntos: los gira y los mueve
+        apply_vector(v)  velocidades, fuerzas, normales: solo los gira
+        apply_pose(p)    una Pose medida en source, vista desde target
+        age              segundos entre el instante pedido (con LATEST, ahora) y el dato más viejo que se usó. 0 si se
+                         interpoló o todo el camino es fijo; nan si no se pudo contestar
+        held             True si un marco con hold_ms usó su última muestra, ya pasada
+        reason           "" o el motivo: NOT_YET, TOO_OLD, NO_DATA, NO_PATH, UNKNOWN_FRAME, NO_TREE, OTHER_CLOCK
+        text             el motivo en palabras, y qué hacer
     """
 
-    __slots__ = ("transform", "age", "held", "reason", "text", "_rigid")
+    __slots__ = ("transform", "age", "held", "reason", "text", "_rigid", "_gap")
 
     def __init__(self, rigid: fm.Rigid | None = None, age: float = math.nan, held: bool = False, reason: str = "",
-                 text: str = "") -> None:
-        self._rigid, self.age, self.held, self.reason, self.text = rigid, age, held, reason, text
+                 text: str = "", gap: bool = False) -> None:
+        self._rigid, self.age, self.held, self.reason, self.text, self._gap = rigid, age, held, reason, text, gap
         self.transform = None if rigid is None else Transform(Vector3(*rigid.translation), Quaternion(*rigid.rotation))
 
     def __bool__(self) -> bool:
@@ -110,19 +140,48 @@ class FrameResult:
             return f"<FrameResult {self.reason}: {self.text}>"
         return f"<FrameResult {self.transform!r}, age={self.age:.3f}{', held' if self.held else ''}>"
 
+    @classmethod
+    def _failed(cls, e: FrameError) -> "FrameResult":
+        return cls(reason=e.reason, text=str(e.text), gap=isinstance(e, _Gap))
+
     def apply(self, points):
-        """Los puntos de source, vistos desde target: un punto (x, y, z), una lista de puntos, o un arreglo de NumPy con
-        x, y, z en su última dimensión (N×3). Devuelve lo mismo que recibe; el arreglo, en float64. FrameError si la
-        consulta no se pudo contestar."""
+        """PUNTOS de source, vistos desde target: los gira y los mueve. Para velocidades, fuerzas o normales usa
+        apply_vector; para una pose, apply_pose.
+
+        Recibe un punto (x, y, z) o un Vector3, una lista de puntos, o un arreglo de NumPy con x, y, z en su última
+        dimensión (N×3). Devuelve lo mismo que recibe; el arreglo, en float64. FrameError si la consulta no se pudo
+        contestar."""
+        return self._each("apply", points, self._solved())
+
+    def apply_vector(self, vectors):
+        """VECTORES medidos en los ejes de source (velocidades, fuerzas, normales), en los de target: solo los gira. Recibe y
+        devuelve lo mismo que apply. No suma el movimiento de un marco respecto al otro."""
+        return self._each("apply_vector", vectors, fm.Rigid((0.0, 0.0, 0.0), self._solved().rotation))
+
+    def apply_pose(self, pose) -> Pose:
+        """Una POSE medida en source (Pose, Transform, o la de un Odometry), vista desde target."""
+        try:
+            t = fm.compose(self._solved(), fm.pose_of(pose))
+        except AttributeError:
+            raise TypeError(f"apply_pose: va una Pose, un Transform o un Odometry; llegó {pose!r}") from None
+        return Pose(Vector3(*t.translation), Quaternion(*fm.unit(t.rotation)))
+
+    def _solved(self) -> fm.Rigid:
         if self._rigid is None:
             raise FrameError(self.reason, self.text)
+        return self._rigid
+
+    @staticmethod
+    def _each(who: str, points, rigid: fm.Rigid):
+        if isinstance(points, Vector3):
+            return Vector3(*fm.apply(rigid, (points.x, points.y, points.z)))
         np = sys.modules.get("numpy")                    # si no lo cargaste, no puede ser un arreglo suyo
         if np is not None and isinstance(points, np.ndarray):
             if points.ndim == 0 or points.shape[-1] != 3:
-                raise ValueError(f"apply: el arreglo mide {points.shape} y su última dimensión debe ser 3 (x, y, z)")
-            q = self._rigid.rotation
-            columns = np.array([fm.rotate(q, axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))])
-            return points.astype(np.float64) @ columns + np.array(self._rigid.translation)
+                flat = ". Agrega z = 0: np.column_stack((p, np.zeros(len(p))))" if points.ndim and points.shape[-1] == 2 else ""
+                raise ValueError(f"{who}: el arreglo mide {points.shape} y su última dimensión debe ser 3 (x, y, z){flat}")
+            columns = np.array([fm.rotate(rigid.rotation, axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))])
+            return points.astype(np.float64) @ columns + np.array(rigid.translation)
         points = list(points)
         if not points:
             return []
@@ -130,18 +189,47 @@ class FrameResult:
         out = []
         for p in [points] if alone else points:
             if len(p) != 3:
-                raise ValueError(f"apply: un punto son 3 números (x, y, z); llegó {p!r}")
-            out.append(fm.apply(self._rigid, p))
+                raise ValueError(f"{who}: va con 3 números (x, y, z); llegó {p!r}" + (
+                    ". Agrega z = 0" if len(p) == 2 else ""))
+            out.append(fm.apply(rigid, p))
         return out[0] if alone else out
+
+
+# --- Un topic, un dueño -----------------------------------------------------------------------------------------
+
+class Owner:
+    """De quién es un topic: el primer source_id que llegó, mientras siga hablando. La usan Buffer y split_restarts."""
+
+    __slots__ = ("source", "heard", "rival")
+
+    def __init__(self) -> None:
+        self.source: int | None = None
+        self.heard = 0                                   # cuándo llegó lo último del dueño
+        self.rival = False                               # ¿llegó algo de otro desde entonces?
+
+    def takes(self, source: int, now: int, silence: int) -> bool | None:
+        """¿Se usa lo que llegó de `source`? True, o False si el dueño es otro. None: se usa, y el dueño acaba de cambiar.
+        `now`: cuándo llegó. Un salto hacia atrás de la hora (la simulación empezó otra vez) también es un silencio."""
+        if source != self.source:
+            if self.source is not None:
+                if abs(now - self.heard) <= silence:
+                    self.rival = True
+                    return False
+                self.source, self.heard, self.rival = source, now, False
+                return None
+            self.source = source
+        self.heard = now
+        return True
 
 
 # --- El historial -----------------------------------------------------------------------------------------------
 
 class _Block:
-    __slots__ = ("times", "values", "start")
+    __slots__ = ("times", "values", "start", "breaks")
 
     def __init__(self, times, values) -> None:
         self.times, self.values, self.start = times, values, 0
+        self.breaks: list[int] = []                      # la hora de la primera muestra de cada dueño nuevo (grabaciones)
 
 
 class History:
@@ -156,6 +244,13 @@ class History:
 
     def clear(self) -> None:
         self.block = _Block(array("q"), array("d") if self.numbers else [])
+
+    def new_owner(self) -> None:
+        """Lo que siga es de otro: en vivo se vacía; en una grabación, queda una marca."""
+        if self.keep is not None:
+            self.clear()
+        elif self.block.values:
+            self.block.breaks.append(self.block.times[-1] + 1)
 
     def add(self, t: int, value) -> None:
         """`t` nunca es menor que el último (lo cuida Buffer.add)."""
@@ -177,9 +272,9 @@ class History:
             b.start = start
 
     def view(self) -> tuple:
-        """(tiempos, valores, primera, cuántas): lo que hay ahora. Lo que entre después no la cambia."""
+        """(tiempos, valores, primera, cuántas, cambios de dueño): lo que hay ahora. Lo que entre después no la cambia."""
         b = self.block
-        return b.times, b.values, b.start, len(b.values)
+        return b.times, b.values, b.start, len(b.values), b.breaks
 
 
 @dataclass
@@ -208,11 +303,15 @@ class Feed:
     wrong: str = ""               # el tipo que trae, si no es el que va
     clock: int | None = None      # el reloj de lo último, si no es el de este nodo
     last: int | None = None       # el t_data de lo último que entró
-    source: int | None = None
-    before: deque = field(default_factory=lambda: deque(maxlen=SOURCES))
+    owner: Owner = field(default_factory=Owner)
     received: int = 0
     used: int = 0
     discarded: Counter = field(default_factory=Counter)
+
+    @property
+    def silence(self) -> int:
+        """Cuánto calla su dueño antes de perderlo."""
+        return max([SILENCE_NS, *(t.hold for t in self.tracks)])
 
     @property
     def moves(self) -> str:
@@ -278,6 +377,10 @@ class Buffer:
         state = self._state
         return state.where.get(topic) if state is not None else None
 
+    def path(self, source: str, target: str) -> fm.Path:
+        """El camino entre dos marcos; desde ahora se piden sus topics. FrameError si no hay."""
+        return self._plan(source, target).path
+
     def _plan(self, source: str, target: str) -> _Plan:
         state = self._state
         if state is None:
@@ -328,8 +431,8 @@ class Buffer:
         count = moved[0][3]
         feed = Feed(topic, count)
         if old is not None and old.count == count:       # sus cuentas siguen
-            feed = Feed(topic, count, [], old.note, old.detail, old.wrong, old.clock, old.last, old.source, old.before,
-                        old.received, old.used, old.discarded)
+            feed = Feed(topic, count, [], old.note, old.detail, old.wrong, old.clock, old.last, old.owner, old.received,
+                        old.used, old.discarded)
         histories = {(t.frame.name, t.key): t for t in old.tracks} if old is not None and old.count == count else {}
         for f, key, index, n in moved:
             if n != count:                               # un topic con una pose y articulaciones a la vez: gana el primero
@@ -353,8 +456,9 @@ class Buffer:
         state = self._state
         return state.feeds.get(topic) if state is not None else None
 
-    def add(self, topic: str, t: int, clock: int, source: int, message) -> bool:
-        """Una muestra de `topic`: un Odometry, Pose, Transform o JointState (Feed.needs). `t`: su t_data. True si entró."""
+    def add(self, topic: str, t: int, clock: int, source: int, message, now: int | None = None) -> bool:
+        """Una muestra de `topic`: un Odometry, Pose, Transform o JointState (Feed.needs). `t`: su t_data; `now`: la hora de
+        aquí a la que llegó (si no se da, `t`). True si entró."""
         feed = self.feed(topic)
         if feed is None:
             return False
@@ -363,7 +467,8 @@ class Buffer:
             feed.clock = clock
             return self._discard(feed, OTHER_CLOCK, self._other_clock_text(feed))
         feed.clock, feed.wrong = None, ""
-        self._check_source(feed, source)
+        if not self._mine(feed, source, t if now is None else now):
+            return False
         if feed.last is not None and t < feed.last:
             back = feed.last - t
             if back <= RESTART_NS:
@@ -425,19 +530,29 @@ class Buffer:
 
     def _discard(self, feed: Feed, why: str, text: str, then: str = "no uso esos datos") -> bool:
         feed.discarded[why] += 1
-        self._say((feed.topic, why), f"⚠ {text}: {then}. Los que sigan se cuentan sin repetirlo (frames.topics())")
+        self._say((feed.topic, why), f"⚠ {text}: {then}.{COUNTED}")
         return False
 
-    def _check_source(self, feed: Feed, source: int) -> None:
-        """Dos publicadores que se alternan. Un solo cambio es un nodo que se reinició."""
-        if source == feed.source:
-            return
-        if source in feed.before:
-            self._say((feed.topic, "dos"), f"⚠ dos nodos publican {feed.topic}, de donde sale {feed.moves}, y sus datos se "
-                                           f"mezclan. Un marco, un dueño: deja uno, o declara un [[mux]] en ese topic")
-        if feed.source is not None:
-            feed.before.append(feed.source)
-        feed.source = source
+    def _mine(self, feed: Feed, source: int, now: int) -> bool:
+        """¿Es del dueño del topic? Que otro hable una vez puede ser un nodo que se reinició; que se alternen, no."""
+        owner, topic = feed.owner, feed.topic
+        rival, silent = owner.rival, abs(now - owner.heard)
+        mine = owner.takes(source, now, feed.silence)
+        if mine is False:
+            feed.discarded[OTHER_SOURCE] += 1
+            return False
+        if mine is None:
+            for track in feed.tracks:
+                track.history.new_owner()
+            feed.last = None if self.keep is not None or feed.last is None else feed.last + 1    # (la misma hora, ya no)
+            self._say((topic, "dueño"), f"⚠ quien publicaba {topic} calló {seconds(silent, 1)} y ahora lo publica otro: " + (
+                f"no uno lo de los dos en {feed.moves}" if self.keep is None else f"vacié el historial de {feed.moves}"))
+        elif rival:
+            owner.rival = False
+            self._say((topic, "dos"), f"⚠ dos nodos publican {topic}, de donde sale {feed.moves}: uso el primero que llegó y "
+                                      f"tiro lo del otro. Un marco, un dueño: deja uno, o declara un [[mux]] en ese "
+                                      f"topic.{COUNTED}")
+        return True
 
     # --- consultar ---
     def lookup(self, source: str, target: str, at, now: int | None = None) -> FrameResult:
@@ -448,7 +563,7 @@ class Buffer:
             moved, age, held = self._moved(plan, at, now)
             return FrameResult(plan.path.resolve(moved), age, held)
         except FrameError as e:
-            return FrameResult(reason=e.reason, text=str(e.text))
+            return FrameResult._failed(e)
 
     def lookup_two(self, source: str, source_at, target: str, target_at, fixed: str, now: int | None = None) -> FrameResult:
         """`source` en `source_at`, visto desde `target` en `target_at`, suponiendo que `fixed` no se movió entre los dos."""
@@ -459,7 +574,7 @@ class Buffer:
             t = fm.compose(second.path.resolve(b), first.path.resolve(a))
             return FrameResult(fm.Rigid(t.translation, fm.unit(t.rotation)), max(age_a, age_b), held_a or held_b)
         except FrameError as e:
-            return FrameResult(reason=e.reason, text=str(e.text))
+            return FrameResult._failed(e)
 
     def check(self, source: str, target: str, at, now: int | None = None) -> None:
         """Como lookup, sin hacer la cuenta: FrameError si no se podría contestar."""
@@ -470,10 +585,10 @@ class Buffer:
         if not plan.tracks:
             return {}, 0.0, False
         views = [(track, *track.history.view()) for track in plan.tracks]
-        for track, _, _, start, n in views:
+        for track, _, _, start, n, _ in views:
             if n == start:
                 raise self._no_data(track)
-        newest = [times[n - 1] for _, times, _, _, n in views]
+        newest = [times[n - 1] for _, times, _, _, n, _ in views]
         latest, slowest = at is LATEST, None
         if latest:                                       # el último instante que todos pueden contestar
             until, i = min((t + v[0].hold, i) for i, (t, v) in enumerate(zip(newest, views)))
@@ -481,22 +596,26 @@ class Buffer:
             asked = max(newest) if self.recorded else now
         else:
             asked = at
-        for (track, times, _, start, n), last in zip(views, newest):
+        for (track, times, _, start, n, _), last in zip(views, newest):
             if at < times[start] or (self.keep is not None and at < last - self.keep):
                 raise self._too_old(track, at, times[start], last, now, slowest)
         late = max(range(len(views)), key=lambda i: at - newest[i] - views[i][0].hold)
-        if at > newest[late] + views[late][0].hold:
-            raise self._not_yet(views[late], at, now)
         moved, oldest, held = {}, at, False
-        for track, times, values, start, n in views:
+        for track, times, values, start, n, breaks in views:
             i = bisect_right(times, at, start, n) - 1
             before, value = times[i], values[i]
             if i == n - 1:
                 if before < at:
                     oldest, held = min(oldest, before), True
             elif before < at:
-                value = fm.interpolate(value, values[i + 1], (at - before) / (times[i + 1] - before))
+                after = times[i + 1]
+                if after - before > GAP_NS and after - before > track.hold or \
+                        breaks and bisect_right(breaks, before) < bisect_right(breaks, after):
+                    raise self._gap(track, at, before, after, breaks)
+                value = fm.interpolate(value, values[i + 1], (at - before) / (after - before))
             moved[track.frame.name] = value
+        if at > newest[late] + views[late][0].hold:      # después de los huecos: esos no se arreglan esperando
+            raise self._not_yet(views[late], at, now)
         return moved, math.nan if asked is None else (asked - oldest) / SEC, held
 
     # --- por qué no ---
@@ -536,6 +655,18 @@ class Buffer:
         }.get(feed.note, f"acabo de empezar a escuchar {feed.topic}, de donde sale {name}, y todavía no llega "
                          f"nada{WAIT_NEW}"))
 
+    def _gap(self, track: Track, at: int, before: int, after: int, breaks) -> FrameError:
+        name, topic, d = track.frame.name, track.feed.topic, _digits(min(at - before, after - at))
+        where = f"entre t = {seconds(before, d)} y t = {seconds(after, d)}"
+        if breaks and bisect_right(breaks, before) < bisect_right(breaks, after):
+            return _Gap(f"{where} cambió quien publica {topic}, y no se une lo de uno con lo del otro: no se sabe dónde estuvo "
+                        f"{name} en t = {seconds(at, d)}")
+        text = (f"{where} no llegó nada que sirva de {topic} ({seconds(after - before, 1)}): no se sabe dónde estuvo {name} "
+                f"en t = {seconds(at, d)}")
+        if track.frame.kind == fm.TOPIC and after - before <= HISTORY_NS:
+            text += f". Si cambia despacio, ponle hold_ms = {-(-(after - before) // 1_000_000)} o más en su [[frame]]"
+        return _Gap(text)
+
     def _too_old(self, track, at: int, first: int, last: int, now: int | None, slowest) -> FrameError:
         """`slowest`: con LATEST, el topic que decidió el instante y su última muestra; si no, None."""
         topic = track.feed.topic
@@ -555,7 +686,7 @@ class Buffer:
                                    f"{seconds(first, d)}" + ("" if self.recorded else ": empecé a escucharlo después"))
 
     def _not_yet(self, view, at: int, now: int | None) -> FrameError:
-        track, times, _, start, n = view
+        track, times, _, start, n, _ = view
         other = self._not_ours(track.feed)
         if other is not None:
             return other
@@ -580,3 +711,120 @@ class Buffer:
         if 0 < hz <= SLOW_HZ and frame.kind == fm.TOPIC and not frame.hold_ms:
             return FrameError(NOT_YET, text + WAIT_SLOW)
         return FrameError(NOT_YET, text + WAIT)
+
+
+# --- Los mensajes de @frames.on que esperan ---------------------------------------------------------------------
+
+class Held:
+    """Un mensaje guardado hasta que se pueda transformar. `at`: su instante; `deadline`: hasta cuándo se espera."""
+
+    __slots__ = ("item", "at", "deadline", "reason")
+
+    def __init__(self, item, at: int, deadline: int) -> None:
+        self.item, self.at, self.deadline, self.reason = item, at, deadline, NOT_YET
+
+
+class Waiting:
+    """La lista de un @frames.on. `answer(held)` hace su consulta: un FrameResult."""
+
+    def __init__(self, max_wait: int, queue: int, answer) -> None:
+        self.max_wait, self.queue, self.answer = max_wait, queue, answer
+        self.pending: deque[Held] = deque()
+
+    def add(self, item, at: int, now: int) -> None:
+        self.pending.append(Held(item, at, now + self.max_wait))
+
+    def pump(self, now):
+        """(mensaje, resultado) de los que ya se deciden, en el orden en que llegaron: si el resultado es verdadero, se
+        entrega; si no, se tira. `now()` da la hora. El primero que todavía puede esperar detiene a los demás: llegaron
+        después, así que a ninguno se le acaba antes el tiempo. Si ya se puede contestar se entrega, aunque haya vencido."""
+        pending = self.pending
+        while pending:
+            held = pending[0]
+            r = self.answer(held)
+            if not r and waits(r) and now() < held.deadline:
+                held.reason = r.reason
+                break
+            pending.popleft()
+            yield held, r
+        while len(pending) > self.queue:
+            held = pending.popleft()
+            yield held, FrameResult(reason=QUEUE_FULL, text=f"se juntaron más de {self.queue} mensajes esperando (el más "
+                                                            f"viejo, por {held.reason}): sube queue=")
+
+
+# --- Los tramos de una grabación --------------------------------------------------------------------------------
+
+@dataclass
+class Segment:
+    """Un tramo: entre que el tiempo empieza y vuelve a empezar. `ranges`: por topic, qué mensajes son suyos, contados en el
+    orden en que se grabaron: [primero, después del último)."""
+    ranges: dict[str, list[int]]
+    first: int | None = None      # el t_data más viejo y el más nuevo
+    last: int | None = None
+
+    def saw(self, s: "_Seen") -> None:
+        if s.first is not None:
+            self.first = s.first if self.first is None else min(self.first, s.first)
+            self.last = s.last if self.last is None else max(self.last, s.last)
+
+
+class _Seen:
+    """Un topic, mientras se buscan los tramos."""
+
+    __slots__ = ("owner", "count", "first", "last", "before")
+
+    def __init__(self) -> None:
+        self.owner, self.count = Owner(), 0
+        self.first = self.last = None                    # sus t_data en el tramo de ahora
+        self.before: int | None = None                   # el último t_data del tramo anterior
+
+
+def split_restarts(entries, silence: dict[str, int]) -> list[Segment]:
+    """Parte una grabación donde el tiempo vuelve a empezar: donde el t_data del dueño de un topic retrocede más que
+    RESTART_NS. `entries`: (topic, t_data, source_id, cuándo llegó) en el orden en que se grabaron; t_data None = no cuenta (un
+    anuncio, otro reloj). `silence`: por topic, cuánto calla su dueño antes de perderlo.
+
+    No todos los topics vuelven a empezar a la vez: uno de 1 Hz se entera hasta 1 s después. Lo que ese topic mandó en medio
+    es del tramo anterior, y su retroceso, si llega antes de SETTLE_NS, no abre otro."""
+    seen: dict[str, _Seen] = {}
+    segments = [Segment({})]
+    began = clock = 0                                    # del tramo de ahora: con qué hora empezó, y por cuál va
+    ahead: set[str] = set()                              # los topics que ya volvieron a empezar en él
+    for topic, t, source, now in entries:
+        s = seen.get(topic)
+        if s is None:
+            s = seen[topic] = _Seen()
+        i, s.count = s.count, s.count + 1
+        ranges = segments[-1].ranges
+        ranges.setdefault(topic, [i, i])[1] = i + 1
+        if t is None or s.owner.takes(source, now, silence.get(topic, SILENCE_NS)) is False:
+            continue
+        if s.last is not None and t < s.last - RESTART_NS:
+            start = ranges.pop(topic)[0]
+            if len(segments) > 1 and topic not in ahead and clock - began <= SETTLE_NS:
+                old = segments[-2]                       # lo suyo de este tramo era todavía del anterior
+                old.ranges.setdefault(topic, [start, i])[1] = i
+                old.saw(s)
+            else:
+                if i > start:
+                    ranges[topic] = [start, i]
+                for other in seen.values():
+                    segments[-1].saw(other)
+                    other.before, other.first, other.last = other.last, None, None
+                segments.append(Segment({}))
+                began = clock = t
+                ahead.clear()
+            segments[-1].ranges[topic] = [i, i + 1]
+            s.first = s.last = None
+            ahead.add(topic)
+        if s.first is None:
+            s.first = s.last = t
+            if s.before is None or t < s.before - RESTART_NS:
+                ahead.add(topic)
+        s.first, s.last = min(s.first, t), max(s.last, t)
+        if topic in ahead:
+            clock = max(clock, t)
+    for s in seen.values():
+        segments[-1].saw(s)
+    return segments

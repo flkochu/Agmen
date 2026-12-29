@@ -19,6 +19,9 @@
   cuándo es.
 - Solo escucha los topics de los caminos que consultas, desde la primera vez: esa primera consulta contesta NO_DATA.
 - Recibe en un hilo suyo. Tu función de @frames.on corre en el grupo de tu nodo, de una en una con las demás: sin candados.
+- Un topic, un dueño: vale el primero que lo publica mientras siga hablando. Nunca se interpola entre dos publicadores, ni
+  sobre un hueco de más de 1 s (o de hold_ms, si es mayor): eso contesta NO_DATA.
+- r.apply() es para puntos; r.apply_vector() para velocidades y normales; r.apply_pose() para una Pose.
 - Lo que se tira se cuenta (frames.subscriptions(), frames.topics()) y se dice una vez por motivo.
 - Se cierra con el nodo (node.close()), o con frames.close().
 
@@ -37,15 +40,16 @@ import sys
 import threading
 import time
 import weakref
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass, field
 
-from . import _tcp, clock, msgs, schema, wire
+from . import _mcap, _tcp, clock, msgs, schema, wire
 from . import hubproto as hp
-from .frames_buffer import (LATEST, NO_DATA, NO_TREE, NOT_YET, OTHER_CLOCK, PUBLISH_TREE, SEC, TOO_OLD, UNKNOWN_FRAME,
-                            Buffer, Feed, FrameResult, without_wait)
+from .frames_buffer import (LATEST, OTHER_CLOCK, PUBLISH_TREE, SEC, SILENCE_NS, TOO_OLD, TREE_SILENCE_NS, UNKNOWN_FRAME,
+                            Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts, waits,
+                            without_wait)
 from .frames_math import FrameError
-from .frames_tree import BadTree, checked_tree, tree_version
+from .frames_tree import BadTree, checked_tree, tree_diff, tree_version
 from .node import Group
 from .pubsub import Publisher, RawSubscriber, Sample, _heredar
 
@@ -59,7 +63,6 @@ STEPPED_S = 0.002                 # lo mismo, con un simulador que avanza paso a
 WAKE_AGAIN_S = 0.05               # si un aviso al grupo se perdió, se repite
 BURST = 256                       # paquetes de un topic que se leen por vuelta
 STAMP_NS = 1_000_000              # timestamp y t_data difieren más que esto: se avisa (§3.2)
-WAITING = (NO_TREE, NO_DATA, NOT_YET)     # los motivos que se pueden arreglar esperando
 
 
 @dataclass
@@ -67,7 +70,7 @@ class _Wake(wire.Message):
     """Lo que manda el hilo de Frames a un grupo del nodo: "ya se puede entregar algo". Sale por 127.0.0.1 a un socket de
     ese grupo, porque Node no tiene otra forma de correr algo en uno de sus grupos desde fuera (y no cambia, D12)."""
 
-    SCHEMA = "FramesWake{u8 nada}"
+    SCHEMA = "AgmenInterno{u8 nada}"                           # así sale en las cuentas del nodo
     nada: int = 0
 
 
@@ -81,7 +84,8 @@ class OnStats:
     received: int = 0
     delivered: int = 0
     waiting: int = 0                                           # guardados ahora
-    dropped: dict[str, int] = field(default_factory=dict)      # motivo → cuántos se tiraron
+    dropped: dict[str, int] = field(default_factory=dict)      # motivo (o QUEUE_FULL) → cuántos se tiraron
+    warnings: dict[str, int] = field(default_factory=dict)     # FRAME_ID, TIMESTAMP → cuántos no coinciden con lo declarado
 
 
 @dataclass
@@ -91,27 +95,18 @@ class TopicStats:
     frames: list[str]
     received: int = 0
     used: int = 0
-    discarded: dict[str, int] = field(default_factory=dict)    # OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE, OTHER_CLOCK → cuántos
-
-
-class _Held:
-    """Un mensaje guardado hasta que se pueda transformar."""
-
-    __slots__ = ("sample", "at", "deadline", "reason")
-
-    def __init__(self, sample: Sample, at: int, deadline: int) -> None:
-        self.sample, self.at, self.deadline, self.reason = sample, at, deadline, NOT_YET
+    discarded: dict[str, int] = field(default_factory=dict)    # OTHER_SOURCE, OUT_OF_ORDER, BAD_SAMPLE… → cuántos
 
 
 class _On:
-    """Un @frames.on. `pending` solo la cambia el grupo del usuario; el hilo de Frames la mira."""
+    """Un @frames.on. `waiting` solo la cambia el grupo del usuario; el hilo de Frames la mira."""
 
-    def __init__(self, msg_type, topic: str, target: str, group: str, max_wait_ns: int, queue: int, fn) -> None:
+    def __init__(self, msg_type, topic: str, target: str, group: str, waiting: Waiting, fn) -> None:
         self.type, self.topic, self.target, self.group = msg_type, topic, target, group
-        self.max_wait, self.queue, self.fn = max_wait_ns, queue, fn
-        self.pending: deque[_Held] = deque()
+        self.waiting, self.fn = waiting, fn
         self.received = self.delivered = 0
         self.dropped: Counter = Counter()
+        self.warnings: Counter = Counter()
         self.stamped = any(f.name == "timestamp" and getattr(f.type, "name", "") == "time"
                            for f in msg_type.LAYOUT.root.fields)
 
@@ -140,8 +135,9 @@ def _pose_types() -> dict[int, type]:
     return {t.SCHEMA_ID: t for t in (msgs.Odometry, msgs.Pose, msgs.Transform)}
 
 
-def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str]) -> None:
-    """Un paquete de un topic que mueve marcos → el historial. `names`: schema_id → el nombre del tipo, de los anuncios."""
+def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int) -> None:
+    """Un paquete de un topic que mueve marcos → el historial. `names`: schema_id → el nombre del tipo, de los
+    anuncios. `now`: cuándo llegó."""
     try:
         env, payload = wire.parse(data)
         if env.encoding == wire.ENC_SCHEMA:
@@ -165,7 +161,12 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str]) -> None:
     except (wire.WireError, schema.SchemaError, UnicodeDecodeError) as e:
         buffer.unreadable(feed.topic, str(e).splitlines()[0])
         return
-    buffer.add(feed.topic, env.t_data, env.clock, env.source_id, message)
+    buffer.add(feed.topic, env.t_data, env.clock, env.source_id, message, now)
+
+
+def _frame_id(s: Sample) -> str:
+    own = getattr(s.message, "frame_id", "")
+    return own if isinstance(own, str) else ""
 
 
 def _set_tree(buffer: Buffer, received, say) -> bool:
@@ -221,10 +222,13 @@ class Frames:
         self._told_lock = threading.Lock()
 
     @classmethod
-    def from_recording(cls, rec) -> "Frames":
+    def from_recording(cls, rec, segment: int | None = None) -> "Frames":
         """Las mismas consultas sobre un agmen.Recording, sin red ni nodo: con su /frames y con todo su historial (no solo
-        10 s). Cada topic se lee entero la primera vez que se consulta. Sigue abierta: la cierras tú."""
-        return _RecordedFrames(rec)
+        10 s). Cada topic se lee entero la primera vez que se consulta. Sigue abierta: la cierras tú.
+
+        `segment`: si en la grabación el tiempo vuelve a empezar (la simulación se reinició), un mismo instante pasa en
+        varios tramos, y hay que decir cuál: 1 es el primero. Sin él es un ValueError que dice cuáles hay."""
+        return _RecordedFrames(rec, segment)
 
     def _say_once(self, key, text: str) -> None:
         with self._told_lock:
@@ -276,7 +280,8 @@ class Frames:
 
         El instante es el `timestamp` del mensaje si lo trae, o su t_data; el marco, su `frame_id`, o el `frame` de su
         [[topic]]. Guarda hasta `queue` mensajes, cada uno hasta `max_wait` segundos (del reloj de Agmen: en pausa no
-        corren). Lo que no se pudo entregar se tira, se cuenta con su motivo y se dice una vez por motivo."""
+        corren). Lo que no se pudo entregar se tira, se cuenta con su motivo (QUEUE_FULL, si no cupo) y se dice una
+        vez por motivo."""
         if self._closed:
             raise RuntimeError("estos Frames ya se cerraron")
         if not isinstance(target, str) or not target:
@@ -287,8 +292,9 @@ class Frames:
             raise ValueError(f"frames.on: queue es cuántos mensajes se guardan, 1 o más; llegó {queue!r}")
 
         def add(f):
-            o = _On(msg_type, topic, target, (group or Group()).name, round(max_wait * SEC), operator.index(queue), f)
-            self._node.on(msg_type, topic, lambda s: self._receive(o, s), queue=o.queue, group=group)
+            waiting = Waiting(round(max_wait * SEC), operator.index(queue), lambda held: self._result(o, held))
+            o = _On(msg_type, topic, target, (group or Group()).name, waiting, f)
+            self._node.on(msg_type, topic, lambda s: self._receive(o, s), queue=waiting.queue, group=group)
             self._add_waker(group)
             self._ons.append(o)
             self._listen_early(o)
@@ -320,15 +326,13 @@ class Frames:
         stamp = s.message.timestamp if o.stamped else 0
         if stamp:
             if abs(stamp - at) > STAMP_NS:
+                o.warnings["TIMESTAMP"] += 1
                 self._say_once((o.topic, "timestamp"), f"⚠ {o.topic}: su timestamp y su t_data difieren "
                                                        f"{abs(stamp - at) / 1e6:.1f} ms. Uso timestamp, que es el del dato. "
                                                        f"Al publicar, usa t_data = timestamp")
             at = stamp
-        o.pending.append(_Held(s, at, clock.mono_ns() + o.max_wait))
+        o.waiting.add(s, at, clock.mono_ns())
         self._pump(o)
-        if len(o.pending) > o.queue:
-            held = o.pending.popleft()
-            self._drop(o, held.reason, f"se juntaron más de {o.queue} mensajes esperando (queue)")
 
     def _pump_group(self, name: str) -> None:
         self._wakers[name].sent = 0.0
@@ -337,29 +341,26 @@ class Frames:
                 self._pump(o)
 
     def _pump(self, o: _On) -> None:
-        """Entrega, en orden, lo que ya se puede; tira lo que ya no. El primero que todavía puede esperar detiene a los
-        demás: llegaron después, así que a ninguno se le acaba antes el tiempo."""
-        while o.pending:
-            held = o.pending[0]
-            try:
-                r = self._answer(self._source(o, held), o.target, held.at)
-            except FrameError as e:
-                r = FrameResult(reason=e.reason, text=e.text)
-            if not r and r.reason in WAITING and clock.mono_ns() < held.deadline:
-                held.reason = r.reason
-                self._poke()
-                return
-            o.pending.popleft()
+        """Entrega, en orden, lo que ya se puede; tira lo que ya no."""
+        for held, r in o.waiting.pump(clock.mono_ns):
+            self._check_frame_id(o, held.item)
             if r:
                 o.delivered += 1
-                o.fn(held.sample, r)
+                o.fn(held.item, r)
             else:
-                text = without_wait(r.text)
-                self._drop(o, r.reason, text + (f". Esperé {o.max_wait / SEC:g} s (max_wait)" if r.reason in WAITING else ""))
+                self._drop(o, r)
+        if o.waiting.pending:
+            self._poke()
 
-    def _source(self, o: _On, held: _Held) -> str:
+    def _result(self, o: _On, held: Held) -> FrameResult:
+        try:
+            return self._answer(self._source(o, held), o.target, held.at)
+        except FrameError as e:
+            return FrameResult._failed(e)
+
+    def _source(self, o: _On, held: Held) -> str:
         """En qué marco está medido el mensaje. FrameError si no se sabe, o si es de otro reloj."""
-        env = held.sample.envelope
+        env = held.item.envelope
         if env.clock != clock.domain():
             from .frames_buffer import CLOCK_NAMES
 
@@ -367,31 +368,39 @@ class Frames:
                                           f"{CLOCK_NAMES[clock.domain()]}")
         if not self._buffer.has_tree:
             raise self._buffer.no_tree()
-        declared, own = self._buffer.frame_of(o.topic), getattr(held.sample.message, "frame_id", None)
-        if isinstance(own, str) and own:
-            if declared and own != declared:
-                from .frames_cmd import _shown
+        frame = _frame_id(held.item) or self._buffer.frame_of(o.topic)
+        if not frame:
+            raise FrameError(UNKNOWN_FRAME, f"/frames no dice en qué marco están medidos los datos de {o.topic}: ponle "
+                                            f"frame = \"…\" a su [[topic]] en robot.toml")
+        return frame
 
-                self._say_once((o.topic, "frame_id"), f"⚠ {o.topic}: el mensaje dice frame_id = '{_shown(own)}' y robot.toml dice "
-                                                      f"frame = '{declared}'. Uso el del mensaje: corrige uno de los dos")
-            return own
-        if declared:
-            return declared
-        raise FrameError(UNKNOWN_FRAME, f"/frames no dice en qué marco están medidos los datos de {o.topic}: ponle frame = "
-                                        f"\"…\" a su [[topic]] en robot.toml")
+    def _check_frame_id(self, o: _On, s: Sample) -> None:
+        """Gana el frame_id del mensaje; si robot.toml dice otro, se cuenta y se avisa una vez."""
+        own, declared = _frame_id(s), self._buffer.frame_of(o.topic)
+        if own and declared and own != declared:
+            from .frames_cmd import _shown
 
-    def _drop(self, o: _On, reason: str, text: str) -> None:
-        o.dropped[reason] += 1
-        first = ". Al arrancar es normal perder los primeros" if reason == TOO_OLD and not o.delivered else ""
-        self._say_once((o.topic, o.target, reason),
-                       f"⚠ @frames.on('{o.topic}', target='{o.target}') tiró un mensaje. {reason}: {text.rstrip('. ')}{first}. "
-                       f"Los que sigan se cuentan sin repetirlo (frames.subscriptions())")
+            o.warnings["FRAME_ID"] += 1
+            self._say_once((o.topic, "frame_id"), f"⚠ {o.topic}: el mensaje dice frame_id = '{_shown(own)}' y robot.toml "
+                                                  f"dice frame = '{declared}'. Uso el del mensaje: corrige uno de los dos. "
+                                                  f"Se cuentan en frames.subscriptions()")
+
+    def _drop(self, o: _On, r: FrameResult) -> None:
+        o.dropped[r.reason] += 1
+        text = without_wait(r.text).rstrip(". ")
+        if waits(r):
+            text += f". Esperé {o.waiting.max_wait / SEC:g} s (max_wait)"
+        if r.reason == TOO_OLD and not o.delivered:
+            text += ". Al arrancar es normal perder los primeros"
+        self._say_once((o.topic, o.target, r.reason),
+                       f"⚠ @frames.on('{o.topic}', target='{o.target}') tiró un mensaje. {r.reason}: {text}. Los que sigan "
+                       f"se cuentan sin repetirlo (frames.subscriptions())")
 
     # --- cuentas ---
     def subscriptions(self) -> list[OnStats]:
         """Las cuentas de cada @frames.on."""
-        return [OnStats(o.topic, o.type.NAME, o.target, o.group, o.received, o.delivered, len(o.pending), dict(o.dropped))
-                for o in self._ons]
+        return [OnStats(o.topic, o.type.NAME, o.target, o.group, o.received, o.delivered,
+                        len(o.waiting.pending), dict(o.dropped), dict(o.warnings)) for o in self._ons]
 
     def topics(self) -> list[TopicStats]:
         """Los topics que se escuchan por los marcos, con sus cuentas."""
@@ -523,7 +532,7 @@ class Frames:
                     break
                 if got is None:
                     break
-                _take(self._buffer, feed, got[0], self._names)
+                _take(self._buffer, feed, got[0], self._names, clock.mono_ns())
         return None if changed else more
 
     def _listen(self, topic: str) -> RawSubscriber | None:
@@ -557,7 +566,7 @@ class Frames:
         wait = IDLE_S
         for o in list(self._ons):
             try:
-                left = clock.wall_until(o.pending[0].deadline)
+                left = clock.wall_until(o.waiting.pending[0].deadline)
             except IndexError:
                 continue
             if left is None:
@@ -579,7 +588,7 @@ class Frames:
 
     def _due(self, o: _On) -> bool:
         try:
-            held = o.pending[0]
+            held = o.waiting.pending[0]
         except IndexError:
             return False
         if clock.mono_ns() >= held.deadline:
@@ -587,7 +596,7 @@ class Frames:
         try:
             self._buffer.check(self._source(o, held), o.target, held.at)
         except FrameError as e:
-            return e.reason not in WAITING
+            return not waits(e)
         return True
 
 
@@ -596,7 +605,7 @@ class Frames:
 class _RecordedFrames(Frames):
     """Frames.from_recording(rec). Todo pasa en quien consulta: no hay hilo."""
 
-    def __init__(self, rec) -> None:
+    def __init__(self, rec, segment: int | None) -> None:
         self._setup("agmen")
         self._rec = rec
         self._names = {}
@@ -604,7 +613,9 @@ class _RecordedFrames(Frames):
         self._reading = threading.RLock()                      # consultar desde varios hilos: uno lee y los demás esperan
         self._buffer = Buffer(keep=None, say=self._say_once, on_topics=self._load, recorded=True)
         self._loaded: set[str] = set()
-        self._load_tree()
+        trees, problem = self._read_trees()
+        self._segment, self._which = self._pick(trees, segment)
+        self._use_tree_of(trees, problem)
 
     def on(self, *_args, **_kwargs):
         raise RuntimeError("Frames.from_recording no espera mensajes: recorre rec.messages(topic) y usa lookup(at=...)")
@@ -620,45 +631,107 @@ class _RecordedFrames(Frames):
         with self._reading:
             return super()._answer(*args)
 
-    def _load_tree(self) -> None:
-        from .frames_cmd import SOURCE_GONE_S
+    def _in_order(self, topics):
+        """(topic, cuándo se grabó, paquete) en el orden en que llegaron. No por log_time, como rec.messages(): si la
+        simulación se reinició, esa hora también volvió a empezar, y saldrían los dos tramos revueltos."""
+        r = self._rec._r
+        wanted = {c.id: c.topic for c in r.channels.values() if c.topic in topics}
+        if not wanted:
+            return
+        if r._loose:                                           # lo escribió otro programa, sin bloques
+            for m in r.messages(list(topics)):
+                yield m.channel.topic, m.log_time, m.data
+            return
+        r._check_open()
+        for info in sorted(r.chunks, key=lambda c: c.start):
+            if info.channels and info.channels.isdisjoint(wanted):
+                continue
+            for rec in r._chunk_records(info):
+                if rec[0] == _mcap.OP_MESSAGE and rec[1] in wanted:
+                    yield wanted[rec[1]], rec[3], rec[5]
 
-        trees, problem = {}, ""                                # version → (árbol, su reloj); el último en llegar, al final
-        source, heard, last = None, 0, b""
-        for m in self._messages(TREE_TOPIC):
+    def _read_trees(self) -> tuple[list, str]:
+        """[(qué mensaje de /frames es, su árbol, su reloj)], uno por cada cambio; y por qué no se pudo leer alguno."""
+        trees, problem, owner, last = [], "", Owner(), b""
+        for i, (_, now, data) in enumerate(self._in_order({TREE_TOPIC})):
             try:
-                env, payload = wire.parse(m.data)
+                env, payload = wire.parse(data)
                 if env.encoding == wire.ENC_SCHEMA:
                     continue
                 if env.schema_id != msgs.FrameTree.SCHEMA_ID:
                     problem = "no es el FrameTree de esta versión de Agmen"
                     continue
-                if source not in (None, env.source_id) and m.log_time - heard < SOURCE_GONE_S * SEC:
+                if owner.takes(env.source_id, now, TREE_SILENCE_NS) is False:
                     continue                                   # otro que publica a la vez: vale el primero (§5.2)
-                source, heard = env.source_id, m.log_time
                 payload = bytes(payload)
-                if payload == last:
-                    continue
-                tree, last = msgs.FrameTree.decode_payload(payload), payload
-                version = tree_version(tree)
+                if payload != last or env.clock != trees[-1][2]:
+                    trees.append((i, msgs.FrameTree.decode_payload(payload), env.clock))
+                    last = payload
             except (wire.WireError, schema.SchemaError, ValueError) as e:
                 problem = f"no se puede leer ({e})"
+        return trees, problem
+
+    def _pick(self, trees: list, segment: int | None) -> tuple[Segment | None, int]:
+        """El tramo que se pidió (None si solo hay uno) y su número. ValueError si hay varios y no se dijo cuál."""
+        if segment is not None and (isinstance(segment, bool) or not isinstance(segment, int)):
+            raise TypeError(f"from_recording: segment es el número de un tramo, desde 1; llegó {segment!r}")
+        silence = {TREE_TOPIC: TREE_SILENCE_NS}
+        for _, tree, _ in trees:                               # todos los topics que mueven algo, en cualquiera de los árboles
+            for f in tree.frames:
+                if f.topic:
+                    silence[f.topic] = max(silence.get(f.topic, SILENCE_NS), f.hold_ms * 1_000_000)
+            for g in tree.joints:
+                if g.state:
+                    silence.setdefault(g.state, SILENCE_NS)
+        found = split_restarts(self._stamps(silence, trees[-1][2]), silence) if trees else [Segment({})]
+        name = os.path.basename(self._rec.path)
+        if segment is None and len(found) > 1:
+            shown = [f"{i}, de t = {seconds(x.first)} a t = {seconds(x.last)}" for i, x in enumerate(found[:8], 1)]
+            raise ValueError(f"en {name} el tiempo vuelve a empezar y trae {len(found)} tramos: {'; '.join(shown)}"
+                             f"{'; …' if len(found) > 8 else ''}. Di cuál quieres: Frames.from_recording(rec, segment=1)")
+        if segment is not None and not 1 <= segment <= len(found):
+            raise ValueError(f"segment = {segment}, y {name} trae " + (
+                f"{len(found)} tramos: van de 1 a {len(found)}" if len(found) > 1 else "un solo tramo: 1"))
+        return (found[(segment or 1) - 1] if len(found) > 1 else None), segment or 1
+
+    def _stamps(self, topics, domain: int):
+        for topic, now, data in self._in_order(topics):
+            try:
+                env, _ = wire.parse(data)
+            except wire.WireError:
+                yield topic, None, 0, now
                 continue
-            trees.pop(version, None)
-            trees[version] = tree, env.clock
-        if len(trees) > 1:
-            self._say_once("árboles", f"⚠ la grabación trae {len(trees)} árboles distintos en /frames: uso el último para "
-                                      f"todas las consultas")
-        for tree, self._buffer.clock in reversed(trees.values()):
+            use = env.encoding != wire.ENC_SCHEMA and env.clock == domain
+            yield topic, env.t_data if use else None, env.source_id, now
+
+    def _range(self, topic: str) -> tuple[int, float]:
+        if self._segment is None:
+            return 0, math.inf
+        first, last = self._segment.ranges.get(topic, (0, 0))
+        return first, last
+
+    def _use_tree_of(self, trees: list, problem: str) -> None:
+        first, last = self._range(TREE_TOPIC)
+        mine = {}                                              # version → (árbol, su reloj); el último en llegar, al final
+        for k, (i, tree, domain) in enumerate(trees):
+            until = trees[k + 1][0] if k + 1 < len(trees) else math.inf
+            if i < last and until > first and last > first:    # el que valía al empezar el tramo, y los que siguen
+                version = tree_version(tree)
+                mine.pop(version, None)
+                mine[version] = tree, domain
+        if len(mine) > 1:
+            (old, _), (new, _) = list(mine.values())[-2:]
+            changes = tree_diff(old, new, "el anterior", "el último")
+            self._say_once("árboles", f"⚠ la grabación trae {len(mine)} árboles distintos en /frames: uso el último para "
+                                      f"todas las consultas. Cambió: {'; '.join(changes[:4])}"
+                                      f"{f'; y {len(changes) - 4} cosas más' if len(changes) > 4 else ''}")
+        for tree, self._buffer.clock in reversed(mine.values()):
             if _set_tree(self._buffer, tree, self._say_once):
                 return
             problem = "no sirve"
+        what = "la grabación" if self._segment is None else f"el tramo {self._which} de la grabación"
         self._buffer.tree_note = (f"el /frames de la grabación {problem}" if problem else
-                                  f"la grabación no trae /frames. Grábalo también: {PUBLISH_TREE}, y no lo dejes fuera al "
-                                  f"grabar")
-
-    def _messages(self, topic: str):
-        return self._rec._r.messages([topic]) if topic in self._rec.topics else ()
+                                  f"{what} no trae /frames. Grábalo también: {PUBLISH_TREE}, y no lo dejes fuera al grabar")
 
     def _load(self) -> None:
         for feed in self._buffer.feeds():
@@ -667,8 +740,10 @@ class _RecordedFrames(Frames):
             self._loaded.add(feed.topic)
             feed.note = "silent" if feed.topic in self._rec.topics else "missing"
             self._names.update({c.SCHEMA_ID: c.NAME for c in self._rec.topics.values()})
-            for m in self._messages(feed.topic):
-                _take(self._buffer, feed, m.data, self._names)
+            first, last = self._range(feed.topic)
+            for i, (_, now, data) in enumerate(self._in_order({feed.topic})):
+                if first <= i < last:
+                    _take(self._buffer, feed, data, self._names, now)
 
 
 # --- Al salir, y después de un fork -----------------------------------------------------------------------------
