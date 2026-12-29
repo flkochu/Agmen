@@ -354,6 +354,11 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   Windows, si una parte lleva comillas dobles, Agmen dice que no puede dar el comando entero.
 - **El panel ya no borra un U+FEFF (un carácter que no se ve) al principio de un texto** de un
   mensaje. Ahora lo conserva, igual que Python.
+- **Una grabación con el índice del final dañado ya no contesta mal sin avisar.** Antes, un
+  índice con un número cambiado podía saltarse bloques enteros, y faltaban mensajes o topics sin
+  que nadie lo dijera. Ahora Agmen comprueba ese índice. Si está dañado, no lo usa: lee el archivo
+  de principio a fin y lo avisa una vez, también en el panel ("⚠ índice dañado"). En ese caso,
+  `Recording.complete` es `False`.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía
