@@ -8,7 +8,9 @@ tiempo: si se cuelga, la prueba lo dice.
     python -m unittest test_signals
 """
 
+import importlib.util
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from agmen import cli
@@ -77,11 +80,87 @@ def entorno(**mas) -> dict:
     return {**os.environ, "PYTHONPATH": str(AQUI), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1", **mas}
 
 
+def _enviar(p: subprocess.Popen, senal) -> None:      # la prueba del ayudante la sustituye
+    p.send_signal(senal)
+
+
+class Hijos:
+    """TODA señal que estas pruebas le mandan a otro proceso sale por aquí, y solo si es un hijo directo, creado por la
+    prueba, que aún no se ha recogido; si no, la prueba falla diciendo por qué. Un pid equivocado no es una falla
+    cualquiera: kill(-1) le llega a todos los procesos de la máquina, y kill(0) a los de quien corre la prueba. Nunca se
+    manda a un grupo que no sea el del propio hijo (Ctrl+Break, en Windows)."""
+
+    MATAR = getattr(signal, "SIGKILL", signal.SIGTERM)      # en Windows, SIGTERM es TerminateProcess
+
+    def __init__(self) -> None:
+        self._mios: list[subprocess.Popen] = []
+
+    def agrega(self, p: subprocess.Popen) -> subprocess.Popen:
+        self._mios.append(p)
+        return p
+
+    def por_que_no(self, p) -> str:
+        if not any(p is mio for mio in self._mios):
+            return "no lo creó esta prueba"
+        if not isinstance(p.pid, int) or p.pid <= 1:
+            return "no es el pid de un hijo"
+        if p.returncode is not None:
+            return "ya terminó y se recogió: ese pid puede ser de otro"
+        if hasattr(os, "waitid"):
+            try:
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)    # solo pregunta: no lo recoge
+            except ChildProcessError:
+                return "no es hijo de este proceso, o ya se recogió"
+        return ""
+
+    def manda(self, p, senal) -> None:
+        por_que = self.por_que_no(p)
+        if por_que:
+            raise AssertionError(f"no mandé {senal!r} al pid {p.pid}: {por_que}")
+        _enviar(p, senal)
+
+    def mata(self, p) -> None:
+        """Para limpiar: si sigue vivo, lo mata; y lo recoge."""
+        if p.poll() is None:
+            self.manda(p, self.MATAR)
+        p.wait()
+
+
+class TestHijos(unittest.TestCase):
+    """El ayudante, sin mandar ninguna señal de verdad."""
+
+    def test_solo_a_un_hijo_propio_y_sin_recoger(self):
+        hijos, mandadas = Hijos(), []
+        vivo = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)   # termina solo
+        with mock.patch.object(sys.modules[__name__], "_enviar", lambda p, s: mandadas.append((p.pid, s))):
+            falsos = [SimpleNamespace(pid=pid, returncode=None) for pid in (-1, 0, 1, None, -vivo.pid)]
+            if hasattr(os, "waitid"):
+                falsos += [SimpleNamespace(pid=pid, returncode=None) for pid in (os.getpid(), os.getppid())]
+            for falso in falsos:
+                with self.subTest(pid=falso.pid):
+                    for _ in range(2):          # sin agregar, y agregado
+                        with self.assertRaisesRegex(AssertionError, "no mandé"):
+                            hijos.manda(falso, signal.SIGTERM)
+                        hijos.agrega(falso)
+            with self.assertRaisesRegex(AssertionError, "no lo creó esta prueba"):
+                hijos.manda(vivo, signal.SIGTERM)
+            self.assertEqual(mandadas, [])
+            hijos.agrega(vivo)
+            hijos.manda(vivo, signal.SIGTERM)
+            self.assertEqual(mandadas, [(vivo.pid, signal.SIGTERM)])
+            vivo.communicate(b"\n")
+            with self.assertRaisesRegex(AssertionError, "ya terminó"):
+                hijos.manda(vivo, signal.SIGTERM)
+            hijos.mata(vivo)                    # limpiar uno que ya terminó no manda nada
+            self.assertEqual(len(mandadas), 1)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(d.cleanup)
         self.dir = Path(d.name)
+        self.hijos = Hijos()
 
     def corre(self, codigo: str, *args, limite: float = 60, **mas) -> subprocess.CompletedProcess:
         script = self.dir / "caso.py"
@@ -250,6 +329,377 @@ class TestSinCandados(Base):
             pass
 
 
+# Un nodo que cierra de varias formas (sys.argv[1]). Dice "listo" ya girando, "orden" al empezar a detener y "detenido"
+# al terminar.
+SEGUNDA = """
+import ctypes, faulthandler, os, signal, subprocess, sys, threading, time
+faulthandler.dump_traceback_later(50, exit=True)
+import agmen
+from agmen import clock
+caso = sys.argv[1]
+SENAL = signal.SIGBREAK if os.name == "nt" else signal.SIGINT
+
+def di(que):
+    print(que, flush=True)
+
+def en_c(biblioteca):              # una llamada de C que no vuelve, aunque lleguen señales
+    if os.name == "nt":
+        biblioteca("kernel32").Sleep(0xFFFFFFFF)
+    else:
+        candado = ctypes.create_string_buffer(256)
+        c = biblioteca(None)
+        c.pthread_mutex_lock(candado)
+        c.pthread_mutex_lock(candado)
+
+def trabado():
+    if caso.endswith("_c"):
+        en_c(ctypes.WinDLL if os.name == "nt" else ctypes.CDLL)
+    elif caso.endswith("_c_gil"):  # sin soltar el GIL
+        en_c(ctypes.PyDLL)
+    while True:
+        pass
+
+def gira(nodo, fn=lambda: None):
+    dicho = []
+    @nodo.every(0.005)
+    def paso():
+        if not dicho:
+            dicho.append(1)
+            di("listo")
+        fn()
+    nodo.spin()
+
+nodo = agmen.Node("prueba")
+"""
+
+CASOS_SEGUNDA = {
+    "rapido": """
+        gira(nodo)
+        nodo.close()
+        di("orden")
+        time.sleep(1.5)
+        di("detenido")
+        """,
+    "finally": """
+        try:
+            with nodo:
+                gira(nodo)
+        finally:
+            time.sleep(1.5)
+            di("detenido")
+        """,
+    "dentro": """
+        gira(nodo, lambda: time.sleep(1.5))
+        di("detenido")
+        """,
+    "trabado": """
+        gira(nodo, trabado)
+        """,
+    # Retiene el GIL cuando ya pasó 1 s de la primera señal: para entonces el sistema ya tiene la acción por defecto.
+    "tarde": """
+        gira(nodo, lambda: (time.sleep(3), trabado()))
+        """,
+    "despues": """
+        gira(nodo)
+        di("orden")
+        if caso == "despues_lee":     # una lectura que no llega nunca
+            os.read(os.pipe()[0], 1)
+        trabado()
+        """,
+    "pausa": """
+        clock.configure("sim", listen=False)
+        clock.update(clock.Clock(t=1_000_000_000, speed=1.0, paused=True))
+        nodo.every(0.005, lambda: di("NO: el reloj está en pausa"))
+        threading.Timer(0.3, di, ["listo"]).start()
+        nodo.spin()
+        di("orden")
+        if caso == "pausa_despues":
+            trabado()
+        time.sleep(1.5)
+        di("detenido")
+        """,
+    # En lo que sigue el manejador de antes de spin() es del programa, para ver a quién le llega cada señal.
+    "dos_spin": """
+        mias = []
+        def cuenta(s, f):
+            mias.append(s)
+        signal.signal(SENAL, cuenta)
+        for _ in range(2):
+            if _:
+                time.sleep(1.1)
+            gira(nodo if not _ else agmen.Node("otra"))
+            t = time.monotonic()
+            di("orden")
+        while not mias:
+            time.sleep(0.005)
+        assert time.monotonic() - t > 0.9, "le llegó una que debía ignorarse"
+        assert signal.getsignal(SENAL) is cuenta and mias == [SENAL]
+        di("detenido")
+        """,
+    "manejador_propio": """
+        mias = []
+        def cuenta(s, f):
+            mias.append(s)
+        gira(nodo)
+        signal.signal(SENAL, cuenta)
+        di("orden")
+        while len(mias) < 2:
+            time.sleep(0.005)
+        agmen.Node("otra").spin_for(0.02)
+        assert signal.getsignal(SENAL) is cuenta
+        di("detenido")
+        """,
+    "hijos": """
+        gira(nodo)
+        a = os.fork()
+        if a == 0:
+            try:
+                signal.raise_signal(signal.SIGINT)
+            except KeyboardInterrupt:
+                os._exit(7)
+            os._exit(0)
+        b = subprocess.run(["sh", "-c", "kill -INT $$; exit 0"]).returncode
+        assert (os.waitstatus_to_exitcode(os.waitpid(a, 0)[1]), b) == (7, -signal.SIGINT)
+        di("detenido")
+        """,
+    # Un hijo de fork creado MIENTRAS gira: su Ctrl+C es suyo, el nodo del padre no se entera.
+    "hijo_girando": """
+        vueltas = []
+        def paso():
+            vueltas.append(1)
+            if len(vueltas) == 1:
+                pid = os.fork()
+                if pid == 0:
+                    signal.raise_signal(signal.SIGINT)
+                    signal.raise_signal(signal.SIGINT)
+                    os._exit(0)
+                assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGINT
+            if len(vueltas) == 20:
+                di("detenido")
+                nodo.stop()
+        gira(nodo, paso)
+        assert len(vueltas) == 20, vueltas
+        """,
+}
+
+
+class SegundaSenal:
+    """Un segundo Ctrl+C solo mata al nodo si llega al menos 1 s después del primero, y la orden de detener los motores
+    siempre alcanza a salir. Con procesos de verdad, en los dos núcleos (el de C++ solo: tests/test_senales.cpp)."""
+
+    SENAL = signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT
+    MUERTO = 0xC000013A if os.name == "nt" else -signal.SIGINT
+
+    NUCLEO = ""
+
+    def lanza(self, caso: str, antes=()) -> subprocess.Popen:
+        script = self.dir / "segunda.py"
+        script.write_text(SEGUNDA + textwrap.dedent(CASOS_SEGUNDA[caso if caso in CASOS_SEGUNDA else caso.split("_")[0]]), encoding="utf-8")
+        como = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                else {"start_new_session": True})
+        # En su propio grupo: `timeout` y Ctrl+Break le mandan la señal al grupo, que nunca debe ser el nuestro.
+        p = self.hijos.agrega(subprocess.Popen(
+            [*antes, sys.executable, str(script), caso], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", **como, env=entorno(AGMEN_HUB="127.0.0.1:9", AGMEN_BACKEND=self.NUCLEO)))
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(self.hijos.mata, p)
+        return p
+
+    def dice(self, p, que: str) -> None:
+        linea = p.stdout.readline().strip()
+        if linea != que:
+            self.hijos.mata(p)
+            self.fail(f"esperaba '{que}' y dijo '{linea}':\n{p.stderr.read()}")
+
+    def termina(self, p, codigo: int, detenido: bool) -> str:
+        try:
+            salida, error = p.communicate(timeout=40)
+        except subprocess.TimeoutExpired:
+            self.hijos.manda(p, Hijos.MATAR)
+            self.fail(f"no terminó:\n{p.communicate()}")
+        self.assertEqual((p.returncode, "detenido" in salida, "NO:" in salida), (codigo, detenido, False), salida + error)
+        return error
+
+    def dos_seguidas(self, caso: str, espera: float) -> None:
+        for _ in range(20):
+            p = self.lanza(caso)
+            self.dice(p, "listo")
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            self.hijos.manda(p, self.SENAL)
+            time.sleep(max(0.0, t0 + espera - time.monotonic()))
+            self.hijos.manda(p, self.SENAL)
+            if time.monotonic() - t0 <= espera + 0.05:    # si salió más tarde, no prueba lo que dice: otra vez
+                self.assertNotIn("Traceback", self.termina(p, 0, True))
+                return
+            self.hijos.mata(p)
+        self.fail("la máquina está demasiado cargada para mandar las señales a tiempo")
+
+    def trabado(self, caso: str) -> str:
+        """No muere antes de 1 s; después, con UNA señal."""
+        p = self.lanza(caso)
+        self.dice(p, "listo")
+        time.sleep(0.05)
+        self.hijos.manda(p, self.SENAL)
+        if "despues" in caso:
+            self.dice(p, "orden")
+        else:
+            time.sleep(0.05)
+            self.hijos.manda(p, self.SENAL)
+        time.sleep(1.1)
+        self.assertIsNone(p.poll(), "murió antes de tiempo")
+        self.hijos.manda(p, self.SENAL)
+        return self.termina(p, self.MUERTO, False)
+
+    def test_dos_antes_de_un_segundo_cierran_en_orden(self):
+        for caso in ("rapido", "finally", "dentro"):
+            for espera in (0, 0.05, 0.9):
+                with self.subTest(caso=caso, espera=espera):
+                    self.dos_seguidas(caso, espera)
+
+    def test_reloj_de_simulacion_en_pausa(self):
+        """El segundo se mide con el reloj monotónico, no con el de Agmen."""
+        self.dos_seguidas("pausa", 0.05)
+        self.trabado("pausa_despues")
+
+    def test_trabado_muere_con_una_sola(self):
+        for caso in ("trabado", "trabado_c"):
+            with self.subTest(caso=caso):
+                self.trabado(caso)
+
+    def test_trabado_en_c_sin_soltar_el_gil(self):
+        if self.NUCLEO == "pure":
+            self.skipTest("en Python puro nada corre mientras una extensión de C retiene el GIL (ver SpinSignals)")
+        self.trabado("trabado_c_gil")
+
+    def test_trabado_sin_soltar_el_gil_despues_del_plazo(self):
+        p = self.lanza("tarde_c_gil")
+        self.dice(p, "listo")
+        self.hijos.manda(p, self.SENAL)
+        time.sleep(3.5)
+        self.assertIsNone(p.poll())
+        self.hijos.manda(p, self.SENAL)
+        self.termina(p, self.MUERTO, False)
+
+    def test_trabado_en_la_orden_de_detener(self):
+        for caso in ("despues",) if os.name == "nt" else ("despues", "despues_lee"):
+            with self.subTest(caso=caso):
+                error = self.trabado(caso)
+                if os.name != "nt":      # Ctrl+Break no lanza KeyboardInterrupt
+                    self.assertIn("KeyboardInterrupt", error)
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM a otro proceso: solo POSIX (en Windows lo mata sin avisar)")
+    def test_sigterm_tras_ctrl_c_no_es_mas_debil(self):
+        with self.subTest("a media orden de detener: mata, como siempre"):
+            p = self.lanza("rapido")
+            self.dice(p, "listo")
+            self.hijos.manda(p, signal.SIGINT)
+            self.dice(p, "orden")
+            self.hijos.manda(p, signal.SIGTERM)
+            self.termina(p, -signal.SIGTERM, False)
+        with self.subTest("trabado en spin(): la primera pide cerrar y la segunda mata"):
+            p = self.lanza("trabado_c")
+            self.dice(p, "listo")
+            self.hijos.manda(p, signal.SIGINT)
+            time.sleep(1.2)
+            self.hijos.manda(p, signal.SIGTERM)
+            time.sleep(0.3)
+            self.assertIsNone(p.poll())
+            self.hijos.manda(p, signal.SIGTERM)
+            self.termina(p, -signal.SIGTERM, False)
+
+    @unittest.skipUnless(shutil.which("timeout") and os.name == "posix", "no hay `timeout`")
+    def test_timeout_s_int(self):
+        """Manda un SIGINT al proceso y otro a su grupo. Sale con 124: se cumplió el tiempo."""
+        p = self.lanza("rapido", antes=("timeout", "-s", "INT", "3"))
+        self.termina(p, 124, True)
+
+    def test_dos_spin(self):
+        """Cada uno se detiene con la suya, y al final la señal le llega al manejador de antes del primero."""
+        p = self.lanza("dos_spin")
+        for _ in range(2):
+            self.dice(p, "listo")
+            time.sleep(0.05)
+            self.hijos.manda(p, self.SENAL)
+            self.dice(p, "orden")
+        self.hijos.manda(p, self.SENAL)     # el plazo es el del segundo spin(): el del primero ya se cumplió
+        time.sleep(1.1)
+        self.hijos.manda(p, self.SENAL)
+        self.termina(p, 0, True)
+
+    def test_el_manejador_del_programa_no_se_pisa(self):
+        p = self.lanza("manejador_propio")
+        self.dice(p, "listo")
+        self.hijos.manda(p, self.SENAL)
+        self.dice(p, "orden")
+        self.hijos.manda(p, self.SENAL)
+        time.sleep(1.1)
+        self.hijos.manda(p, self.SENAL)
+        self.termina(p, 0, True)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "sin fork")
+    def test_los_hijos_no_ignoran_ctrl_c(self):
+        p = self.lanza("hijos")
+        self.dice(p, "listo")
+        self.hijos.manda(p, self.SENAL)
+        self.termina(p, 0, True)
+        p = self.lanza("hijo_girando")
+        self.termina(p, 0, True)
+
+    def test_sin_senales_todo_queda_repuesto(self):
+        """Ni manejadores, ni hilos, ni set_wakeup_fd: después de cada spin_for(), y desde otro hilo."""
+        self.bien(self.corre(textwrap.dedent("""
+            import signal, socket, threading, agmen
+            mio = lambda s, f: None
+            signal.signal(signal.SIGTERM, mio)
+            r, w = socket.socketpair()
+            w.setblocking(False)
+            signal.set_wakeup_fd(w.fileno())
+            def igual():
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+                assert signal.getsignal(signal.SIGTERM) is mio
+                assert threading.enumerate() == [threading.main_thread()], threading.enumerate()
+                assert signal.set_wakeup_fd(w.fileno()) == w.fileno()
+            nodo = agmen.Node("prueba")
+            for _ in range(3):
+                nodo.spin_for(0.02)
+                igual()
+            t = threading.Thread(target=nodo.spin_for, args=(0.05,))
+            t.start()
+            t.join()
+            igual()
+            # el set_wakeup_fd del programa (asyncio) sigue recibiendo las suyas mientras el nodo gira
+            if hasattr(signal, "SIGUSR1"):
+                signal.signal(signal.SIGUSR1, mio)
+                nodo.every(0.01, lambda: (signal.raise_signal(signal.SIGUSR1), nodo.stop()))
+                nodo.spin()
+                r.settimeout(10)
+                assert r.recv(1)[0] == signal.SIGUSR1
+            # el manejador que el programa pone mientras gira tampoco se pisa
+            otro = agmen.Node("otro")
+            suyo = lambda s, f: None
+            otro.every(0.01, lambda: (signal.signal(signal.SIGTERM, suyo), otro.stop()))
+            otro.spin()
+            assert signal.getsignal(signal.SIGTERM) is suyo
+            # y SIGINT hace lo de siempre
+            try:
+                signal.raise_signal(signal.SIGINT)
+                raise SystemExit("no llegó KeyboardInterrupt")
+            except KeyboardInterrupt:
+                pass
+        """), AGMEN_HUB="127.0.0.1:9", AGMEN_BACKEND=self.NUCLEO))
+
+
+@unittest.skipUnless(importlib.util.find_spec("agmen._core"), "no está compilado agmen._core")
+class TestSegundaSenalNativo(SegundaSenal, Base):
+    NUCLEO = "native"
+
+
+class TestSegundaSenalPuro(SegundaSenal, Base):
+    NUCLEO = "pure"
+
+
 NODO = """
 import os, signal, sys, time
 nombre, tarda = sys.argv[1], float(sys.argv[2])
@@ -261,7 +711,8 @@ for s in ("SIGINT", "SIGTERM", "SIGBREAK"):
         signal.signal(getattr(signal, s), cerrar)
 with open(nombre + ".pid", "w") as f:
     f.write(str(os.getpid()))
-while True:
+fin = time.monotonic() + 120      # si la prueba falla y quedan vivos, terminan solos: no se mata por pid a un nieto
+while time.monotonic() < fin:
     time.sleep(0.05)
 """
 
@@ -288,15 +739,9 @@ class TestAgmenRun(Base):
             '[robot]\nname = "r"\n\n[[node]]\nname = "lento"\ncmd = "python nodo.py lento 1.0"\n\n'
             '[[node]]\nname = "rapido"\ncmd = "python nodo.py rapido 0"\n\n'
             '[hub]\nenabled = false\n\n[web]\nenabled = false\n', encoding="utf-8")
-        self.addCleanup(self.mata)
 
     def pids(self) -> dict[str, int]:
         return {p.stem: int(p.read_text() or 0) for p in self.dir.glob("*.pid")}
-
-    def mata(self):
-        for pid in self.pids().values():
-            if vivo(pid):
-                os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
 
     def nadie_vivo(self, *esperados):
         self.assertEqual(sorted(self.pids()), sorted(esperados), "no arrancaron los que tenían que arrancar")
@@ -463,7 +908,7 @@ class TestAgmenRun(Base):
                 sigue.set()
                 reinicia.join(20)
             self.addCleanup(nodo.proc.stdout.close)
-            self.addCleanup(lambda: nodo.proc.poll() is None and nodo.proc.kill())
+            self.addCleanup(lambda: self.hijos.mata(self.hijos.agrega(nodo.proc)))
             self.assertIsNotNone(nodo.proc.poll(), "el nodo quedó vivo después de cerrar")
 
 

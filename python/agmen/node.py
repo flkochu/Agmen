@@ -29,7 +29,6 @@ from __future__ import annotations
 import collections
 import os
 import select
-import signal
 import socket
 import sys
 import threading
@@ -38,7 +37,7 @@ import weakref
 from dataclasses import dataclass
 
 from . import _backend, _tcp, clock, wire
-from ._signals import StopEvent
+from ._signals import SpinSignals, StopEvent
 from . import hubproto as hp
 from .pubsub import (
     Publisher,
@@ -331,7 +330,13 @@ class _PureNode:
 
     def spin(self) -> None:
         """Corre hasta stop(), Ctrl+C o que agmen run lo detenga. Si una de tus
-        funciones lanza una excepción, el nodo se detiene y spin() la relanza."""
+        funciones lanza una excepción, el nodo se detiene y spin() la relanza.
+
+        Un segundo Ctrl+C solo mata al nodo si llega al menos 1 s después del primero
+        (igual con SIGTERM y Ctrl+Break): así tu orden de detener los motores, que suele ir
+        después de spin(), siempre alcanza a salir. Por eso, si a spin() lo terminó una señal,
+        durante ese segundo su manejador sigue siendo el de Agmen; la primera que llegue
+        después repone el que había y se la entrega. Si pones el tuyo, se respeta."""
         self._run(None)
 
     def spin_for(self, seconds: float) -> None:
@@ -378,8 +383,9 @@ class _PureNode:
         self._stop.clear()
         self._error = None
         end = None if duration is None else time.monotonic_ns() + round(duration * 1e9)
-        old = self._install_signals()
+        signals = SpinSignals(self._stop)
         try:
+            signals.install()
             with _FineTimers():
                 threads = [threading.Thread(target=self._run_group, args=(g, False, end),
                                             name=f"agmen-{self.name}-{g.name}", daemon=True)
@@ -391,39 +397,13 @@ class _PureNode:
                 for t in threads:
                     t.join()
         finally:
-            self._restore_signals(old)
             self._running = False
             if self._stats_sock is not None:   # se vuelve a abrir si hay otro spin()
                 self._stats_sock.close()
                 self._stats_sock = None
+            signals.restore()
         if self._error is not None:
             raise self._error
-
-    def _install_signals(self):
-        if threading.current_thread() is not threading.main_thread():
-            return None
-        old = {}
-
-        def handler(signum, frame):
-            self._stop.ask()   # nunca set(): aquí podría colgar el nodo (ver _signals)
-            signal.signal(signum, signal.SIG_DFL)   # un segundo Ctrl+C sí mata al proceso
-
-        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
-            sig = getattr(signal, name, None)
-            if sig is not None:
-                try:
-                    old[sig] = signal.signal(sig, handler)
-                except (ValueError, OSError):
-                    pass
-        return old
-
-    @staticmethod
-    def _restore_signals(old) -> None:
-        for sig, h in (old or {}).items():
-            try:
-                signal.signal(sig, h)
-            except (ValueError, OSError):
-                pass
 
     def _run_group(self, g: _GroupRt, is_main: bool, end: int | None) -> None:
         try:
@@ -702,7 +682,13 @@ class _NativeNode:
 
     def spin(self) -> None:
         """Corre hasta stop(), Ctrl+C o que agmen run lo detenga. Si una de tus
-        funciones lanza una excepción, el nodo se detiene y spin() la relanza."""
+        funciones lanza una excepción, el nodo se detiene y spin() la relanza.
+
+        Un segundo Ctrl+C solo mata al nodo si llega al menos 1 s después del primero
+        (igual con SIGTERM y Ctrl+Break): así tu orden de detener los motores, que suele ir
+        después de spin(), siempre alcanza a salir. Por eso, si a spin() lo terminó una señal,
+        durante ese segundo su manejador sigue siendo el de Agmen; la primera que llegue
+        después repone el que había y se la entrega. Si pones el tuyo, se respeta."""
         self._run(None)
 
     def spin_for(self, seconds: float) -> None:

@@ -1,11 +1,21 @@
 #include "agmen/node.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <ctime>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+
+#ifdef _WIN32
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
 
 #include "agmen/hubproto.hpp"
 #include "agmen/log.hpp"
@@ -148,36 +158,217 @@ std::string format_ms(std::int64_t ns) {
 }
 
 // ---- señales: Ctrl+C, agmen run (SIGINT / CTRL_BREAK), kill (SIGTERM) ----
-std::atomic<bool> g_signal{false};
+// La primera señal pide cerrar. La misma otra vez, antes de kGraceNs desde la primera, se ignora: dos Ctrl+C
+// casi juntos (o `timeout -s INT`, que manda uno al proceso y otro a su grupo) no deben saltarse la orden de
+// detener los motores. Desde kGraceNs después, una sola mata al proceso, aunque el nodo esté trabado: lo decide
+// el propio manejador, que no necesita que ningún hilo del nodo avance.
+//
+// Esa orden suele ir después de spin(), y spin() vuelve en milisegundos. Por eso, si lo terminó una señal hace
+// menos de kGraceNs, el manejador de esa señal se queda puesto: ignora las repetidas hasta que se cumple el
+// plazo, y la primera de después repone el manejador anterior y se la entrega. Sin hilos ni temporizadores, y
+// solo con estas variables globales: sirve aunque el Node ya se haya destruido. Lo demás queda repuesto al volver.
+//
+// Espejo de python/agmen/_signals.py (SpinSignals).
+constexpr std::int64_t kGraceNs = kSec;
 
-extern "C" void on_signal(int sig) {
-    g_signal.store(true);
-    std::signal(sig, SIG_DFL);   // un segundo Ctrl+C sí mata al proceso
+#ifdef SIGBREAK
+constexpr std::array<int, 3> kSignals = {SIGINT, SIGTERM, SIGBREAK};
+#else
+constexpr std::array<int, 2> kSignals = {SIGINT, SIGTERM};
+#endif
+
+std::atomic<bool> g_signal{false};
+std::atomic<std::int64_t> g_first_ns{0};                 // la primera señal de este spin() (0 = ninguna)
+std::array<std::atomic<bool>, kSignals.size()> g_seen{};   // cuáles han llegado desde que empezó
+std::atomic<int> g_spins{0};                             // cuántos spin() corren ahora en el proceso
+static_assert(std::atomic<std::int64_t>::is_always_lock_free && std::atomic<bool>::is_always_lock_free &&
+              std::atomic<int>::is_always_lock_free, "el manejador de señales no puede tomar candados");
+
+std::size_t signal_index(int sig) {
+    std::size_t i = 0;
+    while (i + 1 < kSignals.size() && kSignals[i] != sig) ++i;
+    return i;
 }
 
+extern "C" void on_signal(int sig);
+
+// Lo que cambia entre sistemas. De lo que llama el manejador, todo es seguro en señales.
+#ifdef _WIN32
+
+using Disposition = void (*)(int);
+std::array<Disposition, kSignals.size()> g_old{};   // los manejadores de antes de spin()
+
+std::int64_t signal_now_ns() { return steady_now_ns(); }
+bool forked() { return false; }
+
+// Pone el nuestro. Si ya estaba (se quedó de un spin() anterior), el "anterior" sigue siendo el de verdad.
+void install(std::size_t i) {
+    const Disposition prev = std::signal(kSignals[i], on_signal);
+    if (prev != on_signal) g_old[i] = prev == SIG_ERR ? SIG_DFL : prev;
+}
+
+void keep(std::size_t) {}   // ya está puesto
+
+// Repone el anterior. Si el programa ya puso otro, se respeta (y regresa false).
+bool restore(std::size_t i) {
+    const Disposition cur = std::signal(kSignals[i], g_old[i]);
+    if (cur == on_signal || cur == SIG_ERR) return true;
+    std::signal(kSignals[i], cur);
+    return false;
+}
+
+// La acción por defecto, con el mismo código de salida que da el sistema: Ctrl+C y Ctrl+Break terminan en
+// ExitProcess(STATUS_CONTROL_C_EXIT); raise(), en cambio, saldría con 3.
+void default_action(int sig) {
+    if (sig != SIGTERM) ExitProcess(STATUS_CONTROL_C_EXIT);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+void hand_over(std::size_t i) {
+    if (!restore(i)) return;
+    if (g_old[i] == SIG_DFL) default_action(kSignals[i]);
+    else std::raise(kSignals[i]);
+}
+
+#else
+
+using Disposition = struct sigaction;
+std::array<Disposition, kSignals.size()> g_old{};   // los manejadores de antes de spin()
+std::atomic<pid_t> g_pid{0};                        // el proceso que llamó spin(): un hijo de fork() no es el nodo
+
+std::int64_t signal_now_ns() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<std::int64_t>(t.tv_sec) * kSec + t.tv_nsec;
+}
+bool forked() { return getpid() != g_pid.load(); }
+
+bool is_ours(const Disposition& d) { return (d.sa_flags & SA_SIGINFO) == 0 && d.sa_handler == on_signal; }
+
+bool set_ours(std::size_t i, int flags, Disposition* prev) {
+    Disposition ours{};
+    ours.sa_handler = on_signal;
+    sigemptyset(&ours.sa_mask);
+    ours.sa_flags = flags;
+    return sigaction(kSignals[i], &ours, prev) == 0;
+}
+
+// Pone el nuestro. Si ya estaba (se quedó de un spin() anterior), el "anterior" sigue siendo el de verdad.
+void install(std::size_t i) {
+    Disposition prev{};
+    if (set_ours(i, SA_RESTART /* como std::signal */, &prev) && !is_ours(prev)) g_old[i] = prev;
+}
+
+// El nuestro se queda después de spin(). Si el anterior es un manejador sin SA_RESTART (el de Python), el nuestro
+// tampoco lo lleva: con él, una lectura bloqueada seguiría esperando y Python nunca vería el Ctrl+C.
+void keep(std::size_t i) {
+    Disposition cur{};
+    if (sigaction(kSignals[i], nullptr, &cur) != 0 || !is_ours(cur)) return;
+    const bool handler = (g_old[i].sa_flags & SA_SIGINFO) != 0 ||
+                         (g_old[i].sa_handler != SIG_DFL && g_old[i].sa_handler != SIG_IGN);
+    if (handler && (g_old[i].sa_flags & SA_RESTART) == 0) set_ours(i, 0, nullptr);
+}
+
+// Repone el anterior. Si el programa ya puso otro, se respeta (y regresa false).
+bool restore(std::size_t i) {
+    Disposition cur{};
+    if (sigaction(kSignals[i], nullptr, &cur) != 0 || !is_ours(cur)) return false;
+    return sigaction(kSignals[i], &g_old[i], nullptr) == 0;
+}
+
+void set_default(int sig) {
+    Disposition d{};
+    d.sa_handler = SIG_DFL;
+    sigemptyset(&d.sa_mask);
+    sigaction(sig, &d, nullptr);
+}
+
+// raise() dentro del manejador: la señal está bloqueada y llega en cuanto regresa.
+void default_action(int sig) {
+    set_default(sig);
+    raise(sig);
+}
+
+void hand_over(std::size_t i) {
+    if (restore(i)) raise(kSignals[i]);
+}
+
+#endif
+
+extern "C" void on_signal(int sig) {
+#ifdef _WIN32
+    // El sistema repuso SIG_DFL antes de llamar aquí (en otro hilo): lo primero es volver a poner el nuestro,
+    // salvo que nos haya llamado un manejador del programa que ya se puso a sí mismo.
+    const Disposition cur = std::signal(sig, on_signal);
+    if (cur != SIG_DFL && cur != on_signal && cur != SIG_ERR) std::signal(sig, cur);
+#endif
+    const int saved_errno = errno;
+    const std::size_t i = signal_index(sig);
+    const std::int64_t now = signal_now_ns();
+    if (g_spins.load() == 0) {
+        // spin() ya terminó. Un hijo de fork() no es el nodo: para él no hay plazo.
+        const std::int64_t first = g_first_ns.load();
+        if (forked() || (first != 0 && now - first >= kGraceNs)) hand_over(i);
+    } else if (forked()) {
+#ifndef _WIN32
+        g_signal.store(true);
+        set_default(sig);
+#endif
+    } else {
+        std::int64_t first = 0;
+        if (g_first_ns.compare_exchange_strong(first, now)) first = now;
+        const bool again = g_seen[i].exchange(true);
+        g_signal.store(true);
+        if (again && now - first >= kGraceNs) default_action(sig);
+    }
+    errno = saved_errno;
+}
+
+// Mientras corre algún spin() del proceso. Con varios a la vez (en varios hilos, o uno dentro de otro), el
+// primero que empieza pone los manejadores y el último que termina los repone.
 struct SignalScope {
-    using Handler = void (*)(int);
-    Handler old_int, old_term;
-#ifdef SIGBREAK
-    Handler old_break;
-#endif
     SignalScope() {
-        g_signal.store(false);
-        old_int = std::signal(SIGINT, on_signal);
-        old_term = std::signal(SIGTERM, on_signal);
-#ifdef SIGBREAK
-        old_break = std::signal(SIGBREAK, on_signal);
+        const std::lock_guard lock(mutex());
+#ifndef _WIN32
+        if (forked()) {   // en un hijo de fork(), los spin() del padre no corren
+            g_spins.store(0);
+            g_pid.store(getpid());
+        }
 #endif
+        if (g_spins.load() == 0) {
+            g_signal.store(false);
+            g_first_ns.store(0);
+            for (auto& s : g_seen) s.store(false);
+            g_spins.store(1);
+            for (std::size_t i = 0; i < kSignals.size(); ++i) install(i);
+        } else {
+            g_spins.fetch_add(1);
+        }
     }
     ~SignalScope() {
-        std::signal(SIGINT, old_int == SIG_ERR ? SIG_DFL : old_int);
-        std::signal(SIGTERM, old_term == SIG_ERR ? SIG_DFL : old_term);
-#ifdef SIGBREAK
-        std::signal(SIGBREAK, old_break == SIG_ERR ? SIG_DFL : old_break);
-#endif
+        const std::lock_guard lock(mutex());
+        if (g_spins.load() > 1) {
+            g_spins.fetch_sub(1);
+            return;
+        }
+        const std::int64_t first = g_first_ns.load();
+        const bool grace = first != 0 && signal_now_ns() - first < kGraceNs;
+        for (std::size_t i = 0; i < kSignals.size(); ++i) {
+            // Solo se queda el de la señal que ya llegó: otra distinta (SIGTERM tras Ctrl+C) hace lo de siempre.
+            if (grace && g_seen[i].load()) keep(i);
+            else restore(i);
+        }
+        g_spins.store(0);
     }
     SignalScope(const SignalScope&) = delete;
     SignalScope& operator=(const SignalScope&) = delete;
+
+private:
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
 };
 
 }  // namespace
