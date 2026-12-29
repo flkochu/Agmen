@@ -264,12 +264,17 @@ def _numbers(raw: dict, key: str, n: int, where: str, help_: str) -> tuple[float
     return tuple(out)
 
 
+NAME_MAX = 200             # lo que puede medir el nombre de un marco, venga de robot.toml, del modelo o de /frames
+
+
 def _check_name(name, where: str) -> str:
     example = "ej. name = \"base_link\""
     if not isinstance(name, str):
         raise ConfigError(f"{where}: name es el nombre del marco, un texto, {example}; llegó {_show(name)}")
     if not name.strip():
         raise ConfigError(f"{where}: name está vacío. Ponle un nombre al marco, {example}")
+    if len(name) > NAME_MAX:
+        raise ConfigError(f"{where}: el nombre {_q(name)} mide {len(name)} caracteres y el máximo es {NAME_MAX}. Acórtalo")
     if not name.isprintable():
         raise ConfigError(f"{where}: el nombre {_show(name)} tiene un carácter que no se ve (un control, un salto de "
                           f"línea o un espacio raro): nadie podría escribirlo igual. Bórralo")

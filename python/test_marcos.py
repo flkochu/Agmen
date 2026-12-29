@@ -254,6 +254,12 @@ class TestClaves(Caso):
             with self.subTest(bueno):
                 self.assertIn(bueno, self.marcos(BASE + marco(bueno)))
 
+    def test_nombre_demasiado_largo(self):
+        largo = "a" * fc.NAME_MAX
+        self.assertIn(largo, self.marcos(BASE + marco(largo)))
+        texto = self.error(BASE + marco(largo + "a"), "mide 201 caracteres y el máximo es 200. Acórtalo", linea=11)
+        self.assertLess(len(texto), 300)
+
     def test_parent_mal_escrito(self):
         for malo in ("", "  ", 3, ["base_link"], True):
             with self.subTest(malo):

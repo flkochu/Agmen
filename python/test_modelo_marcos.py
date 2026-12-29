@@ -728,6 +728,15 @@ class TestCorregirElModelo(Caso):
                 self.assertEqual((dedo.joint_type, cfg.warnings), ("prismatic", []))
                 self.assertLess(math.dist(dedo.axis, eje), 0.01)
 
+    def test_un_nombre_demasiado_largo_en_el_modelo(self):
+        """El mismo máximo que en robot.toml, con la línea del modelo."""
+        for largo, sirve in ((200, True), (201, False)):
+            urdf = f'<robot name="r">\n<link name="{"a" * largo}"/>\n</robot>\n'
+            if sirve:
+                self.assertIn("a" * largo, self.marcos(self.cargar(urdf, "")))
+            else:
+                self.error("", "mide 201 caracteres y el máximo es 200", "brazo.urdf:2", modelo=urdf)
+
     def test_con_otro_nombre(self):
         """En otro marco, el tipo se toma igual; el eje se pide, porque se mide en los ejes de ese marco."""
         quieto = tabla("dedo", "antebrazo", xyz=[0, 0, 0.3], override=True)
