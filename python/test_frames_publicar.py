@@ -1903,7 +1903,7 @@ class TestComandos(ConHub):
         self.assertEqual(len(dicho), frames_cmd.NOTICES_MAX + 1)
         self.assertIn("ya no digo más", dicho[-1])
 
-    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5):
+    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5, tope: float = 60.0):
         """Un FrameEcho de "a" vista desde "r" con el reloj de RelojDeMentira. Devuelve (lo que mostró, [(cuándo, lo que
         avisó)])."""
         odom = [(0.02 * i, msgs.Pose()) for i in range(int(segundos / 0.02))]
@@ -1911,16 +1911,17 @@ class TestComandos(ConHub):
         out, say = [], []
         with mock.patch.object(frames_cmd, "time", reloj), mock.patch.object(frames_cmd, "select", reloj), \
                 mock.patch.object(pubsub, "RawSubscriber", reloj.suscriptor), \
-                mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma):
+                mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma), \
+                mock.patch.object(frames_cmd, "CHANGE_SAY_MAX_S", tope):
             eco = frames_cmd.FrameEcho("a", "r", 0, out.append, lambda x: say.append((round(reloj.ahora, 1), x)))
             self.assertEqual(eco.run(reloj), 0)
         return out, say
 
     @staticmethod
     def cambios(desde: float, hasta: float, cada: float = 0.01):
-        """[(cuándo, árbol)]: un /frames que cambia sin parar."""
+        """[(cuándo, árbol)]: un /frames que cambia sin parar, y nunca se repite."""
         base = [F(name="r"), por_topic("m", "/odom", "r")]
-        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i % 5, 0, 0))]))
+        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i, 0, 0))]))
                 for i in range(round((hasta - desde) / cada))]
 
     RESUMEN = r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica"
@@ -1934,8 +1935,16 @@ class TestComandos(ConHub):
         t0 = say[1][0]
         self.assertLessEqual(t0, 0.2)
         self.assertEqual([round(t - t0, 1) for t, _ in say[1:]], [0.0, 0.5, 1.5, 3.5], say)
+        for (t, x), rato in zip(say[2:], (0.5, 1.0, 2.0), strict=True):          # 100 por segundo, y cada uno cuenta los suyos
+            self.assertAlmostEqual(int(x.split(" cambió ")[1].split()[0]), 100 * rato, delta=15, msg=say)
         self.assertGreater(len(out), 50)                        # y las poses siguen saliendo
         self.assertFalse(any("NO_DATA" in x for _, x in say))
+
+    def test_echo_el_resumen_no_se_espacia_sin_fin(self):
+        self.assertEqual((frames_cmd.CHANGE_SAY_S, frames_cmd.CHANGE_SAY_MAX_S), (5.0, 60.0))
+        _, say = self.eco_de_mentira(self.cambios(0, 7), 7.0, tope=1.5)
+        cuando = [t for t, _ in say[1:]]
+        self.assertEqual([round(b - a, 1) for a, b in zip(cuando, cuando[1:], strict=False)], [0.5, 1.0, 1.5, 1.5, 1.5], say)
 
     def test_echo_parado_no_es_quieto(self):
         """Este proceso se queda parado (la máquina va cargada) y el árbol nunca dejó de cambiar: sigue el resumen."""
@@ -1956,6 +1965,17 @@ class TestComandos(ConHub):
         otra = [(t, x) for t, x in say if t >= 9]
         self.assertEqual(otra[0][1], "# cambió el árbol de /frames", say)
         self.assertLess(otra[0][0], 9.2)
+        self.assertRegex(otra[1][1], self.RESUMEN)
+        self.assertEqual(round(otra[1][0] - otra[0][0], 1), 0.5, say)
+
+    def test_echo_quieto_y_luego_parado(self):
+        """Estuvo quieto 9 s y se vio; después el proceso se para justo cuando vuelve a cambiar, y al seguir ya son muchos
+        cambios: sigue siendo el primero tras un rato quieto."""
+        fijo = self.cambios(0, 1)[-1][1]
+        latidos = [(1.0 + i, fijo) for i in range(9)]
+        _, say = self.eco_de_mentira([*self.cambios(0, 1), *latidos, *self.cambios(10, 12)], 12.0, (9.95, 1.0))
+        otra = [(t, x) for t, x in say if t >= 9.9]
+        self.assertEqual(otra[0][1], "# cambió el árbol de /frames", say)
         self.assertRegex(otra[1][1], self.RESUMEN)
         self.assertEqual(round(otra[1][0] - otra[0][0], 1), 0.5, say)
 
