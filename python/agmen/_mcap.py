@@ -22,6 +22,7 @@ necesitan los paquetes `zstandard` o `lz4`; sin compresión, nada.
 
 Si el archivo quedó cortado (el grabador se cayó), se lee de principio a fin
 hasta el último registro completo, y `repair()` le vuelve a escribir el índice.
+Lo mismo si el resumen del final está dañado (su CRC no coincide): no se usa, y se avisa.
 """
 
 from __future__ import annotations
@@ -174,7 +175,9 @@ def _compressors():
 def _need(kind: str):
     found = _compressors()
     if kind not in found:
-        pkg = {"zstd": "zstandard", "lz4": "lz4"}.get(kind, kind)
+        pkg = {"zstd": "zstandard", "lz4": "lz4"}.get(kind)
+        if pkg is None:                    # p. ej. ceros: se fue la luz y el sistema no alcanzó a escribir esa parte
+            raise McapError(f"el archivo está dañado: un bloque dice usar la compresión {kind[:20]!a}, y solo hay zstd y lz4")
         raise McapError(f"el archivo usa compresión '{kind}' y falta el paquete {pkg}: "
                         f"pip install agmen[grabar]")
     return found[kind]
@@ -393,6 +396,9 @@ class Writer:
 # Leer
 # ---------------------------------------------------------------------------
 
+_told_damaged: set[tuple[str, int, int, str]] = set()   # de qué archivos ya se dijo que su resumen está dañado
+
+
 class _Cursor:
     """Lee campos de un buffer, revisando que no se salga (archivo dañado → McapError)."""
 
@@ -438,7 +444,8 @@ class Reader:
     """Lee un MCAP. Con el resumen del final usa sus índices; si el archivo quedó
     cortado (sin resumen), lo recorre de principio a fin hasta el último
     registro completo (`complete` = False, `truncated` = True si el último
-    registro quedó a medias).
+    registro quedó a medias). Igual si el resumen está dañado (`summary_damaged`):
+    un índice con un número cambiado haría saltarse bloques enteros sin decir nada.
 
     `source`: una ruta (se mapea a memoria: los mensajes son vistas, sin copiar)
     o bytes.
@@ -484,11 +491,14 @@ class Reader:
         self._loose: list[int] = []        # mensajes fuera de chunks (offsets)
         self.complete = False
         self.truncated = False
+        self.summary_damaged = False
         self._data_end = len(self._b)
         try:
             self._read_header()
             if not self._read_summary():
                 self._scan()
+                if self.summary_damaged and self.truncated:
+                    self._warn_damaged("además hay una parte dañada en medio, y solo se lee hasta ahí")
         except BaseException as e:
             self._close_on_error(e)
             raise
@@ -577,6 +587,19 @@ class Reader:
                     "copy.deepcopy(msg), arr.copy() o, una tabla, tabla.take(numpy.arange(tabla.num_rows)).")
         print(f"[agmen] ⚠ {self.path}: {text}", file=sys.stderr, flush=True)
 
+    def _warn_damaged(self, text: str) -> None:
+        """Se dice una vez por archivo: agmen run --play, por ejemplo, abre varias veces el mismo."""
+        name = self.path or "la grabación"
+        if self._file is not None:
+            st = os.fstat(self._file.fileno())
+            key = (os.path.abspath(name), st.st_size, st.st_mtime_ns, text)      # si se copia otra vez, es otro
+            if key in _told_damaged:
+                return
+            if len(_told_damaged) >= 256:
+                _told_damaged.clear()
+            _told_damaged.add(key)
+        print(f"[agmen] ⚠ {name}: {text}", file=sys.stderr, flush=True)
+
     def _check_open(self) -> None:
         if self._closed:
             raise ValueError(f"{self.path or 'la grabación'}: el lector ya está cerrado (se llamó a close()); "
@@ -617,10 +640,18 @@ class Reader:
         op, n = _REC.unpack_from(b, foot)
         if op != OP_FOOTER or n != 20:
             return False
-        summary_start, offset_start, _crc = struct.unpack_from("<QQI", b, foot + 9)
+        summary_start, offset_start, crc = struct.unpack_from("<QQI", b, foot + 9)
         if summary_start == 0:
             return False                       # sin resumen: se recorre todo
-        if not (len(MAGIC) < summary_start <= foot):
+        inside = len(MAGIC) < summary_start <= foot
+        # El CRC cubre el resumen y el pie, hasta antes de él mismo. 0 = quien lo escribió no lo calculó.
+        if crc and not (inside and zlib.crc32(b[summary_start:foot + 25]) == crc):
+            self.summary_damaged = True
+            self._warn_damaged("el índice del final está dañado (su CRC no coincide) y no lo uso: leo el archivo de principio "
+                               "a fin, que tarda más. Qué hacer: cópialo otra vez de donde lo grabaste, o vuelve a escribir "
+                               "su índice con agmen info --reparar")
+            return False
+        if not inside:
             raise McapError("el pie del MCAP apunta fuera del archivo")
         end = offset_start if offset_start else foot
         pos = summary_start

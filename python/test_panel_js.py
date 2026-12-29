@@ -398,7 +398,7 @@ const piecewise = (b) => ({ name: "", size: b.length, reads: 0,
         const L = new A.Layout(new TextDecoder().decode(sch.data)), env = A.parseEnvelope(first.data);
         decoded = { seq: Number(env.seq), rows: L.decodeRows(env.payload) };
       }
-      out.push({ complete: r.complete, truncated: r.truncated, profile: r.profile, library: r.library, topics,
+      out.push({ complete: r.complete, truncated: r.truncated, damaged: r.damaged, profile: r.profile, library: r.library, topics,
                  count: r.statistics.messageCount, start: r.start.toString(), end: r.end.toString(),
                  meta: Object.fromEntries(r.metadata.map((m) => [m.name, m.values])), decoded,
                  msgs: msgs.map((m) => [r.channels.get(m.channelId).topic, m.logTime.toString(), m.publishTime.toString(),
@@ -481,6 +481,30 @@ class TestMcapJs(unittest.TestCase):
                     exp = self._python(p)
                     self.assertEqual(g["msgs"], exp["msgs"])
                     self.assertEqual(g["complete"], exp["complete"])
+
+    def test_indice_danado(self):
+        """Un bit cambiado en el resumen o en el pie: no se usa, se lee todo y sale lo mismo que de la sana, como en Python. Con
+        CRC 0 (quien lo escribió no lo calculó) se acepta."""
+        import random
+
+        data = MCAP_VECTOR.read_bytes()
+        pie = len(data) - 8 - 29
+        inicio = int.from_bytes(data[pie + 9:pie + 17], "little")
+        rng = random.Random(4)
+        with tempfile.TemporaryDirectory() as d:
+            paths = [MCAP_VECTOR, Path(d) / "sin-crc.mcap"]
+            paths[1].write_bytes(data[:pie + 25] + bytes(4) + data[-8:])
+            for k in [*range(pie + 9, pie + 29), *rng.sample(range(inicio, pie), 150)]:
+                bad = bytearray(data)
+                bad[k] ^= 1 << rng.randrange(8)
+                paths.append(Path(d) / f"byte-{k}.mcap")
+                paths[-1].write_bytes(bytes(bad))
+            sana, sin_crc, *malas = self._run(paths)
+        self.assertEqual((sana["damaged"], sana["complete"]), (False, True))
+        self.assertEqual(sin_crc, sana)
+        for p, g in zip(paths[2:], malas, strict=True):
+            with self.subTest(p.name):
+                self.assertEqual(g, {**sana, "damaged": True, "complete": False})
 
     def test_danado_solo_da_mcaperror(self):
         import random

@@ -181,6 +181,8 @@ class Recorder:
         self.split_bytes, self.split_seconds = parse_split(split)
         self.compression = compression or None
         if self.compression:
+            if self.compression not in ("zstd", "lz4"):
+                raise ValueError(f"compresión '{self.compression}': usa zstd, lz4 o ninguna")
             _mcap._need(self.compression)          # que falte el paquete se dice antes de empezar
         self.queue_bytes = int(queue_bytes) if queue_bytes else default_queue_bytes()
         self.chunk_seconds, self.chunk_size = chunk_seconds, chunk_size
@@ -688,7 +690,7 @@ def describe(path: str) -> dict:
             topics.append({"topic": c.topic, "type": s.name if s else "?", "messages": counts.get(c.id, 0),
                            "encoding": c.message_encoding, "schema": s.data.decode(errors="replace") if s else ""})
         return {"path": path, "size": os.path.getsize(path), "profile": r.profile, "library": r.library,
-                "complete": r.complete, "truncated": r.truncated, "start": t0, "end": t1,
+                "complete": r.complete, "truncated": r.truncated, "summary_damaged": r.summary_damaged, "start": t0, "end": t1,
                 "seconds": (t1 - t0) / 1e9 if t0 is not None else 0.0, "topics": topics,
                 "recording": meta.get("agmen.grabacion", {}), "lost": meta.get("agmen.perdidos", {}),
                 "clocks": meta.get("agmen.relojes", {}),
@@ -747,7 +749,7 @@ def cmd_info(args) -> int:
         print("  sin pérdidas")
     if d["attachments"]:
         print(f"  adjuntos: {', '.join(d['attachments'])}")
-    if not d["complete"]:
+    if not d["complete"] and not d["summary_damaged"]:          # dañado ya lo dijo el lector
         print(f"  ⚠ le falta el índice (el grabador no cerró el archivo). Se lee igual; para "
               f"arreglarlo: {shell_command('agmen', 'info', '--reparar', path)}")
     return 0

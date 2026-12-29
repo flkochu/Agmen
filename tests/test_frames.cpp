@@ -542,6 +542,30 @@ void test_far_times() {
 
 }  // namespace
 
+/// Una posición que no sirve, después de un árbol donde ese lugar de la lista es otra articulación: se dice cuál y por qué.
+/// (Lo mismo en Python: test_frames_consulta.py.)
+void test_a_bad_position_after_the_tree_changes() {
+    const auto with = [](const std::string& joint) {
+        m::FrameTree t;
+        t.frames.resize(2);
+        t.frames[0].name = "o";
+        t.frames[1].name = "a", t.frames[1].parent = "o", t.frames[1].kind = m::FrameKind::JOINT, t.frames[1].joint = joint;
+        t.frames[1].axis = {0.0, 0.0, 1.0};
+        t.joints.resize(1);
+        t.joints[0].name = "g", t.joints[0].state = "/estado", t.joints[0].names = {joint};
+        return t;
+    };
+    fr::Buffer b;
+    b.set_tree(with("hombro"));
+    (void)b.lookup("a", "o", agmen::LATEST, 0, 0);
+    CHECK(b.add("/estado", 1, 0, 1, std::vector<double>{0.5}, 1, 1));
+    CHECK(b.lookup("a", "o", agmen::LATEST, 1, 1).transform.has_value());
+    b.set_tree(with("codo"));
+    CHECK(!b.add("/estado", 2, 0, 1, std::vector<double>{std::numeric_limits<double>::quiet_NaN()}, 2, 2));
+    const auto r = b.lookup("a", "o", agmen::LATEST, 2, 2);
+    CHECK(!r && r.text.find("la posición de 'codo' es nan") != std::string::npos);
+}
+
 int main(int argc, char** argv) {   // test_frames [consulta.json arbol.json]: otros casos, con el mismo formato
     std::puts("test_frames");
     try {
@@ -553,6 +577,7 @@ int main(int argc, char** argv) {   // test_frames [consulta.json arbol.json]: o
         test_far_times();
         test_history_grows_after_trimming();
         test_paths_asked_while_the_tree_changes();
+        test_a_bad_position_after_the_tree_changes();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "  FALLA: %s\n", e.what());
         ++g_failures;
