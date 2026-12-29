@@ -12,6 +12,8 @@ FrameTransforms y JointTrajectory.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import os
@@ -690,6 +692,14 @@ class TestPuntosDelLaser(unittest.TestCase):
         (dict(ranges=[2.0, 3.0], start_angle=0.0, end_angle=G90,
               pose=Pose(Vector3(1, 0, 0.5), msgs.Quaternion(0, 0, math.sqrt(0.5), math.sqrt(0.5)))),
          [(1, 2, 0.5), (-2, 0, 0.5)]),
+        # Solo movido, sin girar.
+        (dict(ranges=[2.0, math.nan, 3.0], start_angle=0.0, end_angle=G90, pose=Pose(Vector3(1, -2, 0.5))),
+         [(3, -2, 0.5), None, (1, 1, 0.5)]),
+        # Un cuaternión que mide 1.0009 se acepta y no estira los puntos: 1000 m siguen siendo 1000 m.
+        (dict(ranges=[1000.0, 1000.0], start_angle=0.0, end_angle=G90, pose=Pose(Vector3(), msgs.Quaternion(0, 0, 0, 1.0009))),
+         [(1000, 0, 0), (0, 1000, 0)]),
+        (dict(ranges=[1000.0], pose=Pose(Vector3(), msgs.Quaternion(0, 0, 0.9991 * math.sqrt(0.5), 0.9991 * math.sqrt(0.5)))),
+         [(0, 1000, 0)]),
         # De cabeza (180° sobre x): la izquierda queda a la derecha.
         (dict(ranges=[2.0, math.inf, 3.0], start_angle=-G90, end_angle=G90,
               pose=Pose(Vector3(0, 0, 1), msgs.Quaternion(1, 0, 0, 0))), [(0, 2, 1), None, (0, -3, 1)]),
@@ -709,7 +719,7 @@ class TestPuntosDelLaser(unittest.TestCase):
                     self.assertIsInstance(got, list if tupla else np.ndarray)
                     for g, w in zip(got, want):
                         for a, b in zip(g, w):
-                            self.assertTrue(math.isnan(a) if math.isnan(b) else abs(a - b) < 1e-12, (got, want))
+                            self.assertTrue(math.isnan(a) if math.isnan(b) else abs(a - b) < 1e-9, (got, want))
 
     @unittest.skipIf(np is None, "sin NumPy")
     def test_con_numpy(self):
@@ -727,10 +737,71 @@ class TestPuntosDelLaser(unittest.TestCase):
             self.revisar(LaserScan.points, True)
             self.assertEqual(LaserScan(ranges=[1.0], end_angle=0.0).points(), [(1.0, 0.0, 0.0)])
             self.errores()
+            self.ultimo_rayo()
 
     @unittest.skipIf(np is None, "sin NumPy")
     def test_errores_con_numpy(self):
         self.errores()
+        self.ultimo_rayo()
+
+    def ultimo_rayo(self):
+        """El último rayo va exacto en end_angle: sumando pasos no cae ahí."""
+        for n, start, end in ((4, -2.2, 2.1), (7, 2.0, -0.4), (11, 1.6, -3.0)):
+            self.assertNotEqual(math.sin(start + (n - 1) * ((end - start) / (n - 1))), math.sin(end))
+            y = LaserScan(ranges=[1.0] * n, start_angle=start, end_angle=end).points()[-1][1]
+            self.assertLessEqual(abs(y - math.sin(end)), math.ulp(y) / 2)
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_valores_extremos(self):
+        """Lo mismo con y sin NumPy: los puntos, o un WireError. Nunca un inf ni un nan que no se pidió, ni un aviso."""
+        H, Q = 1.7e308, msgs.Quaternion
+        q45 = Q(0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8))
+
+        def puntos(campos, **kw):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                try:
+                    return [tuple(p) for p in LaserScan(**{"end_angle": 1.0, **campos}).points(**kw)]
+                except wire.WireError as e:
+                    return str(e)
+
+        for campos, texto in (
+                ({"ranges": [1.0, 2.0, 3.0], "start_angle": -H, "end_angle": H}, "su diferencia no cabe en un f64"),
+                ({"ranges": [1.0, 2.0], "end_angle": 10**400}, "deben ser números"),
+                ({"ranges": [1.0, 2.0], "end_angle": 2**70}, None),
+                ({"ranges": [H, 1.0]}, None),
+                ({"ranges": [1.0, H], "pose": Pose(Vector3(H, H, 0), q45)}, "ranges[1] es 1.7e+308 m: su punto"),
+                ({"ranges": [H], "pose": Pose(Vector3(H, 0, 0))}, "ranges[0] es 1.7e+308 m: su punto"),
+                ({"ranges": [math.inf, H], "pose": Pose(Vector3(H, H, 0), q45)}, "ranges[1] es 1.7e+308 m: su punto"),
+                ({"ranges": [10**400, 1]}, "ranges: trae un entero que no cabe en un f64"),
+                ({"ranges": [10**400, 1.0]}, "ranges"),
+                ({"ranges": [2**70, 1]}, None), ({"ranges": [2**70]}, None), ({"ranges": (1, 2)}, None),
+                ({"ranges": [True, False]}, "ranges: se esperaba"), ({"ranges": [True, 2.0]}, "ranges: se esperaba"),
+                ({"ranges": [1.0, None]}, "ranges"), ({"ranges": ["1", "2"]}, "ranges"), ({"ranges": "12"}, "ranges"),
+                ({"ranges": [[1.0, 2.0]]}, "ranges"), ({"ranges": None}, "ranges"),
+                ({"ranges": [1.0], "pose": Pose(Vector3(10**400, 0, 0))}, "no cabe en un f64"),
+                ({"ranges": [1.0], "pose": Pose(Vector3(), Q(0, 0, 0, 10**400))}, "no cabe en un f64"),
+                ({"ranges": [1.0], "pose": Pose(Vector3(math.inf, 0, 0))}, "trae NaN o infinito"),
+                ({"ranges": [1.0], "pose": Pose(Vector3(), Q(1e200, 0, 0, 1e200))}, "una rotación mide 1"),
+                ({"ranges": [1.0], "pose": Pose(Vector3(), Q(0, 0, 0, 1.0011))}, "una rotación mide 1"),
+                ({"ranges": [1.0], "pose": Pose(None, None)}, "debe ser una Pose"),
+                ({"ranges": [1.0], "pose": Pose(Vector3("a", 0, 0))}, "debe ser una Pose")):
+            for kw in ({}, {"keep_invalid": True}):
+                with self.subTest(campos=repr(campos)[:80], **kw):
+                    con = puntos(campos, **kw)
+                    with mock.patch.dict(sys.modules, {"numpy": None}):
+                        sin = puntos(campos, **kw)
+                    for got in (con, sin):
+                        if texto:
+                            self.assertIsInstance(got, str)
+                            self.assertIn(texto, got)
+                        else:
+                            self.assertTrue(all(math.isfinite(x) for p in got for x in p), got)
+                    if not texto:
+                        np.testing.assert_allclose(con, sin, rtol=1e-12)
+        for args in (([1.0, 2.0], 0, 10**400), ([10**400, 2.0], 0, 1), ([1.0, 2.0], -H, H), ([True, 2.0], 0, 1)):
+            with self.assertRaises(wire.WireError):
+                LaserScan.from_array(*args, timestamp=5)
 
     def errores(self):
         Q = msgs.Quaternion
@@ -844,9 +915,43 @@ class TestMascaras(ConNumpy):
         # Y lo que no trae máscaras pasa igual: listas de arreglos, objetos, una lista que se contiene a sí misma.
         for a in ([[1, 2, 3]], [np.ones(3), np.ones(3)], np.array([[1, None]], dtype=object), [], "texto", 5, None):
             self.assertIsNone(schema.mask_depth(a))
-        rara = [1]
+        rara, doble = [1], [2.0]
         rara.append(rara)
-        self.assertIsNone(schema.mask_depth(rara))
+        doble += [doble, doble]                                     # crecería al doble en cada nivel
+        muchas = []
+        muchas += [muchas] * 1000
+        for a in (rara, doble, muchas):
+            self.assertIsNone(schema.mask_depth(a))
+            a.append(no)
+            self.assertIsNotNone(schema.mask_depth(a))
+        self.falla("llegó un arreglo con máscara", PointCloud.from_array, doble)       # y la receta también termina
+
+    def test_mascaras_en_dos_niveles(self):
+        """Una en la lista y otra más adentro: la receta va por la más honda y no pierde ninguna."""
+        a = [np.ma.array([1.0, 99.0, 3.0], mask=[0, 1, 0]), [4.0, 5.0, np.ma.array(99.0, mask=True)]]
+        for v in (a, a[::-1]):
+            self.assertEqual(schema.mask_depth(v), 2)
+            nube = PointCloud.from_array(self.receta(v, PointCloud.from_array, "con nan: ")).as_array()
+            self.assertEqual(sum(int(np.isnan(nube[n]).sum()) for n in "xyz"), 2)
+            self.assertFalse(any((nube[n] == 99).any() for n in "xyz"))
+
+    def test_numpy_ma_a_medio_cargar(self):
+        """NumPy importa numpy.ma al usarlo (np.median): mientras otro hilo lo importa, ya está en sys.modules pero
+        vacío. El lazo de control no se puede caer por eso."""
+        u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
+        with mock.patch.dict(sys.modules, {"numpy.ma": type(sys)("numpy.ma")}):
+            self.assertFalse(schema.is_masked([1.0]))
+            self.assertIsNone(schema.mask_depth([[1.0]]))
+            with contextlib.redirect_stderr(io.StringIO()):
+                g = msgs.gains("/ma/cmd", 2, kp=[1.0, 2.0], kd=np.array([3.0, 4.0]))
+            for v in ([5.0, math.nan], np.array([5.0, math.nan])):
+                self.assertEqual(list(g.fill(msgs.JointCommand[2](kp=v)).kp), [5.0, 2.0])
+            u.Chico(si=np.bool_(True), n=np.int32(5)).encode_payload()
+            u.Listas(si=[np.bool_(True), False], textos=["a"], trozos=[b"b"]).encode_payload()
+            for f in (lambda: PointCloud.from_array([[1.0, 2.0, 3.0]]), lambda: Grid.from_occupancy([[0]], 1, occupied=1),
+                      lambda: LaserScan.from_array([1.0, 2.0], 0, 1, timestamp=5), lambda: JointTrajectory.from_array(
+                          [[1.0]], [0], "b"), lambda: LaserScan(ranges=np.ones(3), end_angle=1.0)):
+                self.assertTrue(f().encode_payload())
 
     def test_un_valor_suelto(self):
         """bool, enteros, time y enums: el mismo error en compact y en arrow. Un decimal sale como nan."""
