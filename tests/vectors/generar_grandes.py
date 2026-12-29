@@ -30,6 +30,7 @@ from agmen import idl, schema  # noqa: E402
 NAN, INF = math.nan, math.inf
 T0 = 1_700_000_000_123_456_789
 MS = 1_000_000
+MAXIMO = 2**63 - 1            # el mayor time o duration
 # NumericType
 UINT8, INT8, UINT16, INT16, UINT32, INT32, FLOAT32, FLOAT64, FLOAT16 = range(1, 10)
 
@@ -65,8 +66,8 @@ def tensor(rows, columnas=None):
 VACIO = tensor([])
 
 
-def tray(tiempos, positions, velocities=VACIO, accelerations=VACIO, effort=VACIO, joints="brazo"):
-    return {"timestamp": T0, "joints": joints, "time_from_start": list(tiempos), "positions": positions,
+def tray(tiempos, positions, velocities=VACIO, accelerations=VACIO, effort=VACIO, joints="brazo", timestamp=T0):
+    return {"timestamp": timestamp, "joints": joints, "time_from_start": list(tiempos), "positions": positions,
             "velocities": velocities, "accelerations": accelerations, "effort": effort}
 
 
@@ -125,6 +126,9 @@ TRAYECTORIAS = [
     ("completa", COMPLETA, ""),
     ("un_instante", tray([5], tensor([[1.0]])), ""),
     ("vacio_con_columnas", tray(T3, P32, {"shape": [0, 2], "data": []}), ""),
+    ("velocidades_sin_columnas", tray(T3, P32, tensor([[], [], []])), ""),
+    ("tiempo_maximo", tray([0, 20, MAXIMO - T0], P32), ""),
+    ("tiempo_maximo_antes_de_1970", tray([0, 20, MAXIMO], P32, timestamp=-1), ""),
     ("sin_grupo", tray(T3, P32, joints=""),
      J + "no dice qué articulaciones mueve (joints está vacío): pon el nombre de su grupo de [[joints]]"),
     ("sin_nada", tray([], VACIO), J + "no trae ningún instante (time_from_start está vacío)"),
@@ -146,6 +150,10 @@ TRAYECTORIAS = [
      J + "time_from_start[2] es 20 ns y el anterior 20 ns: cada instante va después del anterior"),
     ("tiempo_hacia_atras", tray([0, 20, 10], P32),
      J + "time_from_start[2] es 10 ns y el anterior 20 ns: cada instante va después del anterior"),
+    ("tiempo_se_desborda", tray([0, 20, MAXIMO - T0 + 1], P32),
+     J + f"time_from_start[2] es {MAXIMO - T0 + 1} ns y sumado a timestamp ({T0}) no cabe en un time (hasta {MAXIMO} ns)"),
+    ("timestamp_al_limite", tray([0, 1, 2], P32, timestamp=MAXIMO),
+     J + f"time_from_start[1] es 1 ns y sumado a timestamp ({MAXIMO}) no cabe en un time (hasta {MAXIMO} ns)"),
     ("posicion_nan", tray(T3, tensor([[1, 2], [3, NAN], [5, 6]])), J + "positions[1, 1] es NaN"),
     ("posicion_infinita", tray(T3, tensor([[1, 2], [3, 4], [-INF, 6]])), J + "positions[2, 0] es infinito"),
     ("velocidad_infinita", tray(T3, P32, tensor([[NAN, 2], [3, 4], [5, INF]])), J + "velocities[2, 1] es infinito"),

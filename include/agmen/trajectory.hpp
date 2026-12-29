@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -72,7 +73,8 @@ inline void check_finite(std::string_view name, const Tensor<float>& m, bool nan
 ///   - joints dice de qué grupo de [[joints]] es;
 ///   - positions es [T, N], con T instantes en time_from_start y al menos uno;
 ///   - velocities, accelerations y effort son [T, N] o están vacíos;
-///   - los instantes van en orden, sin repetirse, desde 0 o después;
+///   - los instantes van en orden, sin repetirse, desde 0 o después, y sumados a timestamp caben en un time
+///     (así timestamp + time_from_start[k] nunca se desborda);
 ///   - ninguna posición es NaN ni infinita; en los demás, NaN es "no lo mando" e infinito es un error.
 /// No revisa que N ni los límites sean los de tu robot: eso lo sabe quien lo mueve.
 inline void check(const JointTrajectory& t) {
@@ -97,6 +99,11 @@ inline void check(const JointTrajectory& t) {
         if (now < 0) fail(es() + ": no puede ser negativo");
         if (now <= before) {
             fail(es() + " y el anterior " + std::to_string(before) + " ns: cada instante va después del anterior");
+        }
+        constexpr std::int64_t max = std::numeric_limits<std::int64_t>::max();
+        if (t.timestamp > 0 && now > max - t.timestamp) {
+            fail(es() + " y sumado a timestamp (" + std::to_string(t.timestamp) + ") no cabe en un time (hasta " +
+                 std::to_string(max) + " ns)");
         }
         before = now;
     }

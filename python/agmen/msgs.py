@@ -83,7 +83,7 @@ def _from_array(cls, array, encoding: str | None = None, *, timestamp: int | Non
     4 → "bgra8", 1 u8 → "mono8", u16 → "mono16", f32 → "32FC1"."""
     import numpy as np
 
-    a = np.asarray(array)
+    a = _arrays._array(np, array, "Imagen.from_array")
     if a.ndim == 2:
         a = a.reshape(a.shape[0], a.shape[1], 1)
     if a.ndim != 3:

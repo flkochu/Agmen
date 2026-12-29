@@ -203,7 +203,7 @@ void check_a_mano() {
 }
 
 void check_trayectorias() {
-    CHECK(g_trayectorias.size() >= 19);
+    CHECK(g_trayectorias.size() >= 24);
     for (const Caso& c : g_trayectorias) {
         const auto t = m::JointTrajectory::decode_payload(c.payload);
         const std::string got = error_of([&] { m::check(t); });
@@ -219,6 +219,12 @@ void check_trayectorias() {
     t.time_from_start = {0};
     t.positions = {{1, 3}, {1.0f, 2.0f}};
     CHECK(error_of([&] { m::check(t); }) == "JointTrajectory: positions tiene forma [1, 3] y trae 2 datos");
+    t.positions = {{1, 1}, {1.0f, 2.0f}};
+    CHECK(error_of([&] { m::check(t); }) == "JointTrajectory: positions tiene forma [1, 1] y trae 2 datos");
+    t.positions = {{1, 1}, {1.0f}};
+    t.velocities = {{1, 0}, {1.0f}};                       // una columna de menos no es "vacío" si trae datos
+    CHECK(error_of([&] { m::check(t); }) == "JointTrajectory: velocities tiene forma [1, 0] y trae 1 datos");
+    t.velocities = {{0, 0}, {}};
     t.positions = {{2}, {1.0f, 2.0f}};
     CHECK(error_of([&] { m::check(t); }) == "JointTrajectory: positions tiene forma [2]: debe ser [T, N]");
     t.positions = {{-1, -2}, {1.0f, 2.0f}};

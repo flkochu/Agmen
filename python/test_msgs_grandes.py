@@ -167,7 +167,7 @@ class TestTrayectoria(unittest.TestCase):
 
     def setUp(self):
         self.casos = load_vectors()[2]
-        self.assertGreaterEqual(len(self.casos), 19)
+        self.assertGreaterEqual(len(self.casos), 24)
 
     def revisa(self, t) -> str:
         try:
@@ -206,6 +206,38 @@ class TestTrayectoria(unittest.TestCase):
         self.assertIn("pásale un numpy.ndarray", self.revisa(t))
         t = JointTrajectory(joints="b", time_from_start=[0], positions=agmen.Tensor((1, 1), [1.0]))
         self.assertEqual(self.revisa(t), "")
+        # Lo que se revisa es lo que viaja: positions va en f32 y los tiempos en int64.
+        T = agmen.Tensor
+        for texto, kw in (
+                ("positions[0, 1] es 1e+39: no cabe en f32", {"positions": T((1, 2), [1.0, 1e39])}),
+                ("velocities[0, 0] es -1e+39: no cabe en f32", {"velocities": T((1, 1), [-1e39])}),
+                ("positions[0, 0] es 'a': debe ser un número", {"positions": T((1, 1), ["a"])}),
+                ("positions[0, 0] es None: debe ser un número", {"positions": T((1, 1), [None])}),
+                ("'positions' debe ser una lista o un arreglo, no str", {"positions": T((1, 1), "a")}),
+                ("'positions' no es una matriz de números", {"positions": {"shape": ("a", "b"), "data": [1.0]}}),
+                ("time_from_start[0] es 9223372036854775808 ns y sumado a timestamp (0) no cabe",
+                 {"time_from_start": [2**63]}),
+                ("llegaron 0 y None", {"time_from_start": None}),
+                ("llegaron 1.5 y [0]", {"timestamp": 1.5})):
+            with self.subTest(texto):
+                base = {"joints": "b", "time_from_start": [0], "positions": T((1, 1), [1.0])}
+                self.assertIn(texto, self.revisa(JointTrajectory(**{**base, **kw})))
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_armada_a_mano_con_arreglos(self):
+        def error(a, **kw):
+            return self.revisa(JointTrajectory(joints="b", time_from_start=[0], positions=a, **kw))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertIn("positions[0, 1] es 1e+39: no cabe en f32", error(np.array([[1.0, 1e39]])))
+            self.assertIn("positions[0, 1] es infinito", error(np.array([[1.0, math.inf]])))
+            self.assertIn("positions: se esperaban números y llegó un arreglo de <U1", error(np.array([["a"]])))
+            self.assertIn("positions: se esperaban números y llegó un arreglo de object", error(np.array([[None]])))
+            mascara = np.ma.array([[1.0]], mask=[[True]])
+            self.assertIn("positions: llegó un arreglo con máscara", error(mascara))
+            self.assertIn("effort: llegó un arreglo con máscara", error(np.ones((1, 1)), effort=mascara))
+            self.assertEqual(error(np.array([[1.0, 3.4e38]])), "")
+            self.assertEqual(error(np.array([[1, 2]])), "")
 
     @unittest.skipIf(np is None, "sin NumPy")
     def test_as_array_y_from_array(self):
@@ -229,10 +261,15 @@ class TestTrayectoria(unittest.TestCase):
                 ("positions[0, 0] es infinito", (np.full((4, 3), 1e300), range(4)), {}),    # no cabe en f32
                 ("positions[0, 0] es NaN", (np.full((4, 3), np.nan), range(4)), {}),
                 ("effort tiene forma [3, 3]", (q, range(4)), {"effort": q[:3]}),
-                ("se esperaban números", (q.astype("U3"), range(4)), {})):
+                ("se esperaban números", (q.astype("U3"), range(4)), {}),
+                ("positions: llegó un arreglo con máscara", (np.ma.array(q, mask=q > 3), range(4)), {}),
+                ("time_from_start: llegó un arreglo con máscara", (q, np.ma.arange(4)), {}),
+                ("no cabe en un time", (q, range(4)), {"timestamp": 2**63 - 3})):
             with self.subTest(texto), self.assertRaises(wire.WireError) as cm:
                 JointTrajectory.from_array(*args, "brazo", **kw)
             self.assertIn(texto, str(cm.exception))
+        sin_columnas = JointTrajectory.from_array(q, range(4), "b", velocities=np.zeros((4, 0)))
+        self.assertEqual(JointTrajectory.decode_payload(sin_columnas.encode_payload()).velocities.shape, (4, 0))
         with self.assertRaisesRegex(wire.WireError, "joints está vacío"):
             JointTrajectory.from_array(q, range(4), "")
         with self.assertRaises(TypeError):
@@ -304,6 +341,34 @@ class TestPointCloud(ConNumpy):
         self.assertEqual((got["x"].tolist(), got["n"].tolist(), got["y"].tolist()), ([0, 2, 4], [258] * 3, [0.5] * 3))
         self.assertEqual(got.dtype.itemsize, 14)
 
+    def test_los_huecos_salen_en_cero(self):
+        """Lo que hay entre campos nunca se publica: podría ser memoria vieja del proceso o un campo que se quitó."""
+        dt = np.dtype({"names": ["x", "y", "z", "i"], "formats": ["<f4", "<f4", "<f4", ">f4"],
+                       "offsets": [0, 4, 8, 16], "itemsize": 32})
+        crudo = np.frombuffer(bytearray(b"\xee" * 32 * 400), dt)       # con basura en los huecos
+        for n in dt.names:
+            crudo[n] = 1.5
+        huecos = np.ones(32, bool)
+        huecos[[*range(12), *range(16, 20)]] = False
+        for etiqueta, a in (("contiguo", crudo), ("salteado", crudo[::2]), ("filtrado", crudo[crudo["x"] > 0]),
+                            ("menos campos", crudo[["x", "y", "z"]])):
+            with self.subTest(etiqueta):
+                nube = PointCloud.from_array(a)
+                b = np.frombuffer(bytes(nube.data), "u1").reshape(-1, 32)
+                self.assertFalse(b[:, huecos].any())
+                if etiqueta == "menos campos":
+                    self.assertFalse(b[:, 16:20].any(), "el campo que se quitó no viaja")
+                got = nube.as_array()
+                for n in a.dtype.names:
+                    self.assertEqual((len(got), set(got[n].tolist())), (len(a), {1.5}))
+        mapa = Grid.from_array(crudo.reshape(20, 20)[:, ::2], 1)
+        self.assertFalse(np.frombuffer(bytes(mapa.data), "u1").reshape(-1, 32)[:, huecos].any())
+        self.assertEqual((mapa.as_array().shape, set(mapa.as_array()["i"].ravel().tolist())), ((20, 10), {1.5}))
+        self.assertTrue((crudo.view("u1").reshape(-1, 32)[:, huecos] == 0xEE).all(),
+                        "el arreglo de quien publica no se toca")
+        junto = np.zeros(5, [("x", "<f4"), ("y", "<f4")])
+        self.assertTrue(np.shares_memory(PointCloud.from_array(junto).data, junto), "sin huecos no se copia")
+
     def test_vacia_y_campos_a_mano(self):
         got = PointCloud.decode_payload(PointCloud.from_array(np.zeros((0, 3), "f4")).encode_payload())
         self.assertEqual(got.as_array().shape, (0,))
@@ -330,6 +395,9 @@ class TestPointCloud(ConNumpy):
                 ("el campo 'x' es de tipo 10, que no es un NumericType", ([("x", 0, 10)], 4, 4))):
             self.falla(texto, nube(*args).as_array)
         self.assertEqual(nube([("x", 0, 7)], 4, 8).as_array().dtype["x"], np.dtype("<f4"))   # el entero también vale
+        for malos in (5, None, "xyz", [5], [PackedElementField(5, 0, N.FLOAT32)], [PackedElementField("x", "0", N.FLOAT32)]):
+            with self.subTest(malos), self.assertRaisesRegex(wire.WireError, "fields (es una lista de|está vacío)"):
+                PointCloud(point_stride=4, fields=malos, data=bytes(4)).as_array()
         self.falla("'data' debe ser bytes", PointCloud(point_stride=4, fields=[PackedElementField(*x)],
                                                        data="hola").as_array)
 
@@ -347,6 +415,12 @@ class TestPointCloud(ConNumpy):
                 ("es complex64 y Foxglove", (np.zeros((2, 3), "c8"),)),
                 ("no pude hacer un arreglo", ([[1, 2, 3], [4]],)),
                 ("no pases fields=", (np.zeros(2, [("x", "f4"), ("y", "f4")]), ("x", "y"))),
+                ("fields son los nombres de las columnas, en orden, ej. (\"x\", \"y\", \"z\", \"intensity\"); llegó 5",
+                 (np.zeros((2, 3), "f4"), 5)),
+                ("llegó ('x', 'y', 5)", (np.zeros((2, 3), "f4"), ("x", "y", 5))),
+                ("fields son los nombres", (np.zeros((2, 3), "f4"), {"x", "y", "z"})),       # un set no tiene orden
+                ("llegó un arreglo con máscara (np.ma)", (np.ma.zeros((2, 3), "f4"),)),
+                ("arreglo.filled(valor)", ([np.ma.zeros(3, "f4")] * 2,)),
                 ("usa arreglo.reshape(-1)", (np.zeros((2, 2), [("x", "f4"), ("y", "f4")]),)),
                 ("el campo 'p' trae varios números", (np.zeros(2, [("x", "f4"), ("y", "f4"), ("p", "f4", 3)]),)),
                 ("se enciman", (np.zeros(2, np.dtype({"names": ["x", "y"], "formats": ["<f4", "<f4"],
@@ -471,8 +545,11 @@ class TestGrid(ConNumpy):
                 ("cell_size son los metros por celda", (np.zeros((2, 2)), (1, 2, 3))),
                 ("cell_size son los metros por celda", (np.zeros((2, 2)), None)),
                 ("el campo 'value' es int64", (np.zeros((2, 2), "i8"), 1)),
+                ("field es el nombre del valor de cada celda", (np.zeros((2, 2), "f4"), 1, 5)),
+                ("llegó un arreglo con máscara", (np.ma.zeros((2, 2), "f4"), 1)),
                 ("no pases field=", (np.zeros((2, 2), [("a", "u1")]), 1, "b"))):
             self.falla(texto, f, *args)
+        self.falla("-1 en un mapa de ocupación", Grid.from_occupancy, np.ma.array([[0, 100]], mask=[[0, 1]]), 1)
 
 
 class TestLaserScan(ConNumpy):
@@ -506,9 +583,14 @@ class TestLaserScan(ConNumpy):
                 ("son números (en radianes)", ([1, 2], "0", None), {}),
                 ("no de forma (2, 2)", ([[1, 2], [3, 4]], 0, 1), {}),
                 ("se esperaban números", (["a", "b"], 0, 1), {}),
+                ("ranges: llegó un arreglo con máscara", (np.ma.zeros(2), 0, 1), {}),
+                ("intensities: llegó un arreglo con máscara", (np.zeros(2), 0, 1), {"intensities": np.ma.zeros(2)}),
                 ("intensities debe ser una lista", ([1], 0, 1), {"intensities": [[1]]})):
             self.falla(texto, f, *args, **kw)
         self.falla("hay 2 distancias y 1 intensidades", LaserScan(end_angle=1.0, ranges=[1, 2], intensities=[1]).as_array)
+        self.falla("o [] si el láser no las da; llegó None", LaserScan(intensities=None).as_array)
+        self.falla("ranges: se esperaban números", LaserScan(ranges=None).as_array)
+        self.falla("start_angle es None", LaserScan(start_angle=None).as_array)
         self.falla("valen lo mismo", LaserScan(ranges=[1, 2]).angles)
 
 
@@ -523,6 +605,19 @@ class TestDesdeUnAgmen(ConNumpy):
             self.assertEqual(g.occupancy().tolist(), [[0]])
         u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
         self.assertIs(type(u.Red().plan), JointTrajectory)
+
+    def test_la_hora_es_la_de_agmen(self):
+        """Sin timestamp, la hora del reloj de Agmen (en una simulación, la simulada), no la del sistema."""
+        def armar(**kw):
+            return (PointCloud.from_array(np.zeros((1, 3), "f4"), **kw), Grid.from_array(np.zeros((1, 1), "f4"), 1, **kw),
+                    Grid.from_occupancy([[0]], 1, **kw), LaserScan.from_array([1.0], 0, 0, **kw),
+                    JointTrajectory.from_array([[1.0]], [0], "b", **kw))
+        with mock.patch.object(wire, "now_ns", return_value=42):
+            self.assertEqual([m.timestamp for m in armar()], [42] * 5)
+            self.assertEqual([m.timestamp for m in armar(timestamp=0)], [0] * 5)        # 0 es una hora, no "no la di"
+
+    def test_imagen_con_mascara(self):
+        self.falla("Imagen.from_array: llegó un arreglo con máscara", msgs.Imagen.from_array, np.ma.zeros((2, 2), "u1"))
 
     def test_sin_numpy_el_error_es_claro(self):
         with mock.patch.dict(sys.modules, {"numpy": None}):
