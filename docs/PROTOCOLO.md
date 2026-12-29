@@ -336,8 +336,9 @@ agmen-hub/1 sub id=d4e5f6 node=panel pid=4243 topic=/patas/estado schema=b93ac67
 
 - Una lista de nombres separados por comas, en orden: `names=FR_hip,FR_thigh,FR_calf`.
   Sin espacios.
-- Cada nombre cumple `[A-Za-z0-9_][A-Za-z0-9_./-]*`: letras ASCII, dígitos, `_`, `.`, `/`
-  y `-`, y empieza con letra, dígito o `_`. Ejemplos válidos: `FR_hip`, `brazo/codo.1`.
+- Cada nombre cumple `[A-Za-z0-9_][A-Za-z0-9_./:-]*`: letras ASCII, dígitos, `_`, `.`, `/`,
+  `:` y `-`, y empieza con letra, dígito o `_`. Ejemplos válidos: `FR_hip`, `brazo/codo.1`,
+  `robot0:slide0`.
   No puede llevar espacios, comas, `=`, controles ni acentos.
 - Un nombre no se repite dentro de la lista.
 - **Topes provisionales** (por decidir): **64 caracteres por nombre** (`JOINT_NAME_MAX`) y

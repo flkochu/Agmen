@@ -365,6 +365,13 @@ class TestUnion(Caso):
                            "en el modelo es la raíz 'base': es a ese")
         self.assertNotIn("libre", texto)
 
+    def test_articulacion_con_dos_puntos(self):
+        """'robot0:codo', como en los modelos que ponen un prefijo."""
+        con = [x.replace('"codo"', '"robot0:codo"') for x in (URDF, BRAZO)]
+        cfg = self.cargar(*con)
+        self.assertEqual((cfg.frames[2].joint, cfg.warnings), ("robot0:codo", []))
+        self.assertEqual(fm.Tree(frame_tree(cfg)).path("dedo", "base").topics, ["/brazo/estado"])
+
     def test_dos_marcos_con_la_misma_articulacion(self):
         otro = '\n[[frame]]\nname = "x"\nparent = "base"\njoint = "codo"\naxis = [1, 0, 0]\n'
         self.error(BRAZO + otro, "'codo' mueve a dos marcos, 'antebrazo' y 'x'", "El otro viene del modelo")

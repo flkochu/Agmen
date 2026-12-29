@@ -98,7 +98,7 @@ const std::string kPatasText =
     "FR_hip,FR_thigh,FR_calf,FL_hip,FL_thigh,FL_calf,RR_hip,RR_thigh,RR_calf,RL_hip,RL_thigh,RL_calf";
 
 const std::string kHelp =
-    "Usa letras (sin acentos), dígitos, '_', '-', '.' o '/', y empieza con letra, dígito o '_', como en el "
+    "Usa letras (sin acentos), dígitos, '_', '-', '.', '/' o ':', y empieza con letra, dígito o '_', como en el "
     "modelo (MuJoCo o URDF), ej. \"FR_hip\" o \"brazo/codo.1\"";
 
 /// Un hub de mentira (sin hilos): lee las líneas de registro que le llegan y contesta lo que se le pida.
@@ -179,8 +179,10 @@ void test_constantes_y_formato() {
     CHECK(hub::kJointNameMax == 64);
     CHECK(hub::kJointNamesMax == 8192);
     CHECK(hub::kMaxDatagram == 65507);
-    CHECK_EQ(hub::format_joint_names({"_a", "b/c.d-1", "9"}), "_a,b/c.d-1,9");
-    CHECK_EQ(hub::quote(hub::format_joint_names({"_a", "b/c.d-1", "9"})), "_a,b/c.d-1,9");   // sin %XX
+    CHECK_EQ(hub::format_joint_names({"_a", "b/c.d-1:e", "9"}), "_a,b/c.d-1:e,9");
+    CHECK_EQ(hub::quote(hub::format_joint_names({"_a", "b/c.d-1:e", "9"})), "_a,b/c.d-1:e,9");   // sin %XX
+    CHECK_EQ(hub::joint_name_problem("robot0:slide0"), "");
+    CHECK_EQ(hub::joint_name_problem("a:"), "");
     // El número de articulaciones del esquema: el f32[N] position de primer nivel.
     CHECK(hub::schema_joint_count(wire::schema_text<m::JointState<12>>()) == std::optional<std::size_t>(12));
     CHECK(hub::schema_joint_count(wire::schema_text<m::JointCommand<2>>()) == std::optional<std::size_t>(2));
@@ -221,6 +223,7 @@ void test_listas_que_no_valen() {
         {{"a=b"}, invalido("'a=b'", "tiene un '='")},
         {{"ñ"}, invalido("'ñ'", "tiene 'ñ'")},
         {{"-a"}, invalido("'-a'", "empieza con '-'; el primer carácter es una letra, un dígito o '_'")},
+        {{":a"}, invalido("':a'", "empieza con ':'; el primer carácter es una letra, un dígito o '_'")},
         {{"a\x1b[31m"}, invalido("'a?[31m'", "tiene un carácter de control (0x1b)")},
         {{""}, invalido("''", "está vacío")},
         {{"x\u200By"}, invalido("'x?y'", "tiene un carácter que no se ve (U+200B)")},

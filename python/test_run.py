@@ -1304,7 +1304,7 @@ class TestJoints(unittest.TestCase):
         self.assertEqual((j.state, j.command), ("", "/patas/cmd"))
 
     def test_nombres_de_mujoco_y_urdf(self):
-        nombres = ["FR_hip", "brazo/codo.1", "joint-2", "J3"]
+        nombres = ["FR_hip", "brazo/codo.1", "joint-2", "robot0:slide0"]
         j = self.load(MINIMO + joints(names=nombres, kp=1, kd=0)).joints[0]
         self.assertEqual(j.names, tuple(nombres))
         self.assertEqual(j.kp, (1.0,) * 4)
@@ -1459,12 +1459,12 @@ class TestJoints(unittest.TestCase):
     def test_nombres_invalidos(self):
         casos = {"": "está vacío", "FR hip": "tiene un espacio", "a,b": "tiene una coma", "a=b": "tiene un '='",
                  "a\tb": "carácter de control", "a\x01": "carácter de control", "cadera_izquierdá": "tiene 'á'",
-                 "a:b": "tiene ':'"}
+                 ":a": "empieza con ':'"}
         for nombre, por_que in casos.items():
             with self.subTest(nombre=nombre):
                 self.assertConfigError(MINIMO + joints(names=["ok", nombre], kp=1, kd=1),
                                        "[[joints]] 'patas': names[1] =", "no es un nombre de articulación válido",
-                                       por_que, "'_', '-', '.' o '/'")
+                                       por_que, "'_', '-', '.', '/' o ':'")
 
     def test_mas_articulaciones_de_las_que_caben(self):
         from agmen.joints import max_joints

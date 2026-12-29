@@ -238,8 +238,9 @@ class TestFormato(unittest.TestCase):
             pubsub.RawSubscriber("127.0.0.1:0", names=["a"])
 
     def test_signos_validos_no_se_escapan(self):
-        self.assertEqual(hp.encode("pub", names=hp.format_joint_names(["_a", "b/c.d-1", "9"])),
-                         b"agmen-hub/1 pub names=_a,b/c.d-1,9")
+        self.assertEqual(hp.encode("pub", names=hp.format_joint_names(["_a", "b/c.d-1:e", "9"])),
+                         b"agmen-hub/1 pub names=_a,b/c.d-1:e,9")
+        self.assertEqual(hp.parse_joint_names("_a,b/c.d-1:e,robot0:slide0"), ("_a", "b/c.d-1:e", "robot0:slide0"))
 
     def test_tablas_sin_names_es_la_linea_de_siempre(self):
         d = T.check_endpoint("pubs", {"id": "a1", "node": "n", "pid": 7, "topic": "/t", "schema": S12,
@@ -281,6 +282,7 @@ class TestNamesAlCrear(unittest.TestCase):
         (["a,b"], ValueError, "tiene una coma"),
         (["ñ"], ValueError, "tiene 'ñ'"),
         (["-a"], ValueError, "empieza con '-'"),
+        ([":a"], ValueError, "empieza con ':'"),
         (["a\x1b[31m"], ValueError, "carácter de control"),
         ([""], ValueError, "está vacío"),
         ([3], ValueError, "names[0] = 3 no es un texto"),
@@ -306,6 +308,27 @@ class TestNamesAlCrear(unittest.TestCase):
                         self.assertIn(frag, str(ctx.exception))
                         self.assertIn(f"{nombre} en '/patas/estado'", str(ctx.exception))
                         self.assertNotIn("\x1b", str(ctx.exception))
+
+    def test_con_dos_puntos(self):
+        """'robot0:slide0', como lo escriben algunos modelos (RFC 0013 §5.2): viaja tal cual con los dos núcleos, y el
+        hub lo lee igual de --names, del registro y de la tabla de otra computadora."""
+        names = ("robot0:slide0", "a:b:c", "d:")
+        campo = "names=robot0:slide0,a:b:c,d:"
+        falso = FalsoHub(self)
+        for nucleo, Pub, Sub in self.clases():
+            for op, cls in (("pub", Pub), ("sub", Sub)):
+                with self.subTest(nucleo=nucleo, op=op):
+                    falso.vaciar()
+                    with contextlib.redirect_stderr(io.StringIO()), \
+                            contextlib.closing(cls(JointState[3], "/x/estado", names=names)) as o:
+                        linea = falso.registro(op)
+                        self.assertEqual(o.names, names)
+                    self.assertIn(campo, linea.decode().split(" "))
+                    self.assertEqual(hp.parse_joint_names(hp.parse(linea)[0][1]["names"]), names)
+        self.assertEqual(H.parse_names_args(["/x/estado=" + campo[6:]], [])[0].names, names)
+        self.assertEqual(T.check_endpoint("pubs", {
+            "id": "a1", "node": "n", "pid": 7, "topic": "/t", "schema": S12, "type": "JointCommand", "text": "x",
+            "names": campo[6:]})["names"], campo[6:])
 
     def test_names_sin_orden_no_vale_y_con_orden_si(self):
         """Un set, un frozenset o un dict no tienen un orden que sirva, y el orden es justo lo que se compara:
