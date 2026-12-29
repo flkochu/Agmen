@@ -27,12 +27,15 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
+
+if TYPE_CHECKING:
+    from .frames_config import FrameConfig   # (al correr se importa solo si robot.toml habla de marcos)
 
 
 class ConfigError(Exception):
@@ -107,6 +110,7 @@ class TopicConfig:
     required: bool = False
     max_gap_ms: float | None = None   # avisar si pasa más que esto sin llegar (RFC 0012)
     profiles: tuple[str, ...] = ()    # en qué perfiles se espera (RFC 0011); vacía = en todos
+    frame: str = ""                   # en qué [[frame]] están medidos sus datos (RFC 0013 §3.6); vacío = no lo dice
 
 
 @dataclass
@@ -197,15 +201,17 @@ class RobotConfig:
     joints: list[JointsConfig] = field(default_factory=list)   # [[joints]] del perfil activo (RFC 0013 §3.4)
     # Las entradas de [[mux]] (del perfil activo) que heredan la lista de un [[joints]] (RFC 0013 D6 = d).
     inherited: list[InheritedNames] = field(default_factory=list)
+    frames: list[FrameConfig] = field(default_factory=list)   # [[frame]] del perfil activo, ya revisados (RFC 0013 §3.6)
 
     def topics_used(self) -> set[str]:
         """Los topics que este robot.toml dice que usa: [[topic]], los de los [[mux]],
-        los de [[joints]], el de [web.teleop] y /clock si el tiempo es simulado. Los
+        los de [[joints]], los que mueven un [[frame]], el de [web.teleop] y /clock si el tiempo es simulado. Los
         nodos pueden usar más (eso solo lo sabe el hub cuando corren)."""
         from .mux import state_topic
 
         out = {t.name for t in self.topics}
         out.update(x for j in self.joints for x in (j.state, j.command) if x)
+        out.update(f.topic for f in self.frames if f.topic)
         for m in self.muxes:
             out.update(x for x in [m.output, *(i[1] for i in m.inputs)] if x.startswith("/"))
             if self.hub:
@@ -285,10 +291,11 @@ def _of_profiles(profiles: tuple[str, ...]) -> str:
     return ("del " if len(profiles) == 1 else "de los ") + _fmt_profiles(profiles)
 
 
-def _typo_warnings(mentions: list[tuple[str, str, tuple[str, ...]]], tables, joints: bool = False) -> list[str]:
+def _typo_warnings(mentions: list[tuple[str, str, tuple[str, ...]]], tables, others: str) -> list[str]:
     """Avisos (RFC 0011 §3.2, reto 1) para un perfil que parece un error de dedo
     de real/sim/replay: no es de Agmen, no tiene [profile.P] y solo lo nombra un
-    lugar del archivo. No es error: inventar perfiles se vale (ej. "mesa")."""
+    lugar del archivo. No es error: inventar perfiles se vale (ej. "mesa").
+    `others`: las tablas que pueden nombrar un perfil, como las dice _profile_tables."""
     count: dict[str, int] = {}
     for _, _, profiles in mentions:
         for p in profiles:
@@ -303,15 +310,20 @@ def _typo_warnings(mentions: list[tuple[str, str, tuple[str, ...]]], tables, joi
                 continue
             meant = " o ".join(f"'{h}'" for h in hint)   # "rela" se parece a real y a replay: se dicen los dos
             verb = ("se espera" if where.startswith("[[topic]]")
-                    else "se usa" if where.startswith("[[joints]]") else "corre")
+                    else "se usa" if where.startswith(("[[joints]]", "[[frame]]")) else "corre")
             so = (f"Así, '{name}' solo {verb} con --profile {p}" if len(profiles) == 1
                   else f"Así, '{name}' {verb} con --profile {p}"
                   + (f" y no con --profile {hint[0]}" if len(hint) == 1 and hint[0] not in profiles else ""))
-            others = "[[node]], [[mux]], [[topic]] o [[joints]]" if joints else "[[node]], [[mux]] o [[topic]]"
             out.append(f"{where}: profile = \"{p}\" y ningún otro {others} nombra ese "
                        f"perfil. ¿Quisiste decir {meant}? {so}. Si el perfil es a propósito, declara "
                        f"[profile.{p}] y este aviso se quita")
     return out
+
+
+def _profile_tables(joints: bool = False, frames: bool = False) -> str:
+    """Las tablas que pueden nombrar un perfil, para los textos: [[joints]] y [[frame]] solo si el archivo las usa."""
+    names = ["[[node]]", "[[mux]]", "[[topic]]", *(["[[joints]]"] if joints else []), *(["[[frame]]"] if frames else [])]
+    return f"{', '.join(names[:-1])} o {names[-1]}"
 
 
 def _shared(a: tuple[str, ...], b: tuple[str, ...]) -> str | None:
@@ -828,7 +840,8 @@ def _clip(text, limit: int = 40) -> str:
 
 
 def joints_lines(config: RobotConfig) -> list[str]:
-    """Una línea por [[joints]] del perfil activo, para el arranque de agmen run (un comando, una pantalla)."""
+    """Una línea por [[joints]] del perfil activo, para el arranque de agmen run (un comando, una pantalla); y al
+    final, si hay [[frame]], una que resume los marcos (frames_config.frames_line)."""
     def gains(key: str, values: tuple[float, ...] | None) -> str:
         if values is None:
             return ""
@@ -856,6 +869,10 @@ def joints_lines(config: RobotConfig) -> list[str]:
             parts.append("la lista vale también en " + ", ".join(
                 f"la entrada '{e.input}' del mux '{e.mux}' ({e.topic})" for e in via))
         out.append(" · ".join(parts))
+    if config.frames:
+        from .frames_config import frames_line
+
+        out.append(frames_line(config.frames))
     return out
 
 
@@ -867,12 +884,13 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     if not path.exists():
         raise ConfigError(f"no existe el archivo {path}")
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name} no es TOML válido: {e}") from None
 
     _check_keys(data, {"robot", "node", "mux", "topic", "hub", "web", "clock", "record", "profile", "machine",
-                       "joints"}, path.name)
+                       "joints", "frame"}, path.name)
     robot = data.get("robot", {})
     _check_keys(robot, {"name", "before", "profile"}, "[robot]")
     base_dir = path.parent
@@ -999,9 +1017,10 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     if not isinstance(raw_topics, list):
         raise ConfigError("'topic' se declara como [[topic]] (uno por topic)")
     topics: list[TopicConfig] = []
+    places = None   # en qué línea está cada tabla: solo si el archivo habla de marcos (RFC 0013 §3.6)
     for i, raw in enumerate(raw_topics, start=1):
         where = f"[[topic]] #{i}"
-        _check_keys(raw, {"name", "type", "required", "max_gap_ms", "profile"}, where)
+        _check_keys(raw, {"name", "type", "required", "max_gap_ms", "profile", "frame"}, where)
         if "name" not in raw:
             raise ConfigError(f"{where}: falta 'name', ej. name = \"/imu\"")
         gap = raw.get("max_gap_ms")
@@ -1023,13 +1042,28 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
             raise ConfigError(f"el topic '{raw['name']}' está declarado dos veces y los dos se esperan {shared} "
                               f"(uno: {_fmt_profiles(t.profiles)}; el otro: {_fmt_profiles(profiles)}). "
                               f"Deja uno, o ponles perfiles que no se repitan")
+        frame = ""
+        if "frame" in raw:
+            from .frames_config import Places, topic_frame
+
+            places = places or Places(path.name, text, data)
+            frame = topic_frame(raw, i - 1, places)
         topics.append(TopicConfig(raw["name"], str(raw.get("type", "")), bool(raw.get("required", False)),
-                                  float(gap) if gap is not None else None, profiles))
+                                  float(gap) if gap is not None else None, profiles, frame))
 
     # [[joints]]: los nombres y el orden de las articulaciones (RFC 0013 §3.4), de todos los perfiles.
     joints_all = _parse_joints(data, topics)   # el estado de un [[mux]] (/mux/…) ya es de Agmen: builtin_type
     for j in joints_all:
         mentions.append((f"[[joints]] '{j.name}'", j.name, j.profiles))
+
+    # [[frame]]: los marcos (RFC 0013 §3.6), de todos los perfiles. El árbol se revisa abajo, con el perfil activo.
+    frames_all: list[FrameConfig] = []
+    if "frame" in data:
+        from .frames_config import Places, parse_frames
+
+        places = places or Places(path.name, text, data)
+        frames_all = parse_frames(data, places)
+        mentions += [(f"[[frame]] '{f.name}'", f.name, f.profiles) for f in frames_all]
 
     # Perfiles conocidos y el activo (RFC 0011 §3.2).
     raw_tables = data.get("profile", {})
@@ -1041,8 +1075,9 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         if "local" in table and not isinstance(table["local"], bool):
             raise ConfigError(f"[profile.{x}] local: true o false (true = todo corre en esta computadora)")
     named = ({p for n in nodes for p in n.profiles} | {p for t in topics for p in t.profiles}
-             | {p for j in joints_all for p in j.profiles} | set(raw_tables))
-    who_names = "[[node]], [[mux]], [[topic]] o [[joints]]" if joints_all else "[[node]], [[mux]] o [[topic]]"
+             | {p for j in joints_all for p in j.profiles} | {p for f in frames_all for p in f.profiles}
+             | set(raw_tables))
+    who_names = _profile_tables(bool(joints_all), bool(frames_all))
     known = PROFILES + tuple(sorted(named - set(PROFILES)))
 
     def check_known(name: str, source_of: str) -> None:
@@ -1080,6 +1115,12 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     nodes = [n for n in nodes if _runs_in(n.profiles, profile)]
     mux_all = mux_configs
     mux_configs = [m for m in mux_configs if _runs_in(m.profiles, profile)]
+    frames: list[FrameConfig] = []
+    frame_warnings: list[str] = []
+    if places is not None:   # hay [[frame]] o algún [[topic]] con frame: el árbol, antes de arrancar (regla 1)
+        from .frames_config import check_frames
+
+        frames, frame_warnings = check_frames(frames_all, profile, known, joints_all, topics, places)
     topics = [t for t in topics if _runs_in(t.profiles, profile)]
     joints = [j for j in joints_all if _runs_in(j.profiles, profile)]
     # El [[mux]] hereda la lista de [[joints]] (RFC 0013 D6 = d), con los del perfil activo. El mux la declara al
@@ -1144,9 +1185,9 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
                        muxes=mux_configs, profile=profile, profiles=known,
                        skipped=[(n.name, n.profiles) for n in skipped_nodes],
                        local=bool(active.get("local", False)), machines=machines,
-                       warnings=_typo_warnings(mentions, raw_tables, bool(joints_all)) + mux_warnings
-                       + joints_web_warnings + gains_warnings, joints=joints,
-                       inherited=inherited)
+                       warnings=_typo_warnings(mentions, raw_tables, who_names) + mux_warnings
+                       + joints_web_warnings + gains_warnings + frame_warnings, joints=joints,
+                       inherited=inherited, frames=frames)
 
 
 def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
@@ -1322,6 +1363,12 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
             for key, kind in _JOINT_KIND.items():
                 if getattr(j, key):
                     args += ["--expect", f"{getattr(j, key)}={kind}"]
+        # Los que mueven un [[frame]] (RFC 0013 §3.6) también: sin tipo, porque vale Odometry, Pose o Transform (y si
+        # [[topic]] ya lo declara, con el suyo).
+        named = {t.name for t in config.topics}
+        for f in config.frames:
+            if f.topic and f.topic not in named:
+                args += ["--expect", f.topic]
     # D6 = d: la lista de cada [[joints]] para sus topics, SIEMPRE (haya o no [[topic]]): no es un --expect, así
     # que no enciende el aviso de "no declarado" de los demás topics. require_names, para su command.
     from . import hubproto as hp
