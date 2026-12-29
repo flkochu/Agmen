@@ -1,0 +1,483 @@
+"""agmen._arrays — as_array() y from_array() de los mensajes grandes de agmen.msgs (RFC 0013 §3.5).
+
+    nube.as_array()["x"]                         # PointCloud → arreglo con campos con nombre
+    PointCloud.from_array(puntos)                # (N, 3): x, y, z · (N, 4): x, y, z, intensity
+    mapa.as_array()                              # Grid → (renglones, columnas)
+    Grid.from_occupancy(celdas, 0.05)            # mapa de ocupación: -1 no se sabe, 0 libre, 100 ocupado
+    laser.as_array(), laser.angles()             # LaserScan → distancias y ángulos
+    trayectoria.check()                          # antes de mover nada: ¿es coherente?
+    trayectoria.as_array()                       # JointTrajectory → positions, (T, N), ya revisada
+
+as_array() apunta a la memoria del mensaje, sin copiar (lo que llega de la red es
+de solo lectura). La excepción es LaserScan: en agmen.msgs, un `f64[]` llega como
+lista de Python y pasarlo a arreglo lo copia; con agmen.msgs.types(numpy=True)
+llega como arreglo y no se copia.
+
+Antes de leer se revisa que los datos cuadren: si no, wire.WireError dice qué
+pasó. Nunca se lee fuera de `data`. Los números van en little-endian: un arreglo
+big-endian se convierte al armar el mensaje (mismos valores, otros bytes).
+
+NumPy se importa al usarlo: el resto de Agmen funciona sin él, y check() también.
+"""
+
+from __future__ import annotations
+
+import math
+import operator
+
+from . import arrow, schema, wire
+
+# NumericType → su nombre y su dtype de NumPy. UNKNOWN (0) no tiene.
+_TYPES = {1: ("UINT8", "<u1"), 2: ("INT8", "<i1"), 3: ("UINT16", "<u2"), 4: ("INT16", "<i2"), 5: ("UINT32", "<u4"),
+          6: ("INT32", "<i4"), 7: ("FLOAT32", "<f4"), 8: ("FLOAT64", "<f8"), 9: ("FLOAT16", "<f2")}
+_INT8 = 2
+_NAMES = {fmt[1:]: name for name, fmt in _TYPES.values()}      # "f4" → "FLOAT32"
+_MAX_STRIDE = 2**31 - 1          # lo más que NumPy deja medir a un elemento
+OCCUPANCY = "occupancy"
+
+
+def _np(what: str):
+    try:
+        import numpy
+
+        return numpy
+    except ImportError:
+        raise ImportError(f"{what} necesita NumPy: pip install numpy") from None
+
+
+def _array(np, value, what: str):
+    try:
+        return np.asarray(value)
+    except (TypeError, ValueError) as e:
+        raise wire.WireError(f"{what}: no pude hacer un arreglo con lo que llegó ({e})") from None
+
+
+def _numbers(np, value, what: str, dtype: str):
+    """`value` como arreglo de `dtype` (en little-endian). Solo números reales: ni textos, ni bool, ni complejos."""
+    a = _array(np, value, what)
+    if a.size and a.dtype.kind not in "iuf":
+        raise wire.WireError(f"{what}: se esperaban números y llegó un arreglo de {a.dtype}")
+    with np.errstate(over="ignore"):       # un f64 que no cabe en f32 queda en inf, y check() lo dice
+        return a.astype(dtype, copy=False)
+
+
+def _view(data, what: str) -> memoryview:
+    try:
+        return memoryview(data).cast("B")
+    except TypeError:
+        raise wire.WireError(f"{what}: 'data' debe ser bytes seguidos (bytes o un arreglo contiguo), no "
+                             f"{type(data).__name__}") from None
+
+
+# ---------------------------------------------------------------------------
+# PackedElementField ↔ dtype con nombres
+# ---------------------------------------------------------------------------
+
+def _dtype(np, fields, stride: int, what: str, stride_name: str):
+    """El dtype de un punto o de una celda, ya revisado: cada campo cabe en `stride`
+    y ninguno se encima con otro."""
+    if not fields:
+        raise wire.WireError(f"{what}: no trae campos (fields está vacío): no se sabe cómo leer 'data'")
+    if not 0 < stride <= _MAX_STRIDE:
+        raise wire.WireError(f"{what}: {stride_name} es {stride}: debe ser de 1 a {_MAX_STRIDE} bytes")
+    names, formats, spans, seen = [], [], [], set()
+    for f in fields:
+        if f.type == 0:
+            raise wire.WireError(f"{what}: el campo '{f.name}' es de tipo UNKNOWN y no se sabe cómo leerlo: quien "
+                                 f"publica debe decir cuál es ({', '.join(_NAMES.values())})")
+        if f.type not in _TYPES:
+            raise wire.WireError(f"{what}: el campo '{f.name}' es de tipo {f.type!r}, que no es un NumericType "
+                                 f"({', '.join(_NAMES.values())})")
+        kind, fmt = _TYPES[f.type]
+        if not f.name or f.name in seen:
+            raise wire.WireError(f"{what}: " + (f"el campo '{f.name}' está dos veces" if f.name else
+                                                "un campo no tiene nombre"))
+        end = f.offset + int(fmt[2])
+        if f.offset < 0 or end > stride:
+            raise wire.WireError(f"{what}: el campo '{f.name}' ({kind}) va del byte {f.offset} al {end} y "
+                                 f"{stride_name} es {stride}: se sale")
+        seen.add(f.name)
+        names.append(f.name)
+        formats.append(fmt)
+        spans.append((f.offset, end, f.name))
+    ordered = sorted(spans)
+    for (_, end, a), (start, _, b) in zip(ordered, ordered[1:]):
+        if start < end:
+            raise wire.WireError(f"{what}: los campos '{a}' y '{b}' se enciman ('{b}' empieza en el byte {start} y "
+                                 f"'{a}' termina en el {end})")
+    return np.dtype({"names": names, "formats": formats, "offsets": [s[0] for s in spans], "itemsize": stride})
+
+
+def _numeric_type(mod, dt, name: str, what: str):
+    kind = _NAMES.get(f"{dt.kind}{dt.itemsize}") if dt.fields is None and dt.subdtype is None else None
+    if kind is None:
+        why = ("trae varios números: sepáralo en un campo por número (ej. x, y, z)"
+               if dt.fields is not None or dt.subdtype is not None else
+               f"es {dt} y Foxglove no tiene ese tipo: conviértelo antes con astype() a uno de "
+               f"{', '.join(_NAMES)}")
+        raise wire.WireError(f"{what}: el campo '{name}' {why}")
+    return mod.NumericType[kind]
+
+
+def _pack(np, mod, a, names, what: str, stride_name: str):
+    """→ (fields, bytes por elemento, los bytes). `a` tiene campos con nombre, o
+    `names` y una columna por nombre en su última dimensión."""
+    if a.dtype.fields is not None:
+        fields = [mod.PackedElementField(name, a.dtype.fields[name][1],
+                                         _numeric_type(mod, a.dtype.fields[name][0], name, what))
+                  for name in a.dtype.names]
+        stride = a.dtype.itemsize
+    else:
+        kind, size = _numeric_type(mod, a.dtype, names[0], what), a.dtype.itemsize
+        fields = [mod.PackedElementField(name, k * size, kind) for k, name in enumerate(names)]
+        stride = size * len(names)
+    _dtype(np, fields, stride, what, stride_name)          # campos encimados, nombres repetidos...
+    data = np.ascontiguousarray(a, dtype=a.dtype.newbyteorder("<"))
+    return fields, stride, data.reshape(-1).view("u1")
+
+
+def _common(timestamp, frame_id: str, pose) -> dict:
+    out = {"timestamp": wire.now_ns() if timestamp is None else int(timestamp), "frame_id": frame_id}
+    if pose is not None:
+        out["pose"] = pose
+    return out
+
+
+# ---------------------------------------------------------------------------
+# PointCloud
+# ---------------------------------------------------------------------------
+
+def cloud_as_array(self):
+    """Los puntos como numpy.ndarray de N con campos con nombre (nube["x"], nube["intensity"]...), sin copiar.
+
+    Un punto con NaN es un punto sin medida: se entrega tal cual. Para tener (N, 3):
+    numpy.lib.recfunctions.structured_to_unstructured(a[["x", "y", "z"]])."""
+    np = _np("PointCloud.as_array()")
+    dt = _dtype(np, self.fields, self.point_stride, "PointCloud", "point_stride")
+    data = _view(self.data, "PointCloud")
+    if data.nbytes % self.point_stride:
+        raise wire.WireError(f"PointCloud: 'data' mide {data.nbytes} bytes y no es un número entero de puntos de "
+                             f"{self.point_stride} bytes (point_stride)")
+    return np.ndarray((data.nbytes // self.point_stride,), dtype=dt, buffer=data)
+
+
+def _cloud_from_array(mod, cls, array, fields=None, *, timestamp=None, frame_id="", pose=None):
+    what = "PointCloud.from_array"
+    np = _np(what)
+    a = _array(np, array, what)
+    if a.dtype.fields is not None:
+        if fields is not None:
+            raise wire.WireError(f"{what}: el arreglo ya trae los nombres de sus campos: no pases fields=")
+        if a.ndim != 1:
+            raise wire.WireError(f"{what}: se esperaba un arreglo de N puntos, no de forma {a.shape}: usa "
+                                 f"arreglo.reshape(-1)")
+        names = a.dtype.names
+    else:
+        if a.ndim != 2:
+            raise wire.WireError(f"{what}: se esperaba un arreglo (N, campos) o uno con campos con nombre, no de forma "
+                                 f"{a.shape}" + (f": usa arreglo.reshape(-1, {a.shape[-1]})" if a.ndim > 2 else ""))
+        columns = a.shape[1]
+        if fields is None:
+            if columns not in (3, 4):
+                raise wire.WireError(f"{what}: con {columns} columnas no sé cómo se llaman: pásalas, ej. "
+                                     f"fields=(\"x\", \"y\", \"z\", ...)")
+            fields = ("x", "y", "z", "intensity")[:columns]
+        names = (fields,) if isinstance(fields, str) else tuple(fields)
+        if len(names) != columns:
+            raise wire.WireError(f"{what}: fields trae {len(names)} nombres y el arreglo {columns} columnas")
+    if sum(c in names for c in "xyz") < 2:
+        raise wire.WireError(f"{what}: hacen falta al menos dos de x, y, z para saber dónde está cada punto; llegaron "
+                             f"{', '.join(map(str, names)) or 'ninguno'}")
+    packed, stride, data = _pack(np, mod, a, names, what, "point_stride")
+    return cls(point_stride=stride, fields=packed, data=data, **_common(timestamp, frame_id, pose))
+
+
+# ---------------------------------------------------------------------------
+# Grid
+# ---------------------------------------------------------------------------
+
+def grid_as_array(self):
+    """El mapa como numpy.ndarray de (renglones, columnas), sin copiar. Con un solo campo, sus números; con
+    varios, un arreglo con campos con nombre (mapa["elevation"]).
+
+    El renglón 0 es el de y = 0 (el de abajo, junto a `pose`): una imagen va al revés (numpy.flipud)."""
+    np = _np("Grid.as_array()")
+    dt = _dtype(np, self.fields, self.cell_stride, "Grid", "cell_stride")
+    _check_cell(self.cell_size.x, self.cell_size.y, "Grid")
+    if self.column_count <= 0:
+        raise wire.WireError(f"Grid: column_count es {self.column_count}: un mapa tiene al menos una columna")
+    if self.row_stride < self.column_count * self.cell_stride:
+        raise wire.WireError(f"Grid: row_stride es {self.row_stride} y un renglón de {self.column_count} columnas de "
+                             f"{self.cell_stride} bytes mide {self.column_count * self.cell_stride}")
+    data = _view(self.data, "Grid")
+    if data.nbytes % self.row_stride:
+        raise wire.WireError(f"Grid: 'data' mide {data.nbytes} bytes y no es un número entero de renglones de "
+                             f"{self.row_stride} bytes (row_stride)")
+    cells = np.ndarray((data.nbytes // self.row_stride, self.column_count), dtype=dt, buffer=data,
+                       strides=(self.row_stride, self.cell_stride))
+    return cells[self.fields[0].name] if len(self.fields) == 1 else cells
+
+
+def _check_cell(x, y, what: str) -> None:
+    if not (math.isfinite(x) and math.isfinite(y) and x > 0 and y > 0):
+        raise wire.WireError(f"{what}: cell_size es ({x:g}, {y:g}): una celda mide más de 0 m por lado")
+
+
+def _cell_size(mod, value, what: str):
+    try:
+        x, y = (value.x, value.y) if hasattr(value, "x") else value if hasattr(value, "__len__") else (value, value)
+        x, y = float(x), float(y)
+    except (TypeError, ValueError):
+        raise wire.WireError(f"{what}: cell_size son los metros por celda: un número, o (en x, en y); llegó "
+                             f"{value!r}") from None
+    _check_cell(x, y, what)
+    return mod.Vector2(x, y)
+
+
+def _grid_from_array(mod, cls, array, cell_size, field=None, *, timestamp=None, frame_id="", pose=None,
+                     what="Grid.from_array"):
+    np = _np(what)
+    a = _array(np, array, what)
+    if a.ndim != 2:
+        raise wire.WireError(f"{what}: se esperaba un arreglo (renglones, columnas), no de forma {a.shape}"
+                             + (": para varios valores por celda, usa un arreglo con campos con nombre"
+                                if a.ndim > 2 else ""))
+    if a.shape[1] == 0:
+        raise wire.WireError(f"{what}: el arreglo tiene 0 columnas: un mapa tiene al menos una")
+    if a.dtype.fields is not None:
+        if field is not None:
+            raise wire.WireError(f"{what}: el arreglo ya trae los nombres de sus campos: no pases field=")
+        names = a.dtype.names
+    else:
+        names = ("value" if field is None else field,)
+    size = _cell_size(mod, cell_size, what)
+    packed, stride, data = _pack(np, mod, a, names, what, "cell_stride")
+    return cls(column_count=a.shape[1], cell_size=size, row_stride=stride * a.shape[1], cell_stride=stride,
+               fields=packed, data=data, **_common(timestamp, frame_id, pose))
+
+
+_VALORES = "-1 no se sabe, 0 libre, 100 ocupado"
+
+
+def _check_occupancy(a, what: str) -> None:
+    if a.size and (int(a.min()) < -1 or int(a.max()) > 100):
+        bad = int(a.min()) if int(a.min()) < -1 else int(a.max())
+        raise wire.WireError(f"{what}: hay una celda en {bad}: van de -1 a 100 ({_VALORES})")
+
+
+def _grid_from_occupancy(mod, cls, array, cell_size, *, timestamp=None, frame_id="", pose=None):
+    what = "Grid.from_occupancy"
+    np = _np(what)
+    a = _array(np, array, what)
+    if a.dtype.kind not in "iu":
+        raise wire.WireError(f"{what}: se esperaban enteros ({_VALORES}) y llegó {a.dtype}. Si tienes probabilidades "
+                             f"de 0 a 1: np.where(np.isnan(p), -1, np.round(p * 100)).astype(np.int8)")
+    _check_occupancy(a, what)
+    return _grid_from_array(mod, cls, a.astype("i1", copy=False), cell_size, OCCUPANCY, timestamp=timestamp,
+                            frame_id=frame_id, pose=pose, what=what)
+
+
+def grid_occupancy(self):
+    """El mapa de ocupación como int8 de (renglones, columnas), sin copiar: -1 no se sabe, 0 libre, 100 ocupado.
+    Error si esta Grid no es un mapa de ocupación o si una celda trae otro valor."""
+    what = "Grid.occupancy()"
+    if [(f.name, f.type) for f in self.fields] != [(OCCUPANCY, _INT8)]:
+        raise wire.WireError(f"{what}: un mapa de ocupación trae un solo campo, '{OCCUPANCY}' (INT8), y este trae "
+                             + (", ".join(f"'{f.name}' ({f.type})" for f in self.fields) or "ninguno"))
+    a = grid_as_array(self)
+    _check_occupancy(a, what)
+    return a
+
+
+# ---------------------------------------------------------------------------
+# LaserScan
+# ---------------------------------------------------------------------------
+
+def _check_scan(start, end, ranges, intensities, what: str) -> None:
+    if ranges.ndim != 1:
+        raise wire.WireError(f"{what}: ranges debe ser una lista de distancias, no de forma {ranges.shape}")
+    if len(intensities) not in (0, len(ranges)):
+        raise wire.WireError(f"{what}: hay {len(ranges)} distancias y {len(intensities)} intensidades: debe haber una "
+                             f"por rayo, o ninguna")
+    if not (math.isfinite(start) and math.isfinite(end)):
+        raise wire.WireError(f"{what}: start_angle es {start} y end_angle es {end}: deben ser números (en radianes)")
+    if len(ranges) > 1 and start == end:
+        raise wire.WireError(f"{what}: start_angle y end_angle valen lo mismo ({start:g}) y hay {len(ranges)} rayos: "
+                             f"no se sabe hacia dónde apunta cada uno")
+
+
+def scan_as_array(self):
+    """Las distancias (m) como numpy.ndarray de f64, una por rayo; los ángulos, en angles().
+    +inf = sin eco, -inf = demasiado cerca, NaN = lectura mala: se entregan tal cual.
+
+    No copia si `ranges` es un arreglo (agmen.msgs.types(numpy=True)); si es una lista, sí."""
+    np = _np("LaserScan.as_array()")
+    ranges = _numbers(np, self.ranges, "LaserScan: ranges", "<f8")
+    _check_scan(self.start_angle, self.end_angle, ranges, self.intensities, "LaserScan")
+    return ranges
+
+
+def scan_angles(self):
+    """El ángulo de cada rayo (rad), del primero (start_angle) al último (end_angle), los dos incluidos."""
+    return _np("LaserScan.angles()").linspace(self.start_angle, self.end_angle, len(scan_as_array(self)))
+
+
+def scan_from_array(cls, ranges, start_angle, end_angle, *, intensities=None, timestamp=None, frame_id="", pose=None):
+    """Arma un LaserScan con las distancias (m), el ángulo del primer rayo y el del último (rad). Ojo: end_angle es el
+    del último rayo, no el siguiente (360 rayos, uno por grado: de 0 a radians(359))."""
+    what = "LaserScan.from_array"
+    np = _np(what)
+    r = _numbers(np, ranges, f"{what}: ranges", "<f8")
+    i = _numbers(np, () if intensities is None else intensities, f"{what}: intensities", "<f8")
+    try:
+        start, end = float(start_angle), float(end_angle)
+    except (TypeError, ValueError):
+        raise wire.WireError(f"{what}: start_angle y end_angle son números (en radianes); llegaron {start_angle!r} y "
+                             f"{end_angle!r}") from None
+    if i.ndim != 1:
+        raise wire.WireError(f"{what}: intensities debe ser una lista de números, no de forma {i.shape}")
+    _check_scan(start, end, r, i, what)
+    return cls(start_angle=start, end_angle=end, ranges=r, intensities=i, **_common(timestamp, frame_id, pose))
+
+
+# ---------------------------------------------------------------------------
+# JointTrajectory
+# ---------------------------------------------------------------------------
+
+_MATRIX = arrow.build(schema.Tensor(schema.Prim("f32"), 2))
+
+
+def _matrix(value, name: str):
+    """→ (forma, datos) de un tensor<f32,2>: numpy.ndarray, agmen.Tensor... Sin NumPy también."""
+    try:
+        return arrow._tensor_parts(value, _MATRIX, name)
+    except schema.SchemaError as e:
+        raise wire.WireError(f"JointTrajectory: {e}") from None
+
+
+def _first(data, bad):
+    """El índice del primer número de `data` que cumple `bad` ("nan" o "inf"), o None."""
+    if hasattr(data, "dtype"):
+        np = _np("")
+        hit = np.isnan(data) if bad == "nan" else np.isinf(data)
+        return int(hit.reshape(-1).argmax()) if hit.any() else None
+    test = math.isnan if bad == "nan" else math.isinf
+    return next((k for k, v in enumerate(arrow._flat(data)) if test(v)), None)
+
+
+def trajectory_check(self) -> None:
+    """Revisa que la trayectoria sea coherente; si no, wire.WireError dice por qué. Llámala antes de mover el robot
+    (la misma revisión que agmen::msgs::check() en C++, <agmen/trajectory.hpp>):
+
+    - positions es [T, N], con T instantes en time_from_start y al menos uno;
+    - velocities, accelerations y effort son [T, N] o están vacíos;
+    - los instantes van en orden, sin repetirse, desde 0 o después;
+    - ninguna posición es NaN ni infinita; en los demás, NaN es "no lo mando" e infinito es un error.
+
+    No revisa que N ni los límites sean los de tu robot: eso lo sabe quien lo mueve."""
+    times = self.time_from_start
+    T = len(times)
+    if T == 0:
+        raise wire.WireError("JointTrajectory: no trae ningún instante (time_from_start está vacío)")
+    shape, data = _matrix(self.positions, "positions")
+    if shape[0] != T:
+        raise wire.WireError(f"JointTrajectory: positions tiene forma {list(shape)} y time_from_start trae {T} "
+                             f"instantes: debe ser [{T}, N], un renglón por instante")
+    N = shape[1]
+    if N == 0:
+        raise wire.WireError(f"JointTrajectory: positions tiene forma {list(shape)}: no trae ninguna articulación")
+    before = -1
+    for k, t in enumerate(times):
+        try:
+            t = operator.index(t)
+        except TypeError:
+            raise wire.WireError(f"JointTrajectory: time_from_start[{k}] es {t!r}: va en nanosegundos enteros") from None
+        if t < 0:
+            raise wire.WireError(f"JointTrajectory: time_from_start[{k}] es {t} ns: no puede ser negativo")
+        if t <= before:
+            raise wire.WireError(f"JointTrajectory: time_from_start[{k}] es {t} ns y el anterior {before} ns: cada "
+                                 f"instante va después del anterior")
+        before = t
+    _check_finite("positions", data, N, nan_ok=False)
+    for name in ("velocities", "accelerations", "effort"):
+        other, data = _matrix(getattr(self, name), name)
+        if 0 in other:
+            continue                      # vacío: no se manda
+        if tuple(other) != tuple(shape):
+            raise wire.WireError(f"JointTrajectory: {name} tiene forma {list(other)} y positions {list(shape)}: debe "
+                                 f"ser igual, o estar vacío")
+        _check_finite(name, data, N, nan_ok=True)
+
+
+def _check_finite(name: str, data, columns: int, nan_ok: bool) -> None:
+    for bad, text in (("nan", "NaN"), ("inf", "infinito")):
+        if bad == "nan" and nan_ok:
+            continue
+        k = _first(data, bad)
+        if k is not None:
+            raise wire.WireError(f"JointTrajectory: {name}[{k // columns}, {k % columns}] es {text}")
+
+
+def trajectory_as_array(self):
+    """Las posiciones como numpy.ndarray f32 de (T, N), sin copiar, después de revisar la trayectoria con check()."""
+    np = _np("JointTrajectory.as_array()")
+    trajectory_check(self)
+    shape, data = _matrix(self.positions, "positions")
+    return np.asarray(data, dtype="<f4").reshape(shape)
+
+
+def trajectory_from_array(cls, positions, time_from_start, joints="", *, velocities=None, accelerations=None,
+                          effort=None, timestamp=None):
+    """Arma una JointTrajectory y la revisa con check(). `positions` es (T, N); `time_from_start`, los T instantes en
+    nanosegundos desde `timestamp` (cada 20 ms: np.arange(T) * 20_000_000); lo que no des queda vacío."""
+    what = "JointTrajectory.from_array"
+    np = _np(what)
+    times = _array(np, time_from_start, f"{what}: time_from_start")
+    if times.ndim != 1 or (times.size and times.dtype.kind not in "iu"):
+        raise wire.WireError(f"{what}: time_from_start es una lista de nanosegundos enteros (cada 20 ms: np.arange(T) * "
+                             f"20_000_000), no un arreglo {times.dtype} de forma {times.shape}")
+    empty = np.zeros((0, 0), dtype="<f4")
+    given = {"positions": positions, "velocities": velocities, "accelerations": accelerations, "effort": effort}
+    matrices = {k: empty if v is None else _numbers(np, v, f"{what}: {k}", "<f4") for k, v in given.items()}
+    out = cls(timestamp=wire.now_ns() if timestamp is None else int(timestamp), joints=joints,
+              time_from_start=times.tolist(), **matrices)
+    trajectory_check(out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+
+def attach(mod) -> None:
+    """Pone as_array(), from_array() y compañía en los tipos de `mod` (lo llama agmen.msgs.types)."""
+
+    def cloud(cls, array, fields=None, *, timestamp=None, frame_id="", pose=None):
+        """Arma un PointCloud desde un numpy.ndarray: (N, 3) son x, y, z; (N, 4), x, y, z, intensity; con otras
+        columnas, di sus nombres en `fields`. También uno con campos con nombre: sus nombres, tipos y huecos se
+        quedan como están. Usa la memoria del arreglo si es contiguo y little-endian; si no, la copia."""
+        return _cloud_from_array(mod, cls, array, fields, timestamp=timestamp, frame_id=frame_id, pose=pose)
+
+    def grid(cls, array, cell_size, field=None, *, timestamp=None, frame_id="", pose=None):
+        """Arma una Grid desde un numpy.ndarray de (renglones, columnas), con el renglón 0 en y = 0. `cell_size` son
+        los metros por celda: un número, o (en x, en y). `field` es el nombre del valor ("value" si no lo das); un
+        arreglo con campos con nombre lleva los suyos."""
+        return _grid_from_array(mod, cls, array, cell_size, field, timestamp=timestamp, frame_id=frame_id, pose=pose)
+
+    def occupancy(cls, array, cell_size, *, timestamp=None, frame_id="", pose=None):
+        """Arma un mapa de ocupación desde enteros de (renglones, columnas), con el renglón 0 en y = 0: -1 no se sabe,
+        0 libre, 100 ocupado, y lo de en medio, qué tan probable es que esté ocupado, en por ciento."""
+        return _grid_from_occupancy(mod, cls, array, cell_size, timestamp=timestamp, frame_id=frame_id, pose=pose)
+
+    for f, name in ((cloud, "from_array"), (grid, "from_array"), (occupancy, "from_occupancy")):
+        f.__name__ = name
+    mod.PointCloud.as_array = cloud_as_array
+    mod.PointCloud.from_array = classmethod(cloud)
+    mod.Grid.as_array = grid_as_array
+    mod.Grid.from_array = classmethod(grid)
+    mod.Grid.from_occupancy = classmethod(occupancy)
+    mod.Grid.occupancy = grid_occupancy
+    mod.LaserScan.as_array = scan_as_array
+    mod.LaserScan.angles = scan_angles
+    mod.LaserScan.from_array = classmethod(scan_from_array)
+    mod.JointTrajectory.check = trajectory_check
+    mod.JointTrajectory.as_array = trajectory_as_array
+    mod.JointTrajectory.from_array = classmethod(trajectory_from_array)

@@ -205,3 +205,107 @@ message FrameTree {
     JointGroup[] joints           # los grupos de articulaciones
     TopicFrame[] topics           # el marco de cada topic
 }
+
+# ---------------------------------------------------------------------------
+# Mensajes estándar grandes (RFC 0013 §3.5): arrow, por TCP o memoria
+# compartida. Los campos, nombres y orden de Foxglove, como Imagen. Las mismas
+# unidades y ejes que los mensajes chicos.
+#
+# Llevan timestamp (cuándo se midió) y frame_id (el marco), como en Foxglove.
+# En Python, as_array() los da como numpy.ndarray y from_array() los arma desde uno.
+# ---------------------------------------------------------------------------
+
+# Una vuelta de un láser plano (los campos de foxglove.LaserScan). Un rayo sin
+# eco (muy lejos) es +inf, uno demasiado cerca es -inf y una lectura mala es NaN.
+message LaserScan {
+    time   timestamp              # cuándo se midió
+    string frame_id               # el marco de referencia (ej. "laser")
+    Pose   pose                   # el origen del láser en su marco (casi siempre, sin mover)
+    f64    start_angle            # el ángulo del primer rayo (rad): 0 = eje +x, positivo hacia la izquierda
+    f64    end_angle              # el ángulo del último rayo (rad)
+    f64[]  ranges                 # distancias (m), a ángulos iguales entre start_angle y end_angle
+    f64[]  intensities            # una por rayo, o vacío si el láser no las da
+}
+
+# El tipo de un número dentro de `data` (foxglove.NumericType), en little-endian.
+# Ojo con ROS 2: sus números son otros (en sensor_msgs/PointField el 9 es INT64,
+# aquí es FLOAT16). Un puente traduce por nombre, nunca por número.
+enum NumericType : u8 {
+    UNKNOWN = 0                   # no se sabe: no se puede leer
+    UINT8 = 1
+    INT8 = 2
+    UINT16 = 3
+    INT16 = 4
+    UINT32 = 5
+    INT32 = 6
+    FLOAT32 = 7
+    FLOAT64 = 8
+    FLOAT16 = 9                   # media precisión (IEEE 754)
+}
+
+# Un campo de cada punto o de cada celda (los campos de foxglove.PackedElementField).
+struct PackedElementField {
+    string      name              # "x", "y", "z", "intensity", "red"...
+    u32         offset            # en qué byte empieza, dentro de cada punto o celda
+    NumericType type              # el tipo de su número
+}
+
+# Una nube de puntos (los campos de foxglove.PointCloud).
+message PointCloud {
+    time   timestamp              # cuándo se midió
+    string frame_id               # el marco de referencia (ej. "lidar")
+    Pose   pose                   # el origen de la nube en su marco (casi siempre, sin mover)
+    u32    point_stride           # bytes por punto
+    PackedElementField[] fields   # qué trae cada punto; para dibujarla, al menos dos de x, y, z (m)
+    bytes  data                   # los puntos, uno tras otro
+}
+
+# Un mapa 2D (los campos de foxglove.Grid). Un mapa de ocupación es una Grid con
+# un solo campo "occupancy" de tipo INT8: -1 no se sabe, 0 libre, 100 ocupado, y
+# lo de en medio es qué tan probable es que esté ocupado, en por ciento.
+message Grid {
+    time    timestamp             # cuándo se hizo
+    string  frame_id              # el marco de referencia (ej. "map")
+    Pose    pose                  # la esquina de la celda (0, 0)
+    u32     column_count          # cuántas columnas (a lo largo de x)
+    Vector2 cell_size             # m por celda, en x y en y
+    u32     row_stride            # bytes por renglón
+    u32     cell_stride           # bytes por celda
+    PackedElementField[] fields   # qué trae cada celda
+    bytes   data                  # renglón por renglón; el primero es el de y = 0
+}
+
+# Varias poses en un mismo marco (los campos de foxglove.PosesInFrame): un camino.
+message PosesInFrame {
+    time   timestamp              # cuándo se calculó
+    string frame_id               # el marco de referencia (ej. "map")
+    Pose[] poses                  # las poses, en orden
+}
+
+# Una transformación con los nombres de sus marcos (los campos de foxglove.FrameTransform).
+struct FrameTransform {
+    time       timestamp          # de cuándo es
+    string     parent_frame_id    # el marco padre
+    string     child_frame_id     # el marco hijo
+    Vector3    translation        # dónde está el origen del hijo, visto desde el padre (m)
+    Quaternion rotation           # cómo está girado el hijo, visto desde el padre
+}
+
+# Varias transformaciones (los campos de foxglove.FrameTransforms), para marcos
+# que no se conocen de antemano. Los demás se declaran en robot.toml.
+message FrameTransforms {
+    FrameTransform[] transforms
+}
+
+# Una trayectoria de N articulaciones en T instantes. Quien mueve el robot la
+# revisa antes de usarla: check() en Python y agmen::msgs::check() en C++
+# (<agmen/trajectory.hpp>).
+message JointTrajectory {
+    time          timestamp       # cuándo empieza
+    string        joints          # el grupo de [[joints]] (ej. "brazo")
+    duration[]    time_from_start # T instantes, desde timestamp
+    tensor<f32,2> positions       # [T, N] (rad, o m si se desliza)
+    tensor<f32,2> velocities      # [T, N] (rad/s o m/s), o vacío
+    tensor<f32,2> accelerations   # [T, N] (rad/s² o m/s²), o vacío
+    tensor<f32,2> effort          # [T, N] (N·m o N), o vacío
+}
