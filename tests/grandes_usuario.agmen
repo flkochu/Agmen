@@ -31,6 +31,15 @@ message Suelto {
     string      nota
 }
 
+message TablaChica {
+    i32[2][2] enteros
+}
+
+message Tabla {
+    i32[2][2] enteros
+    string    nota
+}
+
 message Listas {
     bool[]   si
     string[] textos

@@ -332,13 +332,11 @@ def _short(value) -> str:
 
 def _has_mask(v) -> bool:
     """¿Es un arreglo con máscara (np.ma), o trae alguno dentro? NumPy la pierde sin avisar al copiarlo a otro arreglo,
-    y al motor le llegaría justo lo que se descartó."""
-    if "numpy.ma" not in sys.modules:
-        return False                        # nadie usa máscaras en este programa: fill() no paga nada
-    if schema.is_masked(v):
-        return True
-    many = isinstance(v, (list, tuple)) or (getattr(v, "dtype", None) == object and v.ndim > 0)
-    return many and any(type(x) is not float and schema.is_masked(x) for x in v)
+    y al motor le llegaría justo lo que se descartó.
+
+    Lo que le cuesta a fill() con 12 articulaciones, en una PC: menos de 1 µs con arreglos; con listas, unos 10 µs si
+    algo del programa cargó numpy.ma, y si no, menos de 1 µs."""
+    return schema.mask_depth(v) is not None
 
 
 def _fallback(key: str, value, n: int, where: str) -> tuple[float, ...] | None:

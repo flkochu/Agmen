@@ -1081,6 +1081,11 @@ puede revertirlas. Las dos primeras, y D-a, D-b y D-c, 3 votos de 3.
   los ángulos aparte; una `Grid` de un campo da números, y de varios, campos con nombre; una
   nube pide al menos dos de x, y, z; un arreglo big-endian se convierte al armar. El láser se
   copia al leer, salvo con `msgs.types(numpy=True)`.
+- **`LaserScan.points()`** (Python) da los puntos del láser, `(N, 3)` en `f64` y en el marco
+  `frame_id`, con su `pose` ya aplicada: es lo que recibe `r.apply(puntos)` de §3.8. Trae solo
+  los rayos con distancia; con `keep_invalid=True`, los demás quedan en `nan` y el punto k es
+  el del rayo k. Funciona sin NumPy (da una lista) y no cambia el mensaje. La agregó el
+  orquestador a pedido del consejo del bloque 4, porque nadie decía de dónde salían.
 - **`nan`** pasa en puntos, celdas y distancias, porque es normal en un sensor; en el tamaño
   de una celda o en los ángulos de un láser es un error.
 - **`JointTrajectory` trae `check()`**, igual en C++ y en Python: rechaza formas que no

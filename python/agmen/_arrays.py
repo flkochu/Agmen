@@ -5,6 +5,7 @@
     mapa.as_array()                              # Grid → (renglones, columnas)
     Grid.from_occupancy(celdas, 0.05, occupied=100)   # mapa de ocupación: -1 no se sabe, 0 libre, 100 ocupado
     laser.as_array(), laser.angles()             # LaserScan → distancias y ángulos
+    laser.points()                               # LaserScan → (N, 3): los puntos que vio
     trayectoria.check()                          # antes de mover nada: ¿es coherente?
     trayectoria.as_array()                       # JointTrajectory → positions, (T, N), ya revisada
 
@@ -17,7 +18,7 @@ Antes de leer se revisa que los datos cuadren: si no, wire.WireError dice qué
 pasó. Nunca se lee fuera de `data`. Los números van en little-endian: un arreglo
 big-endian se convierte al armar el mensaje (mismos valores, otros bytes).
 
-NumPy se importa al usarlo: el resto de Agmen funciona sin él, y check() también.
+NumPy se importa al usarlo: el resto de Agmen funciona sin él, y check() y points() también.
 """
 
 from __future__ import annotations
@@ -81,8 +82,8 @@ def _fill_map(value) -> str:
 
 
 def _no_mask(value, what: str, hint=_fill_nan) -> None:
-    """Un arreglo con máscara (np.ma), o una lista de ellos, perdería la máscara sin avisar."""
-    if schema.is_masked(value) or isinstance(value, (list, tuple)) and any(map(schema.is_masked, value)):
+    """Un arreglo con máscara (np.ma), también dentro de listas, perdería la máscara sin avisar."""
+    if schema.mask_depth(value) is not None:
         raise wire.WireError(f"{what}: {arrow.mask_text(hint(value))}")
 
 
@@ -445,8 +446,79 @@ def grid_occupancy(self):
 # LaserScan
 # ---------------------------------------------------------------------------
 
+def _origin(pose):
+    """La `pose` de un láser → (posición, los tres renglones de su rotación), o None si es "sin mover"."""
+    try:
+        p, q = pose.position, pose.orientation
+        t = (float(p.x), float(p.y), float(p.z))
+        q = (float(q.x), float(q.y), float(q.z), float(q.w))
+    except (AttributeError, TypeError, ValueError):
+        raise wire.WireError(f"LaserScan: pose es {pose!r}: debe ser una Pose") from None
+    length = math.hypot(*q)
+    if not all(map(math.isfinite, t + q)) or abs(length - 1.0) > 1e-3:       # la tolerancia de RFC 0013 §3.7
+        raise wire.WireError(f"LaserScan: pose no dice dónde está el láser: su posición es {t} y su orientación "
+                             f"(x, y, z, w) es {q}, que mide {length:g} y una rotación mide 1 (sin girar: 0, 0, 0, 1)")
+    if t == (0.0, 0.0, 0.0) and q[:3] == (0.0, 0.0, 0.0):
+        return None
+    x, y, z, w = (v / length for v in q)
+    return t, ((1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
+               (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
+               (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)))
+
+
+def scan_points(self, *, keep_invalid: bool = False):
+    """Los puntos que vio el láser, (x, y, z) en metros, en el marco `frame_id`: x al frente, y a la izquierda, z = 0.
+    Un numpy.ndarray f64 de (N, 3); sin NumPy, una lista de N tuplas. Si `pose` dice que el láser está movido en su
+    marco, ya viene aplicada.
+
+        puntos_en_odom = r.apply(laser.points())          # con agmen.frames (RFC 0013 §3.8)
+
+    Solo trae los rayos con una distancia: los inf y NaN se quitan. Con keep_invalid=True se quedan como (nan, nan, nan)
+    y el punto k es el del rayo k. Ojo: -inf es "demasiado cerca" y no tiene punto. Para saber si algo estorba, usa
+    as_array()."""
+    origin = _origin(self.pose)
+    try:
+        import numpy as np
+    except ImportError:
+        return _scan_points_list(self, origin, keep_invalid)
+    r, a = scan_as_array(self), scan_angles(self)
+    ok = np.isfinite(r)
+    if keep_invalid:
+        r = np.where(ok, r, np.nan)
+    else:
+        r, a = r[ok], a[ok]
+    out = np.zeros((len(r), 3))
+    out[:, 0], out[:, 1] = r * np.cos(a), r * np.sin(a)
+    if origin is not None:
+        out = out @ np.array(origin[1]).T + origin[0]
+    out[np.isnan(r)] = np.nan
+    return out
+
+
+def _scan_points_list(self, origin, keep_invalid: bool) -> list:
+    """points() en un robot sin NumPy."""
+    ranges, start, end = self.ranges, self.start_angle, self.end_angle
+    if not isinstance(ranges, (list, tuple)) or not all(isinstance(r, (int, float)) for r in ranges):
+        raise wire.WireError("LaserScan: ranges: se esperaba una lista de números")
+    _check_scan(start, end, ranges, self.intensities, "LaserScan")
+    step = (end - start) / (len(ranges) - 1) if len(ranges) > 1 else 0.0
+    out = []
+    for k, r in enumerate(ranges):
+        if not math.isfinite(r):
+            if keep_invalid:
+                out.append((math.nan,) * 3)
+            continue
+        a = end if k and k == len(ranges) - 1 else start + k * step
+        x, y = r * math.cos(a), r * math.sin(a)
+        if origin is None:
+            out.append((x, y, 0.0))
+        else:
+            out.append(tuple(t + row[0] * x + row[1] * y for t, row in zip(*origin)))
+    return out
+
+
 def _check_scan(start, end, ranges, intensities, what: str) -> None:
-    if ranges.ndim != 1:
+    if getattr(ranges, "ndim", 1) != 1:
         raise wire.WireError(f"{what}: ranges debe ser una lista de distancias, no de forma {ranges.shape}")
     try:
         n = len(intensities)
@@ -473,8 +545,8 @@ def scan_as_array(self):
 
         r, a = laser.as_array(), laser.angles()
         (r < 0.5).any()                                   # ¿hay algo a menos de 0.5 m?
-        ok = np.isfinite(r)                               # solo para dibujar: los puntos, en el marco del láser
-        x, y = r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok])
+
+    Los puntos (x, y, z), en points().
 
     r < 0.5 cuenta los -inf e ignora los NaN. No filtres antes con isfinite para saber si algo estorba: borra
     justo lo que está demasiado cerca.
@@ -717,6 +789,7 @@ def attach(mod) -> None:
     mod.Grid.occupancy = grid_occupancy
     mod.LaserScan.as_array = scan_as_array
     mod.LaserScan.angles = scan_angles
+    mod.LaserScan.points = scan_points
     mod.LaserScan.from_array = classmethod(scan_from_array)
     mod.JointTrajectory.check = trajectory_check
     mod.JointTrajectory.as_array = trajectory_as_array

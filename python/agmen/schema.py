@@ -39,7 +39,9 @@ import math
 import re
 import struct
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import chain
 
 from . import _backend
 
@@ -406,6 +408,33 @@ def is_masked(v) -> bool:
     """¿Es un arreglo o un valor con máscara de NumPy (np.ma)?"""
     ma = sys.modules.get("numpy.ma")       # NumPy lo carga al usarlo: si no está, no hay ninguno
     return ma is not None and isinstance(v, getattr(ma, "MaskedArray", ()))
+
+
+_PLAIN = frozenset({float, int, bool, str, bytes, type(None)})      # no traen nada adentro
+
+
+def mask_depth(v) -> int | None:
+    """¿Trae máscaras de NumPy (np.ma)? 0: es un np.ma; 1: una lista de ellos; 2: una lista de listas... None: ninguno.
+    NumPy pierde la máscara sin avisar al hacer un arreglo con la lista, así que se miran todos los niveles."""
+    if "numpy.ma" not in sys.modules:
+        return None
+    if is_masked(v):
+        return 0
+    if getattr(v, "dtype", object) != object:
+        return None                        # un arreglo de números
+    masked, found, level = sys.modules["numpy.ma"].MaskedArray, None, [v]
+    for depth in range(65):                # NumPy no pasa de 64 dimensiones (y una lista puede contenerse a sí misma)
+        kinds = set(map(type, level)) - _PLAIN       # por tipos, no número por número: una lista enorme casi no lo nota
+        if not kinds:
+            break
+        if any(issubclass(k, masked) for k in kinds):
+            found = depth
+        deeper = {k for k in kinds if issubclass(k, Sequence) and not issubclass(k, (str, bytes, bytearray, memoryview))}
+        # De los arreglos, solo los de objetos pueden traer un np.ma adentro.
+        level = [x if type(x) in deeper else x.tolist() for x in level
+                 if type(x) in deeper or (getattr(x, "dtype", None) == object and getattr(x, "ndim", 0))]
+        level = list(chain.from_iterable(level))
+    return found
 
 
 def no_masked_value(v, where: str) -> None:

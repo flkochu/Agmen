@@ -672,6 +672,81 @@ class TestLaserScan(ConNumpy):
         self.falla("valen lo mismo", LaserScan(ranges=[1, 2]).angles)
 
 
+class TestPuntosDelLaser(unittest.TestCase):
+    """LaserScan.points(), contra ángulos puestos a mano. Con y sin NumPy, lo mismo."""
+    G90 = math.pi / 2
+    CASOS = [
+        # rayos a la derecha (-90°), al frente y a la izquierda
+        (dict(ranges=[2.0, 3.0, 4.0], start_angle=-G90, end_angle=G90), [(0, -2, 0), (3, 0, 0), (0, 4, 0)]),
+        (dict(ranges=[1.0, 2.0], start_angle=math.pi / 4, end_angle=math.pi / 4 * 3),
+         [(math.sqrt(0.5), math.sqrt(0.5), 0), (-math.sqrt(2), math.sqrt(2), 0)]),
+        (dict(ranges=[1.0, 1.0], start_angle=G90, end_angle=0.0), [(0, 1, 0), (1, 0, 0)]),            # gira al revés
+        (dict(ranges=[5.0], start_angle=G90, end_angle=G90), [(0, 5, 0)]),
+        (dict(ranges=[math.inf, 3.0, math.nan, -math.inf, 4.0], start_angle=-G90, end_angle=G90), [None, (
+            3 * math.sqrt(0.5), -3 * math.sqrt(0.5), 0), None, None, (0, 4, 0)]),
+        (dict(ranges=[math.inf, math.nan], end_angle=1.0), [None, None]),
+        (dict(), []),
+        # El láser está movido en su marco: 1 m al frente, 0.5 m arriba y girado 90° a la izquierda.
+        (dict(ranges=[2.0, 3.0], start_angle=0.0, end_angle=G90,
+              pose=Pose(Vector3(1, 0, 0.5), msgs.Quaternion(0, 0, math.sqrt(0.5), math.sqrt(0.5)))),
+         [(1, 2, 0.5), (-2, 0, 0.5)]),
+        # De cabeza (180° sobre x): la izquierda queda a la derecha.
+        (dict(ranges=[2.0, math.inf, 3.0], start_angle=-G90, end_angle=G90,
+              pose=Pose(Vector3(0, 0, 1), msgs.Quaternion(1, 0, 0, 0))), [(0, 2, 1), None, (0, -3, 1)]),
+        # 120° sobre (1, 1, 1): x → y → z → x. Con la rotación al revés daría otra cosa.
+        (dict(ranges=[2.0, 3.0], start_angle=0.0, end_angle=G90,
+              pose=Pose(Vector3(), msgs.Quaternion(0.5, 0.5, 0.5, 0.5))), [(0, 2, 0), (0, 0, 3)]),
+    ]
+
+    def revisar(self, points, tupla):
+        nan = (math.nan,) * 3
+        for campos, bien in self.CASOS:
+            for keep in (False, True):
+                want = [w or nan for w in bien if w or keep]
+                with self.subTest(campos=campos, keep=keep):
+                    got = points(LaserScan(**campos), keep_invalid=keep)
+                    self.assertEqual(len(got), len(want))
+                    self.assertIsInstance(got, list if tupla else np.ndarray)
+                    for g, w in zip(got, want):
+                        for a, b in zip(g, w):
+                            self.assertTrue(math.isnan(a) if math.isnan(b) else abs(a - b) < 1e-12, (got, want))
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_con_numpy(self):
+        self.revisar(LaserScan.points, False)
+        a = LaserScan().points()
+        self.assertEqual((a.shape, a.dtype), ((0, 3), np.float64))
+        scan = LaserScan.from_array(np.random.default_rng(3).random(50), -1, 1)
+        got = msgs.types(numpy=True).LaserScan.decode_payload(scan.encode_payload()).points()
+        self.assertTrue((got[:, 2] == 0).all())
+        np.testing.assert_allclose(np.hypot(got[:, 0], got[:, 1]), scan.as_array())
+        np.testing.assert_allclose(np.arctan2(got[:, 1], got[:, 0]), scan.angles())
+
+    def test_sin_numpy(self):
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            self.revisar(LaserScan.points, True)
+            self.assertEqual(LaserScan(ranges=[1.0], end_angle=0.0).points(), [(1.0, 0.0, 0.0)])
+            self.errores()
+
+    @unittest.skipIf(np is None, "sin NumPy")
+    def test_errores_con_numpy(self):
+        self.errores()
+
+    def errores(self):
+        Q = msgs.Quaternion
+        for texto, campos in (
+                ("pose es None: debe ser una Pose", {"pose": None}),
+                ("mide 0 y una rotación mide 1", {"pose": Pose(Vector3(), Q(0, 0, 0, 0))}),
+                ("mide 2 y una rotación mide 1", {"pose": Pose(Vector3(), Q(0, 0, 0, 2))}),
+                ("no dice dónde está el láser", {"pose": Pose(Vector3(math.nan, 0, 0))}),
+                ("valen lo mismo", {"end_angle": 0.0}), ("hay 2 distancias y 1 intensidades", {"intensities": [1.0]}),
+                ("ranges: se esperaba", {"ranges": ["a", "b"]}), ("end_angle es nan", {"end_angle": math.nan})):
+            with self.subTest(texto), self.assertRaises(wire.WireError) as cm:
+                LaserScan(**{"ranges": [1.0, 2.0], "end_angle": 1.0, **campos}).points()
+            self.assertIn(texto, str(cm.exception))
+
+
+@unittest.skipIf(np is None, "sin NumPy")
 class TestMascaras(ConNumpy):
     """np.ma: lo que tapa la máscara nunca se publica, y lo que el error dice que hagas funciona copiado tal cual."""
 
@@ -725,6 +800,53 @@ class TestMascaras(ConNumpy):
             a = np.ma.array(np.array([0, 100], dt), mask=[1, 0])
             lleno = self.receta(a, lambda v: Grid(data=v).encode_payload(), "con -1: ")
             self.assertEqual(Grid.decode_payload(Grid(data=lleno).encode_payload()).data, b"\xff\x64")
+
+    def test_a_cualquier_nivel(self):
+        """Un np.ma dentro de listas dentro de listas: el mismo error, y la receta copiada tapa lo que tapaba."""
+        m = np.ma
+        px, no = m.array([1, 2, 3], mask=[0, 1, 0], dtype="u1"), m.array(9, mask=True)
+        imagen = msgs.Imagen.from_array
+        for a in ([[px, px]], [[[1, no, 3], [4, 5, 6]]], ([px], [px]), np.array([[no, 1]], dtype=object)):
+            self.falla("Imagen.from_array: llegó un arreglo con máscara", imagen, a)
+        self.falla("llegó un arreglo con máscara", PointCloud.from_array, [[1.0, 2.0, 3.0], [1.0, m.masked, 3.0]])
+        self.falla("llegó un arreglo con máscara", PointCloud.from_array, [[1, 2, 3], [1, no, 3]])       # no un MaskError
+        si, tapa = m.array(True), m.array(False, mask=True)
+        for a, bien in (([[si, tapa]], [[100, -1]]), ([[True, tapa], [False, si]], [[100, -1], [0, 100]]),
+                        ([[1, no]], [[100, -1]]), ([[0, m.masked], [1, 0]], [[0, -1], [100, 0]])):
+            with self.subTest(repr(a)):
+                lleno = self.receta(a, lambda v: Grid.from_occupancy(v, 1, occupied=1), "(no se sabe): ")
+                if lleno.dtype.kind == "f":                 # np.ma.masked es un f64: el siguiente error da su receta
+                    with self.assertRaises(wire.WireError) as cm:
+                        Grid.from_occupancy(lleno, 1, occupied=1)
+                    mapa = eval(str(cm.exception).rsplit("probabilidades: ", 1)[1],
+                                {"np": np, "a": lleno, "Grid": Grid, "cell_size": 1})
+                    self.assertEqual(mapa.occupancy().tolist(), bien)
+                    continue
+                self.assertEqual(Grid.from_occupancy(lleno, 1, occupied=1).occupancy().tolist(), bien)
+        a = [[1.0, 2.0, m.array(9.0, mask=True)], [4.0, 5.0, 6.0]]
+        nube = PointCloud.from_array(self.receta(a, PointCloud.from_array, "con nan: ")).as_array()
+        self.assertEqual(np.isnan(nube["z"]).tolist(), [True, False])
+        v = m.array([1.0, 9.0], mask=[0, 1])
+        for a in ([[[v, v], [v, v]]], [[v], [m.array([1.0, 2.0])]]):                                     # más hondo
+            self.assertEqual(eval(agmen.arrow.fill_nan(a), {"np": np, "arreglo": a}).tolist().__repr__().count("nan"),
+                             4 if len(a) == 1 else 1)
+        # Lo mismo puesto directo en un campo (compact y arrow).
+        u = agmen.load(ROOT / "tests" / "grandes_usuario.agmen")
+        for malo in ([[1, no], [3, 4]], [m.array([1, 2], mask=[0, 1]), [3, 4]], np.array([[1, no], [3, 4]], dtype=object)):
+            for T in (u.TablaChica, u.Tabla):
+                with self.subTest(T.__name__, malo=repr(malo)), self.assertRaisesRegex(schema.SchemaError, "con máscara"):
+                    T(enteros=malo).encode_payload()
+        self.falla("time_from_start: llegó un arreglo con máscara",
+                   JointTrajectory(joints="b", time_from_start=np.array([no], dtype=object),
+                                   positions=np.ones((1, 1))).check)
+        with self.assertRaisesRegex(schema.SchemaError, "'time_from_start': llegó un arreglo con máscara"):
+            JointTrajectory(time_from_start=np.array([no], dtype=object)).encode_payload()
+        # Y lo que no trae máscaras pasa igual: listas de arreglos, objetos, una lista que se contiene a sí misma.
+        for a in ([[1, 2, 3]], [np.ones(3), np.ones(3)], np.array([[1, None]], dtype=object), [], "texto", 5, None):
+            self.assertIsNone(schema.mask_depth(a))
+        rara = [1]
+        rara.append(rara)
+        self.assertIsNone(schema.mask_depth(rara))
 
     def test_un_valor_suelto(self):
         """bool, enteros, time y enums: el mismo error en compact y en arrow. Un decimal sale como nan."""

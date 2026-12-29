@@ -188,13 +188,25 @@ def mask_text(hint: str) -> str:
 
 
 def mask_expr(v) -> tuple:
-    """(cómo escribir el arreglo en una receta, su dtype). `v` es un np.ma o una lista que trae alguno."""
-    if S.is_masked(v):
-        return "arreglo", v.dtype
+    """(cómo escribir el arreglo en una receta, su dtype). `v` es un np.ma o una lista que trae alguno, a cualquier
+    nivel: np.ma.stack solo ve las máscaras del primero, así que va uno por nivel."""
+    ma = sys.modules["numpy.ma"]
+
+    def text(name: str, depth: int) -> str:
+        if depth <= 1:
+            return f"np.ma.stack({name})" if depth else name
+        x = f"x{depth}" if depth > 2 else "x"
+        return f"np.ma.stack([{text(x, depth - 1)} for {x} in {name}])"
+
+    def stack(x, depth: int):
+        return x if depth == 0 else ma.stack(x if depth == 1 else [stack(y, depth - 1) for y in x])
+
+    depth = S.mask_depth(v) or 0
     try:
-        return "np.ma.stack(arreglo)", sys.modules["numpy.ma"].stack(v).dtype
-    except (TypeError, ValueError):            # renglones de distinto largo...: sin receta exacta
-        return "np.ma.stack(arreglo)", next(x for x in v if S.is_masked(x)).dtype
+        dtype = stack(v, depth).dtype
+    except (TypeError, ValueError):            # renglones de distinto largo...: no es un arreglo, y sin receta exacta
+        dtype = sys.modules["numpy"].dtype("f8")
+    return text("arreglo", depth), dtype
 
 
 def fill_nan(v) -> str:
@@ -212,8 +224,9 @@ def fill_nan(v) -> str:
 
 
 def _no_mask(v, where: str, prim: str | None = None, whole=None) -> None:
-    """`prim`: el tipo de los números del campo, o None si no es de números. `whole`: la lista de donde sale `v`."""
-    if not S.is_masked(v):
+    """`prim`: el tipo de los números del campo, o None si no es de números. `whole`: el valor completo del campo, si
+    `v` es una parte."""
+    if not S.is_masked(v) and (getattr(v, "dtype", None) != object or S.mask_depth(v) is None):
         return
     whole = v if whole is None else whole
     if prim in ("f32", "f64"):
@@ -396,16 +409,16 @@ class _Writer:
             raise AssertionError(k)
 
 
-def _flat(v, where: str = "", prim: str | None = None) -> list:
+def _flat(v, where: str = "", prim: str | None = None, whole=None) -> list:
     """Una secuencia de números (puede ser anidada, para T[N][M]) → lista plana."""
     if _is_ndarray(v):
-        _no_mask(v, where, prim)
+        _no_mask(v, where, prim, whole)
         return v.reshape(-1).tolist()
+    whole = v if whole is None else whole
     out = []
     for x in v:
         if isinstance(x, (list, tuple)) or _is_ndarray(x):
-            _no_mask(x, where, prim, v)
-            out.extend(_flat(x, where, prim))
+            out.extend(_flat(x, where, prim, whole))
         else:
             out.append(x)
     return out
