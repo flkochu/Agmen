@@ -148,6 +148,40 @@ class TestMensajesGrandes(CasoGrande):
         self.assertEqual(len(self.panel.logs.lineas), len(casos), "cada uno, una vez")
         esperar(lambda: self.b.info()["dropped"] == 3 * len(casos))
 
+    def test_lo_que_no_cuadra_no_se_manda(self):
+        """La misma revisión que el inspector, con y sin NumPy. Antes se mandaba sin decir nada."""
+        malos = {"row_stride es 2 y un renglón de 3 columnas de 1 bytes mide 3": mapa(row_stride=2),
+                 "cell_size es (-0.05, 0.05)": mapa(cell_size=msgs.Vector2(-0.05, 0.05)),
+                 "point_stride es 0": nube(point_stride=0),
+                 "el campo 'x' (FLOAT32) va del byte 10 al 14 y point_stride es 12: se sale":
+                     nube(fields=[CAMPO("x", 10, TIPO.FLOAT32)]),
+                 "el campo 'x' es de tipo 99": nube(fields=[CAMPO("x", 0, 99)]),
+                 "hay 5 distancias y 2 intensidades": laser(intensities=[1.0, 2.0])}
+        for texto, m in malos.items():
+            topic, dicho = f"/{type(m).LAYOUT.name}", {}
+            with self.subTest(texto), mock.patch.dict(sys.modules, {"numpy": None}):
+                self.assertIsNone(fox.view_of(topic, type(m).LAYOUT, None).json(wire_row(m), T0, dicho.__setitem__))
+                (aviso,) = dicho.values()
+                self.assertTrue(aviso.startswith(f"'{topic}' no cuadra: ") and texto in aviso, aviso)
+                self.assertTrue(aviso.endswith("no se manda a Foxglove, y lo que ahí se ve es el último bueno"), aviso)
+        f = self.pedir("/mapa", msgs.Grid)
+        for m in (mapa(row_stride=2), mapa()):
+            self.mandar("/mapa", m)
+        esperar(lambda: f.ws.datos)
+        self.assertEqual([m["row_stride"] for _, m in f.mensajes("/mapa")], [4])
+        self.assertEqual((len(self.avisos("'/mapa' no cuadra: row_stride es 2")), self.b.info()["dropped"]), (1, 1))
+
+    def test_demasiadas_poses_no_frenan_a_las_articulaciones(self):
+        f = self.pedir("/camino", msgs.PosesInFrame)
+        with mock.patch.object(schema.Layout, "unpack_rows", side_effect=AssertionError("leerlo ya sería lento")):
+            self.mandar("/camino", camino(20_000))
+            (aviso,) = esperar(lambda: self.avisos("'/camino' trae unas 200"))
+        self.assertIn("Foxglove recibe hasta 5000 por mensaje: ese no se le manda", aviso)
+        self.assertIn("Publica una de cada 5; en la grabación y en agmen export van todas", aviso)
+        self.mandar("/camino", camino(fox.MAX_POSES))
+        esperar(lambda: f.ws.datos)
+        self.assertEqual(self.b.info()["dropped"], 1)
+
     def test_el_timestamp_del_mensaje(self):
         """§3.2: a Foxglove va el del mensaje. Se avisa si es 0 y el del sobre no, y si siempre difieren más de 1 ms."""
         f = self.pedir("/nube", msgs.PointCloud)
@@ -362,6 +396,71 @@ class TestHiloGrandes(_Hilo):
             self.fg._step(time.monotonic())
         self.assertEqual([t - T0 for t, _ in f.mensajes("/nube")], [9])
         self.assertEqual([t - T0 for t, _ in f.mensajes("/laser")], [0, 1], "los chicos no se tiran")
+
+    def test_lo_chico_de_tamano_fijo_se_convierte_al_llegar(self):
+        """Y solo eso: lo que pasa de SMALL_BYTES espera al hilo, porque el que recibe tiene el candado del puente."""
+        chico, grande = msgs.JointState[8](), msgs.JointState[1000]()
+        self.anunciar("/chico", type(chico))
+        self.anunciar("/grande", type(grande))
+        self.anunciados.update({"/chico": type(chico), "/grande": type(grande)})
+        f = super().quieto("/chico", "/grande")
+        self.mandar("/chico", chico)
+        self.mandar("/grande", grande)
+        self.assertEqual([len(f.mensajes(t)) for t in ("/chico", "/grande")], [1, 0])
+        self.fg._step(time.monotonic())
+        self.assertEqual(len(f.mensajes("/grande")), 1)
+
+    def test_si_cambia_de_tipo_mientras_se_convierte_no_va_al_canal_nuevo(self):
+        """El JSON se armó con el tipo anterior, y Foxglove ya se suscribió al canal que lo reemplaza."""
+        tipo = msgs.JointState[1000]
+        self.anunciar("/motores", tipo)
+        self.anunciados["/motores"] = tipo
+        f = super().quieto("/motores")
+        a = dos_ruedas()
+        a.joints = [msgs.JointGroup(name="motores", state="/motores", names=[f"m{k}" for k in range(1000)])]
+        de_verdad = live.FoxgloveFeed._convert
+
+        def llega_un_arbol(*x):
+            out = de_verdad(*x)
+            self.arbol(a, aplicar=False)
+            self.fg.refresh_tree()
+            self.assertEqual(f.tipo("/motores"), "foxglove.JointStates")
+            return out
+        self.mandar("/motores", tipo())
+        with mock.patch.object(live.FoxgloveFeed, "_convert", staticmethod(llega_un_arbol)):
+            self.fg._step(time.monotonic())
+        self.assertEqual(f.ws.datos, [])
+        self.mandar("/motores", tipo())
+        self.fg._step(time.monotonic())
+        self.assertEqual(len(f.mensajes("/motores")), 1)
+
+    def test_si_a_nadie_le_cabe_ni_se_convierte(self):
+        f = self.quieto("/nube")
+        f.ws.cabe = False
+        self.mandar("/nube", nube())
+        with mock.patch.object(schema.Layout, "unpack_rows", side_effect=AssertionError("su red no alcanza")):
+            self.fg._step(time.monotonic())
+        self.assertEqual(self.b.info()["dropped"], 1)
+
+    def test_una_red_que_no_alcanza_se_le_dice_a_ese_foxglove(self):
+        self.anunciar("/tf", msgs.FrameTransforms)
+        f, otro = self.quieto("/nube", "/imagen", "/tf"), self.quieto("/nube")
+        textos = {f.subs[sid]: (self.fg.slow(f.c, sid, 6_000_000, 1.2, 10.0), f.estados()[-1])[1] for sid in f.subs}
+        self.assertEqual(textos["/imagen"], "tu red no alcanza para la imagen cruda de '/imagen' (5.0 MB/s, y un mensaje mide "
+                                            "6.0 MB): no se te manda, para que lo demás no te llegue tarde. Usa JPEG "
+                                            "(ImagenComprimida) o baja la resolución. Pruebo otra vez en 10 s")
+        self.assertIn("no alcanza para '/nube' (5.0", textos["/nube"])
+        self.assertIn("no alcanza para '/tf' (5.0", textos["/tf"])
+        self.fg.slow(f.c, 99, 1, 1.0, 1.0)             # ya se fue: nada
+        self.assertEqual(otro.estados(), [])
+
+    def test_lo_grande_no_se_copia_para_cada_quien(self):
+        ws_real = mock.Mock(send_binary=mock.Mock(return_value=True))
+        c, data = live.FoxgloveClient(ws_real, "x"), b"{}"
+        c.send(7, 5, data)
+        (args, kw), = ws_real.send_binary.call_args_list
+        self.assertIs(args[0], data)
+        self.assertEqual(kw, {"head": live._FOX_DATA.pack(1, 7, 5), "key": 7})
 
     def test_se_va_el_ultimo_y_suelta_lo_guardado(self):
         f = self.quieto("/nube")
@@ -620,6 +719,22 @@ class TestNamedFrames(unittest.TestCase):
         self.assertEqual(set(self.n.known), {"m0", "m1", "otro"})
         self.assertEqual(self.meter(*(f"n{k}" for k in range(tope + 1)), ahora=30_000_000_000), tope)
 
+    def test_uno_que_ahora_esta_en_robot_toml_no_caduco(self):
+        """Llegó por /tf antes que /frames. Que ya no se repita es lo correcto; si se repite, son dos dueños."""
+        con_arbol, self.tree = self.tree, None
+        self.meter("imu", "caja")
+        self.tree = con_arbol
+        self.n.expire(11_000_000_000, self.decir, self.tree)
+        self.assertEqual((self.n.known, list(self.dicho)), ({}, [("tf", "caducó", "caja")]))
+        self.dicho.clear()
+        self.tree = None
+        self.meter("imu", ahora=12_000_000_000)
+        self.tree = con_arbol
+        self.assertEqual(self.meter("imu", ahora=12_500_000_000), 0)
+        self.assertEqual((self.n.known, list(self.dicho)), ({}, [("tf", "declarado", "imu")]))
+        self.n.expire(30_000_000_000, self.decir, None)
+        self.assertEqual(list(self.dicho), [("tf", "declarado", "imu")])
+
     def test_un_padre_que_dejo_de_llegar(self):
         self.meter("mesa")
         self.assertEqual(self.meter("vaso", padre="mesa", ahora=9_000_000_000), 1)
@@ -759,7 +874,7 @@ class TestExportGrandes(_Export):
         c = camino()
         c.poses[1].orientation = Q(0, 0, 0, 0)
         a = dos_ruedas()
-        ms = [(0, "/frames", a), (1, "/laser", laser(intensities=[1.0, math.nan], timestamp=0, frame_id="camra")),
+        ms = [(0, "/frames", a), (1, "/laser", laser(intensities=[1.0, 2.0, 3.0, 4.0, math.nan], timestamp=0, frame_id="camra")),
               (2, "/camino", c), (3, "/tf_static", tf(("odom", "x"))), (4, "/objetos", tf(("odom", "x"))),
               (5, "/nube", nube(frame_id="")), (6, "/mapa", mapa(frame_id="caja")), (7, "/tf", tf(("odom", "caja"))),
               (8, "/tf", tf(("odom", "caja")), 2), (9, "/tf", tf(("odom", "caja"))), (11_000, "/frames", a)]

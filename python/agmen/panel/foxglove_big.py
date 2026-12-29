@@ -171,14 +171,17 @@ class NamedFrames:
         """Nadie mira /tf: lo que se sabía deja de estar al día."""
         self.known, self.gone, self.held = {}, {}, {}
 
-    def expire(self, now_ns: int, say) -> None:
-        """Los que ya no llegan. Si el reloj regresó (una simulación que empieza otra vez), se olvidan sin decirlo."""
+    def expire(self, now_ns: int, say, tree: ff.Tree | None) -> None:
+        """Los que ya no llegan. Uno que ahora está en /frames no caducó: se olvida, y `accept` dirá que está en robot.toml si
+        /tf lo sigue mandando. Si el reloj regresó (una simulación que empieza otra vez), se olvidan sin decirlo."""
         from ..frames_tree import LIST_MAX
 
         self._swept = now_ns
         old, self.known = self.known, {}
         for child, k in old.items():
-            if 0 <= now_ns - k.at < NAMED_LIFE_NS:
+            if tree is not None and child in tree.declared:
+                say(("tf", "caducó", child), "")
+            elif 0 <= now_ns - k.at < NAMED_LIFE_NS:
                 self.known[child] = k
             elif now_ns >= k.at:
                 self.gone[child] = now_ns
@@ -197,7 +200,7 @@ class NamedFrames:
         from ..frames_tree import LIST_MAX
 
         if now_ns - self._swept >= NAMED_LIFE_NS // 10 or now_ns < self._swept or len(self.known) >= LIST_MAX:
-            self.expire(now_ns, say)
+            self.expire(now_ns, say, tree)
         new: dict[str, tuple] = {}         # los de este mensaje que se pueden leer: hijo → (padre, pose, tiempo, de quién)
         bad: set[tuple[str, str]] = set()  # (motivo, marco) de este mensaje
 
@@ -208,6 +211,7 @@ class NamedFrames:
         for x in islice(transforms, LIST_MAX):
             child, parent = x["child_frame_id"], x["parent_frame_id"]
             if tree is not None and child in tree.declared:
+                self.known.pop(child, None)
                 tell("declarado", child, f"/tf trae el marco {ff.show(child)}, que ya está en robot.toml: vale el de "
                                          f"robot.toml, y el de /tf no se manda a Foxglove (un marco, un dueño). Ponle otro "
                                          f"nombre, o quita su [[frame]]")

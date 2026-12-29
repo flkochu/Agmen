@@ -9,7 +9,16 @@ nunca bloquea**. Cada conexión tiene su propio hilo de escritura y una cola
 acotada. Si el navegador no da abasto (un celular con mala señal), se
 descartan *datos* (se cuentan) en vez de frenar al puente o a los demás
 navegadores. Los mensajes de control (JSON) van primero y no se descartan.
-Uno grande (una imagen de 1080p, 6 MB) espera aparte: siempre cabe uno.
+
+Lo grande (desde BIG: una imagen, una nube) sale al final y sin estorbar. Por un WebSocket no se puede colar un mensaje
+en medio de otro, así que lo chico siempre espera a que termine el grande que va saliendo: con una imagen de 6 MB y una
+red de 5 MB/s, más de un segundo. Por eso el servidor:
+
+- manda un ping detrás de cada grande, y no manda otro hasta que el navegador contesta. El pong es la única medida que
+  sirve en todas partes: el sistema puede aceptar megas que el otro no ha leído (en Windows, el mensaje entero);
+- descansa lo mismo que tardó: la red queda libre la mitad del tiempo para lo chico;
+- si uno tarda más de SLOW_S, deja de mandar los de esa clave y lo dice (`on_slow`): esa red no alcanza;
+- guarda uno solo en espera por clave (por topic), el más nuevo.
 """
 
 from __future__ import annotations
@@ -20,6 +29,7 @@ import os
 import socket
 import struct
 import threading
+import time
 from collections import deque
 from urllib.parse import urlsplit
 
@@ -31,10 +41,18 @@ MAX_MESSAGE = 1 << 20          # lo más grande que aceptamos recibir (1 MiB)
 # Lo más grande que se necesita: un Foxglove que pide 2000 topics de una vez, 82 KB con los números más largos.
 MAX_CLIENT_MESSAGE = 128 << 10
 MAX_QUEUE_BYTES = 4 << 20      # datos pendientes por conexión antes de descartar
-# Un mensaje de más de la mitad de la cola espera aparte, y solo uno: si no, uno que mide más que la cola no llegaría
-# nunca. Con esto, lo que guarda una conexión que no lee tiene tope: la cola, uno grande en espera y el que va saliendo.
 MAX_DATA = (64 << 20) + 1024   # lo más grande que se manda: un mensaje de Agmen (64 MiB, RFC 0008) con su sobre
-_SHARE = 64 << 10              # desde aquí el payload no se copia al ponerlo en la cola
+BIG = 64 << 10                 # desde aquí un mensaje es grande: espera aparte, y no se copia
+# Lo grande que puede ir en camino, sin que el navegador haya dicho que llegó (siempre cabe uno). Con varios, una red
+# lejana (la respuesta tarda 100 ms) no baja de 5 MB/s; a 5 MB/s, medio mega son 0.1 s de espera para lo chico.
+IN_FLIGHT = 512 << 10
+SLOW_S = 0.4                   # si uno grande tarda más en llegar, atrasa todo lo demás
+REST_FROM_S = 0.05             # si tardó más que esto, el siguiente espera otro tanto
+# Cuánto se deja de mandar lo de una clave lenta: la primera vez puede ser un tropiezo del WiFi; desde la segunda seguida
+# es la red, y se dice. Se vuelve a probar: quizá el robot ya está más cerca.
+SLOW_WAIT_S = (1.0, 10.0, 60.0)
+STUCK_S = 1.0                  # sin respuesta en este tiempo: no se le guarda nada grande a quien no lee
+MAX_WAITING = 128 << 20        # lo que esperan todas las conexiones juntas, antes de tirar lo grande
 MAX_CONTROL = 1000             # mensajes de control pendientes: más = cliente atorado, se cierra
 
 
@@ -121,6 +139,40 @@ def read_frame(rfile, require_mask: bool, max_message: int = MAX_MESSAGE,
     return fin, opcode, _xor(payload, key) if masked else payload
 
 
+class Waiting:
+    """Lo que esperan todas las conexiones de un panel. Si pasa de `limit`, lo grande no cabe; lo chico, siempre (cada
+    conexión tiene su tope). Un mensaje que esperan varias se cuenta una vez: es la misma memoria."""
+
+    def __init__(self, limit: int = MAX_WAITING) -> None:
+        self.limit = limit
+        self.bytes = 0
+        self.refused = 0                         # cuántos grandes no cupieron
+        self._lock = threading.Lock()
+        self._big: dict[int, int] = {}           # id(datos) → en cuántas conexiones espera (y por eso sigue vivo)
+
+    def small(self, n: int) -> None:
+        with self._lock:
+            self.bytes += n
+
+    def take(self, data) -> bool:
+        with self._lock:
+            users = self._big.get(id(data), 0)
+            if not users:
+                if self.bytes + len(data) > self.limit:
+                    self.refused += 1
+                    return False
+                self.bytes += len(data)
+            self._big[id(data)] = users + 1
+            return True
+
+    def give(self, data) -> None:
+        with self._lock:
+            self._big[id(data)] -= 1
+            if not self._big[id(data)]:
+                del self._big[id(data)]
+                self.bytes -= len(data)
+
+
 class WebSocket:
     """Una conexión ya establecida (después del handshake).
 
@@ -129,8 +181,12 @@ class WebSocket:
       Uno más grande que `max_message` cierra la conexión (código 1009) sin
       leerlo, y `too_big` dice cuánto medía.
     - `send_text()` / `send_binary()` nunca bloquean: encolan y el hilo de
-      escritura manda. `send_binary` devuelve False si la cola estaba llena, o
-      el mensaje mide más de MAX_DATA, y se descartó (ver `dropped`)."""
+      escritura manda. `send_binary` devuelve False si el mensaje no se va a
+      mandar: la cola estaba llena, mide más de MAX_DATA, o es grande y la red
+      no alcanza. `dropped` cuenta los descartados, también los grandes que
+      esperaban cuando llegó otro más nuevo de su clave.
+    - Lo grande necesita que alguien lea la conexión (`recv`): ahí llega el pong
+      que dice que ya se puede mandar otro."""
 
     def __init__(self, sock: socket.socket, rfile, client: bool = False,
                  max_queue_bytes: int = MAX_QUEUE_BYTES, max_message: int = MAX_MESSAGE) -> None:
@@ -144,9 +200,17 @@ class WebSocket:
         self.closed = False
         self.protocol: str | None = None
         self._control: deque[bytes] = deque()
-        self._data: deque[tuple] = deque()       # (cuánto mide, las partes del frame)
-        self._queued = 0                         # bytes en espera, sin contar el grande
-        self._big = 0                            # lo que mide el grande que espera; 0 si no hay
+        self._data: deque[tuple] = deque()       # lo chico: (el frame, desde cuándo espera)
+        self._queued = 0                         # lo que mide lo de _data
+        self._bigs: dict = {}                    # lo grande: clave → (cabeza, datos); el más nuevo de cada una
+        self._flying: deque[tuple] = deque()     # los grandes sin respuesta: (número, clave, bytes, cuándo empezó a salir)
+        self._flights = 0                        # cuántos grandes han salido: el número de cada uno, que va en su ping
+        self._answered = 0.0                     # cuándo llegó la última respuesta
+        self._rest_until = 0.0
+        self._slow: dict = {}                    # clave → (veces seguidas, hasta cuándo, el tamaño que sí llegaría)
+        # Lo llama el hilo de recv, sin candados: on_slow(clave, bytes, segundos que tardó, segundos hasta otra prueba)
+        self.on_slow = lambda key, size, took, wait: None
+        self.waiting = Waiting()                 # el panel le pone a todas el mismo
         self._cv = threading.Condition()
         self._writer = threading.Thread(target=self._write_loop, daemon=True, name="ws-writer")
         self._writer.start()
@@ -158,46 +222,71 @@ class WebSocket:
     def send_text(self, text: str) -> None:
         self._push_control(self._frame(OP_TEXT, text.encode("utf-8")))
 
-    def send_binary(self, data: bytes, keep: bool = False) -> bool:
+    def send_binary(self, data: bytes, keep: bool = False, head: bytes = b"", key=None) -> bool:
         """keep=True: va con los mensajes de control (nunca se descarta y sale
         antes que los datos). Para lo que el navegador NECESITA, como el
         anuncio de un esquema: sin él no podría decodificar nada de ese topic.
 
-        Uno grande no se copia (con varios navegadores serían cientos de MB/s): quien lo manda ya no debe cambiarlo."""
+        `head`: lo que va antes de `data` en el mismo mensaje. Uno grande no se copia (con varios navegadores serían
+        cientos de MB/s): quien lo manda ya no debe cambiarlo. `key`: de qué es (un topic): de lo grande espera solo el
+        más nuevo de cada clave."""
         if keep:
-            self._push_control(self._frame(OP_BINARY, data))
+            self._push_control(self._frame(OP_BINARY, head + data))
             return not self.closed
+        n = len(head) + len(data)
+        big = n >= BIG and not self.client
+        size = frame_size(n, self.client)
         # Primero se ve si cabe: armar el frame copia el payload, y con un
-        # navegador que no lee serían ~27 MB/s de copias a la basura (cámara).
-        size = frame_size(len(data), self.client)
+        # navegador que no lee serían MB/s de copias a la basura.
         with self._cv:
-            if not self._fits(size, len(data)):
+            if not (self._takes(key, n) if big else self._queued + size <= self.max_queue_bytes) \
+                    or n > MAX_DATA or self.closed:
+                self.dropped += not self.closed
                 return False
-        if self.client or len(data) < _SHARE:
-            parts = (self._frame(OP_BINARY, data),)
-        else:
-            parts = (_frame_head(OP_BINARY, len(data)), data)
+        frame = None if big else self._frame(OP_BINARY, head + data if head else data)
         with self._cv:
-            if not self._fits(size, len(data)):          # otro hilo la llenó mientras
+            if self.closed:
                 return False
-            if self._is_big(size):
-                self._big = size
+            if key in self._bigs and (big or key is not None):       # ya llegó uno más nuevo
+                self._forget_big(key)
+                self.dropped += 1
+            if big:
+                others = sum(len(d) for _, d in self._bigs.values())
+                if others and others + n > self.max_queue_bytes or not self.waiting.take(data):
+                    self.dropped += 1
+                    return False
+                self._bigs[key] = (_frame_head(OP_BINARY, n) + head, data)
             else:
                 self._queued += size
-            self._data.append((size, parts))
+                self.waiting.small(size)
+                self._data.append((frame, time.monotonic()))
             self._cv.notify()
         return True
 
-    def _is_big(self, size: int) -> bool:
-        return size > self.max_queue_bytes // 2
+    def takes(self, key, n: int) -> bool:
+        """¿Vale la pena preparar un mensaje de n bytes? No, si es grande y la red de este cliente no alcanza, o no lee."""
+        with self._cv:
+            return not self.closed and (n < BIG or self._takes(key, n))
 
-    def _fits(self, size: int, n: int) -> bool:
-        if self.closed:
+    def _takes(self, key, n: int) -> bool:
+        now = time.monotonic()
+        if self._flying and now - max(self._flying[0][3], self._answered) > STUCK_S:
+            for k in list(self._bigs):           # ya son viejos
+                self._forget_big(k)
+                self.dropped += 1
             return False
-        if n <= MAX_DATA and (not self._big if self._is_big(size) else self._queued + size <= self.max_queue_bytes):
-            return True
-        self.dropped += 1
-        return False
+        _, until, fits = self._slow.get(key, (0, 0.0, 0))
+        return now >= until or n <= fits
+
+    def _forget_big(self, key) -> None:
+        self.waiting.give(self._bigs.pop(key)[1])
+
+    def _forget_all(self) -> None:
+        self._data.clear()
+        self.waiting.small(-self._queued)
+        self._queued = 0
+        for key in list(self._bigs):
+            self._forget_big(key)
 
     def _push_control(self, frame: bytes) -> None:
         with self._cv:
@@ -213,23 +302,43 @@ class WebSocket:
 
     def queued_bytes(self) -> int:
         with self._cv:
-            return self._queued + self._big
+            return self._queued + sum(len(d) for _, d in self._bigs.values())
+
+    def late_s(self) -> float:
+        """Desde hace cuánto espera lo más viejo de lo chico."""
+        with self._cv:
+            return time.monotonic() - self._data[0][1] if self._data else 0.0
+
+    def _big_wait(self) -> float | None:
+        """Cuánto falta para mandar lo grande que sigue. None: hay que esperar una respuesta, o no hay nada."""
+        if not self._bigs:
+            return None
+        if self._flying:
+            n = len(next(iter(self._bigs.values()))[1])
+            if n + sum(f[2] for f in self._flying) > IN_FLIGHT:
+                return None
+        return max(0.0, self._rest_until - time.monotonic())
 
     def _write_loop(self) -> None:
         while True:
+            big = None
             with self._cv:
-                while not self.closed and not self._control and not self._data:
-                    self._cv.wait()
+                while not self.closed and not self._control and not self._data and (wait := self._big_wait()) != 0:
+                    self._cv.wait(wait)
                 if self._control:
                     parts = (self._control.popleft(),)
-                elif self._data and not self.closed:
-                    size, parts = self._data.popleft()
-                    if self._is_big(size):
-                        self._big = 0
-                    else:
-                        self._queued -= size
-                else:
+                elif self.closed:
                     break
+                elif self._data:
+                    parts = (self._data.popleft()[0],)
+                    self._queued -= len(parts[0])
+                    self.waiting.small(-len(parts[0]))
+                else:
+                    key = next(iter(self._bigs))
+                    head, big = self._bigs.pop(key)
+                    self._flights += 1
+                    self._flying.append((self._flights, key, len(big), time.monotonic()))
+                    parts = (head, big, self._frame(OP_PING, struct.pack("!Q", self._flights)))
             try:
                 for part in parts:
                     self.sock.sendall(part)
@@ -237,9 +346,42 @@ class WebSocket:
                 with self._cv:
                     self.closed = True
                 break
+            finally:
+                if big is not None:
+                    self.waiting.give(big)
             if parts[0][0] & 0x0F == OP_CLOSE:
                 break
+            del parts, big                       # que esperar lo siguiente no guarde el mensaje anterior
+        with self._cv:
+            self._forget_all()
         self._shutdown_socket()
+
+    def _pong(self, payload: bytes) -> None:
+        """El navegador recibió todo hasta ese ping: lo grande que iba antes ya llegó."""
+        if len(payload) != 8:
+            return
+        number, now, told = struct.unpack("!Q", payload)[0], time.monotonic(), []
+        with self._cv:
+            while self._flying and self._flying[0][0] <= number:
+                _, key, n, start = self._flying.popleft()
+                took = now - max(start, self._answered)
+                self._answered = now
+                if took > SLOW_S:
+                    times = self._slow.get(key, (0,))[0] + 1
+                    wait = SLOW_WAIT_S[min(times, len(SLOW_WAIT_S)) - 1]
+                    self._slow[key] = (times, now + wait, int(n * SLOW_S / took))
+                    if key in self._bigs:
+                        self._forget_big(key)
+                        self.dropped += 1
+                    if times > 1:
+                        told.append((key, n, took, wait))
+                else:
+                    self._slow.pop(key, None)
+                if took > REST_FROM_S:
+                    self._rest_until = now + min(took, 1.0)
+            self._cv.notify()
+        for args in told:
+            self.on_slow(*args)
 
     def _shutdown_socket(self) -> None:
         try:
@@ -276,6 +418,7 @@ class WebSocket:
                 self._push_control(self._frame(OP_PONG, payload))
                 continue
             if opcode == OP_PONG:
+                self._pong(payload)
                 continue
             if opcode == OP_CLOSE:
                 code = struct.pack("!H", 1000) if len(payload) < 2 else payload[:2]
@@ -320,8 +463,7 @@ class WebSocket:
         with self._cv:
             if after_queue:
                 # El hilo de escritura manda lo de control pendiente (el close) y termina.
-                self._data.clear()
-                self._queued = self._big = 0
+                self._forget_all()
             self.closed = True
             self._cv.notify()
 
@@ -330,8 +472,7 @@ class WebSocket:
         with self._cv:
             if self.closed:
                 return
-            self._data.clear()
-            self._queued = self._big = 0
+            self._forget_all()
             self._control.append(frame)
             self.closed = True
             self._cv.notify()

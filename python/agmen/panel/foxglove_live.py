@@ -54,7 +54,8 @@ class FoxgloveClient:
             del self.by_channel[cid]
 
     def send(self, sid: int, t: int, data: bytes) -> None:
-        if self.ws.send_binary(_FOX_DATA.pack(1, sid, max(0, t)) + data):      # nunca espera: si no lee, se pierde
+        # Nunca espera: si no lee, se pierde. `data` no se copia si es grande.
+        if self.ws.send_binary(data, head=_FOX_DATA.pack(1, sid, max(0, t)), key=sid):
             self.sent += 1
 
 
@@ -193,6 +194,8 @@ class FoxgloveFeed:
         out: list[bytes] = []
         found: dict[str, str] = {}
         lost = 0
+        if view.big and view.big.name == "PosesInFrame" and len(payload) > fox.MAX_POSES * fox.POSE_BYTES + 4096:
+            return out, {"poses": fox.many_poses_notice(topic, len(payload))}, 1          # sin leerlo: ya sería lento
         try:
             for row in layout.unpack_rows(payload):
                 data = view.json(row, t, found.__setitem__)
@@ -238,6 +241,15 @@ class FoxgloveFeed:
         self.raw = bytes(payload[:ff.MAX_TREE_BYTES])
         self.dirty = True
         self.wake.set()
+
+    def slow(self, c: FoxgloveClient, sid: int, size: int, took: float, wait: float) -> None:
+        """La red de este Foxglove no alcanza para una de sus suscripciones: se le dice a él."""
+        with self.lock:
+            cid = c.subs.get(sid)
+            ch = next((ch for ch in (*self.channels.values(), self.tf) if ch is not None and ch.id == cid), None)
+        if ch is not None:
+            text = fox.slow_notice(ch.topic, ch.layout.schema_id if ch.layout else 0, size, took, wait)
+            c.ws.send_text(json.dumps({"op": "status", "level": 1, "message": text}))
 
     def _warn(self, text: str) -> None:
         """Un aviso: en los logs del panel y en los Foxglove conectados (su lista de problemas)."""
@@ -474,8 +486,11 @@ class FoxgloveFeed:
             self._check()
         if large and named:
             self._named(large, payload, t, source, on)
-        elif large and subs:
+        elif large and any(c.ws.takes(sid, len(payload)) for c, sid in subs):
             self._large(large, view, payload, t)
+        elif large and subs:
+            with self.lock:
+                self.skipped += 1          # a nadie le cabe: ni se convierte
         if self.busy:
             return 0.0
         return max(0.0, min(waits) - (time.monotonic() - now))
@@ -565,7 +580,7 @@ class FoxgloveFeed:
         if on_tf and named is not None:
             if self.named_frames.held and (tree is not None or now - named.since >= NO_TREE_S):
                 self._send_named(named, [], 0, 0, tree)
-            self.named_frames.expire(wire.now_ns(), say)
+            self.named_frames.expire(wire.now_ns(), say, tree)
         names = self.named_frames.names() | (tree.names if tree is not None else set())
         for topic, b in bigs:
             frame = b.frame

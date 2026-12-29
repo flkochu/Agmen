@@ -24,6 +24,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from .. import schema, wire
 from ..hub import FRAME_TREE_SCHEMA, POSE_SCHEMAS, SOURCE_GONE_S
@@ -37,6 +38,9 @@ FRAMES_TOPIC, TF_TOPIC = "/frames", "/tf"
 FRAME_TREE = int(FRAME_TREE_SCHEMA, 16)
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
+# Un PosesInFrame en vivo: cada pose tarda unos 10 µs en pasar a JSON, y mientras tanto los marcos de las articulaciones
+# esperan (con 100 000 poses, más de un segundo). Un camino o una nube de partículas trae cientos o unos miles.
+MAX_POSES, POSE_BYTES = 5000, 56
 MAX_NOTICES = 100                          # avisos distintos, como mucho
 AGAIN_NS = 60_000_000_000                  # uno que se arregló se dice otra vez si vuelve a pasar tras 60 s
 # §3.2 pide avisar si timestamp y t_data difieren más de 1 ms. Uno suelto es normal (armar una nube tarda), y diez seguidos
@@ -52,6 +56,9 @@ _FOX_IMAGE = {
         "foxglove.RawImage",
     "ImagenComprimida{time timestamp;string frame_id;string format;bytes data}": "foxglove.CompressedImage",
 }
+
+
+RAW_IMAGE, JPEG_IMAGE = (schema.Layout(schema.PREFIX + text).schema_id for text in _FOX_IMAGE)
 
 
 def foxglove_name(layout: schema.Layout) -> str:
@@ -190,6 +197,8 @@ class _Big:
         if self.name == "Grid" and not _finite(row["cell_size"]):
             note("medidas", f"{self.shown}: su cell_size es NaN o infinito: {_LAST_GOOD}")
             return None
+        if not self._adds_up(row, note):
+            return None
         if not _poses_ok(self.shown, row["poses"] if self.name == "PosesInFrame" else [row["pose"]], note):
             return None
         self.frame = row["frame_id"]
@@ -205,6 +214,23 @@ class _Big:
                                      f"máximo: el láser se le manda sin intensidades; la grabación conserva el original")
                 out["intensities"] = []
         return out
+
+    def _adds_up(self, row: dict, note) -> bool:
+        """¿Cuadran sus datos? La misma revisión que as_array() y que el inspector: Foxglove no dice qué está mal, o dibuja
+        otra cosa."""
+        from .._arrays import _check_scan, check_cloud, check_grid
+
+        try:
+            if self.name == "LaserScan":
+                _check_scan(row["start_angle"], row["end_angle"], row["ranges"], row["intensities"], self.name)
+            elif self.name in ("PointCloud", "Grid"):
+                size = {"cell_size": SimpleNamespace(**row["cell_size"])} if self.name == "Grid" else {}
+                m = SimpleNamespace(**{**row, **size, "fields": [SimpleNamespace(**f) for f in row["fields"]]})
+                (check_grid if size else check_cloud)(m)
+        except wire.WireError as e:
+            note("cuadra", f"{self.shown} no cuadra: {ff.clip(str(e).split(': ', 1)[1], 400)}: {_LAST_GOOD}")
+            return False
+        return True
 
     def _time(self, own: int, t: int, note) -> None:
         """Manda el timestamp del mensaje (§3.2), y se avisa si casi seguro está mal."""
@@ -410,8 +436,24 @@ class Notices:
         self._say(text)
 
 
+def many_poses_notice(topic: str, size: int) -> str:
+    n = size // POSE_BYTES
+    return (f"{ff.show(topic)} trae unas {n} poses, y en vivo Foxglove recibe hasta {MAX_POSES} por mensaje: ese no se le manda, "
+            f"porque convertirlo frenaría los marcos del robot. Publica una de cada {-(-n // MAX_POSES)}; en la grabación y en "
+            f"agmen export van todas")
+
+
 def unreadable_notice(topic: str, e: Exception) -> str:
     return f"{ff.show(topic)} trae mensajes que no se pueden leer, y no se le mandan a Foxglove: {ff.clip(str(e), 300)}"
+
+
+def slow_notice(topic: str, schema_id: int, size: int, took: float, wait: float) -> str:
+    what, fix = {RAW_IMAGE: ("la imagen cruda de ", "Usa JPEG (ImagenComprimida) o baja la resolución"),
+                 JPEG_IMAGE: ("la imagen de ", "Baja la resolución o la calidad del JPEG")}.get(
+        schema_id, ("", "Publica menos datos por mensaje"))
+    mb = lambda n: f"{n / 1e6:.{1 if n >= 1e6 else 2}f} MB"          # noqa: E731
+    return (f"tu red no alcanza para {what}{ff.show(topic)} ({mb(size / took)}/s, y un mensaje mide {mb(size)}): no se te "
+            f"manda, para que lo demás no te llegue tarde. {fix}. Pruebo otra vez en {wait:.0f} s")
 
 
 def too_big_notice(topic: str, size: int, to: str) -> str:
@@ -655,7 +697,7 @@ class Exporter:
                 self.tree, self.next_fixed = self.trees[self.at][2], None
                 self.views.clear()
         if log_time >= self.next_sweep:    # los marcos de /tf que dejaron de llegar
-            self.named.expire(log_time, self.say)
+            self.named.expire(log_time, self.say, self.tree)
             self.next_sweep = log_time + 1_000_000_000
         rows = layout.unpack_rows(payload)
         if own:

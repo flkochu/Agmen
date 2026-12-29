@@ -19,7 +19,7 @@ import threading
 import time
 from enum import IntEnum
 
-from .. import arrow, schema, wire
+from .. import _arrays, arrow, schema, wire
 from ..run import _clip
 
 MAX_HZ = 5.0               # más rápido no se alcanza a leer
@@ -107,8 +107,10 @@ def _scan(m) -> list:
     if good:
         out += [(1, "lo más cerca", at(min(good))), (1, "lo más lejos", at(max(good, key=lambda h: h[0])))]
     out.append((0, "intensities", f"{_n(len(intensities))} · {_span(intensities)}" if len(intensities) else "vacío"))
-    if len(intensities) not in (0, n):
-        out.append((0, "⚠", f"hay {_n(n)} distancias y {_n(len(intensities))} intensidades: debe haber una por rayo"))
+    try:
+        _arrays._check_scan(m.start_angle, m.end_angle, ranges, intensities, "LaserScan")
+    except wire.WireError as e:
+        out.append((0, "⚠", _clip(e, 400)))
     return out
 
 
@@ -128,12 +130,12 @@ _NO_NUMPY = (0, "mínimo y máximo", "necesita NumPy en la computadora del panel
 
 
 def _cloud(m) -> list:
+    _arrays.check_cloud(m)
     size = memoryview(m.data).nbytes
     out, end = _pose("pose", m.pose), [(0, "data", f"{_n(size)} bytes")]
     if _numpy() is None:
-        whole = m.point_stride and size % m.point_stride == 0
-        points = [(0, "puntos", f"{_n(size // m.point_stride)} de {m.point_stride} bytes")] if whole else []
-        return out + points + _fields(m.fields, lambda name: None) + [_NO_NUMPY] + end
+        points = (0, "puntos", f"{_n(size // m.point_stride)} de {m.point_stride} bytes")
+        return out + [points] + _fields(m.fields, lambda name: None) + [_NO_NUMPY] + end
     a = m.as_array()
     np = _numpy()
     out.append((0, "puntos", f"{_n(len(a))} de {m.point_stride} bytes"))
@@ -146,8 +148,9 @@ def _cloud(m) -> list:
 
 
 def _grid(m) -> list:
+    _arrays.check_grid(m)
     size = memoryview(m.data).nbytes
-    rows = size // m.row_stride if m.row_stride else 0
+    rows = size // m.row_stride
     cell = m.cell_size
     out = [*_pose("pose", m.pose), (0, "celdas", f"{_n(rows)} renglones × {_n(m.column_count)} columnas"),
            (1, "mide", f"{_num(m.column_count * cell.x)} × {_num(rows * cell.y)} m"),

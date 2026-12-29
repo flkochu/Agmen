@@ -173,8 +173,12 @@ def _view(data, what: str) -> memoryview:
 # ---------------------------------------------------------------------------
 
 def _dtype(np, fields, stride: int, what: str, stride_name: str):
-    """El dtype de un punto o de una celda, ya revisado: cada campo cabe en `stride`
-    y ninguno se encima con otro."""
+    """El dtype de un punto o de una celda, ya revisado."""
+    return np.dtype(_check_fields(fields, stride, what, stride_name))
+
+
+def _check_fields(fields, stride: int, what: str, stride_name: str) -> dict:
+    """Cada campo cabe en `stride` y ninguno se encima con otro. Da lo que pide numpy.dtype, sin usar NumPy."""
     if not isinstance(fields, (list, tuple)):
         raise wire.WireError(f"{what}: fields es una lista de PackedElementField, no {arrow.short(fields)}")
     if not fields:
@@ -214,7 +218,7 @@ def _dtype(np, fields, stride: int, what: str, stride_name: str):
         if start < end:
             raise wire.WireError(f"{what}: los campos '{a}' y '{b}' se enciman ('{b}' empieza en el byte {start} y "
                                  f"'{a}' termina en el {end})")
-    return np.dtype({"names": names, "formats": formats, "offsets": [s[0] for s in spans], "itemsize": stride})
+    return {"names": names, "formats": formats, "offsets": [s[0] for s in spans], "itemsize": stride}
 
 
 def _numeric_type(mod, dt, name: str, what: str):
@@ -271,12 +275,20 @@ def cloud_as_array(self):
     Un punto con NaN es un punto sin medida: se entrega tal cual. Para tener (N, 3):
     numpy.lib.recfunctions.structured_to_unstructured(a[["x", "y", "z"]])."""
     np = _np("PointCloud.as_array()")
-    dt = _dtype(np, self.fields, self.point_stride, "PointCloud", "point_stride")
-    data = _view(self.data, "PointCloud")
-    if data.nbytes % dt.itemsize:
-        raise wire.WireError(f"PointCloud: 'data' mide {data.nbytes} bytes y no es un número entero de puntos de "
-                             f"{dt.itemsize} bytes (point_stride)")
+    fields, data = check_cloud(self)
+    dt = np.dtype(fields)
     return np.ndarray((data.nbytes // dt.itemsize,), dtype=dt, buffer=data)
+
+
+def check_cloud(cloud) -> tuple[dict, memoryview]:
+    """¿Cuadran sus datos? Si no, WireError dice por qué. Sin NumPy: también lo usa el panel, para no enseñar ni mandar a
+    Foxglove una nube mal armada. Da los campos (para numpy.dtype) y los datos."""
+    fields = _check_fields(cloud.fields, cloud.point_stride, "PointCloud", "point_stride")
+    data = _view(cloud.data, "PointCloud")
+    if data.nbytes % fields["itemsize"]:
+        raise wire.WireError(f"PointCloud: 'data' mide {data.nbytes} bytes y no es un número entero de puntos de "
+                             f"{fields['itemsize']} bytes (point_stride)")
+    return fields, data
 
 
 def _cloud_from_array(mod, cls, array, fields=None, *, timestamp=None, frame_id="", pose=None):
@@ -324,25 +336,32 @@ def grid_as_array(self):
     El renglón 0 es el de y = 0 (el de abajo, junto a `pose`): una imagen va al revés (numpy.flipud).
     Para navegar con un mapa de ocupación usa occupancy(), que además revisa que lo sea."""
     np = _np("Grid.as_array()")
-    dt = _dtype(np, self.fields, self.cell_stride, "Grid", "cell_stride")
+    fields, columns, row, data = check_grid(self)
+    dt = np.dtype(fields)
+    cells = np.ndarray((data.nbytes // row, columns), dtype=dt, buffer=data, strides=(row, dt.itemsize))
+    return cells[self.fields[0].name] if len(self.fields) == 1 else cells
+
+
+def check_grid(grid) -> tuple[dict, int, int, memoryview]:
+    """¿Cuadran sus datos? Como check_cloud. Da los campos, las columnas, los bytes por renglón y los datos."""
+    fields = _check_fields(grid.fields, grid.cell_stride, "Grid", "cell_stride")
     try:
-        _check_cell(self.cell_size.x, self.cell_size.y, "Grid")
+        _check_cell(grid.cell_size.x, grid.cell_size.y, "Grid")
     except (AttributeError, TypeError, OverflowError):
-        raise wire.WireError(f"Grid: cell_size es {arrow.short(self.cell_size)}: debe ser un Vector2(x, y), en "
+        raise wire.WireError(f"Grid: cell_size es {arrow.short(grid.cell_size)}: debe ser un Vector2(x, y), en "
                              f"metros") from None
-    cell = dt.itemsize
-    columns, row = _whole(self.column_count, "Grid: column_count"), _whole(self.row_stride, "Grid: row_stride")
+    cell = fields["itemsize"]
+    columns, row = _whole(grid.column_count, "Grid: column_count"), _whole(grid.row_stride, "Grid: row_stride")
     if columns <= 0:
         raise wire.WireError(f"Grid: column_count es {arrow.short(columns)}: un mapa tiene al menos una columna")
     if row < columns * cell:
         raise wire.WireError(f"Grid: row_stride es {arrow.short(row)} y un renglón de {arrow.short(columns)} columnas de "
                              f"{cell} bytes mide {arrow.short(columns * cell)}")
-    data = _view(self.data, "Grid")
+    data = _view(grid.data, "Grid")
     if data.nbytes % row:
         raise wire.WireError(f"Grid: 'data' mide {data.nbytes} bytes y no es un número entero de renglones de "
                              f"{arrow.short(row)} bytes (row_stride)")
-    cells = np.ndarray((data.nbytes // row, columns), dtype=dt, buffer=data, strides=(row, cell))
-    return cells[self.fields[0].name] if len(self.fields) == 1 else cells
+    return fields, columns, row, data
 
 
 def _check_cell(x, y, what: str) -> None:

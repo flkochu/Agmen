@@ -103,14 +103,19 @@ class FalsoWS:
 
     def __init__(self, acepta=True):
         self.acepta, self.textos, self.datos, self.dropped = acepta, [], [], 0
+        self.cabe = True                   # ¿alcanza la red para lo grande?
 
     def send_text(self, t):
         self.textos.append(json.loads(t))
 
-    def send_binary(self, b, keep=False):
+    def takes(self, key, n):
+        return self.cabe
+
+    def send_binary(self, b, keep=False, head=b"", key=None):
         if not self.acepta:
             self.dropped += 1
             return False
+        b = head + b
         op, sid, t = live._FOX_DATA.unpack_from(b)
         assert op == 1
         self.datos.append((sid, t, bytes(b[13:])))

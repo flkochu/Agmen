@@ -97,11 +97,10 @@ class TestRenglones(unittest.TestCase):
         malos = [nube(data=bytes(13)), nube(point_stride=0), nube(fields=[]), nube(fields=[CAMPO("x", 99, TIPO.FLOAT32)]),
                  nube(fields=[CAMPO("x" * 5000, 0, TIPO.UNKNOWN)]), mapa(row_stride=0), mapa(cell_size=msgs.Vector2(0, 1)),
                  mapa(column_count=2**32 - 1)]
-        for m in malos if np else ():
-            self.assertIn("⚠", renglones(m), m)
         for m in malos:
+            self.assertIn("⚠", renglones(m), m)
             with mock.patch.object(summaries, "_numpy", lambda: None):
-                renglones(m)
+                self.assertIn("⚠", renglones(m), m)
         self.assertIn("⚠", dict((n, t) for _, n, t in summaries.lines(msgs.Grid.SCHEMA_ID, b"basura")))
 
     def test_los_nombres_de_la_red_van_cortos_y_sin_invisibles(self):
@@ -217,6 +216,39 @@ class TestPorLaRed(PanelCase):
         self.assertEqual(tomado, ["panel-resumenes"], "nunca en el hilo que recibe")
 
 
+class TestHilo(unittest.TestCase):
+    ENV = wire.Envelope(schema_id=msgs.PointCloud.SCHEMA_ID, source_id=7, topic_id=1)
+
+    def test_descansa(self):
+        """Una nube de un millón de puntos tarda; el hilo no pasa de una quinta parte de un núcleo."""
+        s, veces = summaries.Summaries(threading.Lock()), []
+
+        def lento(*_):
+            veces.append(time.monotonic())
+            time.sleep(0.05)
+            return "{}"
+        with mock.patch.object(summaries, "summary", lento), mock.patch.object(summaries, "IDLE_S", 0.05):
+            fin = time.monotonic() + 1.2
+            while time.monotonic() < fin:
+                with s.lock:
+                    s.put_locked("/nube", None, self.ENV, b"", [])
+                time.sleep(0.005)
+            while s.thread is not None:
+                time.sleep(0.01)
+        self.assertGreater(len(veces), 1)
+        self.assertGreaterEqual(min(b - a for a, b in zip(veces, veces[1:])), 0.05 * (1 + summaries.REST) * 0.99)
+
+    def test_el_que_ya_esperaba_recibe_el_mas_nuevo(self):
+        """A dos navegadores les toca en momentos distintos: el segundo no le quita el suyo al primero."""
+        s = summaries.Summaries(threading.Lock())
+        s.thread = threading.current_thread()          # que no arranque: aquí se mira lo que guarda
+        ana, beto = object(), object()
+        for payload, sockets in ((b"1", [ana]), (b"2", [beto]), (b"3", [beto])):
+            s.put_locked("/nube", None, self.ENV, payload, sockets)
+        ((_, _, _, payload, sockets),) = s.waiting.values()
+        self.assertEqual((payload, sockets), (b"3", [beto, ana]))
+
+
 @unittest.skipUnless(shutil.which("node"), "necesita Node")
 class TestPagina(unittest.TestCase):
     """El JavaScript del panel que enseña el resumen, con un DOM de mentira."""
@@ -243,6 +275,53 @@ process.stdout.write(JSON.stringify(box.innerHTML));"""
         for texto in ("&lt;img src=x&gt;", "PointCloud · seq 1152921504606846977 · emisor 0x0000000000000007 · hora", ">fields<",
                       '<span class="f">  position</span>'):
             self.assertIn(texto, got)
+
+    def js(self, desde: str, hasta: str, prueba: str):
+        """Corre un pedazo de la página, y después `prueba`, que escribe su resultado con out(…)."""
+        html = (Path(summaries.__file__).with_name("index.html")).read_text(encoding="utf-8")
+        r = subprocess.run(["node", "-e", html[html.index(desde):html.index(hasta)]
+                            + "\nfunction out(x) { process.stdout.write(JSON.stringify(x)); process.exit(0); }\n" + prueba],
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_la_pagina_pide_el_resumen_y_la_camara_no(self):
+        pide = self.js("function subscribe(t)", "function resubscribe()", """
+const mandado = [], liveSend = (m) => mandado.push(m), rateFor = () => 30;
+subscribe("/nube"); out(mandado);""")
+        self.assertEqual(pide, [{"op": "subscribe", "topic": "/nube", "max_hz": 30, "summary": True}])
+
+    ATRASO = ("const LATE_MS", "// ---------- nodos ----------")
+    FALSA = """
+const caja = { style: {} }, $ = () => caja, selected = new Set(["/camara"]), ts = { cam: { meta: {} } }, T = () => ts;
+let connected = true, rec = null;
+"""
+
+    def test_cuanto_va_atrasado(self):
+        """El reloj del panel no es el de la página: se compara cada estado con el que menos tardó."""
+        got = self.js(*self.ATRASO, self.FALSA + """
+const r = []; let l = noLate();
+r.push(lateNow(l, 9e9));
+for (const [sent, now, espera] of [[1000, 50100, 0], [1500, 50601, 0], [2000, 53600, 0], [2500, 53700, 40], [3000, 52110, 700]]) {
+  l = lateFrom(l, { sent_ms: sent, late_ms: espera }, now); r.push(Math.round(lateNow(l, now)));
+}
+r.push(Math.round(lateNow(l, 52110 + 400)), Math.round(lateNow(l, 52110 + 4000)));
+for (let k = 0; k < 36000; k++) l = lateFrom(l, { sent_ms: 3500 + k * 500, late_ms: 0 }, 52600 + k * 500.02);
+r.push(Math.round(l.ms) < 5); out(r);""")
+        self.assertEqual(got, [0, 0, 1, 2500, 2140, 710, 710, 3500, True])
+
+    def test_dice_que_va_atrasado_y_que_imagen_se_detuvo(self):
+        got = self.js(*self.ATRASO, self.FALSA + """
+const r = [], ve = () => { showLate(); r.push([caja.style.display, caja.textContent]); };
+late = { base: 0, at: performance.now(), ms: 999 }; ve();
+late.ms = 2300; ve();
+onSlow({ topic: "/camara", msg: "tu red no alcanza" }); onSlow({ topic: "/otra", msg: "no se mira" }); ve();
+late.ms = 0; ve(); r.push(ts.cam.meta.textContent);
+rec = {}; ve(); rec = null; connected = false; ve(); out(r);""")
+        atraso = got[1][1]
+        self.assertRegex(atraso, r"^⚠ Lo que ves va atrasado 2\.3 s: el robot ya no está ahí")
+        self.assertEqual(got, [["none", ""], ["block", atraso], ["block", atraso + "\n⚠ tu red no alcanza"],
+                               ["block", "⚠ tu red no alcanza"], "⚠ imagen detenida: tu red no alcanza", ["none", ""], ["none", ""]])
 
     def test_lo_que_foxglove_no_dibuja_no_se_promete(self):
         html = (Path(summaries.__file__).with_name("index.html")).read_text(encoding="utf-8")
