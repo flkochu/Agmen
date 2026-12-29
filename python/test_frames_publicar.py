@@ -1,0 +1,955 @@
+"""/frames y agmen frame (RFC 0013 §3.7 y §3.8): agmen.frames_tree, frames_math, frames_pub y frames_cmd.
+
+- El árbol de un robot.toml como FrameTree, y su `version`: la misma en otro proceso, con el último bit de cada cuenta
+  cambiado y con el archivo en otro orden; distinta con cualquier cambio de verdad.
+- Las cuentas, contra matrices de NumPy, con árboles al azar (fijos, topics y articulaciones).
+- Quién puede usar /frames y /tf (el hub y robot.toml), y el tipo de los topics que mueven un marco.
+- El publicador: quien llega tarde, el reloj de simulación en pausa, dos publicadores, el cierre.
+- agmen run --play: con /frames y sin él, igual y distinto del de hoy.
+- agmen frame list y echo, con un hub de verdad en este proceso.
+
+    python -m unittest discover -s python
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import io
+import math
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import agmen  # noqa: E402
+from agmen import clock, frames_cmd, frames_pub, frames_tree, hub, msgs, play, pubsub, wire  # noqa: E402
+from agmen import frames_math as fm  # noqa: E402
+from agmen import hubproto as hp  # noqa: E402
+from agmen.record import Recorder  # noqa: E402
+from agmen.run import ConfigError, load_config, prepare_hub  # noqa: E402
+
+try:
+    import numpy as np
+except ImportError:          # el CI lo instala; sin NumPy, esas pruebas se saltan y lo dicen
+    np = None
+
+MINIMO = '[robot]\nname = "r"\n\n[[node]]\nname = "motor"\ncmd = "./build/bin/motor"\n'
+TABLAS = ['''
+[[topic]]
+name = "/imu"
+type = "Imu"
+frame = "imu"
+''', '''
+[[topic]]
+name = "/camara"
+frame = "camara_optical"
+''', '''
+[[joints]]
+name = "patas"
+state = "/patas/estado"
+command = "/patas/cmd"
+names = ["cadera", "rodilla"]
+kp = 25.1
+kd = 0.5
+''', '''
+[[joints]]
+name = "brazo"
+state = "/brazo/estado"
+names = ["codo"]
+''', '''
+[[frame]]
+name = "odom"
+''', '''
+[[frame]]
+name = "base_link"
+parent = "odom"
+topic = "/odom"
+hold_ms = 100
+''', '''
+[[frame]]
+name = "imu"
+parent = "base_link"
+xyz = [0.01, 0.0, 0.05]
+rpy_deg = [180, 0, 33]
+''', '''
+[[frame]]
+name = "camara"
+parent = "base_link"
+xyz = [0.1, 0.0, 0.08]
+rpy_deg = [0, 12.5, 0]
+''', '''
+[[frame]]
+name = "camara_optical"
+parent = "camara"
+optical = true
+''', '''
+[[frame]]
+name = "muslo"
+parent = "base_link"
+xyz = [0.1, 0.05, 0.0]
+rpy_deg = [0, 0, 7]
+joint = "cadera"
+axis = [1, 2, 0.5]
+''', '''
+[[frame]]
+name = "pie"
+parent = "muslo"
+xyz = [0.0, 0.0, -0.2]
+joint = "rodilla"
+axis = [0, 0, 1]
+joint_type = "prismatic"
+''']
+
+
+def cargar(texto: str, profile=None):
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "robot.toml"
+        path.write_text(texto, encoding="utf-8")
+        return load_config(path, profile)
+
+
+def arbol(tablas=TABLAS):
+    return frames_tree.frame_tree(cargar(MINIMO + "".join(tablas)))
+
+
+def esperar(que, segundos: float = 5.0) -> bool:
+    end = time.monotonic() + segundos
+    while time.monotonic() < end:
+        if que():
+            return True
+        time.sleep(0.01)
+    return bool(que())
+
+
+class TestArbol(unittest.TestCase):
+    def test_el_mensaje(self):
+        t = arbol()
+        self.assertEqual((t.robot, t.profile), ("r", "real"))
+        self.assertEqual([f.name for f in t.frames], ["odom", "base_link", "imu", "camara", "camara_optical", "muslo",
+                                                      "pie"])
+        por = {f.name: f for f in t.frames}
+        self.assertEqual((por["odom"].parent, por["odom"].kind), ("", msgs.FrameKind.FIXED))
+        self.assertEqual((por["base_link"].kind, por["base_link"].topic, por["base_link"].hold_ms),
+                         (msgs.FrameKind.TOPIC, "/odom", 100))
+        self.assertEqual((por["pie"].kind, por["pie"].joint, por["pie"].joint_type, por["pie"].axis),
+                         (msgs.FrameKind.JOINT, "rodilla", msgs.JointType.PRISMATIC, msgs.Vector3(0.0, 0.0, 1.0)))
+        self.assertEqual(por["imu"].translation, msgs.Vector3(0.01, 0.0, 0.05))
+        g = t.joints[0]
+        self.assertEqual((g.name, g.state, g.command, g.names), ("patas", "/patas/estado", "/patas/cmd",
+                                                                ["cadera", "rodilla"]))
+        self.assertEqual((g.kp, g.kd), ([25.1, 25.1], [0.5, 0.5]))
+        self.assertEqual((t.joints[1].command, t.joints[1].kp), ("", []))
+        self.assertEqual([(x.topic, x.frame) for x in t.topics], [("/imu", "imu"), ("/camara", "camara_optical")])
+        vuelta = msgs.FrameTree.decode_payload(bytes(t.encode_payload()))
+        self.assertEqual(vuelta.frames, t.frames)
+        self.assertEqual(frames_tree.tree_version(vuelta), t.version)      # kp viajó como f32
+
+    def test_sin_marcos_no_hay_arbol(self):
+        self.assertIsNone(frames_tree.frame_tree(cargar(MINIMO + '\n[[topic]]\nname = "/imu"\n')))
+        solo_joints = frames_tree.frame_tree(cargar(MINIMO + TABLAS[2]))
+        self.assertEqual((solo_joints.frames, len(solo_joints.joints)), ([], 1))
+
+    def test_marcos_de_otra_fuente(self):
+        """make_tree recibe la lista, venga de donde venga (después, del modelo del robot)."""
+        cfg = cargar(MINIMO + "".join(TABLAS))
+        t = frames_tree.make_tree(cfg.name, cfg.profile, list(cfg.frames), cfg.joints,
+                                  [(x.name, x.frame) for x in cfg.topics if x.frame])
+        self.assertEqual(t, arbol())
+
+
+class TestVersion(unittest.TestCase):
+    def test_cabe_en_javascript(self):
+        for i in range(200):
+            v = frames_tree.make_tree(str(i), "real", []).version
+            self.assertTrue(0 < v < 2 ** 53)
+
+    def test_en_otro_proceso(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import test_frames_publicar as t; print(t.arbol().version)")
+        for semilla, nucleo in (("1", "pure"), ("2", "auto")):
+            env = {**os.environ, "PYTHONHASHSEED": semilla, "PYTHONUTF8": "1"}
+            env.pop("AGMEN_BACKEND", None)
+            if nucleo == "pure":
+                env["AGMEN_BACKEND"] = "pure"
+            p = subprocess.run([sys.executable, "-c", code, str(HERE)], capture_output=True, text=True, env=env,
+                               timeout=60)
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, str(arbol().version)), p.stderr)
+
+    def test_no_cambia_nunca(self):
+        """Un valor fijo: si cambia la cuenta, dos versiones de Agmen dirían que un mismo árbol es distinto."""
+        self.assertEqual(arbol().version, VERSION_FIJA)
+
+    def test_otro_orden_en_el_archivo(self):
+        rng = random.Random(1)
+        for _ in range(20):
+            tablas = TABLAS[:]
+            rng.shuffle(tablas)
+            self.assertEqual(arbol(tablas).version, arbol().version)
+
+    def test_el_ultimo_bit(self):
+        """Otra plataforma: cada seno, coseno y raíz puede salir un bit arriba o abajo."""
+        rng = random.Random(2)
+        for _ in range(100):
+            t = arbol()
+            for f in t.frames:
+                for v, campos in ((f.rotation, "xyzw"), (f.axis, "xyz")):
+                    for c in campos:
+                        x = getattr(v, c)
+                        setattr(v, c, rng.choice((x, math.nextafter(x, 9), math.nextafter(x, -9), -x if not x else x)))
+            self.assertEqual(frames_tree.tree_version(t), t.version)
+
+    def test_cualquier_cambio(self):
+        def poner(ruta, valor):
+            def cambio(t):
+                *antes, ultimo = ruta
+                for r in antes:
+                    t = t[r] if isinstance(r, int) else getattr(t, r)
+                if isinstance(ultimo, int):
+                    t[ultimo] = valor
+                else:
+                    setattr(t, ultimo, valor)
+            return cambio
+
+        cambios = {
+            "robot": poner(["robot"], "x"), "perfil": poner(["profile"], "sim"),
+            "nombre": poner(["frames", 2, "name"], "imu2"), "padre": poner(["frames", 2, "parent"], "odom"),
+            "kind": poner(["frames", 1, "kind"], msgs.FrameKind.FIXED), "topic": poner(["frames", 1, "topic"], "/o"),
+            "hold": poner(["frames", 1, "hold_ms"], 101), "joint": poner(["frames", 5, "joint"], "codo"),
+            "joint_type": poner(["frames", 5, "joint_type"], msgs.JointType.PRISMATIC),
+            "un micrómetro": poner(["frames", 2, "translation", "x"], 0.010001),
+            "giro": poner(["frames", 2, "rotation", "x"], 0.9),
+            "eje": poner(["frames", 6, "axis"], msgs.Vector3(0.0, 0.0, -1.0)),
+            "grupo": poner(["joints", 0, "name"], "p"), "estado": poner(["joints", 0, "state"], "/x"),
+            "comando": poner(["joints", 0, "command"], "/x"), "kp": poner(["joints", 0, "kp", 0], 25.2),
+            "kd": poner(["joints", 0, "kd"], []),
+            "orden de las articulaciones": lambda t: t.joints[0].names.reverse(),
+            "topic del marco": poner(["topics", 0, "topic"], "/x"), "marco del topic": poner(["topics", 0, "frame"], "odom"),
+            "un marco menos": lambda t: t.frames.pop(), "un grupo menos": lambda t: t.joints.pop(),
+            "un topic menos": lambda t: t.topics.pop(),
+            "nombres corridos": lambda t: (poner(["robot"], "")(t), poner(["profile"], "rreal")(t)),
+        }
+        vistas = {arbol().version: "el original"}
+        for nombre, cambio in cambios.items():
+            t = arbol()
+            cambio(t)
+            v = frames_tree.tree_version(t)
+            self.assertNotIn(v, vistas, nombre)
+            vistas[v] = nombre
+
+    def test_version_no_se_cuenta_a_si_misma(self):
+        t = arbol()
+        t.version = 7
+        self.assertEqual(frames_tree.tree_version(t), arbol().version)
+
+
+VERSION_FIJA = 1715601346305863
+
+
+class TestDiferencias(unittest.TestCase):
+    def test_iguales(self):
+        a, b = arbol(), arbol(TABLAS[::-1])
+        b.profile, b.robot = "replay", "otro"          # el perfil y el robot no cuentan
+        self.assertEqual(frames_tree.tree_diff(a, b), [])
+
+    def test_dice_que_cambio(self):
+        a, b = arbol(), arbol()
+        b.joints[0].names = ["rodilla", "cadera"]
+        b.joints[0].kp = [1.0, 2.0]
+        b.frames[2].translation.z = 0.06
+        b.frames[1].topic = "/odometria"
+        b.frames[3].name = "camara2"
+        b.topics[0].frame = "base_link"
+        self.assertEqual(frames_tree.tree_diff(a, b), [
+            "los nombres de [[joints]] 'patas': en la grabación, cadera, rodilla; en robot.toml, rodilla, cadera "
+            "(cambian desde la articulación 1 de 2)",
+            "en [[joints]] 'patas' cambia kp",
+            "solo en la grabación: los marcos camara",
+            "solo en robot.toml: los marcos camara2",
+            "en el marco 'base_link' cambia su topic",
+            "en el marco 'imu' cambia dónde está",
+            "el frame de '/imu': en la grabación, 'imu'; en robot.toml, 'base_link'"])
+
+
+# --- Las cuentas ------------------------------------------------------------------------------------------------
+
+def _rot(q):
+    """La matriz de un cuaternión x, y, z, w, por la fórmula de libro (no la de frames_math)."""
+    v, w = np.array(q[:3]), q[3]
+    k = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + 2 * w * k + 2 * k @ k
+
+
+def _rodrigues(eje, angulo):
+    e = np.array(eje) / np.linalg.norm(eje)
+    k = np.array([[0, -e[2], e[1]], [e[2], 0, -e[0]], [-e[1], e[0], 0]])
+    return np.eye(3) + math.sin(angulo) * k + (1 - math.cos(angulo)) * k @ k
+
+
+def _mat(r, t):
+    m = np.eye(4)
+    m[:3, :3], m[:3, 3] = r, t
+    return m
+
+
+@unittest.skipIf(np is None, "sin NumPy")
+class TestContraMatrices(unittest.TestCase):
+    def al_azar(self, rng, n):
+        """Un árbol de n marcos y, por cada uno, su matriz padre ← hijo y lo que lo mueve."""
+        def quat():
+            return fm.unit([rng.gauss(0, 1) for _ in range(4)])
+
+        frames, mats, moved, names = [], {}, {}, []
+        for i in range(n):
+            t, q = [rng.uniform(-2, 2) for _ in range(3)], quat()
+            f = msgs.Frame(name=f"m{i}", parent=f"m{rng.randrange(i)}" if i else "",
+                           translation=msgs.Vector3(*t), rotation=msgs.Quaternion(*q))
+            kind = rng.choice(["fijo", "topic", "gira", "desliza"]) if i else "fijo"
+            m = _mat(_rot(q), t)
+            if kind == "topic":
+                f.kind, f.topic = msgs.FrameKind.TOPIC, f"/t{i}"
+                pose = msgs.Pose(position=f.translation, orientation=f.rotation)
+                moved[f.name] = fm.pose_of(pose)
+                f.translation, f.rotation = msgs.Vector3(), msgs.Quaternion()
+            elif kind != "fijo":
+                eje, x = [rng.gauss(0, 1) for _ in range(3)], rng.uniform(-4, 4)
+                f.kind, f.joint, f.axis = msgs.FrameKind.JOINT, f"j{i}", msgs.Vector3(*fm.unit(eje))
+                f.joint_type = msgs.JointType.REVOLUTE if kind == "gira" else msgs.JointType.PRISMATIC
+                m = m @ (_mat(_rodrigues(eje, x), [0, 0, 0]) if kind == "gira" else
+                         _mat(np.eye(3), np.array(eje) / np.linalg.norm(eje) * x))
+                names.append(f.joint)
+                moved[f.name] = x
+            mats[f.name] = m
+            frames.append(f)
+        rng.shuffle(frames)
+        return msgs.FrameTree(frames=frames, joints=[msgs.JointGroup(name="g", state="/e", names=names)]), mats, moved
+
+    def test_arboles_al_azar(self):
+        rng = random.Random(7)
+        for ronda in range(60):
+            message, mats, moved = self.al_azar(rng, rng.choice([1, 2, 5, 12, 40]))
+            tree = fm.Tree(message)
+
+            def raiz(name, tree=tree, mats=mats):
+                m = np.eye(4)
+                while name:
+                    m, name = mats[name] @ m, tree.frames[name].parent
+                return m
+
+            for _ in range(10):
+                a, b = rng.choice(message.frames).name, rng.choice(message.frames).name
+                path = tree.path(a, b)
+                r = path.resolve(moved)
+                want = np.linalg.inv(raiz(b)) @ raiz(a)
+                np.testing.assert_allclose(_mat(_rot(r.rotation), r.translation), want, atol=1e-11, err_msg=str(ronda))
+                p = [rng.uniform(-3, 3) for _ in range(3)]
+                np.testing.assert_allclose(fm.apply(r, p), (want @ [*p, 1])[:3], atol=1e-11)
+                vuelta = tree.path(b, a).resolve(moved)
+                np.testing.assert_allclose(fm.compose(r, vuelta).translation, [0, 0, 0], atol=1e-11)
+                # Solo lo del camino: con lo demás borrado, da lo mismo.
+                solo = {f.name: moved[f.name] for f in path.moving}
+                self.assertEqual(path.resolve(solo), r)
+                self.assertEqual((path.names[0], path.names[-1]), (a, b))
+                for x, y in zip(path.names, path.names[1:], strict=False):
+                    self.assertTrue(tree.frames[x].parent == y or tree.frames[y].parent == x)
+
+    def test_rpy(self):
+        from agmen.frames_config import rpy_deg_to_quat
+
+        rng = random.Random(3)
+        for i in range(500):
+            rpy = [rng.uniform(-180, 180), rng.uniform(-90, 90), rng.uniform(-180, 180)]
+            if i % 5 == 0:
+                rpy[1] = rng.choice((90, -90))         # bloqueo de cardán: otros ángulos, el mismo giro
+            q = rpy_deg_to_quat(*rpy)
+            got = fm.rpy_deg(q)
+            np.testing.assert_allclose(_rot(rpy_deg_to_quat(*got)), _rot(q), atol=2e-6)
+            if i % 5:
+                np.testing.assert_allclose(got, rpy, atol=1e-6)
+
+
+class TestCaminos(unittest.TestCase):
+    def falla(self, reason, texto, f):
+        with self.assertRaises(fm.FrameError) as e:
+            f()
+        self.assertEqual(e.exception.reason, reason)
+        self.assertIn(texto, e.exception.text)
+
+    def test_los_topics_del_camino(self):
+        tree = fm.Tree(arbol())
+        self.assertEqual(tree.path("camara", "imu").topics, [])
+        self.assertEqual(tree.path("camara", "odom").topics, ["/odom"])
+        self.assertEqual(tree.path("pie", "camara").topics, ["/patas/estado"])
+        self.assertEqual(tree.path("odom", "pie").topics, ["/patas/estado", "/odom"])
+        self.assertEqual(tree.path("pie", "camara_optical").names, ["pie", "muslo", "base_link", "camara",
+                                                                    "camara_optical"])
+        self.assertEqual(tree.path("odom", "odom").resolve({}), fm.IDENTITY)
+
+    def test_motivos(self):
+        t = arbol()
+        t.frames.append(msgs.Frame(name="mesa"))
+        tree = fm.Tree(t)
+        self.falla("UNKNOWN_FRAME", "'camra' no está en /frames. ¿Quisiste decir 'camara'?",
+                   lambda: tree.path("camra", "odom"))
+        self.falla("UNKNOWN_FRAME", "¿Quisiste decir 'odom'?", lambda: tree.path("imu", "ODOM"))
+        self.falla("UNKNOWN_FRAME", "Marcos: odom", lambda: tree.path("imu", "zzz"))
+        self.falla("NO_PATH", "'imu' y 'mesa' no están en el mismo árbol", lambda: tree.path("imu", "mesa"))
+        t.joints[0].state = ""
+        self.falla("NO_DATA", "nadie dice dónde está la articulación 'rodilla'", lambda: tree.path("pie", "muslo"))
+        t.joints.clear()
+        self.falla("NO_DATA", "no está en ningún [[joints]]", lambda: fm.Tree(t).path("pie", "muslo"))
+
+    def test_arboles_mal_armados(self):
+        """/frames lo puede publicar cualquiera: un ciclo o un padre que no está dan un error, no un bucle."""
+        F = msgs.Frame
+        tree = fm.Tree(msgs.FrameTree(frames=[F(name="a", parent="b"), F(name="b", parent="a"), F(name="c", parent="x")]))
+        self.falla("NO_PATH", "un ciclo", lambda: tree.path("a", "b"))
+        self.falla("NO_PATH", "cuelga de 'x', que no está", lambda: tree.path("c", "a"))
+        dibujo = "\n".join(frames_cmd.draw(tree.message))
+        self.assertIn("cuelga de 'x', que no está en el árbol", dibujo)
+        self.assertIn("en un ciclo, sin raíz: a, b", dibujo)
+
+    def test_muchos_marcos(self):
+        F = msgs.Frame
+        uno = msgs.Vector3(1.0, 0.0, 0.0)
+        t = msgs.FrameTree(frames=[F(name="m0")] + [F(name=f"m{i}", parent=f"m{i - 1}", translation=uno)
+                                                    for i in range(1, 5000)])
+        r = fm.Tree(t).path("m4999", "m0").resolve({})
+        self.assertAlmostEqual(r.translation[0], 4999.0)
+        self.assertLess(max(map(len, frames_cmd.draw(t))), 260)
+
+    def test_datos_que_no_sirven(self):
+        nan, V, Q = math.nan, msgs.Vector3, msgs.Quaternion
+        for t, q in ((V(nan, 0, 0), Q()), (V(math.inf, 0, 0), Q()), (V(), Q(0.0, 0.0, nan, 1.0)),
+                     (V(), Q(0.0, 0.0, 0.0, 0.0)), (V(), Q(0.0, 0.0, 0.0, 1.01))):
+            with self.assertRaises(fm.BadSample):
+                fm.pose_of(msgs.Pose(position=t, orientation=q))
+        r = fm.pose_of(msgs.Transform(translation=V(1.0, 2.0, 3.0), rotation=Q(0.0, 0.0, 0.0, 1.0009)))
+        self.assertEqual(r, fm.Rigid((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0)))       # dentro de la milésima: se acomoda
+        with self.assertRaises(fm.BadSample):
+            fm.joint_motion(fm.REVOLUTE, (0, 0, 1), nan)
+        with self.assertRaises(fm.BadSample):
+            fm.unit((1.0, nan, 0.0))
+
+
+# --- Con un hub -------------------------------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Otro(wire.Message):
+    SCHEMA = "Otro{f32 x}"
+    x: float = 0.0
+
+
+@dataclasses.dataclass
+class Odometry(wire.Message):
+    """El mismo nombre, con otra forma."""
+    SCHEMA = "Odometry{f32 x}"
+    x: float = 0.0
+
+
+class ConHub(unittest.TestCase):
+    MARCOS: dict = {}
+    ESPERADOS: list = []
+
+    def setUp(self):
+        self.logs: list[str] = []
+        self.hub = hub.Hub("127.0.0.1:0", self.ESPERADOS, log=self.logs.append, frames=self.MARCOS)
+        stop = threading.Event()
+        hilo = threading.Thread(target=self.hub.serve, args=(stop,), daemon=True)
+        hilo.start()
+        env = {k: v for k, v in os.environ.items() if k not in ("AGMEN_NODE", "AGMEN_CLOCK", "AGMEN_CLOCK_SOURCE")}
+        env["AGMEN_HUB"] = f"127.0.0.1:{self.hub.sock.getsockname()[1]}"
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(clock.configure, clock.REAL)
+        self.addCleanup(hilo.join, 5)
+        self.addCleanup(stop.set)
+
+    def abrir(self, x):
+        self.addCleanup(x.close)
+        return x
+
+    def rechazo(self, crear) -> str:
+        """El texto con que el hub rechaza a este Publisher o Subscriber."""
+        x = self.abrir(crear())
+        for _ in range(100):
+            try:
+                x.publish(Otro()) if hasattr(x, "publish") else x.receive(0.02)
+            except wire.HubRejected as e:
+                return str(e)
+            time.sleep(0.02)
+        self.fail("el hub no lo rechazó")
+
+
+class TestTiposEnElHub(ConHub):
+    MARCOS = {"/odom": "base_link", "/pose": "mesa", "/map": "odom"}
+    ESPERADOS = [hub.Expected("/odom", "", False), hub.Expected("/pose", "", False), hub.Expected("/map", "", False)]
+
+    def test_los_esquemas_escritos_en_el_hub(self):
+        self.assertEqual(hub.FRAME_TREE_SCHEMA, f"{msgs.FrameTree.SCHEMA_ID:016x}")
+        self.assertEqual(hub.POSE_SCHEMAS, {t.LAYOUT.name: f"{t.SCHEMA_ID:016x}"
+                                            for t in (msgs.Odometry, msgs.Pose, msgs.Transform)})
+        self.assertEqual((hub.builtin_type("/frames"), hub.builtin_type("/tf")), ("FrameTree", "FrameTransforms"))
+
+    def test_otro_tipo_en_frames(self):
+        for crear in (lambda: agmen.Publisher(Otro, "/frames"), lambda: agmen.Subscriber(Otro, "/frames")):
+            texto = self.rechazo(crear)
+            self.assertIn("'/frames' es de Agmen y es de tipo FrameTree", texto)
+            self.assertIn("quiere usarlo con Otro. Usa otro nombre de topic", texto)
+        rx = self.abrir(agmen.Subscriber(msgs.FrameTree, "/frames"))      # y el bueno sigue pudiendo
+        pub = self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        self.assertTrue(esperar(lambda: pub.publish(arbol()) and rx.receive(0.05) is not None))
+
+    def test_el_tipo_de_un_topic_de_marco(self):
+        for tipo, topic in ((msgs.Odometry, "/odom"), (msgs.Transform, "/map")):
+            self.abrir(agmen.Publisher(tipo, topic))
+        time.sleep(0.3)
+        self.assertFalse([x for x in self.logs if "⚠" in x], self.logs)
+        self.abrir(agmen.Publisher(Otro, "/pose"))
+        self.assertTrue(esperar(lambda: any("⚠" in x for x in self.logs)))
+        aviso = next(x for x in self.logs if "⚠" in x)
+        self.assertIn("'/pose' mueve al marco 'mesa'", aviso)
+        self.assertIn("ahí va Odometry, Pose o Transform de agmen.msgs", aviso)
+        self.assertIn("usa Otro: así no se sabe dónde está ese marco", aviso)
+
+    def test_el_mismo_nombre_con_otra_forma(self):
+        self.abrir(agmen.Publisher(Odometry, "/odom"))
+        self.assertTrue(esperar(lambda: any("usa un Odometry con otra forma" in x for x in self.logs)), self.logs)
+
+    def test_la_linea_de_comandos(self):
+        self.assertEqual(hub.parse_frame_topics(["/odom=base_link", "/a=b=c"]), {"/odom": "base_link", "/a": "b=c"})
+        for malo in ("/odom", "/odom=", "odom=x"):
+            with self.assertRaises(hp.ProtocolError):
+                hub.parse_frame_topics([malo])
+        cfg, _ = prepare_hub(cargar(MINIMO + "".join(TABLAS[4:7])), ping=lambda _: None)
+        self.assertIn("--frame-topic", " ".join(map(str, cfg.nodes[0].cmd)))
+        self.assertIn("/odom=base_link", " ".join(map(str, cfg.nodes[0].cmd)))
+        self.assertNotIn("--expect", " ".join(map(str, cfg.nodes[0].cmd)))    # sin [[topic]], nada de "no declarado"
+
+
+class TestRobotToml(unittest.TestCase):
+    """/frames y /tf son topics de Agmen: robot.toml no los usa con otro tipo."""
+
+    def falla(self, tabla, *textos):
+        with self.assertRaises(ConfigError) as e:
+            cargar(MINIMO + tabla)
+        for t in textos:
+            self.assertIn(t, str(e.exception))
+
+    def test_reservados(self):
+        self.falla('\n[[topic]]\nname = "/frames"\ntype = "Imu"\n', "[[topic]] '/frames'", "de tipo FrameTree")
+        self.falla('\n[[topic]]\nname = "/tf"\ntype = "Pose"\n', "de tipo FrameTransforms")
+        self.falla('\n[[mux]]\nname = "m"\noutput = "/frames"\n[[mux.input]]\nname = "x"\ntopic = "/b"\npriority = 1\n',
+                   "[[mux]] 'm'", "'/frames'")
+        self.falla('\n[web.teleop]\ntarget = "/tf"\n', "'/tf'", "FrameTransforms")
+        self.falla('\n[[joints]]\nname = "g"\nstate = "/frames"\nnames = ["a"]\n', "/frames")
+        self.falla('\n[[frame]]\nname = "a"\n[[topic]]\nname = "/frames"\nframe = "a"\n', "no lleva frame")
+
+    def test_declararlos_bien(self):
+        cfg = cargar(MINIMO + '\n[[topic]]\nname = "/frames"\ntype = "FrameTree"\nrequired = true\n[[topic]]\nname = "/tf"\n')
+        self.assertEqual([t.name for t in cfg.topics], ["/frames", "/tf"])
+
+
+class TestPublicador(ConHub):
+    def publicar(self, tree=None, say=None):
+        return self.abrir(frames_pub.FramesPublisher(tree or arbol(), say or self.logs.append).start())
+
+    def test_quien_llega_tarde(self):
+        self.publicar()
+        time.sleep(0.5)
+        tardes = []
+        for i in range(6):
+            time.sleep(0.13 * (i % 3))
+            t0 = time.monotonic()
+            with contextlib.closing(agmen.Subscriber(msgs.FrameTree, "/frames")) as rx:
+                s = rx.receive(5)
+                tardes.append(time.monotonic() - t0)
+            self.assertEqual(frames_tree.tree_version(s.message), s.message.version)
+            self.assertEqual(s.message.version, arbol().version)
+        self.assertLess(max(tardes), 1.5)
+        self.assertLess(sorted(tardes)[2], 0.6)        # en cuanto aparece: sin eso, la mitad tardaría más de medio s
+
+    def test_una_vez_por_segundo(self):
+        rx = self.abrir(agmen.Subscriber(msgs.FrameTree, "/frames"))
+        self.publicar()
+        self.assertIsNotNone(rx.receive(5))
+        end, n = time.monotonic() + 3.3, 0
+        while time.monotonic() < end:
+            n += rx.receive(0.05) is not None
+        self.assertIn(n, (2, 3, 4))
+
+    def test_simulacion_en_pausa(self):
+        """Con el tiempo detenido también sale, y lleva la hora y el reloj de la simulación."""
+        clock.configure(clock.SIM, listen=False)
+        clock.update(clock.Clock(t=5_000_000_000, speed=1.0, paused=True))
+        rx = self.abrir(pubsub.RawSubscriber("/frames"))
+        self.publicar()
+        got = []
+        end = time.monotonic() + 8
+        while len(got) < 2 and time.monotonic() < end:
+            raw = rx.receive_raw(0.2)
+            if raw is not None:
+                env, _ = wire.parse(raw[0])
+                if env.encoding != wire.ENC_SCHEMA:
+                    got.append((env.t_data, env.clock))
+        self.assertEqual(got, [(5_000_000_000, wire.CLOCK_SIM)] * 2)
+
+    def test_otro_publicador(self):
+        otro = self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        with mock.patch.object(frames_pub, "CHECK_S", 0.3):
+            self.publicar()
+            self.assertTrue(esperar(lambda: any("también publica /frames" in x for x in self.logs)), self.logs)
+            time.sleep(1.0)
+        avisos = [x for x in self.logs if "también publica /frames" in x]
+        self.assertEqual(len(avisos), 1)                # una vez, aunque siga ahí
+        self.assertIn(f"(pid {os.getpid()})", avisos[0])
+        self.assertIn("Deja uno solo", avisos[0])
+        self.assertEqual(len(frames_pub.publishers()), 2)
+        del otro
+
+    def test_cerrar(self):
+        p = self.publicar()
+        self.assertTrue(esperar(lambda: len(frames_pub.publishers()) == 1))
+        t0 = time.monotonic()
+        p.close()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(p._thread.is_alive())
+        self.assertTrue(esperar(lambda: not frames_pub.publishers(), 1.0))   # se despidió del hub
+
+
+class TestReproduccion(ConHub):
+    """agmen run --play: quién manda en /frames (frames_pub.plan)."""
+
+    def grabar(self, trees, topics=("/frames",)):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "vuelta.mcap")
+        rec = Recorder(path, list(topics), quiet=True).start()
+        with contextlib.closing(agmen.Publisher(msgs.FrameTree, "/frames")) as pub, \
+                contextlib.closing(agmen.Publisher(msgs.Pose, "/pose")) as pose:
+            for p, mensajes, topic in ((pub, trees, "/frames"), (pose, [msgs.Pose()] * 3, "/pose")):
+                if topic in topics:
+                    self.assertTrue(esperar(lambda p=p: (p.publish(mensajes[0]), p.subscribers)[1]))
+                    antes = rec.summary.messages
+                    for m in mensajes:
+                        p.publish(m)
+                    self.assertTrue(esperar(lambda n=antes + len(mensajes): rec.summary.messages >= n))
+        rec.stop()
+        return path
+
+    def plan(self, path, tablas=TABLAS, topics=None, hub_on=True):
+        cfg = cargar(MINIMO + "".join(tablas) + ("" if hub_on else "\n[hub]\nenabled = false\n"), "replay")
+        if path is None:
+            return *frames_pub.plan(cfg), None
+        player = play.Player(path, topics, paused=True, quiet=True, from_run=True)
+        try:
+            return *frames_pub.plan(cfg, player), player
+        finally:
+            player.reader.close()
+
+    def test_sin_play(self):
+        tree, lines, _ = self.plan(None)
+        self.assertEqual((tree.profile, lines), ("replay", []))
+        tree, lines, _ = self.plan(None, hub_on=False)
+        self.assertIsNone(tree)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("sin hub", lines[0])
+
+    def test_la_misma(self):
+        """El árbol del perfil real, reproducido en replay: es el mismo."""
+        tree, lines, player = self.plan(self.grabar([arbol()] * 3))
+        self.assertIsNone(tree)
+        self.assertEqual(lines, ["marcos: manda el /frames de la grabación, igual al de robot.toml"])
+        self.assertEqual(player.checked_names, {"/patas/estado", "/patas/cmd", "/brazo/estado"})
+
+    def test_distinta(self):
+        """B4: los nombres de las articulaciones, y los marcos."""
+        hoy = [t.replace('["cadera", "rodilla"]', '["rodilla", "cadera"]').replace("0.08]", "0.09]") for t in TABLAS]
+        tree, (linea,), _ = self.plan(self.grabar([arbol()]), hoy)
+        self.assertIsNone(tree)
+        self.assertTrue(linea.startswith("⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: "))
+        self.assertIn("los nombres de [[joints]] 'patas': en la grabación, cadera, rodilla; en robot.toml, rodilla, "
+                      "cadera (cambian desde la articulación 1 de 2)", linea)
+        self.assertIn("en el marco 'camara' cambia dónde está", linea)
+
+    def test_varios_arboles_y_muchas_diferencias(self):
+        otro = arbol()
+        otro.frames = [msgs.Frame(name=f"z{i}", parent="base_link") for i in range(30)]
+        otro.joints, otro.topics = [], []
+        _, (linea,), _ = self.plan(self.grabar([arbol(), otro]))
+        self.assertIn("trae 2 árboles distintos", linea)
+        self.assertLess(len(linea), 900)
+
+    def test_sin_frames_en_la_grabacion(self):
+        path = self.grabar([], ["/pose"])
+        tree, lines, _ = self.plan(path)
+        self.assertEqual(tree.version, frames_tree.tree_version(tree))
+        self.assertEqual(lines, ["la grabación no trae /frames: publico el árbol de robot.toml"])
+        self.assertEqual(self.plan(path, [])[:2], (None, []))
+
+    def test_una_grabacion_danada(self):
+        """Con --play-topic, el reproductor no lee lo demás: un pedazo dañado en /frames se dice, sin traceback."""
+        from agmen import _mcap
+
+        path = self.grabar([arbol()], ["/frames", "/pose"])
+        leer = _mcap.Reader.messages
+
+        def messages(reader, topics=None, **kw):
+            if topics == ["/frames"]:
+                raise _mcap.McapError("chunk dañado")
+            return leer(reader, topics, **kw)
+        with mock.patch.object(_mcap.Reader, "messages", messages):
+            tree, (linea,), _ = self.plan(path, topics=["/pose"])
+        self.assertIsNotNone(tree)
+        self.assertIn("⚠ el /frames de la grabación no sirve: no se puede leer completo (chunk dañado)", linea)
+
+    def test_play_topic_sin_frames(self):
+        path = self.grabar([arbol()], ["/frames", "/pose"])
+        self.assertEqual(self.plan(path, topics=["/pose"])[1], [])       # iguales: no hay nada que decir
+        self.assertIsNotNone(self.plan(path, topics=["/pose"])[0])
+        tree, (linea,), _ = self.plan(path, TABLAS[:-1], topics=["/pose"])
+        self.assertIsNotNone(tree)
+        self.assertIn("solo en la grabación: los marcos pie", linea)
+        self.assertIn("agrega --play-topic /frames", linea)
+
+    def test_robot_toml_sin_marcos(self):
+        tree, lines, _ = self.plan(self.grabar([arbol()]), [])
+        self.assertIsNone(tree)
+        self.assertEqual(lines, ["marcos: los de la grabación (7 marcos, 3 articulaciones); robot.toml no declara ninguno"])
+
+
+# --- agmen frame ------------------------------------------------------------------------------------------------
+
+class TestComandos(ConHub):
+    def setUp(self):
+        super().setUp()
+        self.poses = {}
+
+    def publicar(self, tree=None):
+        return self.abrir(frames_pub.FramesPublisher(tree or arbol(), self.logs.append).start())
+
+    def correr(self, *args):
+        """agmen frame … en este proceso: (código, stdout, stderr)."""
+        from agmen.cli import main
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["frame", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def emitir(self, topic, tipo, *mensajes, cada=0.02):
+        """Publica los mensajes, en círculo, hasta el final de la prueba."""
+        pub, stop = agmen.Publisher(tipo, topic), threading.Event()
+
+        def run():
+            i = 0
+            while not stop.is_set():
+                pub.publish(mensajes[i % len(mensajes)])
+                i += 1
+                stop.wait(cada)
+            pub.close()
+        hilo = threading.Thread(target=run, daemon=True)
+        hilo.start()
+        self.addCleanup(hilo.join, 5)
+        self.addCleanup(stop.set)
+
+    def test_list(self):
+        self.publicar()
+        code, out, err = self.correr("list")
+        self.assertEqual((code, err), (0, ""))
+        lineas = out.splitlines()
+        self.assertIn(f"# robot 'r' · perfil real · 7 marcos, 3 articulaciones · versión {arbol().version} · /frames de",
+                      lineas[0])
+        self.assertIn("└─ base_link", out)
+        self.assertRegex(out, r"├─ camara +fijo +xyz \(0\.1, 0, 0\.08\) m · giro \(0, 12\.5, 0\)°")
+        self.assertRegex(out, r"└─ pie +articulación +rodilla, se desliza sobre \(0, 0, 1\) · /patas/estado\[1\]")
+        self.assertRegex(out, r"base_link +topic +/odom · hold_ms 100")
+        self.assertRegex(out, r"/camara +camara_optical")
+
+    def test_list_de_un_archivo(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + "".join(TABLAS), encoding="utf-8")
+            code, out, _ = self.correr("list", path)
+            self.assertEqual(code, 0)
+            self.assertIn("no de /frames", out)
+            Path(path).write_text(MINIMO, encoding="utf-8")
+            code, _, err = self.correr("list", path)
+            self.assertEqual(code, 1)
+            self.assertIn("no declara marcos", err)
+            self.assertEqual(self.correr("list", os.path.join(d, "no.toml"))[0], 2)
+
+    def test_dos_publicadores_distintos(self):
+        self.publicar()
+        otro = arbol()
+        otro.frames.pop()
+        self.publicar(otro)
+        time.sleep(0.5)
+        code, _, err = self.correr("list")
+        self.assertEqual(code, 0)
+        self.assertIn("hay dos publicadores de /frames con árboles distintos", err)
+
+    def test_no_tree(self):
+        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3):
+            for args in (["list"], ["echo", "a", "b"]):
+                code, out, err = self.correr(*args)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(err.strip(), "NO_TREE: nadie publica /frames: arranca con agmen run, o corre agmen frame "
+                                              "publish robot.toml")
+            self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))         # anunciado, pero no manda (una pausa)
+            self.assertIn("no llegó nada. Si es una reproducción en pausa", self.correr("list")[2])
+        with mock.patch.dict(os.environ, {"AGMEN_HUB": "127.0.0.1:9"}):
+            t0 = time.monotonic()
+            self.assertIn("(no hay un agmen hub en 127.0.0.1:9)", self.correr("list")[2])
+            self.assertLess(time.monotonic() - t0, 2.5)
+
+    def test_echo_fijo(self):
+        self.publicar()
+        code, out, _ = self.correr("echo", "camara_optical", "camara")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"^xyz \( +0\.0000, +0\.0000, +0\.0000\) m · giro \( -90\.00, +0\.00, +-90\.00\)° · todo el")
+
+    def test_echo_en_vivo(self):
+        """pie → odom: un topic, una articulación que gira y una que se desliza, contra la cuenta a mano."""
+        self.publicar()
+        odo = msgs.Odometry()
+        odo.pose.position, odo.pose.orientation = msgs.Vector3(1.0, 2.0, 0.0), msgs.Quaternion(0.0, 0.0, 1.0, 0.0)
+        J = msgs.JointState[2]
+        self.emitir("/odom", msgs.Odometry, odo)
+        self.emitir("/patas/estado", J, J(position=[0.5, 0.1], velocity=[0.0, 0.0], effort=[0.0, 0.0]))
+        code, out, err = self.correr("echo", "pie", "odom", "--count", "3", "--max-hz", "0")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out.splitlines()), 3)
+        self.assertIn("pie → muslo → base_link → odom · escucho /patas/estado, /odom", err)
+        tree = fm.Tree(arbol())
+        por = tree.frames
+        t = fm.compose(fm.Rigid((1.0, 2.0, 0.0), (0.0, 0.0, 1.0, 0.0)),
+                       fm.compose(fm.parent_from_frame(por["muslo"], 0.5),
+                                  fm.Rigid((0.0, 0.0, float(J(position=[0.5, 0.1]).position[1]) - 0.2))))
+        self.assertIn("xyz ({:9.4f}, {:9.4f}, {:9.4f}) m".format(*t.translation), out)
+        self.assertRegex(out, r"edad 0\.\d+ s \(/")
+
+    def test_echo_solo_escucha_el_camino(self):
+        self.publicar()
+        self.emitir("/odom", msgs.Odometry, msgs.Odometry())
+        self.correr("echo", "imu", "odom", "--count", "1")
+        self.assertTrue(any("escucha /odom" in x for x in self.logs))
+        self.assertFalse(any("escucha /patas/estado" in x for x in self.logs))
+
+    def test_echo_motivos(self):
+        t = arbol()
+        t.frames.append(msgs.Frame(name="mesa"))
+        self.publicar(t)
+        self.assertEqual(self.correr("echo", "camra", "odom")[::2],
+                         (1, "UNKNOWN_FRAME: 'camra' no está en /frames. ¿Quisiste decir 'camara'?\n"))
+        code, _, err = self.correr("echo", "imu", "mesa")
+        self.assertEqual(code, 1)
+        self.assertIn("NO_PATH: 'imu' y 'mesa' no están en el mismo árbol", err)
+
+    def eco(self, *args, hasta: str, segundos: float = 6.0):
+        """Un FrameEcho en un hilo hasta que diga `hasta`. Devuelve (lo que mostró, lo que avisó)."""
+        out, say, stop = [], [], threading.Event()
+        eco = frames_cmd.FrameEcho(*args, 0, out.append, say.append)
+        hilo = threading.Thread(target=eco.run, args=(stop,), daemon=True)
+        hilo.start()
+        try:
+            self.assertTrue(esperar(lambda: any(hasta in x for x in out + say), segundos), (out, say))
+            time.sleep(0.3)
+        finally:
+            stop.set()
+            hilo.join(5)
+            eco.close()
+        self.assertFalse(hilo.is_alive())
+        return out, say
+
+    def test_no_data(self):
+        self.publicar()
+        out, say = self.eco("camara", "odom", hasta="NO_DATA")
+        self.assertIn("NO_DATA: nadie publica /odom, de donde sale base_link", say)
+        self.assertEqual(out, [])
+
+    def test_otro_tipo(self):
+        self.publicar()
+        self.emitir("/odom", Otro, Otro())
+        out, say = self.eco("camara", "odom", hasta="NO_DATA")
+        self.assertIn("NO_DATA: /odom, de donde sale base_link, trae Otro y ahí va Odometry, Pose o Transform", say)
+        self.assertEqual(out, [])
+
+    def test_lo_que_llega_mal_no_entra(self):
+        self.publicar()
+        mala = msgs.Pose(position=msgs.Vector3(math.nan, 0.0, 0.0))
+        self.emitir("/odom", msgs.Pose, mala, msgs.Pose(position=msgs.Vector3(4.0, 0.0, 0.0)))
+        out, say = self.eco("base_link", "odom", hasta="xyz (")
+        self.assertTrue(all("4.0000" in x for x in out), out)
+        self.assertEqual(sum("trae NaN o infinito" in x for x in say), 1)
+
+    def test_otro_reloj(self):
+        """/frames y este nodo van con el reloj real; /odom, con el de la simulación."""
+        self.publicar()
+        with mock.patch.dict(os.environ, {"AGMEN_CLOCK": "real"}):
+            pkt = pubsub.RawPublisher("/odom")
+            self.addCleanup(pkt.close)
+            T = msgs.Odometry
+            pkt.set_schema(T.SCHEMA_TEXT, "Odometry", T.SCHEMA_ID)
+            stop = threading.Event()
+
+            def run():
+                i = 0
+                while not stop.wait(0.05):
+                    data = bytearray(wire.encode(T(), i, 1_000_000_000, topic="/odom"))
+                    data[play._OFF_CLOCK] = wire.CLOCK_SIM
+                    pkt.send(bytes(data))
+                    i += 1
+            hilo = threading.Thread(target=run, daemon=True)
+            hilo.start()
+            try:
+                out, say = self.eco("base_link", "odom", hasta="OTHER_CLOCK")
+            finally:
+                stop.set()
+                hilo.join(5)
+        self.assertIn("OTHER_CLOCK: /odom llega con reloj de simulación y este nodo usa el real", say)
+        self.assertEqual(out, [])
+
+    def test_cambia_el_arbol(self):
+        """Se cierra quien publicaba y otro publica un árbol distinto: echo sigue con el nuevo."""
+        uno = self.publicar()
+        self.emitir("/odom", msgs.Pose, msgs.Pose())
+        out, say, stop = [], [], threading.Event()
+        eco = frames_cmd.FrameEcho("camara", "odom", 0, out.append, say.append)
+        hilo = threading.Thread(target=eco.run, args=(stop,), daemon=True)
+        hilo.start()
+        try:
+            self.assertTrue(esperar(lambda: any("0.0800" in x for x in out)), say)
+            uno.close()
+            nuevo = arbol()
+            nuevo.frames[3].translation.z = 0.5
+            self.publicar(nuevo)
+            self.assertTrue(esperar(lambda: any("0.5000" in x for x in out), 8), say)
+        finally:
+            stop.set()
+            hilo.join(5)
+            eco.close()
+        self.assertTrue(any("cambió el árbol" in x for x in say))
+
+    def test_publish_no_se_encima(self):
+        self.publicar()
+        self.assertTrue(esperar(lambda: len(frames_pub.publishers()) == 1))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + "".join(TABLAS), encoding="utf-8")
+            code, _, err = self.correr("publish", path)
+        self.assertEqual(code, 1)
+        self.assertIn("ya publica /frames: solo uno a la vez", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

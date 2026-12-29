@@ -212,6 +212,8 @@ class RobotConfig:
         out = {t.name for t in self.topics}
         out.update(x for j in self.joints for x in (j.state, j.command) if x)
         out.update(f.topic for f in self.frames if f.topic)
+        if self.hub and self.frames:
+            out.add("/frames")               # lo publica agmen run (RFC 0013 §3.7)
         for m in self.muxes:
             out.update(x for x in [m.output, *(i[1] for i in m.inputs)] if x.startswith("/"))
             if self.hub:
@@ -639,6 +641,18 @@ def _web_uses(web: WebConfig, table: str = "web") -> list[tuple[str, str, str]]:
     for c in web.commands:
         uses.append((f"[[{table}.command]] '{c.name}'", c.target, c.layout.name))
     return uses
+
+
+def _check_reserved(uses, note: str = "") -> None:
+    """/frames y /tf son de Agmen (RFC 0013 §3.7): en robot.toml nadie los usa con otro tipo. `uses`: (quién, topic,
+    tipo), con el tipo vacío si no se sabe."""
+    from .hub import builtin_type
+
+    for who, topic, type_name in uses:
+        if topic in ("/frames", "/tf") and type_name and type_name != builtin_type(topic):
+            what = "el árbol de marcos del robot" if topic == "/frames" else "los marcos que no se conocen de antemano"
+            raise ConfigError(f"{_clip(who, 120)} usa '{topic}' para {_clip(type_name)}{note}, y ese es un topic de Agmen: "
+                              f"{what}, de tipo {builtin_type(topic)}. Usa otro nombre de topic")
 
 
 def _check_joints_web(joints: list[JointsConfig], web: WebConfig, table: str = "web", note: str = "",
@@ -1144,6 +1158,10 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         topics.append(TopicConfig(raw["name"], str(raw.get("type", "")), bool(raw.get("required", False)),
                                   float(gap) if gap is not None else None, profiles, frame))
 
+    _check_reserved([*((f"[[topic]] '{t.name}'", t.name, t.type) for t in topics),
+                     *((f"[[mux]] '{m.name}'", x, "comandos") for m in mux_configs
+                       for x in (m.output, *(i[1] for i in m.inputs)))])
+
     # [[joints]]: los nombres y el orden de las articulaciones (RFC 0013 §3.4), de todos los perfiles.
     joints_all = _parse_joints(data, topics)   # el estado de un [[mux]] (/mux/…) ya es de Agmen: builtin_type
     for j in joints_all:
@@ -1234,6 +1252,7 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         web_x = web if x == profile else (_parse_web(table_x["web"], base_dir, f"[profile.{x}.web]") if own
                                           else top_web)
         note = "" if x == profile else f" (en el perfil '{x}', que se revisa aunque ahora uses '{profile}')"
+        _check_reserved(_web_uses(web_x, f"profile.{x}.web" if own else "web"), note)
         joints_x = [j for j in joints_all if _runs_in(j.profiles, x)]
         gains_x = joint_gains_text(joints_x, note)
         if x == profile:
@@ -1451,7 +1470,9 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
     alive = ping(hub_address())
     if alive is not None:
         # Ese hub no conoce este robot.toml: ni sus [[topic]] ni las listas de sus [[joints]] (no compara nombres).
-        what = " y ".join(x for x, on in (("[[topic]]", config.topics), ("[[joints]]", config.joints)) if on)
+        moved = any(f.topic for f in config.frames)
+        what = " y ".join(x for x, on in (("[[topic]]", config.topics), ("[[joints]]", config.joints),
+                                          ("[[frame]]", moved)) if on)
         note = f" (los {what} de este robot.toml no se revisan)" if what else ""
         # Y si además es anterior a hp.NAMES_SINCE, ni siquiera compara las listas que declaran los nodos (D6 = d).
         if machine is None:
@@ -1471,7 +1492,6 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
         args += ["--expect", f"{t.name}={t.type}" if t.type else t.name]
         if t.required:
             args += ["--require", t.name]
-    frame_topics: list[str] = []
     if config.topics:
         # Los topics de [[joints]] también están declarados (RFC 0013 §3.4), con su tipo. El hub compara el
         # NOMBRE del tipo, y es "JointState" o "JointCommand" para cualquier N. Solo si hay [[topic]]: sin
@@ -1483,9 +1503,13 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
         # Los que mueven un [[frame]] (RFC 0013 §3.6) también: sin tipo, porque vale Odometry, Pose o Transform (y si
         # [[topic]] ya lo declara, con el suyo).
         named = {t.name for t in config.topics}
-        frame_topics = [f.topic for f in config.frames if f.topic and f.topic not in named]
-        for topic in frame_topics:
-            args += ["--expect", topic]
+        for f in config.frames:
+            if f.topic and f.topic not in named:
+                args += ["--expect", f.topic]
+    # Y qué marco mueve cada uno, haya o no [[topic]]: el hub revisa su tipo cuando alguien lo anuncia (§3.6).
+    frame_topics = [f for f in config.frames if f.topic]
+    for f in frame_topics:
+        args += ["--frame-topic", f"{f.topic}={f.name}"]
     # D6 = d: la lista de cada [[joints]] para sus topics, SIEMPRE (haya o no [[topic]]): no es un --expect, así
     # que no enciende el aviso de "no declarado" de los demás topics. require_names, para su command.
     from . import hubproto as hp
@@ -1506,8 +1530,9 @@ def prepare_hub_apart(config: RobotConfig, ping=None, machine: str | None = None
     if size > HUB_CMD_MAX:
         also = " (y las entradas de [[mux]] que heredan su lista)" if config.inherited else ""
         what = [f"los nombres de [[joints]]{also}"] if config.joints else []
+        kinds = [k for k, on in (("[[topic]]", config.topics or not config.joints), ("los [[frame]]", frame_topics)) if on]
         if frame_topics or not what:
-            what.append("los topics de [[topic]]" + (" y de los [[frame]]" if frame_topics else ""))
+            what.append(f"los topics de {' y de '.join(kinds)}")
         raise ConfigError(f"{' y '.join(what)} no caben en la línea de comandos del agmen hub: ocupan "
                           f"{size} caracteres y el máximo es {HUB_CMD_MAX} (lo que admite Windows, con margen). Usa "
                           f"nombres más cortos o menos {'grupos' if len(what) == 1 and config.joints else 'topics'}")

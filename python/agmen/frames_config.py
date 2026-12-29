@@ -39,7 +39,6 @@ IDENTITY = (0.0, 0.0, 0.0, 1.0)                  # sin rotación: x, y, z, w
 OPTICAL = (-0.5, 0.5, -0.5, 0.5)
 QUAT_TOLERANCE = 1e-3                            # cuánto puede apartarse de 1 la longitud de quat
 HOLD_MS_MAX = 2**32 - 1                          # hold_ms viaja en /frames como u32 (§3.7)
-_RESERVED_TOPICS = {"/frames": "FrameTree", "/tf": "FrameTransforms"}   # los de los marcos mismos (§3.7)
 _ROTATIONS = ("rpy_deg", "quat", "optical")
 _CYCLE_SHOWN = 12                                # marcos de un ciclo que se escriben, como mucho
 
@@ -363,7 +362,7 @@ def _frame_topic(topic, where: str) -> str:
         hp.check_topic(topic)
     except hp.ProtocolError as e:
         raise ConfigError(f"{where} topic: {_clip(e, 300)}") from None
-    fixed = builtin_type(topic) or _RESERVED_TOPICS.get(topic)
+    fixed = builtin_type(topic)
     if fixed is not None:
         raise ConfigError(f"{where}: topic = '{topic}' es un topic de Agmen (de tipo {fixed}). La pose de un marco "
                           f"llega en un topic tuyo de tipo {_types()}, ej. topic = \"/odom\"")
@@ -405,7 +404,13 @@ def parse_frames(data: dict, places: Places) -> list[FrameConfig]:
 
 def topic_frame(raw: dict, index: int, places: Places) -> str:
     """El `frame` de un [[topic]] (en qué marco están medidos sus datos), sin revisar todavía que exista."""
+    from .hub import builtin_type
+
     value = raw["frame"]
+    fixed = builtin_type(raw["name"])
+    if fixed is not None:
+        raise ConfigError(f"{places.at('topic', index)}el topic {_q(raw['name'])} no lleva frame: es un topic de Agmen (de "
+                          f"tipo {fixed}) y no se mide en un marco. Quita la línea frame = {_show(value)}")
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{places.at('topic', index)}el topic {_q(raw['name'])}: frame es el nombre del marco en que "
                           f"están medidos sus datos (un [[frame]]), ej. frame = \"imu\"; llegó {_show(value)}")
