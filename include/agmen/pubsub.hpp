@@ -234,7 +234,8 @@ public:
     /// hilo mientras uno espera en receive_raw()).
     [[nodiscard]] ListenAddress listen_address() const;
     /// Datos (datagramas o conexiones TCP) descartados por venir de una IP que no es de esta
-    /// computadora ni de [[machine]] (RFC 0011 §2), y mensajes de control que no vinieron del hub (§9.1).
+    /// computadora ni de [[machine]] (RFC 0011 §2), mensajes de control que no vinieron del hub (§9.1) y
+    /// mensajes de otro topic (de quien tenía antes este puerto).
     [[nodiscard]] std::uint64_t rejected() const;
     [[nodiscard]] const std::string& where() const;
     [[nodiscard]] const TypeInfo& type() const;
@@ -374,8 +375,8 @@ public:
     [[nodiscard]] std::uint16_t tcp_port() const { return core_.tcp_port(); }
     /// La IP donde escucha: 127.0.0.1 por topic; en modo red, 0.0.0.0 o AGMEN_NET_IP (RFC 0011 §2).
     [[nodiscard]] std::string listen_ip() const { return core_.listen_ip(); }
-    /// Datos descartados por venir de una computadora que no es de [[machine]] (RFC 0011 §2), y mensajes
-    /// de control que no vinieron del hub (§9.1).
+    /// Datos descartados por venir de una computadora que no es de [[machine]] (RFC 0011 §2), mensajes
+    /// de control que no vinieron del hub (§9.1) y mensajes de otro topic (de quien tenía antes este puerto).
     [[nodiscard]] std::uint64_t rejected() const { return core_.rejected(); }
 
     /// Topic o dirección donde escucha.

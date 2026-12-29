@@ -217,7 +217,7 @@ class TestPasoALaRed(Base):
         pub = self.open(h, pubsub._PurePublisher, Grande, "/g")
         old_udp, old_port, old_tcp = sub._sock, sub.port, sub.tcp_port
         # Una conexión TCP aceptada antes del cambio (un Publisher por dirección al puerto viejo).
-        direct = self.open(h, pubsub._PurePublisher, Grande, f"127.0.0.1:{old_tcp}")
+        direct = self.open(h, lambda t, to: pubsub._PurePublisher(t, to, topic="/g"), Grande, f"127.0.0.1:{old_tcp}")
         got: list = []
         k = 0
 

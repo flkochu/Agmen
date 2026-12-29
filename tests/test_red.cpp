@@ -879,6 +879,90 @@ void test_agmen_net_ip_que_no_sirve() {
 
 }  // namespace
 
+/// Un Subscriber que estrena el puerto de otro que murió sin despedirse: hasta que el hub lo quita, los
+/// publicadores del otro topic siguen mandando ahí. Se descarta y se cuenta; un tipo distinto en SU topic sigue
+/// siendo un error. (El CI: test_fork falló una vez con TIPO INCOMPATIBLE.) La misma prueba en Python:
+/// python/test_puerto_reusado.py.
+void test_puerto_reusado() {
+    Logs logs;
+    FakeHub h;
+    auto sub = opened<agmen::Subscriber<Chico>>(h, "/izq");
+    auto subg = opened<agmen::Subscriber<Grande>>(h, "/izqg");
+    // Para el hub, los muertos de /der, /otro y /derg siguen en los puertos de los nuevos.
+    const std::string udp = "127.0.0.1:" + std::to_string(sub->local_port());
+    const std::string udpg = "127.0.0.1:" + std::to_string(subg->local_port());
+    h.add_remote("/der", udp);                                                        // el mismo tipo
+    h.add_remote("/otro", udpg);                                                      // otro tipo
+    h.add_remote("/derg", udpg, "127.0.0.1:" + std::to_string(subg->tcp_port()));     // por TCP y memoria compartida
+    auto propio = opened<agmen::Publisher<Chico>>(h, "/izq");
+    auto propiog = opened<agmen::Publisher<Grande>>(h, "/izqg");
+    auto der = opened<agmen::Publisher<Chico>>(h, "/der");
+    auto otro = opened<agmen::Publisher<Chico>>(h, "/otro");
+    auto derg = opened<agmen::Publisher<Grande>>(h, "/derg");
+    std::vector<agmen::Sample<Chico>> got;
+    std::size_t mal = 0;
+    std::size_t ng = 0;
+    const auto data = big();
+    const auto paso = [&] {
+        (void)propio->publish(Chico{1, 2});
+        (void)der->publish(Chico{666, 2});
+        (void)otro->publish(Chico{666, 2});
+        (void)propiog->publish(Grande{1, data});
+        (void)derg->publish(Grande{666, data});
+        receive_all(*sub, got);
+        while (const auto s = subg->receive(1ms)) {   // cada uno se suelta enseguida: sus bloques vuelven
+            ++ng;
+            mal += s->message.w == 1 && s->message.data == data ? 0U : 1U;
+        }
+    };
+    CHECK(until([&] { return got.size() > 20 && ng > 20 && sub->rejected() > 20 && subg->rejected() > 40; }, paso));
+    CHECK(std::all_of(got.begin(), got.end(), [](const auto& s) { return s.message.a == 1; }));
+    CHECK(mal == 0);
+    if (agmen::shm::enabled()) {   // los bloques ajenos se devuelven: con 8 sin volver, su publicador ya no manda
+        CHECK(until([&] { return derg->shm_subscribers() == 1; }, paso));
+        const auto respaldos = derg->shm_fallbacks();
+        const auto antes = subg->rejected();
+        CHECK(until([&] { return subg->rejected() > antes + 100; }, [&] {
+            (void)derg->publish(Grande{666, data});
+            CHECK(!subg->receive(1ms));
+        }));
+        CHECK(derg->shm_fallbacks() == respaldos);
+    }
+    CHECK(sub->announced().size() == 1);
+    // Una vez por quien manda y topic, con el nombre (cada publicador empieza con su anuncio) y la salida.
+    CHECK(logs.count("'/izq': llegó un mensaje de otro topic, '/der', de 127.0.0.1:") == 1);
+    CHECK(logs.count("'/izqg': llegó un mensaje de otro topic, '/otro', de 127.0.0.1:") == 1);
+    CHECK(logs.count("'/izqg': llegó un mensaje de otro topic, '/derg', de 127.0.0.1:") >= 1);   // UDP y TCP
+    CHECK(logs.count("llegó un mensaje de otro topic") <= 4);
+    CHECK(logs.count("topic=\"/izq\")") == 1);
+
+    // Sin topic (topic_id 0) se acepta, y otro tipo en su topic sigue siendo el error de siempre.
+    auto solo = opened<agmen::Subscriber<Chico>>(h, "/solo");
+    auto raw = net::UdpSocket::bind("127.0.0.1:0");
+    const auto to = net::Address::resolve("127.0.0.1:" + std::to_string(solo->local_port()));
+    (void)raw.send_to(chico_packet("", 5, 6), to);
+    const auto s = solo->receive(2000ms);
+    CHECK(s && s->message.a == 5);
+    auto malo = chico_packet("/solo", 5, 6);
+    malo[8] ^= 1U;   // otro schema_id
+    (void)raw.send_to(malo, to);
+    bool lanzo = false;
+    try {
+        (void)solo->receive(2000ms);
+    } catch (const wire::WireError& e) {
+        lanzo = e.kind() == wire::WireError::Kind::TypeMismatch;
+    }
+    CHECK(lanzo);
+    CHECK(solo->rejected() == 0);
+
+    // Con dirección fija nadie pidió un topic: se acepta cualquiera.
+    agmen::Subscriber<Chico> fijo("127.0.0.1:0");
+    (void)raw.send_to(chico_packet("/cualquiera", 7, 8),
+                      net::Address::resolve("127.0.0.1:" + std::to_string(fijo.local_port())));
+    const auto f = fijo.receive(2000ms);
+    CHECK(f && f->message.a == 7 && fijo.rejected() == 0);
+}
+
 int main() {
     test_sin_modo_red_nada_cambia();
     test_el_subscriber_pasa_a_la_red_sin_perder_ni_cortar();
@@ -893,6 +977,7 @@ int main() {
     test_hub_callado_tcp_y_vuelve();
     test_cierra_el_socket_de_red();
     test_agmen_net_ip_es_local();
+    test_puerto_reusado();
     if (g_failures == 0) std::printf("test_red: todo bien\n");
     return g_failures == 0 ? 0 : 1;
 }

@@ -724,6 +724,30 @@ class Sample:
     sender: str        # "ip:puerto" de quien lo mandó
 
 
+def other_topic_text(topic: str, data, sender: str) -> str:
+    """El aviso de un mensaje de otro topic (el mismo texto que from_other_topic de src/pubsub.cpp)."""
+    name = ""
+    if data[6] == wire.ENC_SCHEMA:             # un anuncio trae el nombre; cada publicador empieza con uno
+        try:
+            name = wire.read_announcement(*wire.parse(data))[0]
+            hp.check_topic(name)
+        except (wire.WireError, hp.ProtocolError):
+            name = ""
+    if name and len(name) <= _MAX_TOPIC_SHOWN:
+        what = f"'{name}'"
+    else:
+        what = f"topic_id {int.from_bytes(data[16:24], 'little'):016x}"
+    return (f"[agmen] '{topic}': llegó un mensaje de otro topic, {what}, de {sender}: lo descarté. Si acabas de "
+            f"reiniciar un nodo es normal: este puerto era de otro Subscriber, y se quita solo en unos "
+            f"{hp.EXPIRE_S:.0f} s. Si publicas directo a esta dirección, di de qué topic es: "
+            f"Publisher(..., topic=\"{topic}\")")
+
+
+_MAX_TOPIC_SHOWN = 200
+_SOBRE_V1 = wire.MAGIC + bytes([wire.WIRE_VERSION])
+_SIN_TOPIC = bytes(8)
+
+
 class _Receiver:
     """Lo común de Subscriber y RawSubscriber: un socket propio, y en modo
     topic, el registro con el hub."""
@@ -756,6 +780,9 @@ class _Receiver:
         self._old_until: float | None = None    # hasta cuándo se lee (NET_OLD_S tras la confirmación)
         self._net_failed = False
         self._rejected = 0
+        # Con topic, el topic_id que deben traer sus paquetes (None: "*" o una dirección fija, cualquiera).
+        self._topic_key = wire.topic_id(where).to_bytes(8, "little") if hp.is_topic(where) else None
+        self._other_topics: set = set()   # (quién, topic_id) de otro topic ya avisados
         self._rejected_ips: set = set()
         self._last_ok = 0.0                     # cuándo llegó el último `ok` del hub (modo red, §9.2)
         self._expired = False                   # ya se volvió a solo lo local por falta de `ok` (avisado)
@@ -867,7 +894,8 @@ class _Receiver:
     @property
     def rejected(self) -> int:
         """Datos (datagramas o conexiones TCP) descartados por venir de una IP que no es de esta
-        computadora ni de [[machine]] (RFC 0011 §2), y mensajes de control que no vinieron del hub (§9.1)."""
+        computadora ni de [[machine]] (RFC 0011 §2), mensajes de control que no vinieron del hub (§9.1) y
+        mensajes de otro topic (de quien tenía antes este puerto)."""
         return self._rejected
 
     def filenos(self) -> list:
@@ -900,6 +928,8 @@ class _Receiver:
                 allowed = self._allowed
                 if allowed is not None and got[1].rsplit(":", 1)[0] not in allowed:
                     self._reject(got[1].rsplit(":", 1)[0])   # leído antes de que su IP dejara de valer
+                    continue
+                if self._topic_key is not None and got[0][16:24] != self._topic_key and self._other_topic(*got):
                     continue
                 return got
             if self._old_until is not None and now >= self._old_until:
@@ -964,7 +994,29 @@ class _Receiver:
                 if sock is not self._sock:
                     return _OTRA_VEZ   # el socket de antes, o recién se cambió: que _recv vuelva a empezar
                 continue
+            if self._topic_key is not None and data[16:24] != self._topic_key \
+                    and self._other_topic(data, f"{sender[0]}:{sender[1]}", None):
+                continue
             return data, f"{sender[0]}:{sender[1]}", None
+
+    def _other_topic(self, data, sender: str, peer) -> bool:
+        """¿`data` es de otro topic? Entonces se descarta y se cuenta (en `rejected`). Pasa cuando este Subscriber
+        estrena un puerto que era de otro que murió sin despedirse: hasta que el hub lo quita (hp.EXPIRE_S), los
+        publicadores del otro topic siguen mandando aquí. Sin mirar esto, un mensaje de otro tipo tumba al nodo y uno
+        del mismo tipo se entrega como si fuera de este topic. topic_id 0 (sin topic) no dice de quién es: se acepta."""
+        if len(data) < wire.ENVELOPE_LEN or data[:4] != _SOBRE_V1 or data[16:24] == _SIN_TOPIC:
+            return False                         # no es un sobre v1, o no dice de qué topic: lo de siempre
+        if peer is not None and data[7] & wire.FLAG_SHM:
+            if not peer.hello or data[6] == wire.ENC_NONE:
+                return False                     # la prueba de memoria compartida se contesta igual
+            _shm.give_back(wire.parse(data, shm=True)[1], peer)      # el bloque estaba apartado para nosotros
+        self._rejected += 1
+        # Una vez por quien manda y topic; con un tope, como en _reject.
+        who = (sender, bytes(data[16:24]))
+        if who not in self._other_topics and len(self._other_topics) < _MAX_WARNED:
+            self._other_topics.add(who)
+            print(other_topic_text(self.topic, data, sender), file=sys.stderr, flush=True)
+        return True
 
     # --- modo red (RFC 0011 §2) ---
     def _on_ok(self, f: dict[str, str], sock: socket.socket) -> None:
@@ -1747,7 +1799,8 @@ class _NativeSubscriber:
 
     @property
     def rejected(self) -> int:
-        """Datos de una computadora que no es de [[machine]], y control que no vino del hub (RFC 0011 §2, §9.1)."""
+        """Datos de una computadora que no es de [[machine]], control que no vino del hub (RFC 0011 §2, §9.1) y
+        mensajes de otro topic (de quien tenía antes este puerto)."""
         return self._core.rejected
 
     def _beat(self) -> None:
