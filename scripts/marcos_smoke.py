@@ -5,7 +5,8 @@ Un robot de dos ruedas como el de §3.11 (odom → base_link → imu, camara →
   a) agmen run publica /frames; lo reciben un nodo con el núcleo de C++ y uno en Python puro, y quien llega tarde lo
      tiene en menos de 1 s; `agmen frame list` y `agmen frame echo` lo muestran; un segundo publicador no arranca.
   b) --sim en pausa: /frames sigue llegando, y se graba.
-  c) --play de esa grabación: manda el /frames grabado; con otro robot.toml, avisa qué cambió.
+  c) --play de esa grabación: manda el /frames grabado; con otros marcos en robot.toml, avisa qué cambió; con otro
+     orden de articulaciones no arranca (§5.2), y el comando que sugiere sí funciona.
   d) agmen frame publish, sin agmen run.
   e) un robot.toml sin marcos: ni un topic, ni una línea de más.
 
@@ -90,19 +91,21 @@ optical = true
 '''
 
 ODOMETRIA = '''\
-"""Dice siempre que el robot está en (1, 2, 0), mirando a la izquierda."""
+"""Dice siempre que el robot está en (1, 2, 0), mirando a la izquierda, y que las ruedas no giran."""
 import time
 
 import agmen
 from agmen import msgs
 
 pub = agmen.Publisher(msgs.Odometry, "/odom")
+ruedas = agmen.Publisher(msgs.JointState[2], "/ruedas/estado", names=["izquierda", "derecha"])
 o = msgs.Odometry()
 o.pose.position = msgs.Vector3(1.0, 2.0, 0.0)
 o.pose.orientation = msgs.Quaternion(0.0, 0.0, 0.5 ** 0.5, 0.5 ** 0.5)
 try:
     while True:
         pub.publish(o)
+        ruedas.publish(msgs.JointState[2]())
         time.sleep(0.02)
 except KeyboardInterrupt:
     pass
@@ -205,8 +208,9 @@ def main():
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
     for nombre, texto in (("robot.toml", SIN_MARCOS + MARCOS), ("sin.toml", SIN_MARCOS),
-                          ("otro.toml", (SIN_MARCOS + MARCOS).replace('["izquierda", "derecha"]',
-                                                                      '["derecha", "izquierda"]').replace("0.08", "0.09")),
+                          ("otro.toml", (SIN_MARCOS + MARCOS).replace("0.08", "0.09")),
+                          ("orden.toml", (SIN_MARCOS + MARCOS).replace('["izquierda", "derecha"]',
+                                                                       '["derecha", "izquierda"]')),
                           ("odometria.py", ODOMETRIA), ("recibe.py", RECIBE)):
         (WORK / nombre).write_text(texto, encoding="utf-8")
 
@@ -251,10 +255,8 @@ def main():
 
     print("\n== c) --play ==", flush=True)
     for toml, texto in (("robot.toml", "marcos: manda el /frames de la grabación, igual al de robot.toml"),
-                        ("otro.toml", "⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: los nombres "
-                                      "de [[joints]] 'ruedas': en la grabación, izquierda, derecha; en robot.toml, derecha, "
-                                      "izquierda (cambian desde la articulación 1 de 2); en el marco 'camara' cambia dónde "
-                                      "está")):
+                        ("otro.toml", "⚠ manda el /frames de la grabación, y es distinto del robot.toml de hoy: en el "
+                                      "marco 'camara' cambia dónde está")):
         p = start("run", toml, "--play", mcap)
         try:
             check(f"c) {toml}: /frames lo publica la reproducción", esperar(lambda: len(publicadores()) == 1))
@@ -263,6 +265,16 @@ def main():
         finally:
             out = stop(p, f"c) {toml}:")
         check(f"c) {toml}: dice quién manda y qué cambió", texto in out, out)
+    hub_libre()
+    code, out, err = correr("-m", "agmen", "run", "orden.toml", "--play", mcap)
+    check("c) orden.toml: con otro orden de articulaciones no arranca, y dice las dos listas", code == 2 and not out
+          and "en la grabación: izquierda, derecha\n" in err and "en robot.toml:   derecha, izquierda\n" in err, out + err)
+    p = start("run", "orden.toml", "--play", mcap, "--play-topic", "/odom", "--skip", "odometria")   # (declara el otro orden)
+    try:
+        check("c) orden.toml: reproduciendo solo lo demás (como sugiere), sí arranca", "--play-topic /odom" in err
+              and "--play-topic /frames" not in err and esperar(lambda: publicadores() == ["agmen run"]), err)
+    finally:
+        stop(p, "c) orden.toml:")
 
     print("\n== d) agmen frame publish ==", flush=True)
     p = start("frame", "publish", "robot.toml", "--profile", "sim")
@@ -283,9 +295,9 @@ def main():
                 return {f["name"] for op, f in hub.query(HUB, timeout=0.5, say=None) if op == "topic"}
             except (ConnectionError, OSError):
                 return set()
-        esperar(lambda: "/odom" in topics())
+        esperar(lambda: {"/odom", "/ruedas/estado"} <= topics())
         time.sleep(1.5)
-        check("e) no hay /frames", topics() == {"/odom"}, str(topics()))
+        check("e) no hay /frames", topics() == {"/odom", "/ruedas/estado"}, str(topics()))
         check("e) agmen frame list dice qué hacer", "NO_TREE: nadie publica /frames: arranca con agmen run, o corre agmen "
               "frame publish robot.toml" in correr("-m", "agmen", "frame", "list")[2])
     finally:

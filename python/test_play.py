@@ -1172,7 +1172,7 @@ class TestPlayConNombres(unittest.TestCase):
         """La grabación no guarda la lista con que se grabó: al empezar, se dice una vez por topic con lista que se
         declara la de robot.toml y que no se revisa contra la de cuando se grabó. Sin lista (o con otro número de
         articulaciones), no se dice nada."""
-        aviso = ("[agmen] declaro en '/patas/cmd' la lista de robot.toml; la grabación no guarda la suya, así que no "
+        aviso = ("[agmen] ⚠ declaro en '/patas/cmd' la lista de robot.toml; la grabación no guarda la suya, así que no "
                  "se revisa que coincida con la de cuando se grabó")
         for names, veces in (({"/patas/cmd": NOMBRES3}, 1), (None, 0), ({"/patas/cmd": ("a", "b")}, 0)):
             with self.subTest(names=names):

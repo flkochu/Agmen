@@ -141,7 +141,7 @@ class Player:
         de esos topics, el publicador declara la lista al hub, como el nodo que se grabó. `from_run`: lo lanzó
         agmen run --play (entonces, si el hub rechaza un topic, no sugiere reproducir con agmen run --play)."""
         self.names: dict[str, tuple[str, ...]] = dict(names or {})
-        # Los topics cuya lista sí trae la grabación, en su /frames: agmen run ya la comparó (frames_pub.plan, B4).
+        # Los topics cuya lista sí trae la grabación, en su /frames: agmen run ya la comparó (play_names.check).
         self.checked_names: set[str] = set()
         self.from_run = bool(from_run)
         if rate <= 0:
@@ -188,6 +188,7 @@ class Player:
         self.t_start = first + int((start or 0.0) * 1e9)
         self.t_end = first + int(end * 1e9) if end is not None else None
         self.duration = (self.t_end if self.t_end is not None else last) - self.t_start
+        self.schema_texts = {c.id: self._types[c.id].SCHEMA_TEXT for c in channels}   # canal → su esquema grabado
         self.stats = PlayStats()
         self.clock: clock.ClockServer | None = None
         self._paused0 = paused
@@ -235,7 +236,7 @@ class Player:
             if c.topic in self.topics and c.topic not in told and \
                     declared_names(self.names, c.topic, self._types[c.id].SCHEMA_TEXT) is not None:
                 told.add(c.topic)
-                print(f"[agmen] declaro en '{c.topic}' la lista de robot.toml; la grabación no guarda la suya, así que "
+                print(f"[agmen] ⚠ declaro en '{c.topic}' la lista de robot.toml; la grabación no guarda la suya, así que "
                       f"no se revisa que coincida con la de cuando se grabó", file=self.out, flush=True)
         self.clock = clock.ClockServer(speed=self.rate, paused=self._paused0, mode=clock.REPLAY,
                                        t=self.t_start, publish=self.publish_clock)

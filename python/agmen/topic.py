@@ -65,7 +65,7 @@ def cmd_list(args) -> int:
     rows = []
     for t in topics:
         flags = []
-        if t["expected"] == "no" and any(x["expected"] != "no" for x in topics):
+        if t["expected"] == "no" and t["name"] != "/frames" and any(x["expected"] != "no" for x in topics):
             flags.append("no está en robot.toml")
         if t["expected"] == "required" and t["pubs"] == "0":
             flags.append("⚠ obligatorio y nadie lo publica")
