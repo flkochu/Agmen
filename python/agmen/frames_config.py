@@ -22,11 +22,12 @@ from __future__ import annotations
 import difflib
 import math
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from .run import (ConfigError, JointsConfig, TopicConfig, _check_keys, _clip, _fmt_profiles, _parse_profiles,
-                  _runs_in, tomllib)
+                  _runs_in, _show, tomllib)
 
 FRAME_KEYS = {"name", "parent", "xyz", "rpy_deg", "quat", "optical", "topic", "hold_ms", "joint", "axis",
               "joint_type", "profile", "override"}
@@ -75,21 +76,38 @@ def _q(name) -> str:
     return f"'{_clip(name, 80)}'"
 
 
-def _show(value) -> str:
-    try:
-        return _clip(repr(value), 60)
-    except ValueError:                   # un entero con más dígitos de los que Python escribe
-        return "un entero demasiado grande"
-
-
 def _hint(name: str, options: Iterable[str]) -> str | None:
-    """El nombre más parecido, o None. Primero el que solo cambia en mayúsculas ("IMU" → "imu")."""
+    """El nombre más parecido, o None. Primero el que solo cambia en mayúsculas ("IMU" → "imu") o en cómo está escrita
+    una tilde."""
     options = list(options)
-    same = next((o for o in options if o.casefold() == name.casefold()), None)
+    same = next((o for o in options if _nfc(o).casefold() == _nfc(name).casefold()), None)
     if same is not None:
         return same
     close = difflib.get_close_matches(name, options, n=1)
     return close[0] if close else None
+
+
+def _nfc(name: str) -> str:
+    """El nombre con cada letra y su tilde en un solo carácter (Unicode NFC), como lo escribe un teclado."""
+    return unicodedata.normalize("NFC", name)
+
+
+def _codes(name: str) -> str:
+    """El nombre con lo que no es ASCII en \\uXXXX: 'ca\\u0301mara'. Para dos nombres que en pantalla se ven iguales."""
+    return _clip(name.encode("ascii", "backslashreplace").decode("ascii"), 80)
+
+
+def _meant(name: str, near: str) -> str:
+    """"¿Quisiste decir 'near'?"; y si en pantalla los dos se ven iguales, en qué se distinguen."""
+    if _nfc(name) == _nfc(near):
+        return (f"Hay uno que se ve igual, pero está escrito con otros caracteres: aquí es '{_codes(name)}' y en su "
+                f"[[frame]] es '{_codes(near)}'. Vuelve a escribirlo con el teclado, o cópialo de su [[frame]]")
+    foreign = [c for a, b in zip(name, near) if a != b for c in (a, b)
+               if not c.isascii() and not unicodedata.name(c, "").startswith("LATIN")]
+    if foreign:                          # una "а" cirílica se ve como la nuestra
+        return (f"¿Quisiste decir {_q(near)}? Pueden verse iguales y no lo son: aquí es '{_codes(name)}' y allá, "
+                f"'{_codes(near)}'")
+    return f"¿Quisiste decir {_q(near)}?"
 
 
 def _some(names: Iterable[str], limit: int = 6) -> str:
@@ -210,7 +228,18 @@ def _check_name(name, where: str) -> str:
     if "/" in name:
         raise ConfigError(f"{where}: el nombre {_q(name)} lleva '/', que está reservado (para varios robots, RFC 0013 "
                           f"§4). Usa otro signo, ej. {_show(name.strip('/').replace('/', '_') or 'base_link')}")
+    _check_nfc(name, where)
     return name
+
+
+def _check_nfc(name: str, where: str) -> None:
+    """Un nombre se escribe de una sola forma. Los nombres se comparan byte por byte en todos lados (robot.toml, el
+    modelo, una consulta en Python, C++ o JavaScript, y C++ no trae cómo normalizar): se exige la forma del teclado
+    en vez de cambiar el nombre por dentro, que ya no sería el del modelo ni el que escribió el usuario."""
+    if _nfc(name) != name:
+        raise ConfigError(f"{where}: el nombre {_q(name)} trae una tilde (u otro signo) en un carácter aparte: es "
+                          f"'{_codes(name)}', y se ve igual que '{_codes(_nfc(name))}', que es otro nombre. Pasa al "
+                          f"copiar un texto de macOS o de un PDF. Vuelve a escribirlo con el teclado")
 
 
 def _parse_frame(raw: dict, where: str) -> FrameConfig:
@@ -402,11 +431,13 @@ def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[
     `declared`, `joints` y `topics` son los de TODO el archivo (de todos los perfiles); `profile`, el activo, y
     `known`, todos los conocidos. `model`: los marcos que vengan del modelo del robot (D18), con las mismas reglas: un
     [[frame]] con el nombre de uno del modelo es un error, salvo que diga override = true, y entonces lo reemplaza."""
+    for f in model:
+        _check_nfc(f.name, f"{f.place}modelo del robot")
     in_model = {f.name for f in model}
     for f in declared:
         if f.override and f.name not in in_model:
             near = _hint(f.name, in_model)
-            why = (f"y el modelo no tiene ninguno llamado {_q(f.name)}." + (f" ¿Quisiste decir {_q(near)}?" if near else "")
+            why = (f"y el modelo no tiene ninguno llamado {_q(f.name)}." + (f" {_meant(f.name, near)}" if near else "")
                    if model else "y este robot.toml no usa ningún modelo.")
             raise ConfigError(f"{f.place}el marco {_q(f.name)} dice override = true, que reemplaza a un marco del modelo "
                               f"del robot, {why} Quita override")
@@ -418,6 +449,26 @@ def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[
     return active.frames, active.warnings()
 
 
+def check_sources(frames: Sequence[FrameConfig], uses: Iterable[tuple[str, str, str]], carries: dict, note: str) -> None:
+    """El topic de un marco contra quien ya manda otro tipo por él, en un perfil: los mandos del panel (`uses`, de
+    run._web_uses) y los topics que llevan la lista de un [[joints]], aunque sea por un [[mux]] (`carries`, de
+    run.inherit_joint_names). `note` dice el perfil si no es el activo. Un [[mux]] que escribe en el topic de un marco
+    sí vale: así se elige entre dos fuentes de la misma transformación (§3.7)."""
+    moved = {f.topic: f for f in frames if f.kind == "topic"}
+    for who, target, type_name in uses:
+        f = moved.get(target)
+        if f is not None and type_name not in POSE_TYPES:
+            raise ConfigError(f"{f.place}el marco {_q(f.name)} dice topic = \"{target}\", y {_clip(who, 120)} manda "
+                              f"{_clip(type_name)} a ese topic{note}. La pose de un marco llega en {_types()}: usa otro "
+                              f"topic en uno de los dos")
+    for topic, f in moved.items():
+        carry = carries.get(topic)
+        if carry is not None:
+            raise ConfigError(f"{f.place}el marco {_q(f.name)} dice topic = \"{topic}\", que es {carry.origin} y lleva "
+                              f"el {carry.kind} del [[joints]] '{carry.group}'{note}. La pose de un marco llega en "
+                              f"{_types()}: usa otro topic")
+
+
 class _Tree:
     """El árbol en un perfil. En el activo se revisa todo; en otro, solo lo que toca a una tabla que lo nombra en su
     profile (lo que no nombra ningún perfil corre también en el activo, y ahí se revisa)."""
@@ -426,6 +477,7 @@ class _Tree:
         self.declared, self.all_joints, self.places = [*model, *declared], joints, places
         self.profile, self.active = profile, profile == active
         self.frames = frames_of(declared, profile, model)
+        self.in_model = {id(f) for f in model}
         self.joints = [j for j in joints if _runs_in(j.profiles, profile)]
         self.topics = [(i, t) for i, t in enumerate(topics) if _runs_in(t.profiles, profile)]
         self.by_name: dict[str, FrameConfig] = {}
@@ -454,6 +506,8 @@ class _Tree:
         movers: dict[tuple[str, str], FrameConfig] = {}
         for f in self.frames:
             other = self.by_name.setdefault(f.name, f)
+            if other is not f and id(other) in self.in_model and self.mine(f):
+                raise ConfigError(self._already_in_model(f, other))
             if other is not f and self.mine(f, other):
                 parents = [p.parent for p in (other, f)]
                 how = (f"las dos veces con padre {_q(f.parent)}" if parents[0] == parents[1] and f.parent else
@@ -477,6 +531,14 @@ class _Tree:
                               f"{self.when(f, other)}: una articulación mueve un solo marco. {self._other(other)}Lo que va "
                               f"atornillado a lo que ella mueve es un marco fijo que cuelga de {_q(other.name)}")
 
+    def _already_in_model(self, f: FrameConfig, model: FrameConfig) -> str:
+        """Un [[frame]] con el nombre de un marco del modelo (D18), sin override."""
+        where = f" ({model.place.removesuffix(': ')})" if model.place else ""
+        hangs = f"cuelga de {_q(model.parent)}" if model.parent else "es una raíz"
+        return (f"{f.place}el marco {_q(f.name)} ya viene del modelo del robot{where}, donde {hangs}{self.when(f)}: un "
+                f"marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = true, y este "
+                f"reemplaza al del modelo")
+
     @staticmethod
     def _other(f: FrameConfig) -> str:
         return f"El otro está en la línea {f.line}. " if f.line else ""
@@ -493,7 +555,7 @@ class _Tree:
                     f"'{self.profile}' al profile de {_q(f.parent)}, o ponle a {_q(f.name)} los mismos perfiles")
         near = _hint(f.parent, (n for n in self.by_name if n != f.name))
         if near is not None:
-            return f"{text}{self.note}. ¿Quisiste decir {_q(near)}?"
+            return f"{text}{self.note}. {_meant(f.parent, near)}"
         rest = [n for n in self.by_name if n != f.name]
         return (f"{text}{self.note}. " + (f"Marcos declarados: {_some(rest)}. " if rest else "")
                 + f"Si {_q(f.parent)} es la raíz del árbol, declárala, sin parent:\n\n"
@@ -569,7 +631,7 @@ class _Tree:
                     f"perfiles")
         near = _hint(f.joint, self.groups)
         if near is not None:
-            return f"{text}{self.note}. ¿Quisiste decir {_q(near)}?"
+            return f"{text}{self.note}. {_meant(f.joint, near)}"
         return (f"{text}{self.note}. " + (f"Articulaciones declaradas: {_some(self.groups)}" if self.groups else
                                           f"Declara su grupo con [[joints]], ej. names = [\"{_clip(f.joint)}\"]"))
 
@@ -582,6 +644,11 @@ class _Tree:
                 raise ConfigError(f"{f.place}el marco {_q(f.name)} dice topic = \"{t.name}\", y [[topic]] '{t.name}' dice "
                                   f"type = \"{_clip(t.type)}\"{self.when(f, t)}. La pose de un marco llega en "
                                   f"{_types()}: corrige el type, o usa otro topic")
+            if f is not None and t.frame and self.mine(t, f):    # §5.2: su parent ya dice respecto a qué se mide
+                whose = f", línea {f.line}" if f.line else ""
+                raise ConfigError(f"{place}el topic '{t.name}' no puede llevar frame{self.when(t, f)}: mueve al marco "
+                                  f"{_q(f.name)} ([[frame]]{whose}) y se mide respecto a su padre, {_q(f.parent)}. Quita "
+                                  f"la línea frame = \"{_clip(t.frame, 80)}\" de este [[topic]]")
             if not t.frame or t.frame in self.by_name or not self.mine(t):
                 continue
             text = f"{place}el topic '{t.name}' dice frame = \"{_clip(t.frame, 80)}\", que no está en [[frame]]"
@@ -591,7 +658,7 @@ class _Tree:
                                   f"Agrega '{self.profile}' al profile de ese marco, o ponle al topic los mismos perfiles")
             near = _hint(t.frame, self.by_name)
             raise ConfigError(f"{text}{self.note}. " + (
-                f"¿Quisiste decir {_q(near)}?" if near is not None else
+                _meant(t.frame, near) if near is not None else
                 f"Marcos declarados: {_some(self.by_name)}" if self.by_name else
                 f"Declara el marco, ej.\n\n  [[frame]]\n  name = \"{_clip(t.frame, 80)}\""))
 
