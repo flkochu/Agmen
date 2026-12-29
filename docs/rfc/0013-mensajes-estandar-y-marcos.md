@@ -1003,6 +1003,28 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
 - Una grabación sin `/frames` se reproduce con un aviso: no hay con qué comparar. Un topic que
   ya no está en `[[joints]]` se reproduce declarando la lista de la grabación. Si solo cambian
   los marcos, es un aviso.
+- Tampoco arranca si la grabación trae `/frames` con otra lista pero no los topics de
+  articulaciones (3 votos de 3): los publicarían los nodos de hoy, y quien lea `/frames` los
+  nombraría con la lista vieja. La salida es `--play-topic` sin `/frames`: así vale el árbol
+  de `robot.toml`.
+
+**Foxglove (§3.10): detalles que votó el mismo consejo, 3 votos de 3 en todos.**
+
+- Los avisos salen una vez, en los logs del panel y en la lista de problemas de Foxglove;
+  quien se conecta después también los recibe.
+- Cuando llega el árbol, un topic que cambia de tipo retira su canal y anuncia otro.
+- Una `Odometry` que no mueve ningún marco va como hoy, sin tipo de Foxglove: el aviso
+  sugiere declararle un `[[frame]]` propio. Así no se pierden sus velocidades.
+- Con `nan` o infinito, una pose no se manda y se avisa; una velocidad o un dato de una
+  articulación se omite.
+- Un marco malo queda fuera con lo que cuelga de él. Un árbol ilegible o de más de 2000
+  marcos se rechaza entero y sigue valiendo el anterior.
+- Con dos publicadores de `/frames` vale el primero mientras siga hablando (3 s), en vivo y
+  al exportar. Se avisa si se alternan, no cuando `agmen run` se reinicia.
+- Las articulaciones salen 30 veces por segundo en total, no por grupo. El tiempo de los
+  marcos fijos es el del último `/frames`.
+- Hasta el bloque 5, un topic `/tf` propio no se ofrece aparte ni se mezcla, y el aviso lo
+  dice. `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
 
 ## 6. Las partes difíciles
 
