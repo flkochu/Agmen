@@ -1658,9 +1658,9 @@ struct SubscriberCore::State {
           net_ip(hub::is_topic(w) ? net_ip_from_env() : std::string()),   // antes de abrir nada: error claro
           socket(net::UdpSocket::bind(hub::is_topic(w) ? "127.0.0.1:0" : w)),
           listen_ip(hub::is_topic(w) ? std::string(hub::kLocalhost) : host_of(w)) {
-        if (type.arrow) {
+        if (type.arrow || type.any) {
             // Los mensajes arrow llegan por TCP: con dirección fija, la misma IP y el mismo puerto.
-            tcp = hub::is_topic(w) ? std::make_unique<Listener>("127.0.0.1:0", shm::enabled()) : same_port_listener(w);
+            tcp = hub::is_topic(w) ? std::make_unique<Listener>("127.0.0.1:0", shm::enabled() && !type.any) : same_port_listener(w);
             tcp->net_ip = net_ip;
         }
         if (hub::is_topic(w)) {
@@ -1671,8 +1671,8 @@ struct SubscriberCore::State {
                                                                     {"node", hub::node_name()},
                                                                     {"pid", hub::process_id()},
                                                                     {"topic", w},
-                                                                    {"schema", hub::hex16(type.schema_id)},
-                                                                    {"type", type.name},
+                                                                    {"schema", type.any ? "*" : hub::hex16(type.schema_id)},
+                                                                    {"type", type.any ? "" : type.name},
                                                                     {"port", std::to_string(socket.local_port())}};
             if (tcp) beat.emplace_back("tcp", std::to_string(tcp->listener.local_port()));
             // Al final (y antes de net=1, que go_net() añade después); sin lista, la línea de siempre (RFC 0013 D6).
@@ -1886,6 +1886,7 @@ struct SubscriberCore::State {
             return std::nullopt;
         }
         if ((env.flags & wire::kFlagShm) != 0) return from_shared(env, payload, std::move(from), peer);
+        if (type.any) return RawSample{env, wire::Bytes(payload.begin(), payload.end()), std::move(from)};
         check_type(env);
         if (!type.arrow && type.payload_size != 0 && payload.size() != type.payload_size) {
             throw wire::WireError(wire::WireError::Kind::BadPayloadSize,

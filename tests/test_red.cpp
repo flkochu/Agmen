@@ -156,6 +156,7 @@ public:
         bool sub = false;
         bool net = false;
         std::string from;   // "ip:puerto" desde donde late
+        std::string schema;
     };
 
     FakeHub() : sock_(net::UdpSocket::bind("127.0.0.1:0")) {
@@ -242,7 +243,7 @@ private:
                     std::lock_guard lock(mu_);
                     auto& e = eps_[l.get("id")];
                     e = Ep{l.get("topic"), ip_of(rx->from), l.get("port"), l.get("tcp"), l.op == "sub",
-                           l.get("net") == "1", rx->from};
+                           l.get("net") == "1", rx->from, l.get("schema")};
                     if (e.sub) {
                         std::vector<std::pair<std::string, std::string>> f{{"id", l.get("id")}};
                         if (peers_) f.emplace_back("peers", *peers_);
@@ -879,7 +880,66 @@ void test_agmen_net_ip_que_no_sirve() {
 
 }  // namespace
 
+struct Otro {   // mide lo mismo que Chico
+    static constexpr std::string_view kName = "Otro";
+    static constexpr std::string_view kSchema = "Otro{u64 a}";
+    std::uint64_t a = 0;
+    void encode_payload(Bytes& out) const { wire::put_le(out, a); }
+    static Otro decode_payload(ByteView p) { return {wire::get_le<std::uint64_t>(p, 0)}; }
+};
+
+/// TypeInfo::any (lo usa la biblioteca de marcos): recibe un topic traiga el tipo que traiga, compact o arrow. Y un
+/// Subscriber<M> normal sigue rechazando un tipo distinto, también con uno de esos en el mismo topic.
+void test_cualquier_tipo_es_solo_para_quien_lo_pide() {
+    Logs logs;
+    FakeHub h;
+    set_env("AGMEN_HUB", h.addr.c_str());
+    CHECK(!agmen::TypeInfo::of<Chico>().any && !agmen::TypeInfo::of<Grande>().any && !agmen::TypeInfo{}.any);
+    agmen::TypeInfo any;
+    any.any = true;
+    agmen::SubscriberCore todo("/x", any);
+    CHECK(until([&] { return h.sub_of("/x").has_value(); }));
+    if (const auto e = h.sub_of("/x")) CHECK(e->schema == "*" && e->tcp == std::to_string(todo.tcp_port()));
+    auto normal = opened<agmen::Subscriber<Chico>>(h, "/x");
+    auto chico = opened<agmen::Publisher<Chico>>(h, "/x");
+    auto grande = opened<agmen::Publisher<Grande>>(h, "/x");
+    CHECK(until([&] { return chico->subscribers() == 2; }, [&] { (void)chico->publish(Chico{1, 2}); }));
+    const auto data = big();
+    std::size_t chicos = 0, grandes = 0, buenos = 0;
+    CHECK(until([&] { return chicos > 2 && grandes > 2; }, [&] {
+        (void)chico->publish(Chico{7, 8});
+        (void)grande->publish(Grande{9, data});
+        while (const auto s = todo.receive_raw(5ms)) {
+            if (s->envelope.schema_id == wire::schema_id_v<Chico>) {
+                const auto m = Chico::decode_payload(s->payload);
+                chicos += (m.a == 7 && m.b == 8) || m.a == 1 ? 1U : 0U;
+            } else {
+                CHECK(s->envelope.encoding == wire::Encoding::Arrow && !s->payload.shared());
+                grandes += Grande::decode_payload(s->payload).data == data ? 1U : 0U;
+            }
+        }
+        while (normal->receive(1ms)) ++buenos;   // solo Chico: lo arrow va por TCP y aquí no se escucha
+    }));
+    CHECK(buenos > 0);
+    CHECK(todo.announced().at(wire::schema_id_v<Grande>).topic == "/x");
+    CHECK(logs.size() == 0);
+
+    // El tipo equivocado, por UDP: lo mismo que siempre.
+    agmen::Publisher<Otro> otro("127.0.0.1:" + std::to_string(normal->local_port()), "/x");
+    (void)otro.publish(Otro{});
+    bool rejected = false;
+    CHECK(until([&] {
+        try {
+            (void)normal->receive(5ms);
+        } catch (const wire::WireError& e) {
+            rejected = e.kind() == wire::WireError::Kind::TypeMismatch;
+        }
+        return rejected;
+    }));
+}
+
 int main() {
+    test_cualquier_tipo_es_solo_para_quien_lo_pide();
     test_sin_modo_red_nada_cambia();
     test_el_subscriber_pasa_a_la_red_sin_perder_ni_cortar();
     test_compact_tambien_pasa_y_cerrar_cierra_todo();
