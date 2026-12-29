@@ -141,6 +141,8 @@ class Player:
         de esos topics, el publicador declara la lista al hub, como el nodo que se grabó. `from_run`: lo lanzó
         agmen run --play (entonces, si el hub rechaza un topic, no sugiere reproducir con agmen run --play)."""
         self.names: dict[str, tuple[str, ...]] = dict(names or {})
+        # Los topics cuya lista sí trae la grabación, en su /frames: agmen run ya la comparó (play_names.check).
+        self.checked_names: set[str] = set()
         self.from_run = bool(from_run)
         if rate <= 0:
             raise ValueError("--rate debe ser mayor que 0 (2 = el doble de rápido)")
@@ -186,6 +188,7 @@ class Player:
         self.t_start = first + int((start or 0.0) * 1e9)
         self.t_end = first + int(end * 1e9) if end is not None else None
         self.duration = (self.t_end if self.t_end is not None else last) - self.t_start
+        self.schema_texts = {c.id: self._types[c.id].SCHEMA_TEXT for c in channels}   # canal → su esquema grabado
         self.stats = PlayStats()
         self.clock: clock.ClockServer | None = None
         self._paused0 = paused
@@ -200,6 +203,14 @@ class Player:
         self._pending: list[_ReplayPublisher] = []   # publicadores con mensajes mandados antes de que el hub conteste
         self._hub_deadline: float | None = None      # plazo común de la espera del principio (ver _ESPERA_HUB)
         self._waited = 0.0                           # lo que ya se gastó del presupuesto al principio
+
+    def has_topic(self, topic: str) -> bool:
+        """¿La grabación trae este topic? (Aunque no se vaya a reproducir.)"""
+        return any(c.topic == topic for c in self.reader.channels.values())
+
+    def skip(self, topic: str) -> None:
+        """No reproduce este topic (antes de start())."""
+        self.topics = [t for t in self.topics if t != topic]
 
     # --- controles (como el reloj de simulación; el panel los usa) ---
     def pause(self) -> None:
@@ -223,13 +234,13 @@ class Player:
 
     # --- correr ---
     def start(self) -> "Player":
-        # La grabación no guarda la lista con que se grabó (RFC 0013 D6): se declara la de robot.toml de hoy. Se dice.
-        told = set()
+        # Se declara la lista de robot.toml de hoy (RFC 0013 D6). Si la grabación no trae la suya (en /frames, B4), se dice.
+        told = set(self.checked_names)
         for c in self.reader.channels.values():
             if c.topic in self.topics and c.topic not in told and \
                     declared_names(self.names, c.topic, self._types[c.id].SCHEMA_TEXT) is not None:
                 told.add(c.topic)
-                print(f"[agmen] declaro en '{c.topic}' la lista de robot.toml; la grabación no guarda la suya, así que "
+                print(f"[agmen] ⚠ declaro en '{c.topic}' la lista de robot.toml; la grabación no guarda la suya, así que "
                       f"no se revisa que coincida con la de cuando se grabó", file=self.out, flush=True)
         self.clock = clock.ClockServer(speed=self.rate, paused=self._paused0, mode=clock.REPLAY,
                                        t=self.t_start, publish=self.publish_clock)

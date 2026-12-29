@@ -377,7 +377,7 @@ class TestCombinaciones(Caso):
         if len(giros) > 1 or "hold_ms" in c:
             return None
         if "joint" in c:
-            return "joint" if "axis" in c and "optical" not in c else None
+            return "joint" if "optical" not in c else None      # sin axis: lo revisa check_frames
         return "fixed" if not c & {"axis", "joint_type"} else None
 
     def test_todas(self):
@@ -400,7 +400,7 @@ class TestCombinaciones(Caso):
                     self.assertIn("es una raíz, y una raíz no lleva", str(ctx.exception))
                 else:
                     self.assertEqual(fc._parse_frame(raiz, "x").parent, "")
-        self.assertEqual(valen, 2 + 8 + 12)     # topic (con o sin hold_ms); fijo: xyz × giro; joint: xyz × giro × tipo
+        self.assertEqual(valen, 2 + 8 + 24)     # topic (con o sin hold_ms); fijo: xyz × giro; joint: xyz × giro × tipo × eje
 
     def test_los_textos(self):
         self.error(BASE + marco(topic="/odom", joint="a"), "lleva topic y joint", linea=11)
@@ -562,11 +562,13 @@ class TestArbol(Caso):
                          "robot.toml:9: el marco 'mano' ya viene del modelo del robot (brazo.xml:7), donde cuelga de "
                          "'brazo': un marco, un padre. Quita este [[frame]] y vale el del modelo; o agrégale override = "
                          "true, y este reemplaza al del modelo")
-        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz"):
+        with self.assertRaisesRegex(ConfigError, "'base' ya viene del modelo del robot, donde es una raíz.*ponle parent"):
+            check([F("base")])
+        with self.assertRaisesRegex(ConfigError, "'mano' cuelga de 'base', que es la raíz.*override = true"):
             check([F("base", "mano")])
         with self.assertRaisesRegex(ConfigError, r"^brazo.xml:3: modelo del robot: el nombre .*u0301"):
             fc.check_frames([], "real", ("real",), [], [], model=[F("ca\u0301mara", file="brazo.xml", line=3)])
-        otra = F("mano", "base", override=True, profiles=("sim",))
+        otra = F("mano", "base", override=True, profiles=("sim",), written=("xyz", "giro"))
         self.assertEqual({f.name: f.parent for f in check([otra], "sim")}, {"base": "", "brazo": "base", "mano": "base"})
         self.assertEqual({f.name: f.parent for f in check([otra])}["mano"], "brazo")
         with self.assertRaisesRegex(ConfigError, "el modelo no tiene ninguno llamado 'mno'. ¿Quisiste decir 'mano'"):
@@ -915,7 +917,8 @@ class TestSinMarcos(Caso):
         cfg = self.load(self.TEXTO)
         self.assertEqual(cfg.frames, [])
         self.assertEqual(cfg.topics[0].frame, "")
-        self.assertEqual(cfg.topics_used(), {"/imu", "/patas/estado", "/patas/cmd", "/a", "/b", "/mux/m"})
+        self.assertEqual(cfg.topics_used(), {"/imu", "/patas/estado", "/patas/cmd", "/a", "/b", "/mux/m",
+                                             "/frames"})             # el de sus [[joints]]
         self.assertEqual(len(joints_lines(cfg)), 1)
         self.assertEqual(self.load("frame = []\n" + self.TEXTO).frames, [])
 

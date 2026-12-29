@@ -1042,7 +1042,17 @@ revisión halló marcos falsos sin aviso).**
   los escribe y contradicen al modelo es un error, salvo `override = true`, que avisa.
 - **Una articulación de `[[joints]]` que el modelo tiene y ya no mueve ningún marco es un
   aviso** (2 de 3; el tercero pedía error sin `override`): dice cuál, qué `[[frame]]` la dejó
-  fuera y que ese marco no se entera si se mueve.
+  fuera y que ese marco no se entera si se mueve. No sale si el marco se reemplazó con
+  `topic` (3 de 3): se sigue moviendo.
+- **Con `override`, el `xyz` o el `rpy_deg` que no se escriba se toma del modelo** (2 de 3; el
+  tercero pedía un error con los valores para copiar), y `agmen run` dice una vez qué se tomó.
+  Antes, corregir solo la posición de una cámara inclinada le quitaba el giro sin avisar. Para
+  dejarlo en cero se escribe `[0, 0, 0]`. Si cambia `parent` no se toma nada: el modelo lo
+  midió desde otro marco, y es un error que pide los dos. Igual para un cuerpo que no cabe
+  y se declara con `joint`.
+- **Un solo `[[frame]]` con `joint` para un cuerpo cuya articulación no gira en su origen**
+  (o seguida de una deslizante con `ref`) contradice al modelo: es un error que trae los
+  `[[frame]]` exactos para copiar, salvo `override = true`, que avisa.
 
 **Foxglove (§3.10): detalles que votó el mismo consejo, 3 votos de 3 en todos.**
 

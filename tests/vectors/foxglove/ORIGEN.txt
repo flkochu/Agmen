@@ -1,0 +1,13 @@
+Copia sin cambios de los esquemas oficiales de Foxglove que usa python/test_foxglove_marcos.py para
+revisar lo que Agmen le manda a Foxglove (RFC 0013 §3.10).
+
+Origen:   https://github.com/foxglove/foxglove-sdk, carpeta schemas/jsonschema, rama main
+Bajados:  2026-12-29
+Licencia: MIT, Copyright (c) Foxglove Technologies Inc (el archivo LICENSE de esta carpeta)
+
+Identificador de cada archivo en Git (git hash-object), para compararlos con los del repositorio:
+
+260a1920e3e85d343cbccdd5bf8501810c4be9f9  FrameTransforms.json
+3f910347bc0ab2995ca9fa68411dbbfe0aa687c6  JointStates.json
+8d21c12774a65e8520cca6799f2589d77e36a1d6  Odometry.json
+ffae7f962e90275b2ed4a8d0ee3cfbb576f41364  PoseInFrame.json

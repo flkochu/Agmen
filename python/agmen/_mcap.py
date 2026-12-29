@@ -126,6 +126,7 @@ class ChunkInfo:
     message_end_time: int
     channels: set[int] = field(default_factory=set)
     compression: str = ""
+    index: dict[int, int] = field(default_factory=dict)   # canal → dónde está su MessageIndex (vacío = no se sabe)
 
 
 def _str(value: str) -> bytes:
@@ -650,13 +651,13 @@ class Reader:
         elif op == OP_CHUNK_INDEX:
             t0, t1, start, length = c.u64(), c.u64(), c.u64(), c.u64()
             offsets_end = c.p + c.u32()
-            chans = set()
+            index = {}
             while c.p < offsets_end:
-                chans.add(c.u16())
-                c.u64()
+                cid = c.u16()
+                index[cid] = c.u64()
             c.u64()                            # largo de los índices de mensajes
             comp = c.string()
-            self.chunks.append(ChunkInfo(start, length, t0, t1, chans, comp))
+            self.chunks.append(ChunkInfo(start, length, t0, t1, set(index), comp, index))
         elif op == OP_STATISTICS:
             st = {"message_count": c.u64(), "schema_count": c.u16(), "channel_count": c.u32(),
                   "attachment_count": c.u32(), "metadata_count": c.u32(), "chunk_count": c.u32(),
@@ -882,6 +883,43 @@ class Reader:
             loose.clear()
             m = it = None
             raise
+
+
+def indexed_messages(r: Reader, topic: str):
+    """Los mensajes de un topic poco frecuente, por el índice de cada chunk: no recorre los demás mensajes (en 1 GB de
+    mensajes chicos, milisegundos en vez de segundos). Van en el orden del archivo, no revisa el CRC de los chunks sin
+    comprimir y `data` es una vista, como en Reader.messages. Sin índice (un archivo cortado), los recorre todos."""
+    wanted = {c.id for c in r.channels.values() if c.topic == topic}
+    chunks = [c for c in r.chunks if not c.channels or c.channels & wanted]
+    if r._loose or not all(c.index for c in chunks):
+        yield from r.messages([topic])
+        return
+    for info in chunks:
+        raw = r._chunk_data(info) if info.compression else None      # comprimido: hay que descomprimirlo entero
+        if raw is None:
+            rec = r._record_at(info.start)
+            if rec is None or rec[0] != OP_CHUNK:
+                raise McapError("el índice apunta a algo que no es un chunk")
+            c = _Cursor(r._b, rec[1] + 28, rec[2])                   # tras las dos horas, el tamaño y el CRC
+            c.string()
+            raw = c.take(c.u64())
+        for cid in sorted(info.channels & wanted):
+            rec = r._record_at(info.index[cid])
+            if rec is None or rec[0] != OP_MESSAGE_INDEX:
+                raise McapError("el índice de un chunk apunta a otra cosa")
+            c = _Cursor(r._b, rec[1], rec[2])
+            c.u16()
+            end = c.p + c.u32()
+            while c.p < end:
+                c.u64()
+                pos = c.u64()
+                op, n = _REC.unpack_from(raw, pos) if pos + 9 <= len(raw) else (0, 0)
+                if op != OP_MESSAGE or n < 22 or pos + 9 + n > len(raw):
+                    raise McapError("el índice de un chunk no lleva a un mensaje")
+                got, seq, lt, pt = struct.unpack_from("<HIQQ", raw, pos + 9)
+                if got != cid:
+                    raise McapError("el índice de un chunk lleva a otro topic")
+                yield Message(r.channels[cid], seq, lt, pt, raw[pos + 31:pos + 9 + n])
 
 
 def repair(source, output) -> dict:

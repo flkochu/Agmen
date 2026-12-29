@@ -2270,7 +2270,8 @@ class TestSesion(ServerCase):
         self.assertEqual(ok.get("gracia"), 10)                        # … y la gracia
         self.assertEqual(ok, {"op": "sesion_ok", "maquina": "robot", "agmen": __version__, "nodos": ["motor", "imu"],
                               "sesion": ok["sesion"], "gracia": 10, "relojes": 1,   # (bloque 5: la laptop lo dijo)
-                              "nombres": 1, "ganancias": 1, "muxes": 1})   # (RFC 0013 §5.1: los mandó y son iguales)
+                              "nombres": 1, "ganancias": 1, "muxes": 1,   # (RFC 0013 §5.1: los mandó y son iguales)
+                              "marcos": 1})   # (§3.7: no hay en ninguna de las dos)
         self.assertTrue(cli.wait(lambda ms: any(m["op"] == "estado" and m["nodo"] == "motor" and m["estado"] == "corriendo"
                                                for m in ms)))
         self.assertTrue(cli.wait(cli.hay("estado", nodo="imu", estado="corriendo")))
@@ -2646,7 +2647,7 @@ class TestSesion(ServerCase):
 class JointsCase(ServerCase):
     """Una sesión con los [[joints]] de la laptop contra un agente de verdad con los del robot."""
 
-    ANTERIOR = ("nombres", "nombres_exigidos", "ganancias", "muxes")   # lo que no manda una laptop anterior a 0.15.0
+    ANTERIOR = ("nombres", "nombres_exigidos", "ganancias", "muxes", "marcos")   # no lo manda una anterior a 0.15.0
 
     def abrir(self, laptop: str, robot: str, arrancar: bool = False, sin: tuple = (), perfil=None, clock="real",
               **cambios):
@@ -2682,8 +2683,8 @@ class JointsCase(ServerCase):
 
     def abre(self, laptop: str, robot: str, **kw):
         cli, fin = self.abrir(laptop, robot, **kw)
-        self.assertEqual((fin["op"], fin.get("nombres"), fin.get("ganancias"), fin.get("muxes")), ("sesion_ok", 1, 1, 1),
-                         fin)
+        self.assertEqual((fin["op"], *(fin.get(k) for k in ("nombres", "ganancias", "muxes", "marcos"))),
+                         ("sesion_ok", 1, 1, 1, 1), fin)
         self.assertEqual(self.avisos(cli), [])
         self.cerrar(cli)
 
@@ -3131,6 +3132,140 @@ class TestMuxEnLaSesion(JointsCase):
         texto = self.rechaza(muchos(300, 100), muchos(300, 200), "'m0' tiene hold_ms", "'m5' tiene hold_ms",
                              "; y 294 diferencias más en los [[mux]]")
         self.assertLess(len(texto), 1000)
+
+
+def marcos(xyz="[0.1, 0.0, 0.08]", name: str = "camara", extra: str = "") -> str:
+    """Un árbol de dos marcos: base_link y uno que cuelga de él."""
+    return f'\n[[frame]]\nname = "base_link"\n\n[[frame]]\nname = "{name}"\nparent = "base_link"\nxyz = {xyz}\n{extra}'
+
+
+class TestMarcosEnLaSesion(JointsCase):
+    """RFC 0013 §3.7: la sesión no abre si el árbol de marcos no es el mismo en las dos computadoras. Aquí, el agente de
+    verdad y lo que contesta por la conexión; las cuentas de la comparación, en test_frames_publicar.py."""
+
+    def test_lo_que_manda_la_laptop(self):
+        self.start_server()
+        self.write_toml()
+        self.assertEqual(self.mensaje()["marcos"], {}, "sin ninguno también se manda")
+        self.write_toml(marcos())
+        campo = self.mensaje()["marcos"]
+        self.assertEqual(campo.pop("version"), agent._frame_tree(load_config(self.toml)).version)
+        self.assertEqual(campo, {"joints": {}, "topics": {}, "frames": {
+            "base_link": {}, "camara": {"parent": "base_link", "translation": [0.1, 0.0, 0.08]}}})
+
+    def test_iguales_abre(self):
+        self.abre("", "")
+        self.abre(marcos(), marcos())
+        self.abre(grupo_nombres("a b"), grupo_nombres("a b"))        # solo [[joints]]: también es un árbol
+        self.abre(marcos(extra="rpy_deg = [0, 0, 360]\n"), marcos())   # escrito de otra forma, el mismo
+        self.abre(marcos("[0.1000000001, 0.0, 0.0800000004]"), marcos("[0.1, 0.0, 0.0800000006]"))   # otro version
+
+    def test_distintos_no_abre_y_dice_cual(self):
+        solo = "solo en {} robot.toml: los marcos base_link, camara"
+        for laptop, robot, dice in (
+                (marcos(), marcos("[0.1, 0.0, 0.09]"), "en el marco 'camara' cambia dónde está ([0.1, 0, 0.08] en tu "
+                                                       "robot.toml, [0.1, 0, 0.09] en su robot.toml)"),
+                (marcos(), marcos(name="imu"), "solo en tu robot.toml: los marcos camara; solo en su robot.toml: los marcos "
+                                               "imu"),
+                (marcos(), "", solo.format("tu")), ("", marcos(), solo.format("su"))):
+            with self.subTest(dice=dice):
+                self.assertEqual(self.rechaza(laptop, robot), "robot: " + dice + self.AYUDA)
+
+    def test_con_play_y_por_perfil(self):
+        otro = marcos("[0.1, 0.0, 0.09]")
+        self.rechaza(marcos(), otro, "en el marco 'camara'", clock="replay")
+        solo_sim = '\n[[frame]]\nname = "mundo"\nprofile = "sim"\n'
+        self.abre(marcos() + solo_sim, marcos())   # en 'real' son iguales
+        self.rechaza(marcos() + solo_sim, marcos(), "solo en tu robot.toml: los marcos mundo", perfil="sim", clock="sim")
+
+    def test_otros_nombres_de_joints_no_se_dicen_dos_veces(self):
+        texto = self.rechaza(grupo_nombres("a b"), grupo_nombres("b a"))
+        self.assertEqual(texto.count("[[joints]]"), 1, texto)
+        self.assertEqual(self.rechaza(grupo_nombres("a b"), "").count("[[joints]]"), 1)
+
+    def test_todo_distinto_en_orden_y_con_tope(self):
+        def muchos(x):
+            return "".join(f'\n[[frame]]\nname = "f{i}"\nparent = "base_link"\nxyz = [{x}, 0, 0]\n' for i in range(50))
+        texto = self.rechaza(marcos() + muchos(1) + grupo_nombres("a b"), marcos() + muchos(2) + grupo_nombres("b a"),
+                             "'f0'", "'f5'", "; y 44 diferencias más en los marcos", reloj="sim")
+        partes = [texto.find(t) for t in ("los nombres de [[joints]]", "en el marco 'f0'", "el reloj es distinto")]
+        self.assertEqual(partes, sorted(partes), texto)
+        self.assertNotIn("'f6'", texto)
+        self.assertLess(len(texto), 2000)
+
+    def test_un_arbol_enorme_no_impide_abrir_la_sesion(self):
+        """El detalle no cabe en la línea: va solo su version. Alcanza para saber si es el mismo."""
+        def enorme(x):
+            return marcos() + "".join(f'\n[[frame]]\nname = "eslabon_{i:04}"\nparent = "base_link"\n'
+                                      f'xyz = [{x}, 0.123456789, {i}]\nrpy_deg = [1, 2, {i % 90}]\n' for i in range(600))
+        self.start_server()
+        self.write_toml(enorme(1))
+        self.assertEqual(set(self.mensaje()["marcos"]), {"version"})
+        self.abre(enorme(1), enorme(1))
+        self.rechaza(enorme(1), enorme(2), "robot: su robot.toml tiene otros marcos u otras articulaciones (no digo "
+                                           "cuáles", "agmen frame list robot.toml")
+        self.rechaza(enorme(1), "", "en tu robot.toml hay marcos o articulaciones, y en su robot.toml no")
+        self.rechaza("", enorme(1), "solo en su robot.toml: los marcos base_link, camara")
+
+    def test_el_detalle_va_si_cabe_en_lo_que_queda(self):
+        self.start_server()
+        self.write_toml(marcos())
+        cfg = load_config(self.toml)
+        mide = agent._json_size(agent._frames_field(cfg, 10 ** 6))
+        self.assertIn("frames", agent._frames_field(cfg, mide))
+        self.assertNotIn("frames", agent._frames_field(cfg, mide - 1))
+        # una sesión casi llena por otra cosa: sin el detalle cabe, y el agente la recibe
+        msg = self.mensaje()
+        libre = agent.MAX_LINE - 256 - agent._json_size({k: v for k, v in msg.items() if k != "marcos"})
+        relleno = {"X": "x" * (libre - 100)}
+        with mock.patch.object(agent, "written_nodes",
+                               lambda c, m, real=agent.written_nodes: {k: {**v, "env": relleno} if k == "motor" else v
+                                                                       for k, v in real(c, m).items()}):
+            llena = self.mensaje()
+        self.assertEqual(set(llena["marcos"]), {"version"})
+        cli, fin = self.sesion(msg=llena)
+        self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "distinto"), fin)   # llegó: difiere en env
+        self.assertNotIn("marcos", fin["texto"])
+
+    def test_laptop_anterior_abre_y_avisa_solo_si_aqui_hay_marcos(self):
+        aviso = ("⚠ no comparé los marcos con los de la laptop: su Agmen (0.14.0) es anterior y no los manda. Si no son los "
+                 "mismos en los dos robot.toml, cada computadora puede ubicar distinto la misma cosa. Actualiza Agmen en la "
+                 "laptop (pip install -U agmen) y vuelve a correr agmen run")
+        for laptop, robot, dice in (("", marcos(), [aviso]), (marcos(), "", []), ("", "", [])):
+            with self.subTest(dice=dice):
+                cli, fin = self.abrir(laptop, robot, sin=self.ANTERIOR, agmen="0.14.0")
+                self.assertEqual((fin["op"], "marcos" in fin), ("sesion_ok", False), fin)
+                self.assertEqual(self.avisos(cli), dice)
+                self.cerrar(cli)
+        cli, fin = self.abrir("", grupo_nombres("a b"), sin=self.ANTERIOR, agmen="0.14.0")
+        self.assertNotIn("marcos", self.avisos(cli)[0], "solo [[joints]]: su aviso ya dice qué puede pasar")
+
+    def test_mal_formados_son_protocolo_con_texto_limpio(self):
+        malos = [None, 7, True, "m", [], {"version": 0}, {"version": "1"},
+                 {"version": 5, "frames": {}}, {"version": 5, "\x1b[2J" * 5000: 1},
+                 {"version": 5, "joints": {}, "topics": {}, "frames": {"\x1b[31m\n" * 5000: 7}}]
+        for malo in malos:
+            with self.subTest(malo=repr(malo)[:80]):
+                cli, fin = self.abrir("", marcos(), marcos=malo)
+                self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "protocolo"), fin)
+                self.assertTrue(fin["texto"].startswith("robot: la sesión no trae bien los marcos: "), fin["texto"])
+                self.assertFalse([c for c in fin["texto"] if not c.isprintable()], repr(fin["texto"]))
+                self.assertLess(len(fin["texto"]), 500)
+                self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+        # nombres raros y larguísimos, bien formados: difieren, y el texto sale limpio y corto
+        raros = {f"\x1b[31m\r\nagmen │ FALSO {i}" * 40: {"parent": "\x07" * 300} for i in range(9)}
+        cli, fin = self.abrir("", marcos(), marcos={"version": 5, "joints": {}, "topics": {"\n": "\n"},
+                                                    "frames": {**raros, "base_link": {}, "camara": {"parent": "\x07" * 2000}}})
+        self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "distinto"), fin)
+        self.assertFalse([c for c in fin["texto"] if not c.isprintable()], repr(fin["texto"]))
+        self.assertLess(len(fin["texto"]), 2500)
+        self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+        cli = self.conectar()   # medio carácter, con su escape JSON
+        cli.ch.send_body("sesion", json.dumps(self.mensaje(marcos={"version": 5, "joints": {},
+                                                                   "topics": {}, "frames": {"\ud800": {}}})))
+        self.assertTrue(cli.wait(cli.hay("sesion_error", codigo="distinto")), cli.msgs)
+        self.sin_arrancar_nada()
+        self.assertFalse([t for t, _ in self.said if "Traceback" in t or "inesperado" in t], self.said)
 
 
 class TestHubAnteriorEnElAgente(ServerCase):
@@ -4466,7 +4601,7 @@ class TestMuchasDiferencias(LinkCase):
         cfg, link, _ = self.montar()
         msg = agent.session_message(cfg, "robot", "real")
         if viejo:
-            del msg["ganancias"], msg["nombres"], msg["nombres_exigidos"], msg["muxes"]
+            del msg["ganancias"], msg["nombres"], msg["nombres_exigidos"], msg["muxes"], msg["marcos"]
         self.write_toml(grupo_joints(kp=25))
         mandado = []
         real = agent.AgentLink._session_error
@@ -4582,6 +4717,27 @@ class TestGananciasEnElEnlace(LinkCase):
                                   (los_dos, {**compara, "muxes": True}, solo)):
             with self.subTest(dijo=dijo, aviso=aviso[:60]):
                 self.assertEqual([re.sub(r"127\.0\.0\.1:\d+", "IP", t) for t in self.abrir_con_ok(toml, dijo)], [aviso])
+
+    def test_agente_que_no_comparo_los_marcos_se_avisa_solo_si_aqui_hay(self):
+        aviso = ("⚠ robot (IP): no comparó los marcos con los de aquí: su Agmen (0.13.7) es anterior. Si no son los mismos en "
+                 "los dos robot.toml, cada computadora puede ubicar distinto la misma cosa. Actualiza Agmen en robot (pip "
+                 "install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr agmen run")
+        self.assertEqual([re.sub(r"127\.0\.0\.1:\d+", "IP", t) for t in self.abrir_con_ok(marcos(), {})], [aviso])
+        self.assertEqual(self.abrir_con_ok("", {}), [])
+        for toml, dijo, dice in ((marcos(), {"marcos": 1}, 0), (marcos(), {"marcos": True}, 1), (marcos(), {}, 1),
+                                 (grupo_joints(kp=20), {"nombres": 1, "ganancias": 1}, 0)):   # solo [[joints]]: ya se dijo
+            for sin_detalle in (False, True):
+                with self.subTest(dijo=dijo, dice=dice, sin_detalle=sin_detalle):
+                    self.write_toml(toml)
+                    cfg, m = self.machine(port=self.port)
+                    link, dicho = agent.AgentLink(m), []
+                    link.attach(None, lambda who, text, kind, droppable=False, d=dicho: d.append(text))
+                    link._session = agent.session_message(cfg, "robot", "real")
+                    if sin_detalle and "[[frame]]" in toml:
+                        for clave in ("frames", "joints", "topics"):
+                            del link._session["marcos"][clave]
+                    link._check_joints(dijo)
+                    self.assertEqual(len(dicho), dice, dicho)
 
     def test_una_sesion_que_no_cabe_dice_que_la_llena_y_que_hacer(self):
         self.start_server()

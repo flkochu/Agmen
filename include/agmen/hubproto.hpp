@@ -68,7 +68,7 @@ void check_topic(std::string_view topic);
 // línea de siempre. La definición de referencia es python/agmen/hubproto.py (check_joint_names); los
 // textos de error son los mismos, palabra por palabra.
 //
-//   names  = nombre ("," nombre)*        nombre = [A-Za-z0-9_][A-Za-z0-9_./-]*
+//   names  = nombre ("," nombre)*        nombre = [A-Za-z0-9_][A-Za-z0-9_./:-]*
 //
 // Todos esos signos van sin "%XX", así que la lista viaja tal cual.
 

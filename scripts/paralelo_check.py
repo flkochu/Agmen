@@ -22,9 +22,12 @@ Cada prueba compara lo que tardaría en serie contra lo que se mide:
      el panel y dos navegadores, uno que no lee. ¿El navegador rápido recibe
      ≥ 25 por segundo? ¿El control a 1 kHz de la prueba 6 pierde ciclos por
      la cámara?
+  8. Foxglove (RFC 0013, reto 11): el estado de 12 articulaciones a 500 Hz y
+     un Foxglove que mira los marcos (/tf). ¿Las cuentas se quedan en 30 por
+     segundo? ¿Frenan al nodo o al control a 1 kHz? ¿Cuánta CPU usan?
 
-Funciona en Windows y Linux. Las pruebas 1 a 5 y 7 no necesitan
-compilar nada; la 6 (y la mitad de la 7) usan build/bin/doble_ritmo (si no
+Funciona en Windows y Linux. Las pruebas 1 a 5, 7 y 8 no necesitan
+compilar nada; la 6 (y el control de la 7 y la 8) usan build/bin/doble_ritmo (si no
 está, se salta y lo dice).
 
     python scripts/paralelo_check.py
@@ -157,6 +160,53 @@ sys.stdin.readline()          # la prueba avisa cuando la cámara terminó
 print(f"RESULTADO rapido={n[0]} ok={int(ok[0])}", flush=True)
 for c in conns:
     c.close()
+""",
+    # Un robot de cuatro patas: el estado de sus 12 articulaciones a 500 Hz, y
+    # el árbol de marcos que publicaría agmen run.
+    "patas.py": """
+import sys
+import agmen
+from agmen.msgs import Frame, FrameTree, JointGroup, JointState, Vector3
+dur = float(sys.argv[1])
+names = [f"{pata}_{parte}" for pata in ("FR", "FL", "RR", "RL") for parte in ("cadera", "muslo", "pantorrilla")]
+frames = [Frame(name="base_link")]
+for i, n in enumerate(names):
+    frames.append(Frame(name=n, parent=names[i - 1] if i % 3 else "base_link", kind=2, joint=n,
+                        translation=Vector3(0.0, 0.0, -0.2), axis=Vector3(0.0, 1.0, 0.0)))
+arbol = FrameTree(robot="patas", version=1, frames=frames,
+                  joints=[JointGroup(name="patas", state="/patas/estado", names=names)])
+node = agmen.Node("patas")
+marcos = node.publisher(FrameTree, "/frames")
+estado = node.publisher(JointState[12], "/patas/estado")
+n = [0]
+node.every(1.0)(lambda: marcos.publish(arbol))
+@node.every(1 / 500)
+def leer():
+    n[0] += 1
+    estado.publish(JointState[12](position=[n[0] * 0.001] * 12, velocity=[1.0] * 12))
+node.spin_for(dur)
+print(f"RESULTADO publicadas={n[0]}", flush=True)
+""",
+    # Un Foxglove que pide /tf y cuenta los mensajes que traen las 12 articulaciones.
+    "foxglove.py": """
+import json, sys, threading
+from agmen import ws
+c = ws.connect(sys.argv[1], protocols=["foxglove.websocket.v1"])
+n, ok = [0], [True]
+def leer():
+    while (m := c.recv()) is not None:
+        if isinstance(m, str):
+            for ch in json.loads(m).get("channels", []):
+                if ch["topic"] == "/tf":
+                    c.send_text(json.dumps({"op": "subscribe", "subscriptions": [{"id": 1, "channelId": ch["id"]}]}))
+        else:
+            n[0] += 1
+            ok[0] = ok[0] and len(json.loads(m[13:])["transforms"]) == 12
+threading.Thread(target=leer, daemon=True).start()
+print("listo", flush=True)
+sys.stdin.readline()
+print(f"RESULTADO tf={n[0]} ok={int(ok[0])}", flush=True)
+c.close()
 """,
 }
 for name, code in NODOS.items():
@@ -578,10 +628,105 @@ def prueba_camara() -> None:
         f"el navegador rápido recibió {run['fps']:.0f} imágenes/s", ok, note)
 
 
+def _foxglove_vuelta(foxglove: bool, seconds: float, exe: Path | None) -> dict:
+    """Una vuelta: hub + panel + 12 articulaciones a 500 Hz (+ un Foxglove con /tf, + el control a 1 kHz)."""
+    import subprocess
+
+    from agmen import hub as hubmod
+
+    h = hubmod.Hub("127.0.0.1:0", log=lambda t: None)
+    old_hub = os.environ.get("AGMEN_HUB")
+    os.environ["AGMEN_HUB"] = f"127.0.0.1:{h.sock.getsockname()[1]}"
+    hub_stop = threading.Event()
+    threading.Thread(target=h.serve, args=(hub_stop,), daemon=True).start()
+    panel = Panel("127.0.0.1:0", None, "prueba", None, None, topics=True)
+    panel.start()
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8"}
+    pipes = {"env": env, "stdout": subprocess.PIPE, "text": True, "encoding": "utf-8", "errors": "replace"}
+    procs = []
+    results: dict = {}
+
+    def fields(text: str) -> dict:
+        line = next((ln for ln in text.splitlines() if ln.startswith("RESULTADO")), None)
+        if line is None:
+            raise RuntimeError(f"un programa de prueba no dio resultado:\n{text}")
+        return dict(kv.split("=") for kv in line.split()[1:])
+
+    try:
+        if foxglove:
+            fox = subprocess.Popen([sys.executable, str(TMP / "foxglove.py"),
+                                    f"ws://127.0.0.1:{panel.port}/ws"], stdin=subprocess.PIPE, **pipes)
+            procs.append(fox)
+            if fox.stdout.readline().strip() != "listo":
+                raise RuntimeError("el Foxglove de prueba no se conectó al panel")
+        robot = subprocess.Popen([sys.executable, str(TMP / "patas.py"), str(seconds)], **pipes)
+        procs.append(robot)
+        control = None
+        if exe is not None:
+            control = threading.Thread(target=lambda: results.update(ctrl=_correr_doble_ritmo(exe, "--sin-ia", 3.0)))
+            control.start()
+        cpu, t0 = time.process_time(), time.perf_counter()
+        out, _ = robot.communicate(timeout=seconds + 30)
+        cpu, elapsed = time.process_time() - cpu, time.perf_counter() - t0
+        if control is not None:
+            control.join(40)
+        got = fields(fox.communicate("fin\n", timeout=20)[0]) if foxglove else {"tf": 0, "ok": "1"}
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        panel.shutdown()
+        hub_stop.set()
+        if old_hub is None:
+            os.environ.pop("AGMEN_HUB", None)
+        else:
+            os.environ["AGMEN_HUB"] = old_hub
+    return {"published": int(fields(out)["publicadas"]), "tf": int(got["tf"]), "ok": got["ok"] == "1",
+            "cpu": 100 * cpu / elapsed, "ctrl": results.get("ctrl")}
+
+
+def prueba_foxglove() -> None:
+    """Foxglove no sabe calcular dónde está una articulación: lo hace el
+    puente, en el proceso de `agmen run` (RFC 0013, §3.10 y reto 11). El
+    estado llega a 500 Hz y las cuentas se hacen 30 veces por segundo como
+    mucho, en un hilo aparte.
+
+    El límite que no depende de la máquina es ese: 30 mensajes de /tf por
+    segundo. Lo demás se compara contra la misma vuelta sin Foxglove, y cuenta
+    la mejor de dos: el nodo publica lo mismo (≥ 80 %) y el panel no usa más
+    de 25 puntos de CPU extra (medido: de 2 a 4; el margen es para las
+    máquinas virtuales del CI). El control a 1 kHz se exige solo si en la
+    vuelta sin Foxglove casi no perdió ciclos; si no, se informa."""
+    seconds = 4.0
+    exe = _doble_ritmo()
+    refs, runs = [], []
+    for _ in range(2):
+        refs.append(_foxglove_vuelta(False, seconds, exe))
+        runs.append(_foxglove_vuelta(True, seconds, exe))
+    published, published_ref = (max(v["published"] for v in vs) for vs in (runs, refs))
+    cpu, cpu_ref = (min(v["cpu"] for v in vs) for vs in (runs, refs))
+    most = max(v["tf"] for v in runs)
+    ok = (all(v["ok"] for v in runs) and published >= 0.8 * published_ref > 0 and cpu - cpu_ref <= 25
+          and 5 * seconds <= most <= 30 * seconds + 5)       # (5: los que caen en los bordes)
+    note = (f"cada mensaje, con los 12 marcos; el nodo publicó {published} estados (sin Foxglove: {published_ref}); el "
+            f"panel usó {cpu:.1f} % de un núcleo (sin Foxglove: {cpu_ref:.1f} %)")
+    if exe is not None:
+        skipped, skipped_ref = (min(v["ctrl"][1] for v in vs) for vs in (runs, refs))
+        headroom = skipped_ref <= 0.02 * 3000
+        if headroom:
+            ok = ok and skipped - skipped_ref <= 0.10 * 3000
+        note += (f"; control a 1 kHz: {skipped} ciclos saltados (sin Foxglove: {skipped_ref})"
+                 + ("" if headroom else " (sin CPU de sobra: solo se informa)"))
+    else:
+        note += "; sin build/bin/doble_ritmo: no se midió el control a 1 kHz"
+    row("12 articulaciones a 500 Hz y un Foxglove que mira sus marcos", "500 cuentas por segundo",
+        f"{most / seconds:.0f} por segundo", ok, note)
+
+
 def main() -> int:
     print(f"Agmen · prueba de paralelismo · {CORES} núcleos · Python {sys.version.split()[0]} · {sys.platform}\n")
     for prueba in (prueba_calculo, prueba_bloqueo, prueba_terminal, prueba_apagado, prueba_panel, prueba_grupos,
-                   prueba_camara):
+                   prueba_camara, prueba_foxglove):
         try:
             prueba()
         except Exception as e:  # noqa: BLE001 — que una prueba rota no esconda las demás
