@@ -4,9 +4,12 @@ Instala `@foxglove/ws-protocol` (el cliente que usan Foxglove y Lichtblick
 para el protocolo foxglove.websocket.v1) en una carpeta temporal y lo conecta a:
 
   1. `agmen web` con un publisher de C++: ve el canal /imu con su esquema y
-     recibe los mensajes en JSON.
+     recibe los mensajes en JSON. Y con un nodo que publica los mensajes grandes
+     (RFC 0013 §3.5): llegan los cinco tipos que Foxglove conoce, y cada uno
+     cumple su esquema oficial (la copia de tests/vectors/foxglove).
   2. `agmen run` con el robot del tutorial y unos [[frame]]: los marcos de /tf
-     son los del /frames que publica agmen run (RFC 0013 §3.10).
+     son los del /frames que publica agmen run, más los que un nodo publica en
+     el /tf de Agmen (RFC 0013 §3.10).
 
     python scripts/foxglove_check.py              # se salta si no hay Node/npm
     python scripts/foxglove_check.py --required   # en el CI: si no se puede, falla
@@ -14,7 +17,9 @@ para el protocolo foxglove.websocket.v1) en una carpeta temporal y lo conecta a:
 Requiere haber compilado antes (build/bin/publisher y build/bin/tutorial_motor).
 """
 
+import base64
 import json
+import math
 import os
 import shutil
 import signal
@@ -54,7 +59,7 @@ const { WebSocket } = require("ws");
 const client = new FoxgloveClient({ ws: new WebSocket(process.argv[2], [FoxgloveClient.SUPPORTED_SUBPROTOCOL]) });
 const want = JSON.parse(process.argv[3]);      // topic → cuántos mensajes esperar
 const got = {};
-const out = { serverInfo: null, channels: [], messages: [], errors: [] };
+const out = { serverInfo: null, channels: [], messages: [], errors: [], status: [], infinite: 0 };
 const subs = new Map(), dec = new TextDecoder();
 client.on("serverInfo", (i) => { out.serverInfo = i; });
 client.on("advertise", (chs) => {
@@ -65,10 +70,13 @@ client.on("advertise", (chs) => {
 });
 client.on("message", ({ subscriptionId, timestamp, data }) => {
   const topic = subs.get(subscriptionId);
-  out.messages.push({ topic, timestamp: timestamp.toString(), data: JSON.parse(dec.decode(data)) });
+  const text = dec.decode(data), m = JSON.parse(text);      // JSON.parse: como lo lee Foxglove
+  out.infinite += (m.ranges || []).filter((r) => r === Infinity).length;
+  if ((got[topic] || 0) < 200) out.messages.push({ topic, timestamp: timestamp.toString(), text });
   got[topic] = (got[topic] || 0) + 1;
   if (Object.entries(want).every(([t, n]) => (got[t] || 0) >= n)) finish();
 });
+client.on("status", (s) => out.status.push(s.message));      // los avisos de Agmen: la lista de problemas de Foxglove
 client.on("error", (e) => out.errors.push(String((e && e.message) || e)));
 let done = false;
 function finish() { if (done) return; done = true; client.close(); process.stdout.write(JSON.stringify(out), () => process.exit(0)); }
@@ -100,20 +108,24 @@ def client(node: str, work: Path, want: dict) -> dict:
     if r.returncode != 0:
         print(f"FALLA el cliente de Foxglove terminó con error:\n{r.stderr[:800]}")
         sys.exit(1)
-    return json.loads(r.stdout)
+    out = json.loads(r.stdout)
+    for m in out["messages"]:          # el texto tal cual: JSON.stringify cambiaría lo que mandó Agmen (Infinity → null)
+        m["data"] = json.loads(m.pop("text"))
+    return out
 
 
 def con_agmen_web(node: str, work: Path) -> None:
     panel = subprocess.Popen([sys.executable, "-m", "agmen", "web", "--no-browser", "--http", HTTP,
                               "--listen", LISTEN], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    pub = None
+    pub = big = None
     try:
         pub = subprocess.Popen([str(BIN / f"publisher{EXE}"), "--to", "/imu", "--rate", "100", "--count", "2000"],
                                env=ENV, stdout=subprocess.DEVNULL)
+        big = subprocess.Popen([sys.executable, "-c", GRANDES], env=ENV, stdout=subprocess.DEVNULL)
         time.sleep(1.5)
-        out = client(node, work, {"/imu": 20})
+        out = client(node, work, {"/imu": 20, **{t: 3 for t in TIPOS}})
     finally:
-        for p in (pub, panel):
+        for p in (pub, big, panel):
             if p and p.poll() is None:
                 p.kill()
                 p.wait()
@@ -126,6 +138,49 @@ def con_agmen_web(node: str, work: Path) -> None:
           and set(imu["schema"]["properties"]) == {"ax", "ay", "az", "gx", "gy", "gz"}
           and len(msgs) >= 20 and abs(msgs[-1]["data"]["az"] - 9.81) < 1e-3 and not out["errors"],
           json.dumps(out)[:1200])
+    los_grandes(out)
+
+
+# Los mensajes grandes, armados sin NumPy. /tf: sin /frames, sus marcos pasan después de 3 s.
+GRANDES = """
+import math, struct, time
+import agmen
+from agmen import msgs
+pose = msgs.Pose(msgs.Vector3(0.0, 0.0, 0.5), msgs.Quaternion(0.0, 0.0, 0.0, 1.0))
+xyz = [msgs.PackedElementField(c, 4 * k, msgs.NumericType.FLOAT32) for k, c in enumerate("xyz")]
+occupancy = [msgs.PackedElementField("occupancy", 0, msgs.NumericType.INT8)]
+puntos = b"".join(struct.pack("<3f", k, -k, 0.5) for k in range(5000))
+pubs = {t: agmen.Publisher(c, t) for t, c in (("/laser", msgs.LaserScan), ("/nube", msgs.PointCloud), ("/mapa", msgs.Grid),
+                                              ("/camino", msgs.PosesInFrame), ("/tf", msgs.FrameTransforms))}
+try:
+    while True:
+        t = agmen.clock.now_ns()
+        pubs["/laser"].publish(msgs.LaserScan(t, "laser", pose, -1.5, 1.5, [2.0, math.inf, 3.5], [10.0, 0.0, 20.0]))
+        pubs["/nube"].publish(msgs.PointCloud(t, "lidar", pose, 12, xyz, puntos))
+        pubs["/mapa"].publish(msgs.Grid(t, "map", pose, 100, msgs.Vector2(0.05, 0.05), 100, 1, occupancy, bytes(10000)))
+        pubs["/camino"].publish(msgs.PosesInFrame(t, "map", [pose] * 50))
+        pubs["/tf"].publish(msgs.FrameTransforms([msgs.FrameTransform(t, "map", "caja", pose.position, pose.orientation)]))
+        time.sleep(0.1)
+except KeyboardInterrupt:
+    pass
+"""
+TIPOS = {"/laser": "LaserScan", "/nube": "PointCloud", "/mapa": "Grid", "/camino": "PosesInFrame", "/tf": "FrameTransforms"}
+
+
+def los_grandes(out: dict) -> None:
+    sys.path.insert(0, str(ROOT / "python"))
+    from test_foxglove_marcos import errores, oficial        # el validador y la copia de los esquemas oficiales
+
+    types = {c["topic"]: c["schemaName"] for c in out["channels"]}
+    of = {t: [m["data"] for m in out["messages"] if m["topic"] == t] for t in TIPOS}
+    for topic, name in TIPOS.items():
+        bad = [e for m in of[topic] for e in errores(m, oficial(name))]
+        check(f"{topic} llega como foxglove.{name} ({len(of[topic])} mensajes) y cumple su esquema oficial",
+              types.get(topic) == f"foxglove.{name}" and len(of[topic]) >= 3 and not bad, f"{types.get(topic)} {bad[:3]}")
+    data = of["/nube"] and base64.b64decode(of["/nube"][-1]["data"])
+    check("los puntos de la nube llegan enteros, y un rayo sin eco, como Infinity en JSON.parse",
+          len(data) == 60_000 and of["/laser"][-1]["ranges"] == [2.0, math.inf, 3.5]
+          and out["infinite"] >= len(of["/laser"]), f"{len(data)} {out['infinite']} {of['/laser'][-1:]}")
 
 
 # Lo que se le agrega al robot.toml del tutorial: un nodo con la odometría, que el tutorial no tiene, y los marcos.
@@ -166,11 +221,14 @@ ODOMETRIA = """
 import time
 import agmen
 from agmen import msgs
-pub = agmen.Publisher(msgs.Odometry, "/odom")
+pub, tf = agmen.Publisher(msgs.Odometry, "/odom"), agmen.Publisher(msgs.FrameTransforms, "/tf")
 o = msgs.Odometry(pose=msgs.Pose(msgs.Vector3(1.0, 2.0, 0.0), msgs.Quaternion(0.0, 0.0, 0.6, 0.8)))
+def marco(padre, hijo):
+    return msgs.FrameTransform(agmen.clock.now_ns(), padre, hijo, msgs.Vector3(9.0, 0.0, 0.0), msgs.Quaternion(0.0, 0.0, 0.0, 1.0))
 try:
     while True:
         pub.publish(o)
+        tf.publish(msgs.FrameTransforms([marco("camara", "caja"), marco("odom", "imu")]))      # "imu" ya es de robot.toml
         time.sleep(0.05)
 except KeyboardInterrupt:
     pass
@@ -227,8 +285,11 @@ def con_agmen_run(node: str, work: Path) -> None:
                                                                                       *t["rotation"].values())])
     want = {"base_link": ("odom", [1, 2, 0, 0, 0, 0.6, 0.8]), "imu": ("base_link", [0.05, 0, 0.03, 0, 0, 0, 1]),
             "camara": ("base_link", [0.08, 0, 0.06, 0, 0, 0, 1]),
-            "camara_optical": ("camara", [0, 0, 0, -0.5, 0.5, -0.5, 0.5])}
-    check(f"agmen run: los {len(want)} marcos de /tf están donde dice robot.toml", got == want, str(got))
+            "camara_optical": ("camara", [0, 0, 0, -0.5, 0.5, -0.5, 0.5]), "caja": ("camara", [9, 0, 0, 0, 0, 0, 1])}
+    check(f"agmen run: en el único /tf, {len(want) - 1} marcos donde dice robot.toml y el que publica un nodo en /tf",
+          got == want and [c["topic"] for c in out["channels"]].count("/tf") == 1, str(got))
+    check("agmen run: /tf no mueve un marco de robot.toml; Foxglove lo dice una vez, y ningún otro aviso",
+          len(out["status"]) == 1 and "/tf trae el marco 'imu', que ya está en robot.toml" in out["status"][0], str(out["status"]))
     odom = of("/odom")[-1] if of("/odom") else {}
     check("agmen run: /odom va de odom a base_link",
           (odom.get("frame_id"), odom.get("body_frame_id")) == ("odom", "base_link"), str(odom))
