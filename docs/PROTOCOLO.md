@@ -132,8 +132,10 @@ El receptor rechaza el paquete y explica por qué si:
 Antes de las reglas 3 a 6 se mira el topic. Si el receptor escucha un topic y el
 paquete trae un `topic_id` que no es 0 ni el de ese topic, lo descarta, lo cuenta y
 lo avisa, sin tratarlo como un error: es de quien tenía antes ese puerto, o de
-alguien que publica directo a la dirección sin decir el topic. Quien escucha una
-dirección fija, o todos los topics, acepta cualquier `topic_id`.
+alguien que publica directo a la dirección sin decir el topic. Si venía por memoria
+compartida, también lo descarta, pero devuelve su bloque ("suelto el bloque") sin
+abrirlo. Quien escucha una dirección fija, o todos los topics, acepta cualquier
+`topic_id`. *(Regla por confirmar por Adán. No cambia ningún byte.)*
 
 ## Memoria compartida (flags.SHM, desde Agmen 0.11)
 

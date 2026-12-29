@@ -105,7 +105,8 @@ struct TopicOptions {
 class PublisherCore {
 public:
     /// `to` = topic ("/cmd") o dirección ("127.0.0.1:7500"); con dirección,
-    /// `topic` es la etiqueta que viaja en el sobre ("" = "/" + nombre del tipo).
+    /// `topic` es de qué topic se dice que es, en el sobre ("" = "/" + nombre del tipo): si
+    /// quien escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje.
     PublisherCore(const std::string& to, const TypeInfo& type, std::string topic = "",
                   const TopicOptions& options = {});
     PublisherCore(PublisherCore&&) noexcept;
@@ -252,7 +253,8 @@ template <wire::Message M>
 class Publisher {
 public:
     /// `to` = topic ("/cmd") o dirección del receptor ("127.0.0.1:7500"). Con
-    /// dirección, `topic` es solo una etiqueta que viaja en el sobre.
+    /// dirección, `topic` es de qué topic se dice que es, en el sobre: si quien
+    /// escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje.
     explicit Publisher(const std::string& to, std::string topic = "/" + std::string(M::kName))
         : core_(to, TypeInfo::of<M>(), std::move(topic)) {
         AGMEN_CHECK_SCHEMA(M);

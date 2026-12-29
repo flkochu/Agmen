@@ -934,7 +934,7 @@ void test_puerto_reusado() {
     CHECK(logs.count("'/izqg': llegó un mensaje de otro topic, '/otro', de 127.0.0.1:") == 1);
     CHECK(logs.count("'/izqg': llegó un mensaje de otro topic, '/derg', de 127.0.0.1:") >= 1);   // UDP y TCP
     CHECK(logs.count("llegó un mensaje de otro topic") <= 4);
-    CHECK(logs.count("topic=\"/izq\")") == 1);
+    CHECK(logs.count("en C++, Publisher<Tipo>(direccion, \"/izq\")") == 1);
 
     // Sin topic (topic_id 0) se acepta, y otro tipo en su topic sigue siendo el error de siempre.
     auto solo = opened<agmen::Subscriber<Chico>>(h, "/solo");

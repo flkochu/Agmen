@@ -187,8 +187,9 @@ constexpr std::chrono::milliseconds kRemoteConnect{3000};
 /// Tras la confirmación del hub, los sockets de antes se siguen leyendo esto (NET_OLD_S en Python).
 constexpr std::chrono::milliseconds kNetOld{1000};
 /// IP distintas que se avisan como rechazadas (las demás solo se cuentan).
-constexpr std::size_t kMaxTopicShown = 200;
 constexpr std::size_t kMaxRejectedWarned = 256;
+/// Un nombre de topic ajeno más largo que esto no se escribe en el aviso: va su topic_id.
+constexpr std::size_t kMaxTopicShown = 200;
 
 /// AGMEN_NET_IP (variable para pruebas, RFC 0011 §2): la IP de "esta computadora" para tener dos en una
 /// (127.0.0.1 y 127.0.0.2). "" si no está. Inválida o que no es de esta computadora: error claro al abrir.
@@ -1891,8 +1892,9 @@ struct SubscriberCore::State {
         }
         return "[agmen] '" + topic + "': llegó un mensaje de otro topic, " + what + ", de " + from +
                ": lo descarté. Si acabas de reiniciar un nodo es normal: este puerto era de otro Subscriber, y se "
-               "quita solo en unos 3 s. Si publicas directo a esta dirección, di de qué topic es: "
-               "Publisher(..., topic=\"" + topic + "\")";
+               "quita solo en unos 3 s. Si publicas directo a esta dirección, di de qué topic es: en Python, "
+               "Publisher(Tipo, direccion, topic=\"" + topic + "\"); en C++, Publisher<Tipo>(direccion, \"" +
+               topic + "\")";
     }
 
     /// ¿Es de otro topic? Entonces se descarta y se cuenta (en rejected()). Pasa cuando este Subscriber

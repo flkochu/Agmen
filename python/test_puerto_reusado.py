@@ -99,7 +99,7 @@ class _Casos:
         # Una vez, con los dos topics y la salida para quien publica directo.
         self.assertEqual(err.getvalue().count("llegó un mensaje de otro topic"), 1, err.getvalue())
         self.assertRegex(err.getvalue(), r"'/nuevo': llegó un mensaje de otro topic, '/viejo', de 127\.0\.0\.1:\d+: .*"
-                                         r"Publisher\(\.\.\., topic=\"/nuevo\"\)")
+                                         r"Publisher\(Tipo, direccion, topic=\"/nuevo\"\).*Publisher<Tipo>\(direccion, \"/nuevo\"\)")
 
     def test_el_mismo_tipo_no_se_entrega_como_propio(self):
         """El caso callado: los dos topics del mismo tipo."""

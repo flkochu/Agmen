@@ -110,8 +110,23 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   rechaza la sesión, la laptop lo dice otra vez solo cuando el motivo cambia, y reintenta
   cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
   laptop, hay que volver a correr `agmen run`, porque solo lo lee al arrancar.
+- **`Node.publisher()` acepta `topic=`** (en C++, un segundo argumento): para publicar
+  directo a una dirección y decir de qué topic es, como ya podía `Publisher`.
+- **Aviso nuevo: "llegó un mensaje de otro topic"**. Un `Subscriber` de un topic lo dice
+  una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **Quien publica directo a la dirección de un `Subscriber` de un topic debe decir ese
+  topic.** `Publisher(Tipo, "127.0.0.1:40123")` sin `topic=` dice ser de `"/Tipo"`; si en
+  ese puerto escucha un `Subscriber(Tipo, "/imu")`, el mensaje se descarta con un aviso.
+  Antes se entregaba. Pasa `topic="/imu"`, o publica al topic. No cambia nada si publicas
+  a un topic, ni si quien escucha lo hace por dirección (`Subscriber(Tipo, "127.0.0.1:7500")`).
+- **`rejected` de un `Subscriber` también cuenta los mensajes de otro topic**, además de lo
+  que ya contaba: mensajes de control que no vienen del hub y lo que llega de una IP que no
+  es de una computadora del robot.
+- **El error de un hub que no puede abrir su puerto dice quién lo tiene**: otro `agmen hub`,
+  o en Linux el proceso, si es tuyo. Si el puerto es de los que el sistema reparte a
+  cualquier programa, lo dice y pide usar otro.
 - **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
   dos `schema_id`, muestra los dos esquemas alrededor del campo que cambia, por
   ejemplo `JointState{f32[4] position;…}` contra `JointState{f32[2] position;…}`.
@@ -137,6 +152,14 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **Un nodo recién abierto ya no recibe los mensajes de otro topic.** Si un nodo muere sin
+  despedirse y el sistema le da su puerto a otro `Subscriber`, los publicadores del topic
+  viejo seguían mandando ahí hasta 3 s. Si el tipo era otro, el nodo nuevo se detenía con
+  `TIPO INCOMPATIBLE`; si era el mismo, los recibía como si fueran suyos. En Python y C++.
+- **Un nodo ya no le quita el puerto al hub.** Si `AGMEN_HUB` usa un puerto de los que
+  reparte el sistema (en Linux, de fábrica, del 32768 al 60999), un nodo que abría antes que
+  el hub podía tomarlo, y el robot se quedaba sin topics. Con el puerto de fábrica, el 7390,
+  no pasaba. En Python y C++.
 - **Un nodo del robot con un nombre de más de 64 caracteres, o con un carácter que no se
   ve, nunca arrancaba en un robot de dos computadoras.** El agente cortaba a 64 caracteres
   el nombre que le mandaba la laptop y le cambiaba los caracteres que no se ven, así que no

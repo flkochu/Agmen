@@ -465,7 +465,8 @@ class _PurePublisher(_NetSend):
     def __init__(self, msg_type, to: str, topic: str | None = None, *, source_id: int | None = None,
                  node: str | None = None, names=None) -> None:
         """`to` = topic ("/cmd") o dirección ("127.0.0.1:7500"). Con dirección,
-        `topic` es solo una etiqueta (default "/" + nombre del tipo). `source_id`:
+        `topic` es de qué topic se dice que es (default "/" + nombre del tipo): si quien
+        escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje. `source_id`:
         el de una grabación (agmen play); si no, uno al azar. `node`: su nombre en
         el hub (si no, el del proceso). `names`: los nombres de las articulaciones en
         el orden de los arreglos (RFC 0013 §3.4): el hub la compara con robot.toml."""
@@ -747,8 +748,8 @@ def other_topic_text(topic: str, data, sender: str) -> str:
         what = f"topic_id {int.from_bytes(data[16:24], 'little'):016x}"
     return (f"[agmen] '{topic}': llegó un mensaje de otro topic, {what}, de {sender}: lo descarté. Si acabas de "
             f"reiniciar un nodo es normal: este puerto era de otro Subscriber, y se quita solo en unos "
-            f"{hp.EXPIRE_S:.0f} s. Si publicas directo a esta dirección, di de qué topic es: "
-            f"Publisher(..., topic=\"{topic}\")")
+            f"{hp.EXPIRE_S:.0f} s. Si publicas directo a esta dirección, di de qué topic es: en Python, "
+            f"Publisher(Tipo, direccion, topic=\"{topic}\"); en C++, Publisher<Tipo>(direccion, \"{topic}\")")
 
 
 _MAX_TOPIC_SHOWN = 200
@@ -1638,7 +1639,8 @@ class _NativePublisher:
 
     def __init__(self, msg_type, to: str, topic: str | None = None, *, names=None) -> None:
         """`to` = topic ("/cmd") o dirección ("127.0.0.1:7500"). Con dirección,
-        `topic` es solo una etiqueta (default "/" + nombre del tipo). `names`: ver
+        `topic` es de qué topic se dice que es (default "/" + nombre del tipo): si quien
+        escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje. `names`: ver
         _PurePublisher; el núcleo de C++ la lleva al hub en el registro, igual."""
         self.type = msg_type
         self.to = to
