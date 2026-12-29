@@ -5,6 +5,9 @@
 #include <agmen/log.hpp>
 #include <agmen/platform.hpp>
 
+#include "puerto_libre.hpp"
+
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -516,11 +519,7 @@ void test_direccion_fija_a_otra_computadora_que_no_contesta() {
 void test_direccion_fija_local_donde_nadie_escucha() {
     // §13/§14: una dirección de esta computadora sigue con 50 ms. Rechazada en el acto (Linux) o todavía en
     // curso (Windows tarda ~1 s en rechazar): en los dos casos no hay conexión, y se avisa una sola vez.
-    std::uint16_t puerto = 0;
-    {
-        auto srv = net::TcpListener::bind("127.0.0.1:0");
-        puerto = srv.local_port();
-    }
+    const int puerto = puerto_libre();
     Avisos avisos;
     const auto t = std::chrono::steady_clock::now();
     auto pub = std::make_unique<agmen::Publisher<Img>>("127.0.0.1:" + std::to_string(puerto));
