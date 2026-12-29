@@ -1795,16 +1795,16 @@ class AgentServer:
                                       f"[[machine]] '{machine}' en tu robot.toml (¿es la IP de otra computadora?), "
                                       f"o arranca ahí el agente con --machine {machine}")
         file = self.path.name
-        try:
-            base = load_config(self.path)
-        except ConfigError as e:
-            raise _Refused("config", f"{m}: su {file} tiene un error: {e}. Arréglalo en {m} (¿git pull?)") from None
-        if profile not in base.profiles:
-            raise _Refused("perfil", f"{m}: su {file} no tiene el perfil '{profile}' (tiene: "
-                                     f"{', '.join(base.profiles)}). Haz git pull en {m}")
-        try:
+        try:   # una sola vez: leer el modelo del robot ([robot] model) puede tardar
             cfg = load_config(self.path, profile)
         except ConfigError as e:
+            try:   # ¿es de todo el archivo, de ese perfil, o ese perfil no existe?
+                known = load_config(self.path).profiles
+            except ConfigError as whole:
+                raise _Refused("config", f"{m}: su {file} tiene un error: {whole}. Arréglalo en {m} (¿git pull?)") from None
+            if profile not in known:
+                raise _Refused("perfil", f"{m}: su {file} no tiene el perfil '{profile}' (tiene: {', '.join(known)}). Haz "
+                                         f"git pull en {m}") from None
             raise _Refused("config", f"{m}: su {file} tiene un error en el perfil '{profile}': {e}. Arréglalo en "
                                      f"{m} (¿git pull?)") from None
         if m not in [x.name for x in cfg.machines]:
