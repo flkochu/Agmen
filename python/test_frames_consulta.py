@@ -1482,8 +1482,8 @@ class TestGrabacion(EnVivo):
                 raise _mcap.McapError("el chunk está dañado (CRC)")
             return sano(info)
 
-        dice = (r"r.mcap está dañada: el chunk está dañado \(CRC\)\. Se lee bien hasta t = \d\.\d00 s, y no contesto con una parte\. "
-                "Cópiala otra vez")
+        dice = (r"r.mcap tiene una parte dañada desde \d+\.\d s: el chunk está dañado \(CRC\)\. Se lee bien hasta t = \d\.\d00 s, y no "
+                r"contesto con una parte\. Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar ")
         with mock.patch.object(rec._r, "_chunk_data", leer):
             for _ in range(3):
                 with self.assertRaisesRegex(ValueError, dice):

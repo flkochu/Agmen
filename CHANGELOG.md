@@ -249,6 +249,16 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **`agmen info --reparar` ya no modifica tu grabación: escribe una copia al lado.** Antes
+  reemplazaba el archivo. Ahora la lee entera:
+  - Si está bien y con su índice, lo dice y no crea nada: sirve también para revisarla.
+  - Si se leyó todo lo que había, la copia es `vuelta1-reparada.mcap` y termina con código 0.
+  - Si algo no se pudo leer, es `vuelta1-rescatada.mcap`, con lo que va antes y después. Dice de
+    qué hora a qué hora falta y termina con código 1.
+  - Si el archivo se sigue grabando, lo dice y termina con código 1.
+  - Nunca pisa otro archivo (`-2`, `-3`…). La copia ocupa más o menos lo mismo que la original:
+    bórrala tú cuando compruebes la copia. Si tienes un script que usa `--reparar`, cambia el
+    nombre del archivo que abre después.
 - **`Imagen.from_array()` ya no trunca el `timestamp`**: un decimal (`timestamp=1.5`) es
   error y dice que son nanosegundos enteros (`agmen.clock.now_ns()`). Antes se guardaba como
   `1`.
@@ -366,14 +376,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `Recording.complete` es `False`.
 - **`agmen info --reparar` ya no puede borrar mensajes buenos.** Antes escribía encima de la
   grabación aunque no la hubiera podido leer entera, y terminaba con "✓ índice reescrito": a una
-  comprimida con zstd, sin el paquete `zstandard`, le quitaba todos los mensajes, y a una cortada
-  con un bloque dañado en medio, todo lo que iba después. Ahora:
-  - Solo la reemplaza si lo único que le falta es el índice o el final sin terminar, y después de
-    releer entera la copia. Con un error, un disco lleno o Ctrl+C, queda como estaba.
-  - Si tiene una parte dañada no la toca: rescata lo demás, también lo que va después, en otro
-    archivo (`vuelta1-rescatada.mcap`), dice qué parte falta y termina con código 1.
-  - Si falta el paquete de compresión, lo dice y no la toca.
-  - La grabación conserva su compresión y el orden en que llegaron los mensajes.
+  comprimida con zstd, sin el paquete `zstandard`, le quitaba todos los mensajes; a una con un
+  bloque dañado en medio, todo lo que iba después; y a una que se seguía grabando, todo lo que
+  llegaba desde entonces. Ahora no toca el archivo (mira "Cambiado").
+- **Una parte dañada ya dice qué archivo, desde qué hora y qué hacer.** Antes, `agmen play`,
+  `agmen export`, `agmen run --play`, `Recording`, `Frames` y el panel decían solo "el chunk está
+  dañado (CRC)".
 - **Abrir una grabación comprimida sin su paquete ya da siempre el error que dice cuál
   instalar.** Antes, si además estaba cortada, parecía que no traía mensajes.
 - **Una grabación sin índice y con una parte dañada ya lo avisa al abrirla**, con `agmen play`,

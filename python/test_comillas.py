@@ -279,7 +279,7 @@ class TestMensajes(unittest.TestCase):
         ruta.write_bytes(entero[:len(entero) // 2])
         codigo, texto = self.errores(record.cmd_info, argparse.Namespace(archivo=str(ruta), reparar=False))
         self.assertEqual(codigo, 0, texto)
-        self.assertIn(f"arreglarlo: {shell_command('agmen', 'info', '--reparar', str(ruta))}\n", texto)
+        self.assertIn(f"arreglarlo en una copia: {shell_command('agmen', 'info', '--reparar', str(ruta))}\n", texto)
 
     def test_solo_lo_demas_de_la_grabacion(self):
         """El comando que sale al no coincidir las articulaciones, a bash de verdad."""

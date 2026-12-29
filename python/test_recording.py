@@ -530,44 +530,33 @@ class TestCerrar(unittest.TestCase):
                 self.assertIn(mapped(self.path), (False, None))
         os.remove(self.path)
 
-    def test_reparar_sobre_si_misma_se_rechaza_antes_de_abrir(self):
-        """repair(x, x) truncaría la grabación que está leyendo (mapeada: en Linux, Bus error)."""
-        size = os.path.getsize(self.path)
-        for out in (self.path, os.path.join(os.path.dirname(self.path), ".", "vuelta.mcap")):
-            with self.assertRaisesRegex(ValueError, "la salida es la misma grabación.*da otra ruta"):
-                _mcap.repair(self.path, out)
-        self.assertEqual(os.path.getsize(self.path), size, "no la tocó")
-        self.assertIn(opened(self.path), (False, None))
-
-    def test_reparar_deja_nota_si_no_puede_borrar_la_salida(self):
+    def test_reparar_dice_si_no_puede_borrar_lo_que_dejo_a_medias(self):
         damage_chunk(self.path, 2)
-        out = os.path.join(os.path.dirname(self.path), "reparada.mcap")
+        out = os.path.join(os.path.dirname(self.path), "vuelta-a-medias.mcap")
         error = None
-        with mock.patch.object(_mcap.os, "remove", side_effect=PermissionError("en uso")):
+        with mock.patch.object(_mcap.os, "remove", side_effect=PermissionError("en uso")), \
+                mock.patch.object(_mcap, "_check_copy", side_effect=_mcap.McapError("no salió igual")):
             try:
-                _mcap.repair(self.path, out)
+                _mcap.repair(self.path)
             except _mcap.McapError as e:
                 error = e
-        self.assertIn("CRC", str(error))
         notes = getattr(error, "__notes__", [])
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn(out, notes[0])
-        self.assertIn("quedó a medias", notes[0])
+        self.assertIn(f"{out} quedó a medias", notes[0])
         self.assertIn("bórralo", notes[0])
         os.remove(out)
 
-    def test_reparar_un_chunk_danado_suelta_los_dos_archivos(self):
+    def test_reparar_con_un_error_suelta_los_dos_archivos(self):
         damage_chunk(self.path, 2)
-        out = os.path.join(os.path.dirname(self.path), "reparada.mcap")
         err, error = io.StringIO(), None
-        with contextlib.redirect_stderr(err):
+        with contextlib.redirect_stderr(err), mock.patch.object(_mcap.Writer, "add_metadata", side_effect=OSError("disco")):
             try:
-                _mcap.repair(self.path, out)
-            except _mcap.McapError as e:
+                _mcap.repair(self.path)
+            except OSError as e:
                 error = e                     # con su traceback todavía vivo (assertRaises lo limpiaría)
-        self.assertIn("CRC", str(error))
+        self.assertIn("disco", str(error))
         self.assertEqual(err.getvalue(), "")
-        self.assertFalse(os.path.exists(out), "la salida a medias se borra (no sirve)")
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["vuelta.mcap"], "la copia a medias se borra (no sirve)")
         self.assertIn(mapped(self.path), (False, None))
         self.assertIn(opened(self.path), (False, None))
         os.remove(self.path)

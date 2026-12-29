@@ -1313,7 +1313,7 @@ function renderRecPlayer() {
   const i = rec.info, lost = Number(rec.lostMeta.total || 0);
   $("recmeta").textContent = `${rec.dur.toFixed(1)} s · ${Object.keys(rec.topics).length} topics` +
     (i.version ? ` · grabado con Agmen ${i.version}` + (i.computadora ? ` en ${i.computadora}` : "") : "") +
-    (i.reloj && i.reloj !== "real" ? ` · reloj ${i.reloj}` : "") + (i.perfil ? ` · perfil ${i.perfil}` : "") + (rec.reader.complete ? "" : (rec.reader.damaged ? " · ⚠ índice dañado; agmen info --reparar lo vuelve a escribir" : " · sin índice") +
+    (i.reloj && i.reloj !== "real" ? ` · reloj ${i.reloj}` : "") + (i.perfil ? ` · perfil ${i.perfil}` : "") + (rec.reader.complete ? "" : (rec.reader.damaged ? " · ⚠ índice dañado; agmen info --reparar saca una copia con su índice" : " · sin índice") +
       (rec.reader.broken ? " (se leyó hasta la parte dañada)" : rec.reader.truncated ? " (se leyó hasta donde se pudo)" : " (se leyó completa)"));
   $("recwarn").textContent = (rec.reader.broken ? `⚠ tiene una parte dañada: se lee hasta ${rec.dur.toFixed(1)} s, y lo que sigue no (agmen info --reparar rescata lo demás en otro archivo, sin tocar este). ` : "") + (lost ? `⚠ se perdieron ${lost} mensajes al grabar (agmen info dice cuáles). ` : "") + (rec.lastErr ? `⚠ ${rec.lastErr}` : "");
   $("recwarn").className = "note warn";

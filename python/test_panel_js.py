@@ -380,13 +380,13 @@ process.stdout.write(JSON.stringify(out));
 MCAP_SCRIPT = r"""
 const M = require(process.argv[2]), A = require(process.argv[3]), fs = require("fs");
 const files = JSON.parse(fs.readFileSync(0, "utf8"));
-const piecewise = (b) => ({ name: "", size: b.length, reads: 0,
+const piecewise = (b, name) => ({ name, size: b.length, reads: 0,
   read(pos, n) { this.reads++; if (n > 4 * 1024 * 1024) throw new Error("lectura enorme"); return Promise.resolve(b.subarray(pos, pos + n)); } });
 (async () => {
   const out = [];
   for (const f of files) {
     try {
-      const src = piecewise(fs.readFileSync(f));
+      const src = piecewise(fs.readFileSync(f), f.split(/[\\/]/).pop());
       const r = await M.open(src);
       const msgs = await r.allMessages();
       const topics = {};
@@ -525,7 +525,8 @@ class TestMcapJs(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 exp = self._python(sin)
         self.assertIn("tiene una parte dañada", err.getvalue())
-        self.assertIn("sus datos no miden lo que mide el registro", got[0]["error"])
+        self.assertRegex(got[0]["error"], r"con\.mcap tiene una parte dañada desde \d+\.\d s: .*sus datos no miden lo que mide el registro\. "
+                                          r"Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar con\.mcap$")
         self.assertTrue(exp["truncated"])
         self.assertEqual((got[1]["msgs"], got[1]["truncated"], got[1]["complete"]), (exp["msgs"], True, False))
 

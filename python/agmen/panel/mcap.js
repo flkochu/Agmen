@@ -265,7 +265,7 @@
         else if (op === OP.CHUNK_INDEX) {
           const messageStartTime = r.u64(), messageEndTime = r.u64(), start = r.num(), length = r.num();
           if (start < this._dataStart || length < 9 || start + length > this.size) {
-            throw new McapError("el índice apunta fuera del archivo: está dañado (agmen info --reparar lo vuelve a escribir)");
+            throw new McapError("el índice apunta fuera del archivo: está dañado (agmen info --reparar saca una copia con su índice)");
           }
           const skip = r.u32();                // message_index_offsets
           r.need(skip); r.pos += skip;
@@ -366,7 +366,7 @@
       const counts = new Map();
       let total = 0, t0 = null, t1 = null;
       for (const ch of this.chunks) {
-        for (const m of await this._chunkMessages(ch)) {
+        for (const m of await this._readChunk(ch)) {
           counts.set(m.channelId, (counts.get(m.channelId) || 0) + 1); total++;
           if (t0 === null || m.logTime < t0) t0 = m.logTime;
           if (t1 === null || m.logTime > t1) t1 = m.logTime;
@@ -432,12 +432,23 @@
       return msgs;
     }
 
+    /** _chunkMessages, y si el bloque está dañado dice qué archivo, desde qué hora y qué hacer (como _damaged_chunk en Python). */
+    async _readChunk(chunk) {
+      try { return await this._chunkMessages(chunk); } catch (e) {
+        if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
+        const first = this.chunks.reduce((t, c) => (c.messageStartTime < t ? c.messageStartTime : t), chunk.messageStartTime);
+        const file = /^[\w.-]+$/.test(this.name) ? this.name : this.name ? `"${this.name}"` : "ARCHIVO";
+        throw new McapError(`${this.name || "la grabación"} tiene una parte dañada desde ${(Number(chunk.messageStartTime - first) / 1e9).toFixed(1)} s: ` +
+                            `${e.message}. Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar ${file}`);
+      }
+    }
+
     /** Los mensajes con t0 <= log_time < t1 (BigInt, ns), de los canales `ids` (Set; null = todos), en orden. */
     async messagesBetween(t0, t1, ids = null) {
       const out = [];
       for (const ch of this.chunks) {
         if (ch.messageEndTime < t0 || ch.messageStartTime >= t1) continue;
-        for (const m of await this._chunkMessages(ch)) {
+        for (const m of await this._readChunk(ch)) {
           if (m.logTime >= t0 && m.logTime < t1 && (!ids || ids.has(m.channelId))) out.push(m);
         }
       }

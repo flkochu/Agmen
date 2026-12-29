@@ -267,7 +267,7 @@ class TestControl(HubCase):
 
 class TestInfo(HubCase):
     def test_indice_danado(self):
-        """agmen info cuenta los mensajes de verdad y lo dice una vez; --reparar lo arregla."""
+        """agmen info cuenta los mensajes de verdad y lo dice una vez; --reparar saca una copia sana."""
         path = os.path.join(self.dir, "x.mcap")
         w = _mcap.Writer(path, profile="agmen")
         c = w.add_channel("/imu", "agmen", w.add_schema("X", "agmen", b"agmen/1 X{f32 x}"))
@@ -280,7 +280,7 @@ class TestInfo(HubCase):
         data[cuenta] = 99
         with open(path, "wb") as f:
             f.write(data)
-        for reparar, avisos in ((False, 1), (True, 0), (False, 0)):
+        for reparar, avisos in ((False, 1), (True, 0), (True, 0)):
             with self.subTest(reparar=reparar), contextlib.redirect_stdout(io.StringIO()) as out, \
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(record.cmd_info(type("A", (), {"archivo": path, "reparar": reparar})()), 0)
@@ -306,7 +306,7 @@ class TestInfo(HubCase):
             self.assertEqual(record.cmd_info(type("A", (), {"archivo": path, "reparar": False})()), 0)
         self.assertIn("ImuSample", out.getvalue())
         self.assertIn("sin pérdidas", out.getvalue())
-        # Cortado (el grabador se cayó): se lee igual, y --reparar le devuelve el índice.
+        # Cortado (el grabador se cayó): se lee igual, y --reparar saca una copia con su índice.
         with open(path, "rb") as f:
             full = f.read()
         with open(path, "wb") as f:
@@ -316,11 +316,56 @@ class TestInfo(HubCase):
         with contextlib.redirect_stdout(out):
             record.cmd_info(type("A", (), {"archivo": path, "reparar": False})())
         self.assertIn("--reparar", out.getvalue())
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(record.cmd_info(type("A", (), {"archivo": path, "reparar": True})()), 0)
-        d = record.describe(path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(record.cmd_info(type("A", (), {"archivo": path, "reparar": True})()), 1)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), full[: len(full) // 2])
+        d = record.describe(os.path.join(self.dir, "f-rescatada.mcap"))
         self.assertTrue(d["complete"])
         self.assertGreater(d["topics"][0]["messages"], 50)
+
+
+class TestRepararEnCurso(HubCase):
+    def test_no_rompe_lo_que_se_esta_grabando(self):
+        """agmen info --reparar sobre lo que otro `agmen record` está escribiendo: lo dice, y a la grabación no le falta nada."""
+        path = os.path.join(self.dir, "viva.mcap")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONPATH=os.path.dirname(os.path.abspath(__file__)))
+        p = subprocess.Popen([sys.executable, "-m", "agmen", "record", "-o", path, "--duration", "7s", "/imu"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        a = self.pub(wire.ImuSample, "/imu")
+        self.wait_subscribers(a, timeout=5)
+        stop, enviados = threading.Event(), [0]
+
+        def publica():
+            while not stop.is_set():
+                a.publish(imu(enviados[0]))
+                enviados[0] += 1
+                time.sleep(0.01)
+
+        th = threading.Thread(target=publica)
+        th.start()
+        try:
+            time.sleep(2.5)
+            archivo = os.stat(path).st_ino
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(record.cmd_info(type("A", (), {"archivo": path, "reparar": False})()), 0)
+                code = record.cmd_info(type("A", (), {"archivo": path, "reparar": True})())
+        finally:
+            _, dijo = p.communicate(timeout=30)
+            stop.set()
+            th.join()
+        self.assertEqual((code, p.returncode), (1, 0), err.getvalue() + dijo)
+        self.assertIn("le falta el índice: se sigue grabando, o ", out.getvalue())
+        self.assertIn("parece que se sigue grabando", err.getvalue())
+        self.assertNotIn("bórrala", err.getvalue())
+        self.assertEqual(os.stat(path).st_ino, archivo)
+        d = record.describe(path)
+        self.assertTrue(d["complete"])
+        self.assertIn(f"{d['topics'][0]['messages']} mensajes", dijo)
+        self.assertGreater(d["topics"][0]["messages"], 400)
+        copia, = [f for f in os.listdir(self.dir) if f != "viva.mcap"]
+        self.assertIn(copia, ("viva-reparada.mcap", "viva-rescatada.mcap"))
+        self.assertLess(record.describe(os.path.join(self.dir, copia))["topics"][0]["messages"], d["topics"][0]["messages"])
 
 
 class TestPerfilEnLaGrabacion(HubCase):

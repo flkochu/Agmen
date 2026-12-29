@@ -1610,6 +1610,20 @@ class TestGrabaciones(unittest.TestCase):
         self.assertEqual(self.get("/api/recording/chunk?start=3")[0], 404)
         self.assertEqual(self.get("/api/recording/chunk?start=x")[0], 400)
 
+    def test_un_chunk_danado_dice_que_hacer(self):
+        from agmen import _mcap
+
+        with _mcap.Reader(self.path) as r:
+            c = r.chunks[1]
+        with open(self.path, "r+b") as f:
+            f.seek(c.start + c.length - 20)
+            f.write(bytes(8))
+        status, body, _ = self.get(f"/api/recording/chunk?start={c.start}")
+        self.assertEqual(status, 400)
+        error = json.loads(body)["error"]
+        self.assertIn(f"{self.path} tiene una parte dañada desde 0.0 s: ", error)
+        self.assertIn("Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar ", error)
+
     def test_grabar_sin_agmen_run_lo_dice(self):
         req = urllib.request.Request(self.base + "/api/record", data=b'{"action": "start"}', method="POST",
                                      headers={"X-Agmen": "1", "Content-Type": "application/json"})
