@@ -115,7 +115,8 @@ class Frame:
     problem: str = ""                                 # "unsupported": por qué, y qué hacer
     file: str = ""                                    # de dónde salió...
     line: int = 0                                     # ...y en qué línea (0 = no se sabe)
-    rest: tuple | None = None                         # "unsupported": (translation, rotation) en cero (None = no se sabe)
+    # "unsupported", o un <mimic>: (translation, rotation) con sus propias articulaciones en cero (None = no se sabe)
+    rest: tuple | None = None
 
     @property
     def where(self) -> str:
@@ -129,7 +130,7 @@ class Joint:
 
     name: str
     joint_type: str                                   # "revolute" o "prismatic" (en other_joints, otra)
-    axis: tuple[float, float, float] | None           # mide 1; en los ejes del marco que mueve (None en other_joints)
+    axis: tuple[float, float, float] | None           # mide 1; en los ejes del marco, en cero (None en other_joints)
     frame: str                                        # el marco que mueve ("" si su cuerpo no tiene nombre)
     file: str = ""
     line: int = 0
@@ -227,12 +228,13 @@ def _write_frame(name: str, parent: str) -> str:
             f"mueve: topic, o joint, joint_type y axis (o, si no se mueve, xyz, rpy_deg y override = true)")
 
 
-def _frame_table(name: str, parent: str, fixed, joint=None) -> str:
-    """Un [[frame]] listo para copiar a robot.toml. `joint`: (nombre, tipo, eje); sin él, un marco fijo del modelo."""
+def _frame_table(name: str, parent: str, fixed, joint=None, whole: bool = True) -> str:
+    """Un [[frame]] listo para copiar a robot.toml. `joint`: (nombre, tipo, eje); sin él, uno fijo, con override. `whole`:
+    escribe también lo que sea cero, porque en un marco del modelo lo que falta se toma de él, o es un error (§5.2)."""
     rows = [f"name = {json.dumps(name, ensure_ascii=False)}", f"parent = {json.dumps(parent, ensure_ascii=False)}"]
-    if any(fixed[0]) or not joint:                      # (con override, lo que no se escribe se toma del modelo)
+    if any(fixed[0]) or whole:
         rows.append(f"xyz = {_nums(fixed[0])}")
-    if fixed[1] != _SIN_GIRO or not joint:
+    if fixed[1] != _SIN_GIRO or whole:
         rows.append(f"quat = {_nums(fixed[1])}")
     if joint:
         rows += [f"joint = {json.dumps(joint[0], ensure_ascii=False)}", f"joint_type = \"{joint[1]}\"",
@@ -544,10 +546,11 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, info
                    if abs(multiplier) != 1 else
                    "que a su vez imita a otra" if leader.all("mimic") else "que no se mueve sobre un solo eje")
             return _unsupported(link, parent, f"{what} imita (mimic) a {_q(joint)}, {why}. {_write_frame(link, parent)}",
-                                path, node.line, _compose(fixed, _shift(joint_type, axis, offset)))
+                                path, node.line, fixed)
         # q = ±líder + offset: el offset pasa a la parte fija, y el signo, al eje
-        fixed = _compose(fixed, _shift(joint_type, axis, offset))
+        own, fixed = fixed, _compose(fixed, _shift(joint_type, axis, offset))
         axis = tuple(a * multiplier + 0.0 for a in axis)
+        return Frame(link, parent, JOINT, *fixed, joint, joint_type, axis, file=path, line=node.line, rest=own)
     return Frame(link, parent, JOINT, *fixed, joint, joint_type, axis, file=path, line=node.line)
 
 
@@ -772,8 +775,8 @@ class _MjcfReader:
         for i in range(m.nbody):
             self.body(i)
         one_number = (self.mj.mjtJoint.mjJNT_HINGE, self.mj.mjtJoint.mjJNT_SLIDE)
-        joints = [Joint(self.name("joint", j), self.joint_type(j), self.axis(j), self.name("body", int(m.jnt_bodyid[j])),
-                        *self.where("body", int(m.jnt_bodyid[j])))
+        joints = [Joint(self.name("joint", j), self.joint_type(j), self.body_axis(j),
+                        self.name("body", int(m.jnt_bodyid[j])), *self.where("body", int(m.jnt_bodyid[j])))
                   for j in range(m.njnt) if int(m.jnt_type[j]) in one_number and self.name("joint", j)]
         kinds = {int(self.mj.mjtJoint.mjJNT_BALL): "ball", int(self.mj.mjtJoint.mjJNT_FREE): "free"}
         others = [Joint(self.name("joint", j), kinds[int(m.jnt_type[j])], None, self.name("body", int(m.jnt_bodyid[j])),
@@ -803,6 +806,17 @@ class _MjcfReader:
 
     def axis(self, j: int) -> tuple[float, float, float]:
         return tuple(float(v) + 0.0 for v in self.m.jnt_axis[j])
+
+    def body_axis(self, j: int) -> tuple[float, float, float]:
+        """El eje, en los ejes del cuerpo con sus articulaciones en cero. Solo cambia si el cuerpo tiene después otra que
+        gira y lleva ref: en MuJoCo se aplican en orden, y cada eje se mide antes de las que siguen."""
+        m, axis = self.m, self.axis(j)
+        for k in range(j + 1, m.njnt):
+            if int(m.jnt_bodyid[k]) != int(m.jnt_bodyid[j]):
+                break
+            if int(m.jnt_type[k]) == self.mj.mjtJoint.mjJNT_HINGE and (ref := float(m.qpos0[m.jnt_qposadr[k]])):
+                axis = tuple(v + 0.0 for v in _rotate(_turn(self.axis(k), ref), axis))
+        return axis
 
     def camera_mode(self, i: int) -> str:
         return self.mj.mjtCamLight(int(self.m.cam_mode[i])).name.removeprefix("mjCAMLIGHT_").lower()
@@ -918,7 +932,7 @@ class _MjcfReader:
             last = j == joints[-1] and not any(pos)
             new = name if last else next(e for e in numbers if e not in self.names)
             fixed = _compose(_compose(fixed, (pos, _SIN_GIRO)), back)
-            tables.append(_frame_table(new, parent, fixed, (self.name("joint", j), joint_type, axis)))
+            tables.append(_frame_table(new, parent, fixed, (self.name("joint", j), joint_type, axis), whole=last))
             parent, fixed = new, (tuple(-v + 0.0 for v in pos), _SIN_GIRO)
         if parent != name:
             tables.append(_frame_table(name, parent, fixed))

@@ -544,6 +544,61 @@ class TestCorregirElModelo(Caso):
                    modelo='<mujoco><worldbody><body><joint name="x"/><geom size=".1"/><body name="b"/></body></worldbody></mujoco>',
                    nombre="m.xml")
 
+    @con_mujoco
+    def test_uno_que_no_cabe_declarado_con_joint(self):
+        """Sin override, porque el modelo lo dejó fuera, vale la misma regla: lo que falta se toma del modelo; con otro padre,
+        o si el modelo no sabe dónde está, se piden los dos."""
+        base = ('<mujoco><worldbody><body name="base" pos="1 2 3" euler="0 0 90"><joint name="x" type="slide" axis="1 0 0" '
+                'ref=".5"/><joint name="giro" axis="0 0 1"/><geom size=".1"/><body name="torre" pos="0 0 .3"/></body>'
+                '</worldbody></mujoco>')
+        grupo = grupo_de("giro")
+        for campos, dicho in (({}, "xyz del modelo [1, 1.5, 3]; giro del modelo [0, 0, 90]"),
+                              ({"xyz": [1, 1.5, 3]}, "xyz de tu robot.toml; giro del modelo [0, 0, 90]"),
+                              ({"rpy_deg": [0, 0, 90]}, "xyz del modelo [1, 1.5, 3]; giro de tu robot.toml")):
+            with self.subTest(campos):
+                suyo = tabla("base", "world", joint="giro", **campos)
+                self.assertEqual(self.lineas(self.cargar(base, grupo + suyo, "b.xml")),
+                                 [f"marco corregido, base: {dicho}, con 'x', 'giro' en 0"])
+                TestContraMuJoCo.comparar(self, base, grupo + suyo, "b.xml", "world", veces=5)
+        # El eje también es el de esa postura: con ref en el giro, x no va por el eje x del cuerpo
+        TestContraMuJoCo.comparar(self, base.replace('axis="0 0 1"', 'axis="0 1 1" ref="70"'), grupo_de("x")
+                                  + tabla("base", "world", joint="x"), "b.xml", "world", veces=5)
+        riel = tabla("riel", "world", joint="x", axis=[1, 0, 0])
+        self.error(grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro", xyz=[0, 0, 0]), "'base'", "no dice rpy_deg",
+                   "desde 'world', y no desde 'riel'", "Escribe los dos", modelo=base, nombre="b.xml")
+        perdido = ('<mujoco><worldbody><body><joint name="x"/><geom size=".1"/><body name="b"><joint name="g"/><geom size=".1"/>'
+                   '</body></body></worldbody></mujoco>')
+        self.error(grupo_de("g") + tabla("b", "world", joint="g", axis=[0, 0, 1]), "no dice xyz ni rpy_deg", "no dice dónde está",
+                   modelo=perdido, nombre="m.xml")
+
+    def test_mimic_con_offset(self):
+        """Con offset, 'su líder en cero' y 'la suya en cero' no son la misma postura: vale la de la articulación escrita."""
+        for multiplier in (1, -1, 2):
+            texto = MIMIC.replace('multiplier="-1"', f'multiplier="{multiplier}" offset="0.2"')
+            grupo = BRAZO.replace('"pinza"', '"pinza", "pinza2"')
+            cfg = self.cargar(texto, grupo + tabla("dedo2", "antebrazo", joint="pinza2", **({"override": True} if multiplier < 2 else {})))
+            f = self.marcos(cfg)["dedo2"]
+            self.assertEqual((f.translation, f.axis), ((0, 0, 0), (0, 1, 0)))
+            self.assertTrue(self.lineas(cfg)[0].endswith("con 'pinza2' en 0"))
+            if multiplier < 2:
+                for campos in ({"joint": "pinza"}, {}):
+                    cfg = self.cargar(texto, BRAZO + tabla("dedo2", "antebrazo", override=True, **campos))
+                    self.assertEqual(self.marcos(cfg)["dedo2"].translation, (0, 0.2, 0))
+                    self.assertTrue(self.lineas(cfg)[0].endswith("con 'pinza' en 0"))
+
+    def test_lo_que_cuelga_de_uno_que_no_cabe(self):
+        """El modelo sabe dónde está el dedo visto desde el antebrazo, y también quedó fuera. Pero si el antebrazo sí está, o
+        en otro perfil, el error es el de siempre: ya viene del modelo."""
+        grupo, dedo = BRAZO.replace('"codo", ', ""), tabla("dedo", "antebrazo", joint="pinza")
+        self.error(grupo + dedo.replace('"antebrazo"', '"brazo"'), "no dice xyz ni rpy_deg", "desde 'antebrazo'",
+                   modelo=TestUnion.BOLA)
+        self.error(grupo + dedo, "cuelga de 'antebrazo', que está en el modelo", modelo=TestUnion.BOLA)
+        for profile in ({}, {"profile": "sim"}):
+            suyo = tabla("antebrazo", "brazo", topic="/a", **profile)
+            for padre in ("antebrazo", "brazo"):
+                self.error(grupo + suyo + tabla("dedo", padre, joint="pinza", axis=[0, -1, 2], **profile),
+                           "'dedo' ya viene del modelo", modelo=TestUnion.BOLA, profile=profile.get("profile"))
+
     def test_se_dice_una_vez(self):
         """En agmen run, como información y no como aviso; y solo en el perfil del [[frame]]."""
         resto = BRAZO + tabla("camara", "antebrazo", xyz=[0, 0, 1], override=True, profile="sim")
@@ -620,11 +675,11 @@ class TestCorregirElModelo(Caso):
     def test_eje_al_reves_en_uno_que_no_cabe(self):
         base = ('<mujoco><worldbody><body name="base"><joint name="x" type="slide" axis="1 0 0"/><joint name="giro" axis="0 0 1"/>'
                 '<geom size=".1"/></body></worldbody></mujoco>')
-        riel = tabla("riel", "world", joint="x", axis=[1, 0, 0])
+        riel, aqui = tabla("riel", "world", joint="x", axis=[1, 0, 0]), {"xyz": [0, 0, 0], "rpy_deg": [0, 0, 0]}
         for eje, partes in (([0, 0, -1], ("[0, 0, -1]", "(al revés)")), ([0, 1, 0], ("[0, 1, 0]", "axis = [0, 0, 1]"))):
-            self.error(grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro", axis=eje), *partes, "Quita axis",
+            self.error(grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro", axis=eje, **aqui), *partes, "Quita axis",
                        "o agrega override = true", modelo=base, nombre="b.xml")
-        cfg = self.cargar(base, grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro"), "b.xml")
+        cfg = self.cargar(base, grupo_de("x", "giro") + riel + tabla("base", "riel", joint="giro", **aqui), "b.xml")
         self.assertEqual((cfg.warnings, [f.joint_type for f in cfg.frames]), ([], ["", "prismatic", "revolute"]))
 
     def test_sin_modelo_es_lo_de_siempre(self):

@@ -75,7 +75,7 @@ class FrameConfig:
     problem: str = field(default="", compare=False)                 # solo del modelo, "unsupported": por qué no cabe
     written: tuple[str, ...] = field(default=(), compare=False)     # qué escribió de la parte fija: "xyz", "giro"
     taken: str = field(default="", compare=False)                   # con override, qué se tomó del modelo (_inherit)
-    rest: tuple | None = field(default=None, compare=False)         # solo del modelo, "unsupported": Frame.rest
+    rest: tuple | None = field(default=None, compare=False)         # solo del modelo: Frame.rest
 
     @property
     def place(self) -> str:
@@ -476,18 +476,36 @@ def _degrees(q) -> tuple:
     return tuple(round(v, 4) + 0.0 for v in rpy_deg(q))
 
 
+def _is_out(f: FrameConfig, model: dict[str, FrameConfig], here: Iterable[set[str]]) -> bool:
+    """¿En algún perfil el modelo dejó fuera al marco que `f` declara? No cabe, o cuelga de uno que no cabe y que nadie
+    declara ahí. `here`: los nombres de los [[frame]] de cada perfil en que corre `f`."""
+    for names in here:
+        up = model.get(f.name)
+        while up is not None:
+            if up.kind == UNSUPPORTED:
+                return True
+            up = model.get(up.parent)
+            if up is not None and up.name in names:
+                break
+    return False
+
+
 def _inherit(f: FrameConfig, model: dict[str, FrameConfig], names: set[str], source: Model | None) -> None:
-    """Con override, el xyz o el giro que un [[frame]] no escribe se toma del marco del modelo que reemplaza (§5.2), y
-    `taken` lo dice. La postura es la del modelo con las articulaciones de ese marco en cero: la parte fija de un marco
-    "joint". ConfigError si no se puede tomar: el [[frame]] cambió parent, o el modelo no dice dónde está. Una raíz no
-    está respecto a nada, y lo que sale de un topic no tiene parte fija."""
+    """El xyz o el giro que no escribe un [[frame]] que reemplaza a un marco del modelo, con override o porque declara con
+    joint a uno que no cabe, se toma de ese marco (§5.2), y `taken` lo dice. La postura es la del modelo con las
+    articulaciones de ese marco en cero: la parte fija de un marco "joint". ConfigError si no se puede tomar: el [[frame]]
+    cambió parent, o el modelo no dice dónde está. Una raíz no está respecto a nada, y lo que sale de un topic no tiene
+    parte fija."""
     old = model.get(f.name)
     missing = [w for w in ("xyz", "giro") if w not in f.written]
-    if not f.override or old is None or not old.parent or not f.parent or f.kind == "topic" or not missing:
+    if old is None or not old.parent or not f.parent or f.kind == "topic" or not missing:
         return
     if f.parent not in names:
         return                                       # ese padre no existe: lo dice _Tree
-    pose = old.rest if old.kind == UNSUPPORTED else (old.translation, old.rotation)
+    own = [j.name for j in (source.joint_info if source is not None else ()) if j.frame == f.name]
+    # Un marco "joint" está medido con old.joint en cero; si imita a otra (<mimic>), esa es su líder, y no la suya
+    mine = old.kind == UNSUPPORTED or (old.rest is not None and f.kind == "joint" and f.joint in own)
+    pose = old.rest if mine else (old.translation, old.rotation)
     if f.parent != old.parent or pose is None:
         lacks = " ni ".join({"xyz": "xyz", "giro": "rpy_deg"}[w] for w in missing)
         at = f" ({old.place.removesuffix(': ')})" if old.place else ""
@@ -508,8 +526,7 @@ def _inherit(f: FrameConfig, model: dict[str, FrameConfig], names: set[str], sou
         else:
             f.rotation = value
         said.append(f"{what} del modelo {_numbers_text(text)}")
-    moved = [old.joint] if old.kind == "joint" else [j.name for j in (source.joint_info if source is not None else ())
-                                                     if j.frame == f.name]
+    moved = own if mine else [old.joint] if old.kind == "joint" else []
     zero = (f", con {_some(map(_q, moved))} en 0" if moved else ", con sus articulaciones en 0" if old.kind == UNSUPPORTED
             else ", donde empieza en el modelo" if old.kind == FREE else "")
     f.taken = f"{_clip(f.name, 80)}: {'; '.join(said)}{zero}"
@@ -650,8 +667,12 @@ def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[
     if source is not None:
         _check_joints_in_model(declared, joints, places, source)
     names = in_model | {f.name for f in declared}
+    known = tuple(known)
+    here = {x: {f.name for f in frames_of(declared, x)} for x in (profile, *known)}
     for f in declared:
-        _inherit(f, by_name, names, source)
+        if f.override or (f.kind == "joint" and f.name in by_name and
+                          _is_out(f, by_name, (n for x, n in here.items() if _runs_in(f.profiles, x)))):
+            _inherit(f, by_name, names, source)
     changed = [(f, _complete(f, by_name, source)) for f in declared if f.kind == "joint"]
     for x in (profile, *(p for p in known if p != profile)):
         tree = _Tree(declared, model, joints, topics, places, x, profile, source)
@@ -1043,7 +1064,7 @@ class _Tree:
 # --- El arranque ------------------------------------------------------------------------------------------------
 
 def taken_lines(frames: Sequence[FrameConfig]) -> list[str]:
-    """Para el arranque de agmen run: qué tomó del modelo cada [[frame]] con override que no lo escribió todo (§5.2)."""
+    """Para el arranque de agmen run: qué tomó del modelo cada [[frame]] que lo corrige y no lo escribió todo (§5.2)."""
     return [f"marco corregido, {f.taken}" for f in frames if f.taken]
 
 
