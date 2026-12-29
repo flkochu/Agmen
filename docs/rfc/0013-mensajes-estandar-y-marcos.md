@@ -988,6 +988,22 @@ menos uno.
 `[[topic]] name = "/odom"` con `frame`, aunque coincida, es un error que pide quitarlo: así
 no hay dos respuestas distintas.
 
+**`--play` con otra lista de articulaciones: `agmen run` no arranca.** Lo votó un consejo de
+tres agentes la noche del 2026-12-29, por delegación de Adán, que puede revertirlo: dos votos
+por no arrancar, y uno por no arrancar pero con una opción para seguir.
+
+- Los mensajes grabados son números en el orden de ese día. Declararles los nombres de hoy
+  es falso, y el hub no lo puede notar: un nodo leería cada número en otra articulación.
+- Se compara por topic, solo en los que se van a reproducir (también las entradas de un
+  `[[mux]]`, con la lista de su `command`), con todos los `/frames` de la grabación, y antes
+  de `before` y de los nodos. Otro número de articulaciones es error aunque no haya `/frames`.
+- El error da las dos listas y cómo seguir: usar el `robot.toml` de ese día, o
+  `--play-topic` con los demás topics. Una opción para seguir se puede agregar después;
+  quitarla sería difícil.
+- Una grabación sin `/frames` se reproduce con un aviso: no hay con qué comparar. Un topic que
+  ya no está en `[[joints]]` se reproduce declarando la lista de la grabación. Si solo cambian
+  los marcos, es un aviso.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |
