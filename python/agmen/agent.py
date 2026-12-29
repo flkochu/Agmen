@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -749,6 +750,34 @@ def join_diffs(machine: str, diffs: list[str], limit: int) -> str:
     return head + "; ".join(diffs[:shown]) + rest(shown) + tail
 
 
+def _look(text) -> str:
+    """Cómo se ve un texto ya limpio (_clean): la "é" de un carácter y la de dos (e + acento) se ven igual, y las marcas
+    sueltas no se ven."""
+    return "".join(c for c in unicodedata.normalize("NFC", _clean(text)) if not unicodedata.category(c).startswith("M"))
+
+
+def _apart(mine: str, theirs: str) -> str:
+    """En qué se distinguen dos textos distintos que en pantalla se ven iguales (la diferencia está después del corte, es
+    un carácter que no se ve…), para ponerlo tras los dos valores. Vacío si se ven distintos."""
+    if _look(mine) != _look(theirs):
+        return ""
+    for i, (x, y) in enumerate(zip(mine, theirs, strict=False), start=1):
+        if x != y:
+            return (f" (se distinguen en el carácter {i}: U+{ord(x):04X} en el suyo y U+{ord(y):04X} en el "
+                    f"tuyo)")
+    return f" (el suyo mide {len(mine)} caracteres y el tuyo {len(theirs)})"
+
+
+def _twin(name: str, others: dict[str, str], ours: bool, other: str = "otro") -> str:
+    """Para un nombre que solo está en un lado (`ours`: en el de esta computadora): si en el otro lado hay uno distinto que
+    se ve igual, lo dice (si no, parecería que sí está). `others`: {_look(nombre): nombre} del otro lado."""
+    twin = others.get(_look(name))
+    if twin is None:
+        return ""
+    where, note = ("tuyo", _apart(name, twin)) if ours else ("suyo", _apart(twin, name))
+    return f", y en el {where} hay {other} que se ve igual{note}"
+
+
 # ---------------------------------------------------------------------------
 # Los nombres y las ganancias de [[joints]], y los [[mux]] (RFC 0013 §5.1)
 # ---------------------------------------------------------------------------
@@ -1039,20 +1068,24 @@ def diff_muxes(profile: str, theirs: dict[str, MuxConfig], mine: dict[str, MuxCo
     ordena por prioridad, y dos con la misma no se aceptan (run.py y mux.py), así que nunca decide cuál va primero en
     el archivo. Una entrada que escucha lo mismo con otro nombre se dice así, no como una de más y otra de menos."""
     out = []
+    looks = [{_look(n): n for n in side} for side in (theirs, mine)]
     for name in dict.fromkeys([*theirs, *mine]):
         t, m = theirs.get(name), mine.get(name)
         mux = f"el [[mux]] '{_clean(name)}'"
         if t is None or m is None:
-            out.append(f"{mux} solo está en {'tu' if m is None else 'su'} robot.toml (en el perfil '{profile}')")
+            out.append(f"{mux} solo está en {'tu' if m is None else 'su'} robot.toml (en el perfil '{profile}')"
+                       + _twin(name, looks[m is None], t is None))
             continue
         if t.output != m.output:
-            out.append(f"{mux} escribe en '{_clean(m.output)}' en su robot.toml y en '{_clean(t.output)}' en el tuyo")
+            out.append(f"{mux} escribe en '{_clean(m.output)}' en su robot.toml y en '{_clean(t.output)}' en el tuyo"
+                       + _apart(m.output, t.output))
         if _millis(t.hold_ms) != _millis(m.hold_ms):
             out.append(f"{mux} tiene hold_ms = {_millis(m.hold_ms)} en su robot.toml y {_millis(t.hold_ms)} en el tuyo")
         if t.machine != m.machine:
             here, there = (f"tiene machine = \"{_clean(x.machine)}\"" if x.machine else "no tiene machine" for x in (m, t))
-            out.append(f"{mux} {here} en su robot.toml y {there} en el tuyo")
+            out.append(f"{mux} {here} en su robot.toml y {there} en el tuyo{_apart(m.machine, t.machine)}")
         ours, yours = {i[0]: i for i in m.inputs}, {i[0]: i for i in t.inputs}
+        in_looks = [{_look(n): n for n in side} for side in (yours, ours)]
         renamed = {i[1]: i for i in m.inputs if i[0] not in yours}   # las de aquí sin ese nombre allá, por lo que oyen
         for n, listen, priority in t.inputs:
             shown = f"la entrada '{_clean(n)}' del {mux[3:]}"
@@ -1060,15 +1093,19 @@ def diff_muxes(profile: str, theirs: dict[str, MuxConfig], mine: dict[str, MuxCo
             if other is None:
                 other = renamed.pop(listen, None)
                 if other is None:
-                    out.append(f"{shown} solo está en tu robot.toml")
+                    out.append(f"{shown} solo está en tu robot.toml{_twin(n, in_looks[1], False, 'otra')}")
                     continue
                 shown = f"la entrada de '{_clean(listen)}' del {mux[3:]}"
-                out.append(f"{shown} se llama '{_clean(other[0])}' en su robot.toml y '{_clean(n)}' en el tuyo")
+                out.append(f"{shown} se llama '{_clean(other[0])}' en su robot.toml y '{_clean(n)}' en el tuyo"
+                           + _apart(other[0], n))
             if listen != other[1]:
-                out.append(f"{shown} escucha '{_clean(other[1])}' en su robot.toml y '{_clean(listen)}' en el tuyo")
+                out.append(f"{shown} escucha '{_clean(other[1])}' en su robot.toml y '{_clean(listen)}' en el tuyo"
+                           + _apart(other[1], listen))
             if priority != other[2]:
-                out.append(f"{shown} tiene priority = {_clean(other[2])} en su robot.toml y {_clean(priority)} en el tuyo")
-        out += [f"la entrada '{_clean(i[0])}' del {mux[3:]} solo está en su robot.toml" for i in renamed.values()]
+                out.append(f"{shown} tiene priority = {_clean(other[2])} en su robot.toml y {_clean(priority)} en el tuyo"
+                           + _apart(str(other[2]), str(priority)))
+        out += [f"la entrada '{_clean(i[0])}' del {mux[3:]} solo está en su robot.toml"
+                + _twin(i[0], in_looks[0], True, "otra") for i in renamed.values()]
     return _first_diffs(out, MUX_DIFFS_MAX, "los [[mux]]")
 
 

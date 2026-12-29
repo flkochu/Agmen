@@ -1673,6 +1673,53 @@ class TestDiffMux(unittest.TestCase):
         self.assertEqual((len(out), out[-1]), (7, "y 14 diferencias más en los [[mux]]"))
         self.assertEqual(self.diff(g(7, 100), g(7, 200))[-1], "y 1 diferencia más en los [[mux]]")
 
+    def test_valores_que_se_ven_iguales_dicen_en_que_se_distinguen(self):
+        g, t = grupo_mux, "t" * 90
+        junta, suelta, nada_a, nada_b = "\u00e9", "e\u0301", "\u200b", "\u200c"
+
+        def ia(nombre="ia", topic="/cmd/ia", p=1):
+            return g([DOS_ENTRADAS[0], (nombre, topic, p)])
+        # (laptop, robot, lo que se ve igual, dónde)
+        casos = [
+            (g(output=f"/{t}1"), g(output=f"/{t}2"), "escribe en '/ttt", (92, "0032", "0031")),
+            (g(output=f"/a{nada_a}"), g(output=f"/a{nada_b}"), "escribe en '/a\ufffd'", (3, "200C", "200B")),
+            (g(output=f"/caf{junta}"), g(output=f"/caf{suelta}"), f"escribe en '/caf{suelta}'", (5, "0065", "00E9")),
+            (g(output="/a\ufe0f1"), g(output="/a1"), "escribe en '/a1'", (3, "0031", "FE0F")),
+            (ia(topic=f"/{t}1"), ia(topic=f"/{t}2"), "la entrada 'ia' del [[mux]] 'm' escucha", (92, "0032", "0031")),
+            (ia(nombre=f"i{nada_a}"), ia(nombre=f"i{nada_b}"), "la entrada de '/cmd/ia' del [[mux]] 'm' se llama 'i\ufffd'",
+             (2, "200C", "200B")),
+            (ia(p=10 ** 90 + 1), ia(p=10 ** 90 + 2), "tiene priority = 1000", (91, "0032", "0031")),
+        ]
+        for laptop, robot, dice, (i, suyo, tuyo) in casos:
+            with self.subTest(dice=dice):
+                out = self.diff(laptop, robot)
+                self.assertEqual(len(out), 1, out)
+                self.assertIn(dice, out[0])
+                self.assertTrue(out[0].endswith(f" en el tuyo (se distinguen en el carácter {i}: U+{suyo} en el suyo y "
+                                                f"U+{tuyo} en el tuyo)"), out[0])
+                self.assertFalse([c for c in out[0] if not c.isprintable()], repr(out[0]))
+                self.assertLess(len(out[0]), 400)
+        out = self.diff(g(output=f"/{t}"), g(output=f"/{t}tt"))   # uno empieza igual que el otro
+        self.assertTrue(out[0].endswith(" en el tuyo (el suyo mide 93 caracteres y el tuyo 91)"), out)
+        self.assertNotIn("distinguen", " ".join(self.diff(g(output="/camara"), g(output="/cámara"))), "se ven distintos")
+
+    def test_nombres_que_se_ven_iguales_y_estan_en_un_solo_lado(self):
+        g, t = grupo_mux, "m" * 90
+        out = self.diff(g(name=f"{t}1"), g(name=f"{t}2"))
+        corto = "m" * 80 + "…"
+        en = "(en el perfil 'real')"
+        difieren = "(se distinguen en el carácter 91: U+0032 en el suyo y U+0031 en el tuyo)"
+        self.assertEqual(out, [
+            f"el [[mux]] '{corto}' solo está en tu robot.toml {en}, y en el suyo hay otro que se ve igual {difieren}",
+            f"el [[mux]] '{corto}' solo está en su robot.toml {en}, y en el tuyo hay otro que se ve igual {difieren}"])
+        out = self.diff(g([("a\u200b", "/x", 1)]), g([("a\u200b", "/x", 1), ("a\u200c", "/y", 2)]))   # uno está en los dos
+        self.assertEqual(out, ["la entrada 'a\ufffd' del [[mux]] 'm' solo está en su robot.toml, y en el tuyo hay otra que "
+                               "se ve igual (se distinguen en el carácter 2: U+200C en el suyo y U+200B en el tuyo)"])
+        out = self.diff(g([("a\u200b", "/x", 1)]), g([("a\u200c", "/y", 1)]))
+        self.assertEqual([("en el suyo hay otra que se ve igual (se distinguen en el carácter 2: U+200C en el suyo" in o,
+                           "en el tuyo hay otra que se ve igual (se distinguen en el carácter 2: U+200C en el suyo" in o)
+                          for o in out], [(True, False), (False, True)], out)
+
     def test_nombres_raros_salen_limpios(self):
         raro = grupo_mux(name="x\\u001b[31m\\r\\nagmen", output="/a")
         for frase in self.diff(raro, "") + self.diff("", raro):
