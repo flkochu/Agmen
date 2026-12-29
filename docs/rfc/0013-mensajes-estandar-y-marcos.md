@@ -1047,7 +1047,8 @@ revisión halló marcos falsos sin aviso).**
   tercero pedía un error con los valores para copiar), y `agmen run` dice una vez qué se tomó.
   Antes, corregir solo la posición de una cámara inclinada le quitaba el giro sin avisar. Para
   dejarlo en cero se escribe `[0, 0, 0]`. Si cambia `parent` no se toma nada: el modelo lo
-  midió desde otro marco, y es un error que pide los dos.
+  midió desde otro marco, y es un error que pide los dos. Igual para un cuerpo que no cabe
+  y se declara con `joint`.
 
 **Foxglove (§3.10): detalles que votó el mismo consejo, 3 votos de 3 en todos.**
 
