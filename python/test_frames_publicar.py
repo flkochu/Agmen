@@ -951,6 +951,15 @@ class TestPublicador(ConHub):
         self.assertEqual(len(frames_pub.publishers()), 2)
         del otro
 
+    def test_el_que_ya_no_late_no_cuenta(self):
+        """El hub lo conserva unos segundos más: con la edad de su último latido se sabe que se fue."""
+        def ep(i, **kw):
+            return "ep", {"kind": "pub", "topic": "/frames", "id": str(i), **kw}
+        lineas = [ep(1, age="0.9"), ep(2, age="1.7"), ep(3), ep(4, age="0", kind="sub"), ep(5, age="0", topic="/x")]
+        with mock.patch.object(hub, "query", lambda *a, **k: lineas):
+            self.assertEqual([e["id"] for e in frames_pub.publishers()], ["1", "3"])
+            self.assertEqual([e["id"] for e in frames_pub.publishers(but="1")], ["3"])
+
     def test_cerrar(self):
         p = self.publicar()
         self.assertTrue(esperar(lambda: len(frames_pub.publishers()) == 1))
@@ -1044,6 +1053,68 @@ class TestReproduccion(ConHub):
             tree, (linea,), _ = self.plan(path, topics=["/pose"])
         self.assertIsNotNone(tree)
         self.assertIn("⚠ el /frames de la grabación no sirve: no se puede leer completo (chunk dañado)", linea)
+
+    def test_ningun_frames_grabado_sirve(self):
+        """Solo uno publica /frames: agmen run, con el de robot.toml; el reproductor deja de mandar el dañado."""
+        malo = msgs.FrameTree(frames=[msgs.Frame(name=f"m{i}") for i in range(2001)])
+        with tempfile.TemporaryDirectory() as d:
+            path = grabacion(os.path.join(d, "v.mcap"), malo, malo)
+            tree, (linea,), player = self.plan(path)
+            self.assertEqual(tree.version, arbol().version)
+            self.assertNotIn("/frames", player.topics)
+            self.assertIn("/patas/estado", player.topics)
+            self.assertIn("no sirve: trae un mensaje que no sirve (trae 2001 marcos y el máximo es 2000). Publico el árbol "
+                          "de robot.toml", linea)
+            tree, (linea,), player = self.plan(path, [])
+            self.assertEqual((tree, "/frames" in player.topics), (None, False))
+            self.assertIn("Robot.toml no declara", linea)
+            self.assertNotIn("/frames", self.plan(path, topics=["/frames"])[2].topics)
+            # uno sirve: manda la grabación, y lo que no sirve se dice
+            tree, lines, player = self.plan(grabacion(os.path.join(d, "w.mcap"), malo, arbol()))
+            self.assertEqual((tree, "/frames" in player.topics), (None, True))
+            self.assertIn("trae un mensaje que no sirve", lines[0])
+            self.assertIn("igual al de robot.toml", lines[1])
+
+    def test_marcos_malos_en_la_grabacion(self):
+        t = arbol()
+        t.frames.append(msgs.Frame(name="", parent="odom"))
+        with tempfile.TemporaryDirectory() as d:
+            tree, lines, _ = self.plan(grabacion(os.path.join(d, "v.mcap"), t))
+        self.assertIsNone(tree)
+        self.assertIn("trae cosas que no sirven (no uso el marco '': name está vacío", lines[0])
+        self.assertEqual(len(lines), 2)
+
+    def test_otro_nombre_de_robot_es_el_mismo_arbol(self):
+        otro = arbol()
+        otro.robot = "x"
+        otro.version = 9
+        _, lines, _ = self.plan(self.grabar([arbol(), otro]))
+        self.assertEqual(lines, ["marcos: manda el /frames de la grabación, igual al de robot.toml"])
+
+    def test_un_robot_toml_enorme(self):
+        """Más de 2000 marcos: nadie lo usaría, así que se dice en vez de publicarlo."""
+        muchos = [f'\n[[frame]]\nname = "m{i}"\n' for i in range(2001)]
+        tree, (linea,), _ = self.plan(None, muchos)
+        self.assertIsNone(tree)
+        self.assertEqual(linea, "⚠ no publico los marcos en /frames: el árbol de robot.toml trae 2001 marcos y el máximo es "
+                                "2000")
+
+    def test_solo_joints(self):
+        """Con solo [[joints]] también hay /frames: lo publica agmen run y robot.toml lo cuenta entre sus topics."""
+        from agmen import cli
+
+        cfg, dicho = cargar(MINIMO + TABLAS[3]), []
+        tree = cli._frames_for(cfg, mock.Mock(say=dicho.append))
+        self.assertEqual(([g.name for g in tree.joints], tree.frames, dicho), (["brazo"], [], []))
+        self.assertIn("/frames", cfg.topics_used())
+        self.assertNotIn("/frames", cargar(MINIMO).topics_used())
+        self.assertNotIn("/frames", cargar(MINIMO + TABLAS[3] + "\n[hub]\nenabled = false\n").topics_used())
+        self.assertIsNone(cli._frames_for(cargar(MINIMO), mock.Mock(say=dicho.append)))
+        with tempfile.TemporaryDirectory() as d:            # y con --play, lo mismo
+            player = play.Player(grabacion(os.path.join(d, "v.mcap"), topics=("/imu",)), paused=True, quiet=True)
+            tree, _ = cli._plan_play(cfg, mock.Mock(archivo="robot.toml", profile=None), player)
+            player.reader.close()
+        self.assertEqual([g.name for g in tree.joints], ["brazo"])
 
     def test_play_topic_sin_frames(self):
         path = self.grabar([arbol()], ["/frames", "/pose"])

@@ -212,7 +212,7 @@ class RobotConfig:
         out = {t.name for t in self.topics}
         out.update(x for j in self.joints for x in (j.state, j.command) if x)
         out.update(f.topic for f in self.frames if f.topic)
-        if self.hub and self.frames:
+        if self.hub and (self.frames or self.joints):
             out.add("/frames")               # lo publica agmen run (RFC 0013 §3.7)
         for m in self.muxes:
             out.update(x for x in [m.output, *(i[1] for i in m.inputs)] if x.startswith("/"))

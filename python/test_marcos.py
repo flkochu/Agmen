@@ -915,7 +915,8 @@ class TestSinMarcos(Caso):
         cfg = self.load(self.TEXTO)
         self.assertEqual(cfg.frames, [])
         self.assertEqual(cfg.topics[0].frame, "")
-        self.assertEqual(cfg.topics_used(), {"/imu", "/patas/estado", "/patas/cmd", "/a", "/b", "/mux/m"})
+        self.assertEqual(cfg.topics_used(), {"/imu", "/patas/estado", "/patas/cmd", "/a", "/b", "/mux/m",
+                                             "/frames"})             # el de sus [[joints]]
         self.assertEqual(len(joints_lines(cfg)), 1)
         self.assertEqual(self.load("frame = []\n" + self.TEXTO).frames, [])
 
