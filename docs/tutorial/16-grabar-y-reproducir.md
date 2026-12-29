@@ -96,8 +96,10 @@ examples/tutorial/grabaciones/agmen-2026-11-13_22-40-16.mcap  (487 kB, 27.7 s)
 - Si el grabador se cayó a la mitad (un corte de luz), se pierde como mucho el
   último segundo y el archivo se lee igual. `agmen info` te dice que le falta
   el índice y `agmen info --reparar` se lo vuelve a escribir. Si además tiene una
-  parte dañada, `--reparar` no toca tu grabación: guarda todo lo que se puede leer
-  en otro archivo al lado (`vuelta1-rescatada.mcap`) y te dice qué parte falta.
+  parte dañada, se lee solo hasta ahí, y Agmen te lo avisa al abrirla. Entonces
+  `--reparar` no toca tu grabación: guarda todo lo que se puede leer, también lo
+  que va después, en otro archivo al lado (`vuelta1-rescatada.mcap`) y te dice
+  qué parte falta.
 
 ## 3. Reprodúcela
 

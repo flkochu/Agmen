@@ -29,6 +29,7 @@ el resumen del final está dañado (su CRC no coincide): no se usa, y se avisa.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import heapq
 import inspect
 import mmap
@@ -42,6 +43,8 @@ import time
 import weakref
 import zlib
 from dataclasses import dataclass, field
+
+from ._shell import shell_command
 
 MAGIC = b"\x89MCAP0\r\n"
 
@@ -139,6 +142,15 @@ class ChunkInfo:
     channels: set[int] = field(default_factory=set)
     compression: str = ""
     index: dict[int, int] = field(default_factory=dict)   # canal → dónde está su MessageIndex (vacío = no se sabe)
+
+
+def when(t: int, start: int) -> str:
+    """12.3 s (14:05:09): del principio de la grabación, y la hora si se grabó con el reloj real."""
+    text = f"{(t - start) / 1e9:.1f} s"
+    if t > 10**18:                             # más de 31 años desde 1970: no es un reloj simulado
+        with contextlib.suppress(ValueError, OverflowError, OSError):      # una hora imposible (el archivo está dañado)
+            text += datetime.datetime.fromtimestamp(t / 1e9).strftime(" (%H:%M:%S)")
+    return text
 
 
 def _str(value: str) -> bytes:
@@ -515,6 +527,7 @@ class Reader:
         self._salvage = salvage
         self.summary_damaged = False
         self.gaps: list[tuple[int, int]] = []
+        self.extended = 0                  # con salvage: bloques con datos de más, que esta versión no entiende
         self.scanned: dict[int, int] = {}  # canal → cuántos mensajes se vieron al recorrerlo
         self.indexed: list[ChunkInfo] | None = None        # con salvage: los bloques que decía el índice
         self._data_end = len(self._b)
@@ -526,9 +539,8 @@ class Reader:
                     self._scan(salvage)
             else:
                 self._scan(salvage)
-                if self.summary_damaged and self.truncated and not salvage:
-                    self._warn_damaged("además hay una parte dañada en medio, y solo se lee hasta ahí. Qué hacer: agmen info "
-                                       "--reparar rescata lo que sigue en otro archivo, sin tocar este")
+                if self.damaged and not salvage:
+                    self._warn_damaged(self._damaged_text())
         except BaseException as e:
             self._close_on_error(e)
             raise
@@ -629,6 +641,17 @@ class Reader:
                 _told_damaged.clear()
             _told_damaged.add(key)
         print(f"[agmen] ⚠ {name}: {text}", file=sys.stderr, flush=True)
+
+    def _damaged_text(self) -> str:
+        """Una parte dañada, y sin índice para saltársela: hasta dónde se lee, y qué hacer."""
+        end = [c.message_end_time for c in self.chunks]
+        start = [c.message_start_time for c in self.chunks]
+        for pos in self._loose:
+            end.append(_U64.unpack_from(self._b, pos + 15)[0])
+            start.append(end[-1])
+        until = f"se lee hasta {when(max(end), min(start))}, y lo que sigue no" if end else "no se lee ningún mensaje"
+        what = (shell_command("agmen", "info", "--reparar", self.path) if self.path else "agmen info --reparar")
+        return f"tiene una parte dañada: {until}. Para rescatar lo demás en otro archivo, sin tocar este: {what}"
 
     def _check_open(self) -> None:
         if self._closed:
@@ -785,7 +808,12 @@ class Reader:
                 if rec is None:
                     raise McapError("registro cortado o dañado")
                 self._scan_record(pos, *rec, salvage)
-                pos = rec[2]
+                end = self._chunk_end(pos) if salvage and rec[0] == OP_CHUNK else rec[2]
+                if end != rec[2]:              # se lee bien, pero al reescribirlo lo que le sobra se perdería
+                    self.extended += 1
+                    if self._starts_record(rec[2]) or not self._starts_record(end):
+                        end = rec[2]           # campos de más; si no, el dañado es el largo, y ahí siguen otros registros
+                pos = end
                 continue
             except MissingPackage:
                 raise                      # no está dañado: con el paquete se lee entero
@@ -800,9 +828,8 @@ class Reader:
             if len(b) - pos >= 9 and b[pos] == OP_CHUNK:
                 ends.append(self._chunk_end(pos))      # el largo de sus datos también dice dónde termina
             for skip in ends:
-                after = self._record_at(skip) if skip is not None else None
-                if skip == len(b) or after is not None and OP_HEADER <= after[0] <= OP_DATA_END:
-                    break                  # es creíble: lo que sigue es un registro
+                if skip is not None and self._starts_record(skip):
+                    break                  # es creíble
             else:
                 skip = self._next_chunk(pos + 1)
             self.gaps.append((pos, len(b) if skip is None else skip))
@@ -884,7 +911,13 @@ class Reader:
         op, n = _REC.unpack_from(b, pos)
         if op != OP_CHUNK or len(b) - pos < 9 + 28 + 4 + 4 + 8:
             return OP_HEADER <= op <= OP_DATA_END
-        return self._chunk_end(pos) == pos + 9 + n     # dice dos veces cuánto mide: si no coinciden, está dañado
+        end = self._chunk_end(pos)                 # dice dos veces cuánto mide: si no coinciden, está dañado
+        return end is not None and len(b) < end <= pos + 9 + n
+
+    def _starts_record(self, pos: int) -> bool:
+        """¿En `pos` puede empezar un registro, o termina bien el archivo?"""
+        rec = self._record_at(pos)
+        return pos == len(self._b) or rec is not None and OP_HEADER <= rec[0] <= OP_DATA_END
 
     def _chunk_end(self, pos: int) -> int | None:
         """Dónde termina el bloque que empieza en `pos`, según el largo de sus datos."""
@@ -901,7 +934,7 @@ class Reader:
         for m in _CHUNK_HEAD.finditer(self._b, pos):
             start = m.start()
             rec = self._record_at(start)
-            if rec is None or self._chunk_end(start) != rec[2]:
+            if rec is None or (self._chunk_end(start) or rec[2] + 1) > rec[2]:
                 continue
             try:
                 for _ in self._chunk_records(self._chunk_info(start, *rec[1:])):
@@ -931,7 +964,9 @@ class Reader:
         comp = c.string()
         data = c.take(c.u64())
         decompress = _need(comp)[1] if comp else None
-        if c.p != c.end:           # p. ej. ceros desde medio encabezado: parecería un bloque vacío y sano
+        # Un hueco de ceros desde medio encabezado parecería un bloque vacío y sano. Que solo sobren bytes está bien: MCAP
+        # deja agregarle campos al final de un registro.
+        if not data and c.p != c.end:
             raise McapError("el chunk está dañado: sus datos no miden lo que mide el registro")
         if comp:
             if size > 1 << 34:
@@ -1125,7 +1160,8 @@ def repair_in_place(path) -> dict:
 
     Devuelve {"messages", "output": dónde quedó (None = no le faltaba nada),
     "replaced", "unread": bytes sin leer, "orphans": mensajes que no se sabe de
-    qué topic son, "missing": [(log_time antes, log_time después)] de cada hueco
+    qué topic son, "extended": bloques con datos de más, que esta versión no
+    entiende, "missing": [(log_time antes, log_time después)] de cada hueco
     (None = no se sabe) y "start": log_time del primer mensaje}."""
     path = os.path.realpath(path)
     tmp = None
@@ -1135,7 +1171,7 @@ def repair_in_place(path) -> dict:
         orphans = sum(n for cid, n in r.scanned.items() if cid not in r.channels)
         total = sum(r.scanned.values()) - orphans
         st = r.statistics or {"message_count": total, "message_start_time": None}
-        whole = not r.gaps and not orphans and total >= st["message_count"]
+        whole = not r.gaps and not orphans and not r.extended and total >= st["message_count"]
         starts = sorted(r.chunks, key=lambda c: c.start)
         missing = []
         for a, b in r.gaps:
@@ -1143,7 +1179,7 @@ def repair_in_place(path) -> dict:
             after = [c.message_start_time for c in starts if c.start >= b][:1]
             missing.append((last[0] if last else None, after[0] if after else None))
         out = {"messages": total, "output": None, "replaced": False, "unread": sum(b - a for a, b in r.gaps),
-               "orphans": orphans, "missing": missing,
+               "orphans": orphans, "extended": r.extended, "missing": missing,
                "start": min((c.message_start_time for c in starts), default=None)}
 
         def seen(chunks):

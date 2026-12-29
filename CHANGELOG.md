@@ -371,6 +371,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   - La grabación conserva su compresión y el orden en que llegaron los mensajes.
 - **Abrir una grabación comprimida sin su paquete ya da siempre el error que dice cuál
   instalar.** Antes, si además estaba cortada, parecía que no traía mensajes.
+- **Una grabación sin índice y con una parte dañada ya lo avisa al abrirla**, con `agmen play`,
+  `agmen run --play`, `agmen export`, `agmen web`, `Recording` y en el panel: hasta qué hora se
+  lee y cómo rescatar lo demás. Antes se detenían ahí sin decir nada.
 - **Un hueco de ceros en una grabación (se fue la luz) ya no se lee como un bloque vacío.** Si
   empezaba en el encabezado de un bloque, sus mensajes faltaban sin que nadie lo dijera; ahora
   ese bloque está dañado, también en el panel.

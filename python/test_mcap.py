@@ -284,7 +284,7 @@ class TestResumenDanado(unittest.TestCase):
             tercero = sorted(c.start for c in r.chunks)[2]
         self.escribe((self.inicio + 20, b"\xff"), (tercero + 100, bytes([self.full[tercero + 100] ^ 1])))
         dice = self.leer()[3]
-        self.assertEqual((dice.count("\n"), dice.count("además hay una parte dañada en medio, y solo se lee hasta ahí")), (2, 1), dice)
+        self.assertEqual((dice.count("\n"), dice.count("tiene una parte dañada: se lee hasta ")), (2, 1), dice)
 
     def test_reparar(self):
         sana = self.leer()[0]
@@ -397,11 +397,10 @@ class TestReparar(unittest.TestCase):
                 os.remove(self.otra)
                 os.remove(self.otra.replace("rescatada", "rescatada-2"))
                 dice = self.info(reparar=False)[1]
-                if danos == (self.cortada,):
-                    self.assertIn("hay una parte dañada, y esto es solo lo que se lee antes", dice)
+                if danos:                      # sano, el índice no deja verlo hasta leer ese bloque
+                    self.assertRegex(dice, rf"tiene una parte dañada: se lee hasta {antes / 100:.1f} s \(\d\d:\d\d:\d\d\), y lo que sigue "
+                                           r"no\. Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar ")
                     self.assertNotIn("le falta el índice", dice)
-                if danos == (self.indice,):
-                    self.assertIn("rescata lo que sigue en otro archivo, sin tocar este", dice)
 
     def test_el_largo_de_un_bloque_danado(self):
         """Parece un final cortado (el registro no cabe), y después hay bloques buenos: no lo es."""
@@ -658,6 +657,95 @@ class TestReparar(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("cambió mientras lo leía (¿se sigue grabando?)", dice)
         self.intacta()
+
+    def test_quien_la_lea_lo_avisa(self):
+        """Sin índice, la lectura para en lo dañado: lo dicen Recording, agmen play, export… una vez por archivo. Si solo le falta el
+        final (o nada), no hay parte dañada que avisar."""
+        from agmen import play
+
+        for abre in (_mcap.Reader, agmen.Recording, lambda p: play.Player(p)):
+            for dano, avisos in (((), 0), ((self.cortada,), 0), ((self.cortada, lambda: self.bloque(12)), 1)):
+                with self.subTest(abre=abre, avisos=avisos):
+                    self.graba()
+                    for d in reversed(dano):
+                        d()
+                    self.escribe()
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        for _ in range(2):
+                            x = abre(self.path)
+                            getattr(x, "reader", x).close()
+                    self.assertEqual(err.getvalue().count("tiene una parte dañada: se lee hasta 1.2 s, y lo que sigue no"), avisos, err.getvalue())
+                    self.assertEqual(err.getvalue().count("\n"), avisos, err.getvalue())
+
+    def con_campos_de_mas(self, k, mas=b"\x05\0\0\0campo"):
+        """El bloque k, como lo escribiría una versión futura de MCAP: con un campo nuevo al final. Sin índice."""
+        inicio, largo, _ = self.bloques[k]
+        self.datos[inicio + 1:inicio + 9] = struct.pack("<Q", largo - 9 + len(mas))
+        self.datos[inicio + largo:inicio + largo] = mas
+
+    def test_un_bloque_con_campos_de_mas(self):
+        """MCAP lo permite: se lee sin aviso. Al reescribirlo, ese campo se perdería: --reparar no lo reemplaza."""
+        for comp in COMPRESSIONS:
+            for k in (12, 0, -1):
+                with self.subTest(comp, k=k):
+                    self.graba(comp)
+                    self.con_campos_de_mas(k)
+                    del self.datos[self.fin:]                  # el índice apunta a donde estaban antes
+                    self.escribe()
+                    with contextlib.redirect_stderr(io.StringIO()) as err, _mcap.Reader(self.path) as r:
+                        self.assertEqual([m.sequence for m in r.messages()], list(range(252)))
+                        self.assertFalse(r.damaged)
+                    self.assertEqual(err.getvalue(), "")
+                    code, dice = self.info()
+                    self.assertEqual(code, 1)
+                    self.assertIn("trae datos de más que esta versión de Agmen no entiende, y al reescribirla se perderían, y no la toqué. "
+                                  "Rescaté 252 mensajes", dice)
+                    self.assertNotIn("dañada", dice)
+                    self.assertNotIn("falta", dice)
+                    self.intacta("vuelta-rescatada.mcap")
+                    os.remove(self.otra)
+        self.graba()                                           # y se encuentra al buscar después de uno dañado
+        self.con_campos_de_mas(-1)
+        self.datos[self.bloques[-2][0]:self.bloques[-2][0] + 100] = bytes(100)
+        del self.datos[self.fin:]
+        self.escribe()
+        self.info()
+        self.assertEqual(self.numeros(self.otra)[0][-len(self.bloques[-1][2]):], self.bloques[-1][2])
+        os.remove(self.otra)
+        self.graba()                                           # y cortado a la mitad de un bloque así: le falta el final
+        self.con_campos_de_mas(-1)
+        self.cortada()
+        self.extra = ({}, [])
+        self.assertEqual(self.info()[0], 0)
+        self.assertEqual(self.numeros(self.path)[0], [n for b in self.bloques[:-1] for n in b[2]])
+
+    def test_el_largo_alcanza_a_otros_registros(self):
+        """El largo dañado de un bloque se traga los registros de después: no son campos de más, y no se pierden callados."""
+        self.graba()
+        self.cortada()
+        inicio, largo, _ = self.bloques[12]
+        self.datos[inicio + 1:inicio + 9] = struct.pack("<Q", largo - 9 + 7000)
+        self.extra = ({}, [])
+        self.assertEqual(self.info()[0], 1)
+        self.intacta("vuelta-rescatada.mcap")
+        self.assertEqual(self.numeros(self.otra)[0], [n for b in self.bloques[:-1] for n in b[2]])
+
+    def test_huecos_de_512_bytes(self):
+        """Un sector en ceros en cualquier lugar: si falta algún mensaje, se dice."""
+        for comp in COMPRESSIONS:
+            self.graba(comp)
+            sana = bytes(self.datos)
+            for con_indice in (True, False):
+                callados = 0
+                for donde in [*range(100, self.fin - 512, 331), *(b[0] + k for b in self.bloques[1:4] for k in range(60))]:
+                    self.datos = bytearray(sana if con_indice else sana[:self.fin])
+                    self.datos[donde:donde + 512] = bytes(512)
+                    try:
+                        with contextlib.redirect_stderr(io.StringIO()), _mcap.Reader(bytes(self.datos)) as r:
+                            callados += sum(1 for _ in r.messages()) < 252 and not r.damaged
+                    except _mcap.McapError:
+                        pass
+                self.assertEqual(callados, 0, (comp, con_indice))
 
     def test_ceros_desde_medio_encabezado(self):
         """Un hueco que empieza en el tamaño del bloque: parecía un bloque vacío y sano, y sus mensajes faltaban callados."""

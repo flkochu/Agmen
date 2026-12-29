@@ -1521,6 +1521,9 @@ class TestGrabacion(EnVivo):
                     x = r.transform.translation.x
                     self.assertTrue(3 < x < 19, x)
                     dice = self.err.getvalue().strip("\0")
+                    if "dañad" in por:                 # lo del lector, para quien no use Frames
+                        self.assertIn("r.mcap: tiene una parte dañada: se lee hasta ", dice)
+                        dice = dice[dice.index("\n") + 1:]
                     self.assertEqual(dice.count("\n"), 1, dice)
                     self.assertRegex(dice, re.escape(f"⚠ no se puede leer r.mcap completa ({por}). Se lee bien hasta t = ") +
                                      r"\d\.\d00 s, y contesto solo con eso")

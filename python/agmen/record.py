@@ -718,14 +718,13 @@ def _repair(path: str) -> int:
         return 0
 
     def when(t: int) -> str:
-        text = f"{(t - got['start']) / 1e9:.1f} s"                         # del principio de la grabación
-        if t > 10**18:                                                     # reloj real: también la hora
-            text += datetime.datetime.fromtimestamp(t / 1e9).strftime(" (%H:%M:%S)")
-        return text
+        return _mcap.when(t, got["start"])
 
     holes = [("desde " + (when(a) if a is not None else "el principio")) + (f" hasta {when(b)}" if b is not None else " hasta el final")
              for a, b in got["missing"]]
-    print(f"[agmen] ⚠ {path} tiene una parte dañada, y no la toqué. Rescaté {got['messages']} mensajes en {got['output']}",
+    why = "tiene una parte dañada" if holes or got["orphans"] or not got["extended"] else (
+        "trae datos de más que esta versión de Agmen no entiende, y al reescribirla se perderían")
+    print(f"[agmen] ⚠ {path} {why}, y no la toqué. Rescaté {got['messages']} mensajes en {got['output']}",
           file=sys.stderr)
     if holes:
         more = f", y {len(holes) - 5} partes más" if len(holes) > 5 else ""
@@ -733,9 +732,10 @@ def _repair(path: str) -> int:
     if got["orphans"]:
         print(f"  {got['orphans']} mensajes no se pudieron rescatar: lo que dice de qué topic son está en la parte dañada",
               file=sys.stderr)
-    if not holes and not got["orphans"]:
+    if not holes and not got["orphans"] and not got["extended"]:
         print("  su índice dice que había más mensajes, y no los encontré", file=sys.stderr)
-    print("  Si tienes otra copia de la grabación, úsala: ahí puede estar lo que falta", file=sys.stderr)
+    if holes or got["orphans"] or not got["extended"]:
+        print("  Si tienes otra copia de la grabación, úsala: ahí puede estar lo que falta", file=sys.stderr)
     return 1
 
 
@@ -786,10 +786,7 @@ def cmd_info(args) -> int:
         print("  sin pérdidas")
     if d["attachments"]:
         print(f"  adjuntos: {', '.join(d['attachments'])}")
-    if d["damaged"] and not d["summary_damaged"]:               # el índice dañado ya lo dijo el lector
-        print(f"  ⚠ hay una parte dañada, y esto es solo lo que se lee antes. Para rescatar también lo que sigue, en otro "
-              f"archivo: {shell_command('agmen', 'info', '--reparar', path)}")
-    elif not d["complete"] and not d["summary_damaged"]:
+    if not d["complete"] and not d["summary_damaged"] and not d["damaged"]:        # lo dañado ya lo dijo el lector
         print(f"  ⚠ le falta el índice (el grabador no cerró el archivo). Se lee igual; para "
               f"arreglarlo: {shell_command('agmen', 'info', '--reparar', path)}")
     return 0

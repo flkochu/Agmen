@@ -14,7 +14,8 @@
 // Chunks sin comprimir o con lz4. Los de zstd los descomprime `agmen web` (el
 // navegador no trae zstd). Sin el índice (el grabador se cayó) se lee todo de
 // principio a fin, hasta el último chunk completo, como agmen info. Lo mismo si
-// el índice está dañado (su CRC no coincide): `damaged` lo dice.
+// el índice está dañado (su CRC no coincide): `damaged` lo dice. Y `broken`, si
+// se paró en una parte dañada y no solo le falta el final (como Reader.damaged en Python).
 //
 // Sin dependencias. Funciona en el navegador (global `AgmenMcap`) y en Node (require).
 (function (root, factory) {
@@ -31,6 +32,7 @@
   const FOOTER_LEN = 1 + 8 + 20;              // opcode, largo, summary_start, summary_offset_start, crc
   const CACHE_BYTES = 192 * 1024 * 1024;      // chunks ya leídos que se guardan (los más recientes)
   const MAX_SUMMARY = 64 * 1024 * 1024;       // un resumen de verdad mide KB (unos 100 bytes por chunk)
+  const PIECE = 1024 * 1024;                  // de cuánto en cuánto se busca en una parte dañada
   const MAX_CHUNK = 2 ** 31 - 1;              // lo más que se aparta para un chunk descomprimido
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });   // (un U+FEFF al principio se queda, como en Python)
 
@@ -182,6 +184,12 @@
     };
   }
 
+  /** Dónde termina el bloque que empieza en `i`, según el largo de sus datos (Infinity si no se entiende). */
+  function chunkEnd(b, i) {
+    const c = new Cursor(b, i + 9 + 28);
+    try { c.str(); const n = Number(c.u64()); return c.pos + n; } catch (e) { return Infinity; }
+  }
+
   // ---------------- la grabación ----------------
   class Recording {
     constructor(source) {
@@ -195,6 +203,7 @@
       this.metadata = [];           // [{ name, values }]
       this.complete = false;        // ¿trae el resumen (índice)?
       this.truncated = false;       // ¿se cortó a la mitad?
+      this.broken = false;          // ¿se paró en una parte dañada? (no solo le falta el final)
       this.damaged = false;         // ¿el resumen está dañado? Entonces no se usa: se lee todo
       this._cache = new Map(); this._cacheBytes = 0;
     }
@@ -290,9 +299,9 @@
       while (pos + 9 <= size) {
         const h = await this.source.read(pos, Math.min(9 + 64, size - pos));
         const c = new Cursor(h), op = c.u8(), n = Number(c.u64());
-        if (pos + 9 + n > size) { this.truncated = true; break; }      // cortado a la mitad
+        if (pos + 9 + n > size) { await this._stop(pos, op, n); break; }      // cortado a la mitad
         if ((op === OP.DATA_END && n === 4) || (op === OP.FOOTER && n === 20)) break;
-        if (op === 0 || op === OP.DATA_END || op === OP.FOOTER) { this.truncated = true; break; }   // ceros, o dañado
+        if (op === 0 || op === OP.DATA_END || op === OP.FOOTER) { await this._stop(pos, op, n); break; }   // ceros, o dañado
         if (op === OP.CHUNK) {
           let chunk;
           try {
@@ -302,7 +311,7 @@
             await this._chunkMessages(chunk);
           } catch (e) {
             if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
-            this.truncated = true; break;                                // dañado: hasta aquí
+            await this._stop(pos, op, n); break;                         // dañado: hasta aquí
           }
           this.chunks.push(chunk);
         } else if (op === OP.SCHEMA || op === OP.CHANNEL || op === OP.METADATA) {
@@ -316,6 +325,41 @@
         pos += 9 + n;
       }
       await this._countFromChunks();
+    }
+
+    /** No se pudo leer lo que hay en `pos`. ¿Es solo un final sin terminar, o hay algo dañado? Las reglas de _is_unfinished (Python). */
+    async _stop(pos, op, n) {
+      this.truncated = true;
+      const size = this.size, left = size - pos;
+      const tail = await this.source.read(size - MAGIC.length, MAGIC.length);
+      if (MAGIC.every((x, i) => tail[i] === x) || await this._chunkAfter(pos + 1)) { this.broken = true; return; }
+      if (pos + 9 + n <= size) {                 // cabe entero, y no se puede leer: solo se perdonan los ceros hasta el final
+        this.broken = op !== 0;
+        for (let p = pos; p < size && !this.broken; p += PIECE) {
+          this.broken = (await this.source.read(p, Math.min(PIECE, size - p))).some((x) => x !== 0);
+        }
+      } else if (op !== OP.CHUNK || left < 9 + 28 + 4 + 4 + 8) this.broken = op < OP.HEADER || op > OP.DATA_END;
+      else {                                     // dice dos veces cuánto mide: si no coinciden, está dañado
+        const end = chunkEnd(await this.source.read(pos, Math.min(left, 256)), 0);
+        this.broken = end <= left || end > 9 + n;
+      }
+    }
+
+    /** ¿Hay un bloque que se pueda leer desde `from`? Se busca byte por byte (solo se llama si algo no se pudo leer). */
+    async _chunkAfter(from) {
+      for (let p = from; p < this.size; p += PIECE) {
+        const b = await this.source.read(p, Math.min(PIECE + 64, this.size - p));
+        const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+        for (let i = b.indexOf(OP.CHUNK); i >= 0 && i < PIECE; i = b.indexOf(OP.CHUNK, i + 1)) {
+          if (i + 9 + 28 + 4 > b.length) break;
+          const length = 9 + Number(v.getBigUint64(i + 1, true));
+          if (v.getUint32(i + 37, true) > 4 || p + i + length > this.size || !(chunkEnd(b, i) <= i + length)) continue;
+          try { await this._records({ start: p + i, length }); return true; } catch (e) {
+            if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
+          }
+        }
+      }
+      return false;
     }
 
     async _countFromChunks() {
@@ -340,8 +384,9 @@
       c.u64(); c.u64();
       const size = c.num(), crc = c.u32(), comp = c.str(), n = c.num();
       let rec = c.take(n);
-      // p. ej. ceros desde medio encabezado: parecería un bloque vacío y sano
-      if (c.pos !== c.end) throw new McapError("el chunk está dañado: sus datos no miden lo que mide el registro");
+      // Un hueco de ceros desde medio encabezado parecería un bloque vacío y sano. Que solo sobren bytes está bien: MCAP deja
+      // agregarle campos al final de un registro.
+      if (n === 0 && c.pos !== c.end) throw new McapError("el chunk está dañado: sus datos no miden lo que mide el registro");
       if (size > MAX_CHUNK) throw new McapError("el chunk dice medir más de 2 GiB: está dañado");
       if (comp === "lz4") {
         if (size > n * 255 + 1024) throw new McapError("lz4: el chunk dice medir más de lo que cabe: está dañado");
