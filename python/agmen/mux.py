@@ -63,7 +63,7 @@ import collections.abc
 import math
 import os
 import re
-import selectors
+import select
 import struct
 import sys
 import threading
@@ -117,6 +117,9 @@ def is_joint_command(root: schema.Struct) -> bool:
 
 NONFINITE_MAX_WARNINGS = 8     # avisos de valor no finito por entrada, uno por campo (un tipo puede tener cientos)
 
+WAIT_S = 0.05            # lo más que espera cada vuelta de run(): así ve a tiempo que la activa se calló
+RETRY_S = 0.02           # si no se pudo esperar a todas juntas, cada cuánto se revisan una por una
+DRAIN_MAX = 64           # mensajes que se leen de una entrada por vuelta: la que inunda no retrasa a las demás
 STATE_EVERY_S = 1.0      # el estado se repite cada segundo: quien llega tarde lo sabe en ~1 s
 
 
@@ -154,7 +157,8 @@ class Mux:
         self.output = output
         self.hold = hold_ms / 1000.0
         self.log = log
-        self.sel = selectors.DefaultSelector()
+        self._wait_warned = False
+        self._unreadable_inputs: set[str] = set()   # entradas que el sistema no deja leer, ya avisadas
         self.rx: dict[str, RawSubscriber] = {}
         for inp in self.inputs:
             try:
@@ -166,7 +170,6 @@ class Mux:
             except ValueError as e:   # (el registro con la lista no cabe en un datagrama: lo dice el texto)
                 self.close()
                 raise ValueError(f"la entrada '{inp.name}': {e}") from None
-            self.sel.register(rx._sock, selectors.EVENT_READ, inp)
             self.rx[inp.name] = rx
         # Salida: a un topic (se registra en el hub al conocer el tipo) o a una dirección.
         try:
@@ -468,6 +471,79 @@ class Mux:
         self.forwarded[inp.name] += 1
         return True
 
+    def _ready(self, stop: threading.Event, pending: list[MuxInput]) -> list[MuxInput]:
+        """Espera hasta WAIT_S y devuelve las entradas que tienen algo que leer, la más importante primero. Con
+        `pending` (las que se quedaron a medias) no espera, y las incluye.
+
+        Los sockets se piden en cada vuelta y nunca se guardan: cambian mientras el mux corre (cuando el hub pasa a
+        modo red, cada entrada abre otros y cierra los de antes; RFC 0011 §2), y las conexiones TCP van y vienen."""
+        socks = [s for rx in self.rx.values() for s in rx.filenos()]
+        try:
+            ready, _, _ = select.select(socks, [], [], 0 if pending else WAIT_S)
+        except (OSError, ValueError) as e:
+            return self._ready_one_by_one(stop, pending, len(socks), e)
+        if not ready:
+            return pending
+        return [inp for inp in self.inputs
+                if inp in pending or any(s in ready for s in self.rx[inp.name].filenos())]
+
+    def _ready_one_by_one(self, stop: threading.Event, pending: list[MuxInput], n: int,
+                          why: Exception) -> list[MuxInput]:
+        """select() no pudo con todos los sockets juntos: se pregunta por cada entrada, con una pausa. Hay dos casos:
+        - Windows: select() acepta a lo más 512 sockets por llamada. Una por una sí se puede: todas se leen.
+        - Linux y macOS: select() no acepta un descriptor de 1024 o más. La entrada que tiene uno así tampoco se
+          puede leer sola (RawSubscriber también usa select()): queda sorda y se dice. Las demás siguen.
+        (Al cerrar también se llega aquí, con los sockets ya cerrados: no se dice nada.)"""
+        if stop.is_set() or (not pending and stop.wait(RETRY_S)):
+            return []
+        found: list[MuxInput] = []
+        unreadable: list[tuple[str, Exception]] = []
+        for inp in self.inputs:
+            try:
+                if select.select(self.rx[inp.name].filenos(), [], [], 0)[0] or inp in pending:
+                    found.append(inp)
+            except (OSError, ValueError) as e:
+                unreadable.append((inp.name, e))
+        if stop.is_set():
+            return []
+        new = [(name, e) for name, e in unreadable if name not in self._unreadable_inputs]
+        if new:
+            self._unreadable_inputs.update(name for name, _ in new)
+            names = [f"'{name}'" for name, _ in new]
+            shown = ", ".join(names) if len(names) <= 4 else f"{len(names)} entradas (abajo, cuáles)"
+            rest = ("Las demás entradas siguen" if len(unreadable) < len(self.inputs)
+                    else "No queda ninguna entrada que pueda leer: este mux no reenvía nada")
+            self.log(f"⚠ no puedo leer {shown}: lo que manden NO llega a '{self.output}' ({new[0][1]}). Este mux "
+                     f"tiene demasiadas conexiones abiertas para este sistema ({n} sockets en {len(self.inputs)} "
+                     f"entradas; en Linux y macOS no se puede leer un descriptor de 1024 o más). {rest}. Reparte las "
+                     f"entradas en varios [[mux]] y reinicia el robot")
+            if len(names) > 4:                      # todas, con su nombre, de 8 en 8
+                for k in range(0, len(names), 8):
+                    self.log(f"⚠ no puedo leer: {', '.join(names[k:k + 8])}")
+        elif not unreadable and not self._wait_warned:
+            self._wait_warned = True
+            self.log(f"⚠ no pude esperar a las {len(self.inputs)} entradas a la vez ({n} sockets: {why}): las reviso "
+                     f"una por una cada {RETRY_S * 1000:.0f} ms. Todas se leen, pero con más retraso y más CPU. Si te "
+                     f"estorba, repártelas en varios [[mux]]")
+        return found
+
+    def _drain(self, inp: MuxInput) -> bool:
+        """Lee lo que ya llegó a `inp`, hasta DRAIN_MAX mensajes. True si puede quedar más, que se lee en la vuelta
+        siguiente, en orden: llegó al tope, o hubo un error (pudo llegar por TCP junto con comandos buenos, que ya
+        no están en el socket: select() no avisaría de ellos). Cada error gasta lo que lo causó (el datagrama, o la
+        conexión, que se cierra): no se repite solo."""
+        rx = self.rx[inp.name]
+        for _ in range(DRAIN_MAX):
+            try:
+                got = rx.receive_raw(0)     # (el control del hub lo procesa rx)
+            except wire.WireError as e:
+                self._error(inp, str(e))
+                return True
+            if got is None:
+                return False
+            self.handle(inp, got[0], time.monotonic())
+        return True
+
     def run(self, stop: threading.Event) -> None:
         names = ", ".join(f"{i.name}={i.listen} (prioridad {i.priority})" for i in self.inputs)
         self.log(f"entradas: {names} → salida {self.output} · soltar el mando tras {self.hold * 1000:.0f} ms")
@@ -479,19 +555,9 @@ class Mux:
         if self.state_pub is not None:
             self.log(f"quién manda: en {self.state_pub.topic} (agmen.msgs.MuxEstado)")
             self.publish_state(time.monotonic())
+        pending: list[MuxInput] = []          # las que se quedaron a medias: se sigue sin esperar
         while not stop.is_set():
-            for key, _ in self.sel.select(timeout=0.05):
-                inp: MuxInput = key.data
-                rx = self.rx[inp.name]
-                while True:   # vaciar todo lo que haya llegado (el control del hub lo procesa rx)
-                    try:
-                        got = rx.receive_raw(0)
-                    except wire.WireError as e:
-                        self._error(inp, str(e))
-                        break
-                    if got is None:
-                        break
-                    self.handle(inp, got[0], time.monotonic())
+            pending = [inp for inp in self._ready(stop, pending) if self._drain(inp)]
             if self.pub is not None:
                 self.pub._drain_locked()              # receptores nuevos de la salida (con el candado, como el latido)
             now = time.monotonic()
@@ -507,10 +573,6 @@ class Mux:
 
     def close(self) -> None:
         for rx in getattr(self, "rx", {}).values():
-            try:
-                self.sel.unregister(rx._sock)
-            except (KeyError, ValueError):
-                pass
             rx.close()
         if getattr(self, "pub", None) is not None:
             self.pub.close()
@@ -518,7 +580,6 @@ class Mux:
             self.state_pub.close()
         if hasattr(self, "out"):
             self.out.close()
-        self.sel.close()
 
 
 def main(args) -> int:

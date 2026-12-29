@@ -86,6 +86,24 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `[[joints]]`, con la variable interna `AGMEN_JOINT_GAINS`. Si `robot.toml` no las declara,
   sirve el respaldo que pasa el driver, con un aviso que dice por qué. Sin ninguna, es un
   error: nunca se pone cero. Con su sección en el capítulo 19. No cambia ningún byte de la red.
+- **Las ganancias de `[[joints]]` se comparan entre computadoras** (RFC 0013 §5.1). La
+  laptop manda sus `kp` y `kd` al conectarse, y el agente los compara con los de su
+  `robot.toml`. Si no son iguales, `agmen run` no arranca nada y dice qué ganancia
+  difiere y en qué computadora. Si una de las dos es anterior y no las compara, la
+  sesión abre y la nueva avisa una vez, en la misma línea que los nombres. Con su
+  sección en el capítulo 19.
+- **Los `names` de `[[joints]]` se comparan entre computadoras** (RFC 0013 §5.1). Si la
+  lista de nombres, o su orden, no es igual en la laptop y en el robot, `agmen run` no
+  arranca y dice qué topic cambia y qué articulación difiere. También cuenta un topic que
+  está solo en una de las dos, y un `require_names` que no es igual. Si una computadora es
+  anterior, la sesión abre y la nueva avisa una sola vez que no se compararon los nombres
+  (y las ganancias, si tampoco). La 0.14.0 no arranca con un `robot.toml` que tiene
+  `[[joints]]` (dice `clave desconocida 'joints'`), así que conviene actualizar las dos
+  computadoras a la vez.
+- **Avisos al reconectar**: si el agente del robot vuelve con un `robot.toml` distinto y
+  rechaza la sesión, la laptop lo dice otra vez solo cuando el motivo cambia, y reintenta
+  cada 5 s. Al corregirse, reconecta solo. Si cambió el `robot.toml` de la
+  laptop, hay que volver a correr `agmen run`, porque solo lo lee al arrancar.
 
 ### Cambiado
 - **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
@@ -113,6 +131,11 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **El `[[mux]]` ya no se queda sordo en un robot de dos computadoras.** Antes, 1 o 2 s
+  después de conectarse las dos, el mux decía "nadie manda" y no volvía a recibir nada, ni
+  siquiera de un nodo de su misma computadora; reiniciarlo no ayudaba. Ya pasaba en la 0.14.0.
+- **Un nodo del robot que manda comandos sin parar a una entrada del `[[mux]]` ya no le quita
+  el turno a la entrada de más prioridad.**
 - **El mux ya no calla cuando el hub rechaza su salida.** Antes, el rechazo del hub a la
   salida (por ejemplo, con una lista distinta a la de `robot.toml`) no pasaba por el aviso
   del mux: no decía qué hacer y no se contaba como descartado. Ahora el mux avisa una vez

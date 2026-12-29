@@ -31,6 +31,7 @@ import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -40,9 +41,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from . import hubproto as hp
 from . import relojes
 from ._version import __version__
-from .run import Node
+from .run import Node, joint_gains_text
 
 try:
     import tomllib  # Python 3.11+
@@ -95,6 +97,10 @@ AVISO_ESPERA_S = 60.0
 
 WRITTEN_KEYS = ("cmd", "env", "cwd", "restart", "autostart", "profile")   # lo escrito que se compara (D7)
 CLOCKS = ("real", "sim", "replay")
+ERROR_TEXT_MAX = 8000           # bytes del texto de un sesion_error
+ERROR_TEXT_OLD = 2000           # … a una laptop anterior a 0.15.0, que corta ahí lo que recibe
+GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
+NAME_DIFFS_MAX = 6              # lo mismo, de los nombres de [[joints]]
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -716,6 +722,229 @@ def diff_nodes(machine: str, profile: str, theirs: dict, mine: dict) -> list[str
 _ABSENT = object()
 
 
+def join_diffs(machine: str, diffs: list[str], limit: int) -> str:
+    """El texto del sesion_error "distinto": en `limit` bytes, las diferencias que quepan, en orden, y cuántas quedan
+    fuera. El nombre de la computadora y qué hacer van siempre."""
+    head, tail = f"{machine}: ", f". Haz git pull en {machine} (o en tu laptop): los dos robot.toml deben decir lo mismo"
+
+    def rest(shown: int) -> str:
+        left = len(diffs) - shown
+        if not left:
+            return ""
+        what = f"{left} diferencia{'' if left == 1 else 's'}"
+        return f"; y {what} más" if shown else what
+
+    def size(text: str) -> int:
+        return len(text.encode("utf-8"))
+
+    shown = len(diffs)
+    used = size(head + "; ".join(diffs) + tail)
+    while shown and used + size(rest(shown)) > limit:
+        shown -= 1
+        used -= size(diffs[shown]) + (2 if shown else 0)   # (2: su "; ")
+    return head + "; ".join(diffs[:shown]) + rest(shown) + tail
+
+
+# ---------------------------------------------------------------------------
+# Los nombres y las ganancias de [[joints]] (RFC 0013 §5.1)
+# ---------------------------------------------------------------------------
+
+def joint_names(config) -> dict[str, tuple[str, ...]]:
+    """{topic: la lista de nombres} del state y el command de cada [[joints]] del perfil activo."""
+    return {topic: j.names for j in getattr(config, "joints", None) or [] for topic in (j.state, j.command) if topic}
+
+
+def required_names(config) -> list[str]:
+    """Los topics donde el hub exige la lista de nombres: el command de cada [[joints]] del perfil activo con
+    require_names = true (los que run.py le pasa con --require-names)."""
+    return [j.command for j in getattr(config, "joints", None) or [] if j.require_names and j.command]
+
+
+def parse_names(value) -> dict[str, tuple[str, ...]]:
+    """El campo `nombres` de la sesión, revisado. hp.ProtocolError si no vale (su texto puede citar lo que llegó:
+    pásalo por _clean). Cuántos topics trae no tiene un tope propio: ya lo acota el de la línea (MAX_LINE)."""
+    if not isinstance(value, dict):
+        raise hp.ProtocolError(f"llegó '{_clean(value)}' y se esperaba un objeto de topic a lista de nombres")
+    out = {}
+    for topic, names in value.items():
+        if not hp.TOPIC_RE.fullmatch(topic):
+            raise hp.ProtocolError(f"'{_clean(topic)}' no es un topic válido")
+        if not isinstance(names, str):
+            raise hp.ProtocolError(f"la lista de '{_clean(topic)}' no es un texto con los nombres separados por comas")
+        try:
+            out[topic] = hp.parse_joint_names(names)
+        except hp.ProtocolError as e:
+            raise hp.ProtocolError(f"la lista de '{_clean(topic)}' no vale: {e}") from None
+    return out
+
+
+def parse_required(value, names: dict) -> set[str]:
+    """El campo `nombres_exigidos` de la sesión, revisado: topics que están en `names` (de parse_names).
+    hp.ProtocolError si no vale."""
+    if not isinstance(value, list):
+        raise hp.ProtocolError(f"en nombres_exigidos llegó '{_clean(value)}' y se esperaba una lista de topics")
+    for topic in value:
+        if not isinstance(topic, str) or not hp.TOPIC_RE.fullmatch(topic):
+            raise hp.ProtocolError(f"en nombres_exigidos, '{_clean(topic)}' no es un topic válido")
+        if topic not in names:
+            raise hp.ProtocolError(f"nombres_exigidos trae '{_clean(topic)}', que no está en nombres")
+    return set(value)
+
+
+def _first_diffs(diffs: list[str], limit: int, what: str) -> list[str]:
+    """Las primeras `limit` frases y, si hay más, cuántas son."""
+    more = len(diffs) - limit
+    if more <= 0:
+        return diffs
+    return [*diffs[:limit], f"y {more} diferencia{'' if more == 1 else 's'} más en {what} de [[joints]]"]
+
+
+def _joints_count(shown: str, theirs: int, mine: int) -> str:
+    return (f"el [[joints]] de {shown} tiene {mine} articulaci{'ón' if mine == 1 else 'ones'} en su robot.toml y "
+            f"{theirs} en el tuyo")
+
+
+def diff_names(profile: str, theirs: dict, mine: dict, required: tuple[set[str], set[str]]) -> list[str]:
+    """Qué difiere entre los nombres de [[joints]] de la laptop (`theirs`) y los de esta computadora (`mine`), los dos
+    {topic: nombres en orden}, en frases. El orden de los grupos no importa. Una articulación es de un solo grupo: dos
+    topics con las mismas dos listas son el state y el command de uno, y se dicen en una frase. `required`: los topics
+    con require_names de cada lado (theirs, mine); uno que falta en un lado ya se dijo."""
+    same: dict[tuple, list[str]] = {}
+    for topic in dict.fromkeys([*theirs, *mine]):
+        pair = theirs.get(topic), mine.get(topic)
+        if pair[0] != pair[1]:
+            same.setdefault(pair, []).append(topic)
+    out = []
+    for (t, m), topics in same.items():
+        shown = " y ".join(f"'{_clean(topic)}'" for topic in topics)
+        if t is None or m is None:
+            one = len(topics) == 1
+            which, are = (f"el topic {shown}", "está") if one else (f"los topics {shown}", "están")
+            out.append(f"{which} de [[joints]] no {are} en su robot.toml (en el perfil '{profile}')" if m is None else
+                       f"{which} de [[joints]] {are} en su robot.toml (en el perfil '{profile}') y no en el tuyo")
+            continue
+        where = [i for i, (x, y) in enumerate(zip(t, m, strict=False)) if x != y]
+        if len(t) == len(m):
+            i, more = where[0], len(where) - 1
+            how = "van en otro orden" if set(t) == set(m) else "no son los mismos"
+            out.append(f"los nombres de [[joints]] de {shown} {how}: la articulación {i + 1} de {len(m)} es {m[i]} en "
+                       f"su robot.toml y {t[i]} en el tuyo" + (f", y {more} más de esa lista" if more else ""))
+        elif where:
+            i = where[0]
+            out.append(f"{_joints_count(shown, len(t), len(m))}, y cambian desde la {i + 1}: {m[i]} en el suyo y "
+                       f"{t[i]} en el tuyo")
+        else:
+            i = min(len(t), len(m))
+            longer, whose = (m, "suyo") if len(m) > i else (t, "tuyo")
+            more = len(longer) - i - 1
+            out.append(f"{_joints_count(shown, len(t), len(m))}: el {whose} trae además {longer[i]}"
+                       + (f" y {more} más" if more else ""))
+    for topic in theirs:
+        if topic in mine and (topic in required[0]) != (topic in required[1]):
+            where = "en su robot.toml y no en el tuyo" if topic in required[1] else "en el tuyo y no en su robot.toml"
+            out.append(f"'{_clean(topic)}' exige la lista de nombres (require_names = true) {where}")
+    return _first_diffs(out, NAME_DIFFS_MAX, "los nombres")
+
+
+def _not_compared(names: bool, gains: bool) -> tuple[str, str]:
+    """Con un Agmen anterior del otro lado: qué de [[joints]] no se comparó, y qué pasa si no es lo mismo."""
+    if not gains:
+        return "names", "un comando puede llegarle a otra articulación"
+    if not names:
+        return "kp y kd", "cada computadora usa los suyos"
+    return "names, kp y kd", "un comando puede llegarle a otra articulación, y cada computadora usa sus ganancias"
+
+
+def gains_text(config) -> str:
+    """Las `ganancias` de la sesión: el mismo texto que agmen run les pasa a los nodos (AGMEN_JOINT_GAINS), con los
+    [[joints]] del perfil activo; "-" si ninguno tiene command."""
+    return joint_gains_text(getattr(config, "joints", None) or [])
+
+
+def _any_gain(gains: dict) -> bool:
+    """¿Algún [[joints]] declara kp o kd? (`gains`, de joints.parse_gains.)"""
+    return any(kp is not None or kd is not None for _, kp, kd in gains.values())
+
+
+def _says_equal(msg: dict | None, key: str) -> bool:
+    """¿El agente dijo que comparó los "nombres" (o las "ganancias") y son iguales (`key`: 1 en sesion_ok)?"""
+    value = (msg or {}).get(key)
+    return type(value) is int and value == 1
+
+
+def _gain_number(x: float) -> str:
+    """El número más corto que da ese mismo f32: 20, 0.1. Así dos ganancias distintas nunca se escriben igual."""
+    for digits in range(6, 9):
+        text = f"{x:.{digits}g}"
+        if struct.pack("<f", float(text)) == struct.pack("<f", x):
+            return text
+    return f"{x:.9g}"
+
+
+def _gain_values(values: tuple[float, ...]) -> str:
+    if all(v == values[0] for v in values):
+        return _gain_number(values[0])
+    return f"una por articulación, de {_gain_number(min(values))} a {_gain_number(max(values))}"
+
+
+def diff_gains(profile: str, theirs: dict, mine: dict, names: tuple[dict, dict] = ({}, {})) -> list[str]:
+    """Qué difiere entre las ganancias de la laptop (`theirs`) y las de esta computadora (`mine`), en frases como las
+    de diff_nodes. Las dos vienen de joints.parse_gains: {topic: (n, kp, kd)}. Vacía si son iguales; el orden de los
+    grupos no importa. Un topic donde ninguna de las dos declara kp ni kd no tiene ganancias que comparar. `names`: los
+    nombres (theirs, mine) que comparó diff_names, si se compararon. En un topic donde difieren ya se dijo si falta en
+    un lado o cuántas articulaciones son, y las listas de kp y kd no se comparan por posición: por nombre, si son las
+    mismas articulaciones en otro orden; si no, no se sabe cuál va con cuál."""
+    out = []
+
+    for topic in dict.fromkeys([*theirs, *mine]):
+        t, m = theirs.get(topic), mine.get(topic)
+        if not _any_gain({side: g for side, g in enumerate((t, m)) if g is not None}):
+            continue
+        shown = _clean(topic)
+        t_names, m_names = names[0].get(topic), names[1].get(topic)
+        told = t_names != m_names
+        if t is None or m is None:
+            if told:
+                continue
+            what = ", ".join(f"{key} {_gain_values(v)}" for key, v in zip(("kp", "kd"), (t or m)[1:], strict=True)
+                             if v is not None)
+            group = f"el [[joints]] con command = \"{shown}\" ({what})"
+            out.append(f"{group} no está en su robot.toml (en el perfil '{profile}')" if m is None else
+                       f"{group} está en su robot.toml (en el perfil '{profile}') y no en el tuyo")
+            continue
+        if t[0] != m[0] and not told:
+            out.append(_joints_count(f"'{shown}'", t[0], m[0]))
+        for key, a, b in (("kp", t[1], m[1]), ("kd", t[2], m[2])):
+            if a is None and b is None:
+                continue
+            name = f"la ganancia {key} de '{shown}'"
+            if a is None:
+                out.append(f"{name} está en su robot.toml ({_gain_values(b)}) y no en el tuyo")
+            elif b is None:
+                out.append(f"{name} no está en su robot.toml y en el tuyo sí ({_gain_values(a)})")
+            elif len(set(a)) == 1 and len(set(b)) == 1:   # la misma para todas, en los dos lados
+                if a[0] != b[0]:
+                    out.append(f"{name} es distinta ({_gain_number(b[0])} en su robot.toml, {_gain_number(a[0])} en "
+                               f"el tuyo)")
+            elif told:
+                if t_names and m_names and set(t_names) == set(m_names) and len(t_names) == len(a) == len(b):
+                    ours = dict(zip(m_names, b, strict=True))
+                    where = [(joint, x, ours[joint]) for joint, x in zip(t_names, a, strict=True) if x != ours[joint]]
+                    if where:
+                        (joint, x, y), more = where[0], len(where) - 1
+                        rest = f", y {more} más de esa lista" if more else ""
+                        out.append(f"la ganancia {key} de {joint} en '{shown}' es distinta ({_gain_number(y)} en su "
+                                   f"robot.toml, {_gain_number(x)} en el tuyo){rest}")
+            elif t[0] == m[0]:   # (con otro número de articulaciones no se sabe cuál va con cuál: eso ya se dijo)
+                where = [i for i, (x, y) in enumerate(zip(a, b, strict=True)) if x != y]
+                if where:
+                    i, more = where[0], len(where) - 1
+                    rest = f", y {more} más de esa lista" if more else ""
+                    out.append(f"la ganancia {key}[{i}] de '{shown}' es distinta ({_gain_number(b[i])} en su "
+                               f"robot.toml, {_gain_number(a[i])} en el tuyo){rest}")
+    return _first_diffs(out, GAIN_DIFFS_MAX, "las ganancias")
+
+
 # ---------------------------------------------------------------------------
 # Qué [[machine]] es esta computadora
 # ---------------------------------------------------------------------------
@@ -767,6 +996,9 @@ class _Plan:
     profile: str
     held: tuple[str, ...] = ()   # no_arrancar: los que la laptop arranca después (o nunca: --skip)
     hub_warnings: tuple[str, ...] = ()   # los avisos de prepare_hub (un hub anterior que no compara los nombres)
+    names_equal: bool = False    # la laptop mandó los nombres de sus [[joints]] y son los de aquí (RFC 0013 §5.1)
+    gains_equal: bool = False    # … y sus ganancias
+    joints_warning: str = ""     # la laptop es anterior y no mandó algo de eso, y aquí hay [[joints]]
 
 
 class _Refused(Exception):
@@ -1290,6 +1522,7 @@ class AgentServer:
         """Revisa la sesión que pide la laptop y arma la configuración de esta
         computadora. Nada de lo que manda la laptop llega a un comando: solo se
         compara con lo que dice el robot.toml de aquí. _Refused si no se puede."""
+        from .joints import GAINS_MAX, GainsError, parse_gains
         from .machines import Place
         from .pubsub import hub_address
         from .run import ConfigError, load_config, prepare_hub_apart
@@ -1302,6 +1535,29 @@ class AgentServer:
                 or not all(isinstance(v, dict) for v in theirs.values()):
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
         machine, profile, version = _clean(machine, 64), _clean(profile, 64), _clean(version, 40)
+        their_names = their_gains = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
+        their_required: set[str] = set()
+        if "nombres" in msg or "nombres_exigidos" in msg:
+            try:
+                for key in ("nombres", "nombres_exigidos"):
+                    if key not in msg:
+                        raise hp.ProtocolError(f"falta {key} (nombres y nombres_exigidos van juntos)")
+                their_names = parse_names(msg["nombres"])
+                their_required = parse_required(msg["nombres_exigidos"], their_names)
+            except hp.ProtocolError as e:
+                raise _Refused("protocolo", f"{m}: la sesión no trae bien los nombres de [[joints]]: {_clean(e, 300)}. "
+                                            f"¿Las dos computadoras tienen la misma versión de Agmen?") from None
+        if "ganancias" in msg:
+            text = msg["ganancias"]
+            try:
+                if not isinstance(text, str) or len(text) > GAINS_MAX:
+                    raise GainsError
+                their_gains = parse_gains(text)
+            except GainsError:   # (su texto habla de la variable de entorno de un nodo: aquí no viene al caso)
+                got = f"'{_clean(text)}'" if isinstance(text, str) else "algo que no es un texto"
+                raise _Refused("protocolo", f"{m}: la sesión no trae bien las ganancias de [[joints]]: llegó {got}, y "
+                                            f"se esperaba topic=n:kp:kd (o -). ¿Las dos computadoras tienen la misma "
+                                            f"versión de Agmen?") from None
         if machine != m:
             raise _Refused("maquina", f"esta computadora es '{m}' en su robot.toml, no '{machine}'. Revisa host de "
                                       f"[[machine]] '{machine}' en tu robot.toml (¿es la IP de otra computadora?), "
@@ -1327,12 +1583,25 @@ class AgentServer:
                                      f"la laptop): no hace falta el agente. Haz git pull en {m} o en tu laptop")
         mine_nodes = [n for n in cfg.nodes if n.machine == m]
         theirs = {_clean(k, 64): v for k, v in theirs.items()}
-        diffs = diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
+        # Primero lo más peligroso (los nombres) y lo que son pocas frases (las ganancias, el reloj): si no cabe todo,
+        # lo que se queda fuera son nodos.
+        diffs, joints_warning, both_names = [], "", ({}, {})
+        if their_names is not None:
+            both_names = their_names, joint_names(cfg)
+            diffs += diff_names(profile, *both_names, (their_required, set(required_names(cfg))))
+        if their_gains is not None:
+            diffs += diff_gains(profile, their_gains, parse_gains(gains_text(cfg)), both_names)
+        if cfg.joints and (their_names is None or their_gains is None):
+            what, risk = _not_compared(their_names is None, their_gains is None)
+            joints_warning = (f"no comparé {what} de [[joints]] con los de la laptop: su Agmen ({version}) es anterior "
+                              f"y no los manda. Si no son los mismos en los dos robot.toml, {risk}. Actualiza Agmen en "
+                              f"la laptop (pip install -U agmen) y vuelve a correr agmen run")
         if clock != "replay" and clock != cfg.clock.mode:
             diffs.append(f"el reloj es distinto ({cfg.clock.mode} en su robot.toml, {clock} en el tuyo)")
-        if diffs:
-            raise _Refused("distinto", f"{m}: {'; '.join(diffs)}. Haz git pull en {m} (o en tu laptop): los dos "
-                                       f"robot.toml deben decir lo mismo")
+        diffs += diff_nodes(m, profile, theirs, {n.name: written(n) for n in mine_nodes})
+        if diffs:   # (una laptop que no manda nombres ni ganancias es anterior: corta el texto antes)
+            old = their_names is None and their_gains is None
+            raise _Refused("distinto", join_diffs(m, diffs, ERROR_TEXT_OLD if old else ERROR_TEXT_MAX))
         if clock == "replay":   # agmen run --play: todos con el tiempo de la grabación (RFC 0010)
             for n in mine_nodes:
                 n.env.update({"AGMEN_CLOCK": "replay", "AGMEN_CLOCK_SOURCE": "agmen"})
@@ -1355,7 +1624,9 @@ class AgentServer:
         hub_warnings = tuple(hub_warnings)
         if version != __version__:
             self.say(f"⚠ la laptop usa Agmen {version} y esta computadora Agmen {__version__}")
-        return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings)
+        return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings,
+                     names_equal=their_names is not None, gains_equal=their_gains is not None,
+                     joints_warning=joints_warning)
 
 
 class _Outbox:
@@ -1667,7 +1938,7 @@ class _Session:
 
     def _refused(self, code: str, text: str) -> None:
         self.say(f"rechacé la sesión de {self.ip}: {text}", "error")
-        self.send({"op": "sesion_error", "codigo": code, "texto": _cut(text, 8000)})
+        self.send({"op": "sesion_error", "codigo": code, "texto": _cut(text, ERROR_TEXT_MAX)})
         self.end("", quiet=True)
 
     # --- órdenes: un solo hilo, con tope ---
@@ -1927,8 +2198,8 @@ class _Session:
         self.say(f"laptop {self.ip} conectada · Agmen {_clean(first.get('agmen'), 40)} · perfil {plan.profile} · "
                  f"nodos de aquí: {shown}", "out")
         launcher.say(f"sesión de {self.ip}: {plan.hub_note}")
-        for w in plan.hub_warnings:   # (una vez por sesión: llega a la laptop como las demás líneas de agmen)
-            launcher.say(f"⚠ {w}")
+        for w in (*plan.hub_warnings, *filter(None, [plan.joints_warning])):
+            launcher.say(f"⚠ {w}")   # (una vez por sesión: llega a la laptop como las demás líneas de agmen)
         if "hub" not in launcher.nodes and plan.config.hub:
             launcher.say(f"⚠ en {self.server.machine} ya corría un agmen hub sin nodos: lo reuso (sus [[topic]] no "
                          f"se revisan). Si no es tuyo, detenlo y vuelve a correr agmen run")
@@ -2058,6 +2329,10 @@ class _Session:
                 ok["sin_tablas"] = self._no_tables   # §8.6: la laptop pidió puente y aquí no se hace: por qué
             if _says_clocks(self._first):   # bloque 5 (8.5): solo si la laptop lo dijo (a una anterior, lo de antes)
                 ok["relojes"] = 1
+            if plan.names_equal:   # RFC 0013 §5.1: solo si la laptop mandó los suyos (y son los de aquí)
+                ok["nombres"] = 1
+            if plan.gains_equal:
+                ok["ganancias"] = 1
             self.send(ok)
             self.ready.set()
             with self.server.lock:   # la IP de la última sesión ACEPTADA conserva su lugar aunque otros fallen
@@ -2528,6 +2803,9 @@ OFFLINE = "sin conexión"        # estado de un RemoteNode mientras agmen run re
 RETRY_EVERY = 1.0               # reconectar (3c): un intento cada tanto…
 RETRY_CONNECT_TIMEOUT = 2.0     # … con este tope para abrir la conexión TCP
 RETRY_REFUSED = 5.0             # tras un rechazo (clave, distinto, ocupado…), se reintenta con esta pausa
+_BOTH_TOMLS = ("distinto", "maquina", "perfil")   # rechazos que se arreglan en el robot.toml de allá o en el de aquí
+# Los números del texto de un rechazo que cambian solos en cada intento (los demás, si cambian, son otro motivo):
+_CHANGES_ALONE = {"ocupado": r"\d+(?= s\b)", "espera": r"\d+(?= s\b)", "nodos_ajenos": r"\d+ de \d+(?= partes)"}
 # La cuenta segura (§13.2, §14): lo que el agente puede tardar en detener un nodo tras vencer la gracia. Es lo que
 # hace run.Node.stop: hasta 3 s (su timeout por defecto) tras la señal amable y 2 s más tras terminate().
 STOP_BUDGET = 5.0
@@ -2632,6 +2910,10 @@ def session_message(config, machine: str, clock: str, desde: str | None = None, 
         msg["desde"] = desde
         if sonda:
             msg["sonda"] = 1
+    # RFC 0013 §5.1: los nombres (y dónde se exigen) y las ganancias de [[joints]]: el agente los compara con los suyos.
+    msg["nombres"] = {topic: hp.format_joint_names(names) for topic, names in joint_names(config).items()}
+    msg["nombres_exigidos"] = required_names(config)
+    msg["ganancias"] = gains_text(config)
     msg["relojes"] = 1   # bloque 5 (8.5): mide la diferencia de relojes en ping/pong (con o sin puente)
     return msg
 
@@ -2778,6 +3060,7 @@ class AgentLink:
         # espera; _resume_bye dice si al terminar se despidió por esa conexión (Ctrl+C: finish() no dice "no se enteró")
         self._resuming: threading.Event | None = None
         self._resume_bye = False
+        self._refusal: tuple[str, str] | None = None   # el último rechazo que se dijo al reconectar (código y texto)
         self._pace: float = RETRY_EVERY     # el ritmo de los reintentos de ahora (1 s, o 5 s tras un rechazo)
         # El puente (RFC 0011 parte 4b): el Peer de esta conexión en el puente de agmen run (None: sin puente) y si el
         # agente dijo "tablas" en su último sesion_ok/reanudar_ok.
@@ -2785,6 +3068,7 @@ class AgentLink:
         self._tables = False
         self._no_tables = ""                # por qué el agente no hace puente, si lo dijo ("sin_tablas", §8.6)
         self._told_tables = False
+        self._told_joints = False           # ¿ya se dijo que ese agente no comparó los [[joints]]? (RFC 0013 §5.1)
         self._stopping = False              # finish()/close(): ya no sale ninguna tabla (§8.7)
         # La prueba de red (4c): si el agente dijo "sonda" en su último sesion_ok/reanudar_ok; la que espera ahora sus
         # sonda_ok/sonda_fin (una _Prueba, con su conexión; None: ninguna); cómo salió la última (None: no se sabe) y
@@ -2876,10 +3160,24 @@ class AgentLink:
         self._clock_cap(channel, ok)
         self._set_tables(ok, probe_ok=waited)
         self.version = _clean(channel.peer_version, 40)
+        self._check_joints(ok)
         self.state_since = time.monotonic()
         self._reader = threading.Thread(target=self._read_loop, args=(channel, self._gen), daemon=True,
                                         name=f"agmen-agent-{self.name}")
         self._reader.start()
+
+    def _check_joints(self, ok: dict) -> None:
+        """RFC 0013 §5.1: si el agente no dijo que comparó los nombres y las ganancias de [[joints]] (es anterior) y
+        aquí hay [[joints]], se avisa, una vez."""
+        names, gains = not _says_equal(ok, "nombres"), not _says_equal(ok, "ganancias")
+        if self._told_joints or not (names or gains) or not (self._session or {}).get("nombres"):
+            return
+        self._told_joints = True
+        what, risk = _not_compared(names, gains)
+        self._notice(f"⚠ {self.name} ({self.shown}): no comparó {what} de [[joints]] con los de aquí: su Agmen "
+                     f"({self.version}) es anterior. Si no son los mismos en los dos robot.toml, {risk}. Actualiza "
+                     f"Agmen en {self.name} (pip install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr "
+                     f"agmen run")
 
     @property
     def waiting(self) -> bool:
@@ -3026,6 +3324,8 @@ class AgentLink:
                 except ChannelError as e:   # se cayó (o se reinició) justo tras el saludo: no es un bug
                     raise LinkError("perdida", f"{where} cerró la conexión antes de que le mandara la sesión ({e}): "
                                                f"mira la terminal de agmen agent en {self.name}") from None
+                except MessageTooLarge:
+                    raise LinkError("grande", f"{where}: {self._too_large(session)}") from None
             silent_until = time.monotonic() + SILENCE_TIMEOUT
             while True:
                 if stop is not None and stop.is_set():
@@ -3065,6 +3365,19 @@ class AgentLink:
             _bye(channel)   # Ctrl+C, stop o un error mientras se preparaba: que el agente lo sepa (y cierra)
             raise
 
+    def _too_large(self, session: dict) -> str:
+        """La sesión no cabe en una línea: qué la llena y qué hacer."""
+        def size(*keys: str) -> int:
+            return sum(len(json.dumps(session.get(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                       for key in keys)
+
+        return (f"lo que hay que mandarle para abrir la sesión no cabe en un mensaje de {MAX_LINE} bytes: lo escrito de "
+                f"sus nodos en robot.toml ocupa {size('nodos')}, los nombres de [[joints]] "
+                f"{size('nombres', 'nombres_exigidos')} y sus ganancias {size('ganancias')}. Acorta cmd y env de los "
+                f"nodos con machine = \"{self.name}\" (ej. pásales un archivo), usa nombres de articulación más cortos, "
+                f"o usa un solo número en kp y kd (ej. kp = 20.0) donde todas las articulaciones lleven la misma "
+                f"ganancia")
+
     @staticmethod
     def _confirmed(msg: dict, since: float) -> float:
         """Un pong sube el último contacto confirmado a su t (el monotonic de un ping de aquí: el agente
@@ -3079,7 +3392,8 @@ class AgentLink:
         return _clean(motive, 80) if isinstance(motive, str) and motive.strip() else "sin motivo"
 
     def _session_error(self, msg: dict) -> LinkError:
-        code, text = _clean(msg.get("codigo", "?"), 40), _clean(msg.get("texto", ""), 2000)
+        code = _clean(msg.get("codigo", "?"), 40)
+        text = _clean(msg.get("texto", ""), ERROR_TEXT_MAX + 40)   # (+ 40: el "… (línea cortada)" que le pone _cut allá)
         if not text.startswith(self.name):
             text = f"{self.name}: {text}"
         return LinkError(code, text)
@@ -3708,18 +4022,18 @@ class AgentLink:
         except Exception as e:
             self._give_up(f"no pude arrancar el hilo de los avisos ({_clean(repr(e), 200)})")
             return
-        said: set[str] = set()   # los rechazos ya dichos (uno por código), y "inesperado"
+        self._refusal = None
         self._pace = RETRY_EVERY
         try:
             while not stop.wait(self._pace):
                 try:
-                    got = self._attempt(said)
+                    got = self._attempt()
                     if got is None:
                         return
                     self._pace = got
                 except Exception as e:
-                    if "inesperado" not in said:
-                        said.add("inesperado")
+                    if self._refusal != ("inesperado", ""):
+                        self._refusal = ("inesperado", "")
                         self._notice(f"✖ {self.name}: error inesperado al reconectar ({_clean(repr(e), 200)}). Sigo "
                                      f"intentando cada {RETRY_EVERY:g} s (Ctrl+C para salir)", "error")
                     self._pace = RETRY_EVERY
@@ -3753,7 +4067,7 @@ class AgentLink:
             self._notice(f"⚠ {self.name}: error inesperado en los avisos de reconexión ({_clean(repr(e), 200)}): "
                          f"sigo intentando, pero ya no aviso del tiempo", "error")
 
-    def _attempt(self, said: set[str]) -> float | None:
+    def _attempt(self) -> float | None:
         """Un intento de reconectar. None: listo (reconectó, o se dejó de intentar); si no, la pausa
         hasta el siguiente. Cualquier error de conexión o de envío, en cualquier punto, es un
         intento fallido: se cierra lo abierto y la pausa normal."""
@@ -3793,10 +4107,10 @@ class AgentLink:
                 if msg["op"] != "sesion_error":
                     return self._refused(LinkError("protocolo", f"{self.name} ({self.shown}) contestó '"
                                                                 f"{_clean(msg['op'], 40)}' a reanudar: ¿otra versión "
-                                                                f"de Agmen allá?"), said)
+                                                                f"de Agmen allá?"))
                 e = self._session_error(msg)
                 if e.code != "sesion":
-                    return self._refused(e, said)
+                    return self._refused(e)
                 self.session_id = ""   # el agente ya la terminó (o se reinició): una sesión nueva
                 channel = None
                 channel = self._dial(self._key, RETRY_CONNECT_TIMEOUT)
@@ -3825,7 +4139,7 @@ class AgentLink:
                 channel.close()
             if e.code == "detenido":
                 return None
-            return RETRY_EVERY if e.code in _UNREACHABLE else self._refused(e, said)
+            return RETRY_EVERY if e.code in _UNREACHABLE else self._refused(e)
         except (AgentError, OSError):   # se cayó a medias (al mandar, al leer): un intento más
             if channel is not None:
                 channel.close()
@@ -3939,12 +4253,16 @@ class AgentLink:
         self._notice(f"{self.name} ({self.shown}): cerraron agmen agent allá ({motive}): sus nodos están detenidos. "
                      f"Reintento por si vuelve a arrancar (Ctrl+C para salir)", "error")
 
-    def _refused(self, e: LinkError, said: set[str]) -> float:
-        """Un rechazo al reconectar: se dice una vez por código, con su "qué hacer", y se sigue intentando."""
-        if e.code not in said:
-            said.add(e.code)
+    def _refused(self, e: LinkError) -> float:
+        """Un rechazo al reconectar: se dice, con su "qué hacer", si no es lo último que se dijo; sigue intentando."""
+        what = (e.code, re.sub(_CHANGES_ALONE.get(e.code, r"(?!)"), "#", str(e)))   # ((?!): nada)
+        if self._refusal != what:
+            self._refusal = what
             extra = self._hint(e.code) if self._hint is not None else ""
-            self._notice(f"✖ {e}{extra}. Sigo intentando cada {RETRY_REFUSED:g} s (Ctrl+C para salir)", "error")
+            # agmen run no vuelve a leer su robot.toml: corregirlo aquí no basta.
+            again = (". Si cambias el robot.toml de esta computadora, vuelve a correr agmen run: este solo lo lee al "
+                     "arrancar") if e.code in _BOTH_TOMLS else ""
+            self._notice(f"✖ {e}{extra}. Sigo intentando cada {RETRY_REFUSED:g} s (Ctrl+C para salir){again}", "error")
         return RETRY_REFUSED
 
     def _install(self, channel: Channel, done: threading.Event, ok: dict | None = None,
@@ -3995,6 +4313,7 @@ class AgentLink:
             else:
                 self._took(ok or {}, contact if contact is not None else now)
                 self._clock_cap(channel, ok)
+                self._check_joints(ok or {})
                 for node in self.nodes.values():
                     node.remote_state("detenido", None, None)
                 self._notice(f"{where}: reconectado tras {away} s sin conexión, pero ya había detenido sus nodos. "
