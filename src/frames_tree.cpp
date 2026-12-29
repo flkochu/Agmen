@@ -34,26 +34,6 @@ std::string some(const std::vector<std::string_view>& names) {
     return text::some(shown, 6);
 }
 
-/// Como FrameTree::decode_payload, pero un `kind` o un `joint_type` que esta versión no conoce se queda con su número: así
-/// queda fuera ese marco y no el árbol entero (como en Python).
-msgs::FrameTree decode(wire::ByteView payload) {
-    arrow::Value v = msgs::FrameTree::codec().decode(payload);
-    std::vector<std::pair<std::uint8_t, std::uint8_t>> raw;
-    if (v.items.size() == 6) {
-        for (auto& f : v.items[3].items) {
-            if (f.items.size() != 10) break;   // from_value lo dice
-            raw.emplace_back(f.items[2].as<std::uint8_t>(), f.items[8].as<std::uint8_t>());
-            f.items[2] = f.items[8] = arrow::Value::uinteger(0);
-        }
-    }
-    msgs::FrameTree tree = msgs::FrameTree::from_value(v);
-    for (std::size_t i = 0; i < std::min(raw.size(), tree.frames.size()); ++i) {
-        tree.frames[i].kind = static_cast<msgs::FrameKind>(raw[i].first);
-        tree.frames[i].joint_type = static_cast<msgs::JointType>(raw[i].second);
-    }
-    return tree;
-}
-
 bool group_name(std::string_view name) {
     return !name.empty() && std::all_of(name.begin(), name.end(), [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
@@ -285,7 +265,7 @@ std::string topic_problem(const std::string& topic) {
 CheckedTree checked_tree(wire::ByteView payload) {
     msgs::FrameTree tree;
     try {
-        tree = decode(payload);
+        tree = msgs::FrameTree::decode_payload(payload);   // un kind o un joint_type que no existe: el árbol entero
     } catch (const std::runtime_error& e) {   // wire::WireError
         throw BadTree("no se puede leer: " + clip(e.what(), 300) + ". ¿Lo publica otra versión de Agmen?");
     } catch (const std::invalid_argument& e) {   // schema::SchemaError

@@ -444,6 +444,12 @@ void test_who_publishes_the_tree() {
         std::this_thread::sleep_for(50ms);
     }, 4s));
     CHECK(logs.count("hay dos publicadores de /frames con árboles distintos") == 1);
+    // Uno de una versión que todavía no existe no se usa, y se queda el de antes
+    m::FrameTree newer = other;
+    newer.frames[1].kind = static_cast<m::FrameKind>(9);
+    CHECK(until([&] { return logs.count("no uso un /frames que llegó: no se puede leer: 'kind' llegó con 9") == 1; },
+                [&] { (void)first->publish(newer); }));
+    CHECK(frames.lookup({.source = "laser", .target = "base", .at = LATEST}).transform.has_value());
     first.reset();
     CHECK(until(fixed, [&] { (void)second.publish(other); }));
     CHECK(until([&] { return !h.listened("/odom"); }));   // ya nada sale de ahí
