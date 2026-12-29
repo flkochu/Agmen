@@ -1572,6 +1572,113 @@ def np_f32(text: str) -> float:
     return struct.unpack("<f", struct.pack("<f", float(text)))[0]
 
 
+DOS_ENTRADAS = (("teleop", "/cmd/teleop", 10), ("ia", "/cmd/ia", 1))
+
+
+def grupo_mux(entradas=DOS_ENTRADAS, name: str = "m", output: str = "/patas/cmd", extra: str = "") -> str:
+    """Un [[mux]] con esas entradas (nombre, topic o dirección, prioridad) para RFC 0013 §5.1."""
+    return f'\n[[mux]]\nname = "{name}"\noutput = "{output}"\n{extra}' + "".join(
+        f'[[mux.input]]\nname = "{n}"\n{"topic" if e.startswith("/") else "listen"} = "{e}"\npriority = {p}\n'
+        for n, e, p in entradas)
+
+
+class TestDiffMux(unittest.TestCase):
+    """RFC 0013 §5.1: las frases con las que el agente dice qué [[mux]] difieren."""
+
+    def cfg(self, mux: str):
+        return cargar(toml_con(MAQ, '[[node]]\nname = "n"\ncmd = "x"\n', mux))
+
+    def diff(self, laptop: str, robot: str) -> list[str]:
+        viaja = json.loads(json.dumps(agent.written_muxes(self.cfg(laptop))))
+        return agent.diff_muxes("real", agent.parse_muxes(viaja), {m.name: m for m in self.cfg(robot).muxes})
+
+    def test_iguales(self):
+        g = grupo_mux
+        otro = g((("a", "127.0.0.1:7510", 1),), "otro", "127.0.0.1:7500")
+        for laptop, robot, por in [
+            ("", "", "sin ninguno"),
+            (g(), g(), "tal cual"),
+            (g() + otro, otro + g(), "el orden de los [[mux]] no importa"),
+            (g(), g(DOS_ENTRADAS[::-1]), "ni el de las entradas: manda la de más prioridad"),
+            (g(), g(extra="hold_ms = 300\n"), "un valor por defecto escrito en un solo lado"),
+            (g(extra="hold_ms = 250\n"), g(extra="hold_ms = 250.0\n"), "250 y 250.0"),
+            (g(extra="hold_ms = inf\n"), g(extra="hold_ms = inf\n"), "inf"),
+            (g(extra="hold_ms = nan\n"), g(extra="hold_ms = nan\n"), "nan"),
+            (g(), g(extra='profile = "real"\n'), "profile no se compara: los dos corren en este perfil"),
+            (g(), g().replace('topic = "/cmd/ia"', 'listen = "/cmd/ia"'), "topic y listen son lo mismo"),
+        ]:
+            with self.subTest(por):
+                self.assertEqual(self.diff(laptop, robot), [])
+
+    def test_el_orden_de_las_entradas_no_cambia_quien_manda(self):
+        """Por qué no se compara: el Mux las ordena por prioridad, y dos iguales no se aceptan."""
+        from agmen.mux import Mux, MuxInput
+        a, b = MuxInput("a", "127.0.0.1:0", 1), MuxInput("b", "127.0.0.1:0", 5)
+        for orden in ([a, b], [b, a]):
+            m = Mux(orden, "127.0.0.1:9", log=lambda t: None)
+            self.addCleanup(m.close)
+            self.assertEqual([i.name for i in m.inputs], ["b", "a"])
+        with self.assertRaisesRegex(ValueError, "la misma prioridad"):
+            Mux([a, MuxInput("b", "127.0.0.1:0", 1)], "127.0.0.1:9", log=lambda t: None)
+
+    def test_cada_frase(self):
+        g, en = grupo_mux, "(en el perfil 'real')"
+        teleop, ia = DOS_ENTRADAS
+        robot, brazo = 'machine = "robot"\n', 'machine = "brazo"\n'
+        casos = [
+            (g(), "", [f"el [[mux]] 'm' solo está en tu robot.toml {en}"]),
+            ("", g(), [f"el [[mux]] 'm' solo está en su robot.toml {en}"]),
+            (g(), g(name="otro"), [f"el [[mux]] 'm' solo está en tu robot.toml {en}",
+                                   f"el [[mux]] 'otro' solo está en su robot.toml {en}"]),
+            (g(output="/a"), g(output="/b"), ["el [[mux]] 'm' escribe en '/b' en su robot.toml y en '/a' en el tuyo"]),
+            (g(), g(extra="hold_ms = 500.5\n"),
+             ["el [[mux]] 'm' tiene hold_ms = 500.5 en su robot.toml y 300 en el tuyo"]),
+            (g(extra="hold_ms = 1000000.0\n"), g(extra="hold_ms = 1000000.5\n"),   # (con %g se verían iguales)
+             ["el [[mux]] 'm' tiene hold_ms = 1000000.5 en su robot.toml y 1000000 en el tuyo"]),
+            (g(extra=robot), g(),
+             ["el [[mux]] 'm' no tiene machine en su robot.toml y tiene machine = \"robot\" en el tuyo"]),
+            (g(), g(extra=robot),
+             ["el [[mux]] 'm' tiene machine = \"robot\" en su robot.toml y no tiene machine en el tuyo"]),
+            (g(extra=robot), g(extra=brazo),
+             ["el [[mux]] 'm' tiene machine = \"brazo\" en su robot.toml y tiene machine = \"robot\" en el tuyo"]),
+            (g([teleop, ("ia", "/cmd/politica", 1)]), g(),
+             ["la entrada 'ia' del [[mux]] 'm' escucha '/cmd/ia' en su robot.toml y '/cmd/politica' en el tuyo"]),
+            (g(), g([teleop, ("ia", "/cmd/ia", 20)]),
+             ["la entrada 'ia' del [[mux]] 'm' tiene priority = 20 en su robot.toml y 1 en el tuyo"]),
+            (g(), g([teleop, ("politica", "/cmd/ia", 1)]),
+             ["la entrada de '/cmd/ia' del [[mux]] 'm' se llama 'politica' en su robot.toml y 'ia' en el tuyo"]),
+            (g(), g([teleop, ("politica", "/cmd/ia", 2)]),
+             ["la entrada de '/cmd/ia' del [[mux]] 'm' se llama 'politica' en su robot.toml y 'ia' en el tuyo",
+              "la entrada de '/cmd/ia' del [[mux]] 'm' tiene priority = 2 en su robot.toml y 1 en el tuyo"]),
+            (g(), g([teleop, ("politica", "/cmd/politica", 1)]),
+             ["la entrada 'ia' del [[mux]] 'm' solo está en tu robot.toml",
+              "la entrada 'politica' del [[mux]] 'm' solo está en su robot.toml"]),
+            (g(), g([teleop]), ["la entrada 'ia' del [[mux]] 'm' solo está en tu robot.toml"]),
+            (g([ia]), g(), ["la entrada 'teleop' del [[mux]] 'm' solo está en su robot.toml"]),
+            (g([("ia", "/x", 1)]), g([("ia", "/y", 1), ("b", "/x", 2)]),   # 'ia' se compara con 'ia', no por el topic
+             ["la entrada 'ia' del [[mux]] 'm' escucha '/y' en su robot.toml y '/x' en el tuyo",
+              "la entrada 'b' del [[mux]] 'm' solo está en su robot.toml"]),
+            (g(), g([("teleop", "/cmd/ia", 10), ("ia", "/cmd/teleop", 1)]),
+             ["la entrada 'teleop' del [[mux]] 'm' escucha '/cmd/ia' en su robot.toml y '/cmd/teleop' en el tuyo",
+              "la entrada 'ia' del [[mux]] 'm' escucha '/cmd/teleop' en su robot.toml y '/cmd/ia' en el tuyo"]),
+        ]
+        for laptop, robot_, esperado in casos:
+            with self.subTest(esperado=esperado):
+                self.assertEqual(self.diff(laptop, robot_), esperado)
+
+    def test_muchas_dicen_cuantas_mas(self):
+        def g(k, hold):
+            return "".join(grupo_mux(((f"e{i}", f"/e{i}", 1),), f"m{i}", f"/s{i}", f"hold_ms = {hold}\n") for i in range(k))
+        out = self.diff(g(20, 100), g(20, 200))
+        self.assertEqual((len(out), out[-1]), (7, "y 14 diferencias más en los [[mux]]"))
+        self.assertEqual(self.diff(g(7, 100), g(7, 200))[-1], "y 1 diferencia más en los [[mux]]")
+
+    def test_nombres_raros_salen_limpios(self):
+        raro = grupo_mux(name="x\\u001b[31m\\r\\nagmen", output="/a")
+        for frase in self.diff(raro, "") + self.diff("", raro):
+            self.assertFalse([c for c in frase if not c.isprintable()], repr(frase))
+
+
 class TestElegirMachine(unittest.TestCase):
     def cfg(self, hosts, extra_nodes=True):
         maq = "".join(f'[[machine]]\nname = "{n}"\nhost = "{h}"\n' for n, h in hosts.items())
@@ -2100,7 +2207,7 @@ class TestSesion(ServerCase):
         self.assertEqual(ok.get("gracia"), 10)                        # … y la gracia
         self.assertEqual(ok, {"op": "sesion_ok", "maquina": "robot", "agmen": __version__, "nodos": ["motor", "imu"],
                               "sesion": ok["sesion"], "gracia": 10, "relojes": 1,   # (bloque 5: la laptop lo dijo)
-                              "nombres": 1, "ganancias": 1})   # (RFC 0013 §5.1: la laptop los mandó y son iguales)
+                              "nombres": 1, "ganancias": 1, "muxes": 1})   # (RFC 0013 §5.1: los mandó y son iguales)
         self.assertTrue(cli.wait(lambda ms: any(m["op"] == "estado" and m["nodo"] == "motor" and m["estado"] == "corriendo"
                                                for m in ms)))
         self.assertTrue(cli.wait(cli.hay("estado", nodo="imu", estado="corriendo")))
@@ -2476,7 +2583,7 @@ class TestSesion(ServerCase):
 class JointsCase(ServerCase):
     """Una sesión con los [[joints]] de la laptop contra un agente de verdad con los del robot."""
 
-    ANTERIOR = ("nombres", "nombres_exigidos", "ganancias")   # lo que no manda una laptop anterior a 0.15.0
+    ANTERIOR = ("nombres", "nombres_exigidos", "ganancias", "muxes")   # lo que no manda una laptop anterior a 0.15.0
 
     def abrir(self, laptop: str, robot: str, arrancar: bool = False, sin: tuple = (), perfil=None, clock="real",
               **cambios):
@@ -2499,11 +2606,6 @@ class JointsCase(ServerCase):
         time.sleep(0.3)
         return [m["linea"] for m in cli.all("log", nodo="agmen") if "no comparé" in m["linea"]]
 
-
-class TestNombresEnLaSesion(JointsCase):
-    """RFC 0013 §5.1 (decisión de Adán): la sesión no abre si los names de [[joints]] no son los mismos, y en el mismo
-    orden, en las dos computadoras."""
-
     AYUDA = ". Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo mismo"
 
     def rechaza(self, laptop: str, robot: str, *trozos, **kw) -> str:
@@ -2517,9 +2619,15 @@ class TestNombresEnLaSesion(JointsCase):
 
     def abre(self, laptop: str, robot: str, **kw):
         cli, fin = self.abrir(laptop, robot, **kw)
-        self.assertEqual((fin["op"], fin.get("nombres"), fin.get("ganancias")), ("sesion_ok", 1, 1), fin)
+        self.assertEqual((fin["op"], fin.get("nombres"), fin.get("ganancias"), fin.get("muxes")), ("sesion_ok", 1, 1, 1),
+                         fin)
         self.assertEqual(self.avisos(cli), [])
         self.cerrar(cli)
+
+
+class TestNombresEnLaSesion(JointsCase):
+    """RFC 0013 §5.1 (decisión de Adán): la sesión no abre si los names de [[joints]] no son los mismos, y en el mismo
+    orden, en las dos computadoras."""
 
     def test_lo_que_manda_la_laptop(self):
         self.start_server()
@@ -2791,6 +2899,175 @@ class TestGananciasEnLaSesion(JointsCase):
         largo = len(agent.gains_text(load_config(self.toml)))
         self.assertGreater(largo, GAINS_MAX - 100)
         self.assertEqual((fin["op"], fin.get("ganancias")), ("sesion_ok", 1), fin)
+
+
+class TestMuxEnLaSesion(JointsCase):
+    """RFC 0013 §5.1 (decisión de Adán): la sesión no abre si los [[mux]] del perfil activo no son iguales en las dos
+    computadoras. Aquí, el agente de verdad y lo que contesta por la conexión."""
+
+    EN_ROBOT = 'machine = "robot"\n'
+
+    def test_lo_que_manda_la_laptop(self):
+        self.start_server()
+        self.write_toml()
+        self.assertEqual(self.mensaje()["muxes"], [], "sin ninguno también se manda")
+        self.write_toml(grupo_mux() + grupo_mux((("a", "127.0.0.1:7510", 3),), "b", "127.0.0.1:7500",
+                                                self.EN_ROBOT + 'hold_ms = 250\nprofile = "real"\n')
+                        + grupo_mux((("z", "/z", 1),), "de_sim", "/sim", 'profile = "sim"\n'))
+        self.assertEqual(self.mensaje()["muxes"], [
+            {"name": "m", "output": "/patas/cmd", "hold_ms": 300.0, "machine": "",
+             "input": [{"name": "teleop", "listen": "/cmd/teleop", "priority": 10},
+                       {"name": "ia", "listen": "/cmd/ia", "priority": 1}]},
+            {"name": "b", "output": "127.0.0.1:7500", "hold_ms": 250.0, "machine": "robot",
+             "input": [{"name": "a", "listen": "127.0.0.1:7510", "priority": 3}]}])
+
+    def test_iguales_abren(self):
+        otro = grupo_mux((("a", "/a", 1),), "otro", "/b", self.EN_ROBOT)
+        self.abre("", "")
+        self.abre(grupo_mux() + otro, otro + grupo_mux(DOS_ENTRADAS[::-1], extra="hold_ms = 300\n"))
+
+    def test_iguales_arrancan(self):
+        sal, ent = free_udp_port(), free_udp_port()
+        g = grupo_mux((("a", f"127.0.0.1:{ent}", 1),), output=f"127.0.0.1:{sal}", extra=self.EN_ROBOT)
+        cli, fin = self.abrir(g, g, arrancar=True)
+        self.assertEqual((fin["op"], fin.get("muxes"), fin["nodos"][0]), ("sesion_ok", 1, "m"), fin)
+        for nodo in ("m", "motor"):
+            self.assertTrue(cli.wait(cli.hay("estado", nodo=nodo, estado="corriendo")), cli.msgs)
+        self.cerrar(cli)
+
+    def test_cada_campo_distinto_no_abre_y_lo_dice(self):
+        g, (teleop, ia) = grupo_mux, DOS_ENTRADAS
+        m = "robot: el [[mux]] 'm' "
+        casos = [
+            (g(output="/otro/cmd"), m + "escribe en '/otro/cmd' en su robot.toml y en '/patas/cmd' en el tuyo"),
+            (g(extra="hold_ms = 500\n"), m + "tiene hold_ms = 500 en su robot.toml y 300 en el tuyo"),
+            (g(extra=self.EN_ROBOT), m + "tiene machine = \"robot\" en su robot.toml y no tiene machine en el tuyo"),
+            (g([teleop, ("politica", "/cmd/ia", 1)]),
+             "robot: la entrada de '/cmd/ia' del [[mux]] 'm' se llama 'politica' en su robot.toml y 'ia' en el tuyo"),
+            (g([teleop, ("ia", "/cmd/politica", 1)]),
+             "robot: la entrada 'ia' del [[mux]] 'm' escucha '/cmd/politica' en su robot.toml y '/cmd/ia' en el tuyo"),
+            (g([teleop, ("ia", "/cmd/ia", 20)]),
+             "robot: la entrada 'ia' del [[mux]] 'm' tiene priority = 20 en su robot.toml y 1 en el tuyo"),
+            (g([teleop, ia, ("x", "/cmd/x", 3)]), "robot: la entrada 'x' del [[mux]] 'm' solo está en su robot.toml"),
+            (g([teleop]), "robot: la entrada 'ia' del [[mux]] 'm' solo está en tu robot.toml"),
+            (g() + g([("x", "/x", 3)], "n", "/y"),
+             "robot: el [[mux]] 'n' solo está en su robot.toml (en el perfil 'real')"),
+            ("", m + "solo está en tu robot.toml (en el perfil 'real')"),
+        ]
+        for robot, dice in casos:
+            with self.subTest(dice=dice):
+                self.assertEqual(self.rechaza(g(), robot), dice + self.AYUDA)
+
+    def test_otra_entrada_con_require_names_en_los_dos_no_abre(self):
+        """El caso del RFC: el hub del robot exige la lista en '/cmd/ia', y la laptop cree que es '/cmd/politica'."""
+        exige = grupo_nombres("a b", extra="require_names = true\n")
+        texto = self.rechaza(grupo_mux([DOS_ENTRADAS[0], ("ia", "/cmd/politica", 1)]) + exige, grupo_mux() + exige)
+        self.assertEqual(texto, "robot: la entrada 'ia' del [[mux]] 'm' escucha '/cmd/ia' en su robot.toml y "
+                                "'/cmd/politica' en el tuyo" + self.AYUDA)
+
+    def test_un_mux_que_corre_en_el_robot_no_se_dice_dos_veces(self):
+        """También es un nodo del robot: que falte o corra en otra computadora ya lo dijo la frase del [[mux]]."""
+        en = grupo_mux(extra=self.EN_ROBOT)
+        for laptop, robot in ((en, ""), ("", en), (en, grupo_mux()), (grupo_mux(), en)):
+            with self.subTest(laptop=laptop == en, robot=robot):
+                texto = self.rechaza(laptop, robot, "robot: el [[mux]] 'm' ")
+                self.assertNotIn("el nodo", texto)
+        # un nodo de verdad que falta sí se dice, junto con lo del mux
+        nodo = '\n[[node]]\nname = "extra"\ncmd = "x"\nmachine = "robot"\n'
+        self.rechaza(en + nodo, "", "el [[mux]] 'm' solo está en tu robot.toml", "; el nodo extra no está en su")
+        self.rechaza("", en + nodo, "el [[mux]] 'm' solo está en su robot.toml", "; el nodo extra está en su")
+
+    def test_todo_distinto_sale_en_un_solo_mensaje_y_en_orden(self):
+        texto = self.rechaza(grupo_mux() + grupo_nombres("a b", extra="kp = 20\n"),
+                             grupo_mux(extra="hold_ms = 90\n", entradas=[DOS_ENTRADAS[0], ("ia", "/cmd/ia", 7)])
+                             + grupo_nombres("b a", extra="kp = 25\n"), reloj="sim")
+        partes = [texto.find(t) for t in ("robot: los nombres de [[joints]]", "tiene hold_ms = 90",
+                                          "tiene priority = 7", "la ganancia kp de '/patas/cmd'", "el reloj es distinto")]
+        self.assertEqual(partes, sorted(partes), texto)
+        self.assertNotIn(-1, partes, texto)
+        self.assertEqual(texto.count("Haz git pull"), 1)
+
+    def test_por_perfil_y_con_play(self):
+        def solo(sim):
+            return (grupo_mux(extra='profile = "real"\n')
+                    + grupo_mux(extra=f'profile = "sim"\nhold_ms = {sim}\n'))
+        self.abre(solo(100), solo(200))   # en 'real' son iguales: lo de 'sim' no estorba
+        self.rechaza(solo(100), solo(200), "tiene hold_ms = 200 en su robot.toml y 100 en el tuyo", perfil="sim",
+                     clock="sim")
+        self.rechaza(grupo_mux(), grupo_mux(output="/x"), "escribe en '/x'", clock="replay")
+        # corre aquí en los dos perfiles y allá solo en este: en este son iguales
+        self.abre(grupo_mux(), grupo_mux(extra='profile = "real"\n'))
+
+    def test_laptop_anterior_abre_y_avisa_una_vez_de_lo_que_aqui_hay(self):
+        robot = grupo_mux() + grupo_nombres("a b")
+        todo = ("⚠ no comparé names, kp y kd de [[joints]] ni los [[mux]] con los de la laptop: su Agmen (0.14.0) es "
+                "anterior y no los manda. Si no son los mismos en los dos robot.toml, un comando puede llegarle a otra "
+                "articulación, y cada computadora usa sus ganancias; además, puede mandar una fuente que no esperas. "
+                "Actualiza Agmen en la laptop (pip install -U agmen) y vuelve a correr agmen run")
+        solo_mux = ("⚠ no comparé los [[mux]] con los de la laptop: su Agmen (0.14.0) es anterior y no los manda. Si no son "
+                    "los mismos en los dos robot.toml, puede mandar una fuente que no esperas. Actualiza Agmen en la "
+                    "laptop (pip install -U agmen) y vuelve a correr agmen run")
+        for laptop, robot_, sin, dice in (("", robot, self.ANTERIOR, todo), ("", grupo_mux(), self.ANTERIOR, solo_mux),
+                                          (grupo_nombres("a b"), robot, ("muxes",), solo_mux)):
+            with self.subTest(dice=dice[:60], sin=sin):
+                cli, fin = self.abrir(laptop, robot_, sin=sin, agmen="0.14.0")
+                self.assertEqual((fin["op"], "muxes" in fin), ("sesion_ok", False), fin)
+                self.assertEqual(self.avisos(cli), [dice])
+                self.cerrar(cli)
+        # aquí no hay ninguno: no se avisa, aunque la laptop los tenga (la misma regla que con [[joints]])
+        cli, fin = self.abrir(grupo_mux(), "", sin=("muxes",))
+        self.assertEqual((fin["op"], "muxes" in fin, self.avisos(cli)), ("sesion_ok", False, []), fin)
+
+    def test_mal_formados_son_protocolo_con_texto_limpio(self):
+        def mux(**k):
+            return {"name": "m", "output": "/a", "hold_ms": 300, "machine": "", "input": [ent()], **k}
+
+        def ent(**k):
+            return {"name": "e", "listen": "/e", "priority": 1, **k}
+
+        def sin(d, clave):
+            return {k: v for k, v in d.items() if k != clave}
+        ms, entero = "hold_ms no es un número de milisegundos mayor que 0", "la priority de la entrada 'e' no es un entero"
+        malos = [(x, "se esperaba una lista de [[mux]]") for x in (None, 7, True, "m", {}, {"m": mux()})]
+        malos += [([x], "el [[mux]] #1: llegó") for x in (None, 7, "m", [])]
+        malos += [([sin(mux(), k)], f"el [[mux]] #1: falta {k}") for k in agent.MUX_KEYS]
+        malos += [([mux(input=[sin(ent(), k)])], f"entrada #1: falta {k}") for k in agent.INPUT_KEYS]
+        malos += [([mux(**{k: x})], f"{k} no es un texto") for k in ("name", "output", "machine") for x in (None, 7, ["a"])]
+        malos += [([mux(input=[ent(**{k: x})])], f"{k} no es un texto") for k in ("name", "listen") for x in (None, 7, {})]
+        malos += [([mux(hold_ms=x)], ms) for x in (None, "300", True, 0, -1, [], 10 ** 400)]
+        malos += [([mux(input=[ent(priority=x)])], entero) for x in (None, "1", True, 1.0, [])]
+        malos += [([mux(input=x)], "input no es una lista con sus entradas") for x in (None, [], {}, "e", 7)]
+        malos += [([mux(input=[ent(), x])], "entrada #2: llegó") for x in (None, 7, "e", [])]
+        malos += [([mux(modo="x")], "trae 'modo', que esta versión no conoce"),
+                  ([mux(input=[ent(modo="x")])], "trae 'modo', que esta versión no conoce"),
+                  ([mux(), mux(output="/b")], "el [[mux]] 'm' viene dos veces"),
+                  ([mux(input=[ent(), ent(listen="/f", priority=2)])], "la entrada 'e' viene dos veces"),
+                  ([mux(name="\x1b[31mx\r\nagmen │ FALSO\x00" * 900, hold_ms=0)], "el [[mux]] '"),
+                  ([mux(input=[ent(name="\x1b[2J" * 5000, priority="x")])], "no es un entero"),
+                  ([{"\x1b[2J" * 5000: 1, **mux()}], "que esta versión no conoce")]
+        for malo, dice in malos:
+            with self.subTest(malo=repr(malo)[:90], dice=dice):
+                cli, fin = self.abrir("", grupo_mux(), muxes=malo)
+                self.assertEqual((fin["op"], fin.get("codigo")), ("sesion_error", "protocolo"), fin)
+                self.assertTrue(fin["texto"].startswith("robot: la sesión no trae bien los [[mux]]: "), fin["texto"])
+                self.assertIn(dice, fin["texto"])
+                self.assertTrue(fin["texto"].endswith("¿Las dos computadoras tienen la misma versión de Agmen?"))
+                self.assertFalse([c for c in fin["texto"] if not c.isprintable()], repr(fin["texto"]))
+                self.assertLess(len(fin["texto"]), 500)
+                self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+        cli = self.conectar()   # medio carácter, con su escape JSON: es otro nombre, y se dice sin fallar
+        cli.ch.send_body("sesion", json.dumps(self.mensaje(muxes=[mux(name="\ud800")])))
+        self.assertTrue(cli.wait(cli.hay("sesion_error", codigo="distinto")), cli.msgs)
+        self.sin_arrancar_nada()
+        self.assertFalse([t for t, _ in self.said if "Traceback" in t or "inesperado" in t], self.said)
+
+    def test_muchos_valen_y_si_todos_difieren_el_texto_no_pasa_del_tope(self):
+        def muchos(k, hold):
+            return "".join(grupo_mux(((f"e{i}", f"/e{i}", 1),), f"m{i}", f"/s{i}", f"hold_ms = {hold}\n") for i in range(k))
+        self.abre(muchos(300, 100), muchos(300, 100))
+        texto = self.rechaza(muchos(300, 100), muchos(300, 200), "'m0' tiene hold_ms", "'m5' tiene hold_ms",
+                             "; y 294 diferencias más en los [[mux]]")
+        self.assertLess(len(texto), 1000)
 
 
 class TestHubAnteriorEnElAgente(ServerCase):
@@ -4044,7 +4321,7 @@ class TestMuchasDiferencias(LinkCase):
         cfg, link, _ = self.montar()
         msg = agent.session_message(cfg, "robot", "real")
         if viejo:
-            del msg["ganancias"], msg["nombres"], msg["nombres_exigidos"]
+            del msg["ganancias"], msg["nombres"], msg["nombres_exigidos"], msg["muxes"]
         self.write_toml(grupo_joints(kp=25))
         mandado = []
         real = agent.AgentLink._session_error
@@ -4147,6 +4424,20 @@ class TestGananciasEnElEnlace(LinkCase):
     def test_sin_joints_no_se_avisa(self):
         self.assertEqual(self.abrir_con_ok("", {}), [])
 
+    def test_agente_que_no_comparo_los_mux_se_avisa_una_vez_y_en_el_mismo_aviso(self):
+        fin = (" Actualiza Agmen en robot (pip install -U agmen), arranca otra vez ahí agmen agent y vuelve a correr "
+               "agmen run")
+        solo = ("⚠ robot (IP): no comparó los [[mux]] con los de aquí: su Agmen (0.13.7) es anterior. Si no son los mismos "
+                "en los dos robot.toml, puede mandar una fuente que no esperas." + fin)
+        todo = ("⚠ robot (IP): no comparó names, kp y kd de [[joints]] ni los [[mux]] con los de aquí: su Agmen (0.13.7) es "
+                "anterior. Si no son los mismos en los dos robot.toml, un comando puede llegarle a otra articulación, y "
+                "cada computadora usa sus ganancias; además, puede mandar una fuente que no esperas." + fin)
+        los_dos, compara = grupo_joints(kp=20) + grupo_mux(), {"nombres": 1, "ganancias": 1}
+        for toml, dijo, aviso in ((grupo_mux(), {}, solo), (los_dos, {}, todo), (los_dos, compara, solo),
+                                  (los_dos, {**compara, "muxes": True}, solo)):
+            with self.subTest(dijo=dijo, aviso=aviso[:60]):
+                self.assertEqual([re.sub(r"127\.0\.0\.1:\d+", "IP", t) for t in self.abrir_con_ok(toml, dijo)], [aviso])
+
     def test_una_sesion_que_no_cabe_dice_que_la_llena_y_que_hacer(self):
         self.start_server()
         self.write_toml(grupo_joints(kp=20))
@@ -4162,7 +4453,7 @@ class TestGananciasEnElEnlace(LinkCase):
         self.assertEqual(ctx.exception.code, "grande")
         self.assertRegex(t, r"^robot \(127\.0\.0\.1:\d+\): lo que hay que mandarle para abrir la sesión no cabe en un "
                             r"mensaje de 65536 bytes: lo escrito de sus nodos en robot\.toml ocupa 40\d{3}, los nombres de "
-                            r"\[\[joints\]\] 8207 y sus ganancias 32750\. Acorta cmd y env")
+                            r"\[\[joints\]\] 8207, sus ganancias 32750 y los \[\[mux\]\] 2\. Acorta cmd y env")
         self.assertIn("usa nombres de articulación más cortos", t)
         self.assertIn("usa un solo número en kp y kd", t)
 
@@ -4171,10 +4462,11 @@ class TestGananciasAlReconectar(LinkCase):
     """El agente se reinicia y agmen run abre una sesión nueva: el aviso de "no comparó" también sale por ahí, y una
     sola vez. Con keep_trying, como en agmen run."""
 
-    def reconectar(self, primero: dict, despues: dict) -> list[str]:
+    def reconectar(self, primero: dict, despues: dict, mux: str = "", dice: str = "names, kp y kd") -> list[str]:
         """Los avisos de "no comparó" antes y después de reconectar; `primero` y `despues`: lo que añade sesion_ok."""
-        self.start_server()
-        self.write_toml(grupo_joints(kp=20))
+        if self.server is None:
+            self.start_server()
+        self.write_toml(grupo_joints(kp=20) + mux)
         abiertas: list[Channel] = []
 
         def script(ch, ses):
@@ -4183,6 +4475,7 @@ class TestGananciasAlReconectar(LinkCase):
                 return
             self.assertEqual(ses["ganancias"], "/patas/cmd=3:41a00000:")
             self.assertEqual(ses["nombres"], {"/patas/cmd": "patas0,patas1,patas2"})   # (también en la sesión nueva)
+            self.assertEqual([m["name"] for m in ses["muxes"]], ["m"] if mux else [])
             abiertas.append(ch)
             ch.send({"op": "sesion_ok", "maquina": "robot", "agmen": __version__, "nodos": list(ses["nodos"]),
                      "sesion": "ab" * 16, "gracia": 10, **(primero if len(abiertas) == 1 else despues)})
@@ -4203,11 +4496,20 @@ class TestGananciasAlReconectar(LinkCase):
         self.addCleanup(link.close)
         link.open(KEY, agent.session_message(cfg, "robot", "real"))
         self.assertTrue(link.keep_trying())
-        self.antes = [t for t in dicho if "no comparó names, kp y kd" in t]
+        self.antes = [t for t in dicho if f"no comparó {dice}" in t]
         abiertas[0].close()
         self.assertTrue(self.espera(lambda: any("ya había detenido sus nodos" in t for t in dicho), 30), dicho)
         self.assertEqual(len(abiertas), 2)
-        return [t for t in dicho if "no comparó names, kp y kd" in t]
+        return [t for t in dicho if f"no comparó {dice}" in t]
+
+    def test_con_mux_tambien_un_solo_aviso(self):
+        compara = {"nombres": 1, "ganancias": 1}
+        todo = {**compara, "muxes": 1}
+        for mux, primero, despues, cuantos in ((grupo_mux(), compara, compara, (1, 1)), (grupo_mux(), todo, compara, (0, 1)),
+                                               (grupo_mux(), todo, todo, (0, 0)), ("", compara, compara, (0, 0))):
+            with self.subTest(mux=bool(mux), cuantos=cuantos):
+                avisos = self.reconectar(primero, despues, mux, "los [[mux]]")
+                self.assertEqual((len(self.antes), len(avisos)), cuantos, avisos)
 
     def test_uno_nuevo_que_vuelve_como_anterior_avisa_una_vez(self):
         avisos = self.reconectar({"nombres": 1, "ganancias": 1}, {})
@@ -4776,6 +5078,50 @@ class TestNombresDePuntaAPunta(E2EBase):
         self.toml.write_text(igual, encoding="utf-8")
         self.assertTrue(self.espera(lambda: any("reconectado tras" in l for l in lr), 60), self.texto(lr))
         self.assertNotIn("Traceback", self.texto(lr) + self.texto(la2))
+        self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
+
+class TestMuxDePuntaAPunta(E2EBase):
+    """RFC 0013 §5.1: agmen run y agmen agent de verdad, cada uno con su robot.toml, y un [[mux]] en el robot."""
+
+    def test_distintos_no_arranca_nada_y_al_reconectar_se_dice_una_vez_y_se_arregla_solo(self):
+        base = self.toml.read_text(encoding="utf-8")
+        sal, a, b = (free_udp_port() for _ in range(3))
+
+        def g(prioridad):
+            return base + grupo_mux((("teleop", f"127.0.0.1:{a}", 10), ("ia_", f"127.0.0.1:{b}", prioridad)), "patas",
+                                    f"127.0.0.1:{sal}", 'machine = "robot"\n')
+        laptop = self.dir / "laptop.toml"
+        laptop.write_text(g(1), encoding="utf-8")
+        self.toml.write_text(g(20), encoding="utf-8")
+        dice = "la entrada 'ia_' del [[mux]] 'patas' tiene priority = 20 en su robot.toml y 1 en el tuyo"
+        pa, la, clave = self.agente()
+        pr, lr = self.correr(clave=clave, toml=laptop)
+        self.assertEqual(self.fin(pr, 60), 2, self.texto(lr))
+        self.assertIn(f"error: robot: {dice}. Haz git pull en robot (o en tu laptop): los dos robot.toml deben decir lo "
+                      f"mismo\n", self.texto(lr))
+        self.assertFalse(list(self.marks.iterdir()), "no debe arrancar nada, ni lo local")
+
+        self.toml.write_text(g(1), encoding="utf-8")   # (el git pull)
+        pr, lr = self.correr(clave=clave, toml=laptop)
+        self.assertTrue(self.espera(lambda: all(self.vivo(n) for n in ("motor", "imu", "ia")), 60), self.texto(lr))
+        self.assertNotIn("no compar", self.texto(lr))
+        self.assertTrue(self.espera(lambda: "entradas: teleop=" in self.texto(lr), 60), "el mux: " + self.texto(lr))
+        arranques = {n: (self.marks / f"arranque_{n}").read_text().split() for n in ("motor", "imu")}
+
+        self.assertEqual(self.detener(pa), 0, self.texto(la))   # el agente vuelve con otro robot.toml
+        self.toml.write_text(g(20), encoding="utf-8")
+        _, la2, _ = self.agente()
+        self.assertTrue(self.espera(lambda: f"✖ robot: {dice}" in self.texto(lr), 60), self.texto(lr))
+        time.sleep(7)   # otro intento, con el mismo rechazo
+        self.assertEqual(self.texto(lr).count(dice), 1, self.texto(lr))
+        self.assertIsNone(pr.poll(), self.texto(lr))
+        self.assertTrue(self.vivo("ia"), "lo de la laptop sigue corriendo")
+        for n in ("motor", "imu"):
+            self.assertEqual((self.marks / f"arranque_{n}").read_text().split(), arranques[n], "no arrancó allá")
+        self.toml.write_text(g(1), encoding="utf-8")
+        self.assertTrue(self.espera(lambda: any("reconectado tras" in l for l in lr), 60), self.texto(lr))
+        self.assertNotIn("Traceback", self.texto(lr) + self.texto(la) + self.texto(la2))
         self.assertEqual(self.detener(pr), 0, self.texto(lr))
 
 
