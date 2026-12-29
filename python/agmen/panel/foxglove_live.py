@@ -30,7 +30,7 @@ JOINT_PERIOD_S = fox.JOINT_PERIOD_NS / 1e9
 FIXED_PERIOD_S = fox.FIXED_PERIOD_NS / 1e9
 TREE_PERIOD_S = 0.5        # un árbol que cambia sin parar: se lee como mucho 2 veces por segundo
 NO_TREE_S = 3.0            # cuánto se espera al primer /frames antes de decir que falta
-MAX_NOTICES = 100          # avisos por panel: un árbol hostil no llena los logs
+RETRY_S = 1.0              # después de un error que no se esperaba, el hilo sigue
 _FOX_DATA = struct.Struct("<BIQ")   # opcode 1 (messageData), subscription id, timestamp ns
 
 
@@ -39,7 +39,12 @@ class FoxgloveClient:
     ws: WebSocket
     peer: str
     subs: dict = field(default_factory=dict)          # subscription id → channel id
+    by_channel: dict = field(default_factory=dict)    # al revés: una suscripción por canal, como pide el protocolo
     sent: int = 0
+
+    def drop(self, sid: int) -> None:
+        if (cid := self.subs.pop(sid, None)) is not None:
+            del self.by_channel[cid]
 
     def send(self, sid: int, t: int, data: bytes) -> None:
         if self.ws.send_binary(_FOX_DATA.pack(1, sid, max(0, t)) + data):      # nunca espera: si no lee, se pierde
@@ -61,17 +66,20 @@ class Channel:                      # un canal de Foxglove = un (topic, tipo)
 
 class FoxgloveFeed:
     """Todo lo de Foxglove que no es atender la conexión. `lock` es el del puente; `say(texto)` deja un aviso en
-    los logs del panel. Los métodos que terminan en _locked, y los privados, piden el candado ya tomado."""
+    los logs del panel. Los métodos que terminan en _locked, y los privados, piden el candado ya tomado.
+
+    Ese candado también lo piden el hilo que recibe y el que vigila la teleoperación (el alto a los 300 ms): con él
+    tomado no se hace nada que crezca con lo que mandó un cliente (RFC 0013, reto 11)."""
 
     def __init__(self, lock, say) -> None:
         self.lock = lock
-        self._say = say
+        self._log = say
         self.clients: list[FoxgloveClient] = []
         self.channels: dict[tuple[int, int], Channel] = {}        # (topic_id, schema_id)
         self.tf: Channel | None = None                            # /tf, si el árbol tiene algo que mandar
         self.next_channel = 1
-        self.notices: set = set()
-        self.said: list[str] = []          # los textos ya dichos, para el Foxglove que se conecte después
+        self.notices = fox.Notices(self._warn)
+        self.say = self.notices.once
         # El árbol: los bytes del último /frames, y lo que se leyó de ellos.
         self.raw = b""
         self.raw_size = 0
@@ -83,10 +91,12 @@ class FoxgloveFeed:
         self.moved: dict[int, str] = {}                           # topic_id → topic que mueve un marco
         self.joints: dict[int, str] = {}                          # topic_id → estado que mueve marcos
         # Quién mira /tf, y los estados de articulaciones que esperan su turno.
-        self.tf_subs: list[tuple[FoxgloveClient, int]] = []
+        self.tf_subs: list[tuple[FoxgloveClient, int]] = []       # una por cliente, como mucho
+        self.fixed: tuple = ()                                    # los fijos ya en JSON: (árbol, t, bytes)
         self.pending: dict[str, tuple] = {}
         self.wake = threading.Event()
         self.thread: threading.Thread | None = None
+        self.next_tree = self.next_fixed = self.next_joints = 0.0      # cuándo le toca cada cosa al hilo
 
     # ------------------------------------------------------------------
     # Lo que llega de Agmen
@@ -99,8 +109,7 @@ class FoxgloveFeed:
         ch = self.channels[key] = Channel(self._id(), topic, fox.view_of(topic, layout, self.tree), layout,
                                           time.monotonic())
         if topic == fox.FRAMES_TOPIC and env.schema_id != fox.FRAME_TREE:
-            self.say(("arbol", "tipo"), f"/frames llega con el tipo {ff.show(layout.name)}, que no es el FrameTree de "
-                                        f"esta versión de Agmen: Foxglove no recibe los marcos")
+            self.notices.other_type(layout)
         if self._offered(ch):
             self._tell({"op": "advertise", "channels": [ch.advert()]})
         else:
@@ -128,11 +137,12 @@ class FoxgloveFeed:
                     self.pending[self.joints[env.topic_id]] = (layout, payload, env.t_data)
                     if first:
                         self.wake.set()
-            subs = [(c, sid) for c in self.clients for sid, cid in c.subs.items() if cid == ch.id]
+            subs = [(c, c.by_channel[ch.id]) for c in self.clients if ch.id in c.by_channel]
             if not subs:
                 return
-            if ch.view.why:
-                self._say_why(ch)
+            # Al arrancar, /frames puede tardar un segundo: que falta se dice después.
+            if ch.view.why and (self.tree is not None or time.monotonic() - ch.since >= NO_TREE_S):
+                self.notices.why(ch.topic, ch.view, self.tree)
             # Se convierte a JSON una sola vez para todos los clientes.
             for row in layout.unpack_rows(payload) if rows is None else rows:
                 out = ch.view.convert(row, env.t_data)
@@ -149,7 +159,7 @@ class FoxgloveFeed:
         if not self.source.accept(env.source_id, time.monotonic_ns()):
             return                         # usar los dos haría parpadear a Foxglove
         if self.source.alternate:
-            self.say(("arbol", "dos"), fox.TWO_SOURCES)
+            self.say("arbol-dos", fox.TWO_SOURCES)
         self.tree_t = env.t_data
         if len(payload) == self.raw_size and payload == self.raw:
             return                         # el mismo de siempre, una vez por segundo
@@ -158,21 +168,9 @@ class FoxgloveFeed:
         self.dirty = True
         self.wake.set()
 
-    def _say_why(self, ch: Channel) -> None:
-        if self.tree is not None:
-            self.say(("tipo", ch.topic), ch.view.why)
-        elif time.monotonic() - ch.since >= NO_TREE_S:            # al arrancar, /frames puede tardar un segundo
-            self.say(("arbol", "falta"), ch.view.why)
-
-    def say(self, key, text: str) -> None:
-        """Un aviso, una sola vez: en los logs del panel y en los Foxglove conectados (su lista de problemas)."""
-        if key in self.notices or len(self.notices) >= MAX_NOTICES:
-            return
-        self.notices.add(key)
-        if len(self.notices) == MAX_NOTICES:
-            text += f". Van {MAX_NOTICES} avisos distintos: ya no digo más"
-        self.said.append(text)
-        self._say(text)
+    def _warn(self, text: str) -> None:
+        """Un aviso: en los logs del panel y en los Foxglove conectados (su lista de problemas)."""
+        self._log(text)
         self._tell({"op": "status", "level": 1, "message": text})
 
     def _tell(self, msg: dict) -> None:
@@ -205,19 +203,19 @@ class FoxgloveFeed:
                 if size > ff.MAX_TREE_BYTES:
                     raise ff.TreeError(f"mide {size} bytes (el máximo es {ff.MAX_TREE_BYTES})")
                 tree = fox.decode_tree(raw)
+                moved = {wire.topic_id(t): t for t in tree.moved}
+                joints = {wire.topic_id(t): t for t in tree.joint_frames}
             except ff.TreeError as e:
                 with self.lock:
                     keeps = "sigo con el árbol anterior" if self.tree else "Foxglove no recibe los marcos"
-                    self.say(("arbol", "malo"), f"/frames no sirve y no se usa ({keeps}): {e}")
+                    self.notices.bad_tree(str(e), keeps)
                 return
             with self.lock:
-                self._apply(tree)
+                self._apply(tree, moved, joints)
 
-    def _apply(self, tree: ff.Tree) -> None:
+    def _apply(self, tree: ff.Tree, moved: dict[int, str], joints: dict[int, str]) -> None:
         offered = {ch.id for ch in self.channels.values() if self._offered(ch)}
-        self.tree = tree
-        self.moved = {wire.topic_id(t): t for t in tree.moved}
-        self.joints = {wire.topic_id(t): t for t in tree.joint_frames}
+        self.tree, self.moved, self.joints = tree, moved, joints
         self.pending.clear()
         gone: list[int] = []
         new: list[Channel] = []
@@ -241,14 +239,15 @@ class FoxgloveFeed:
             if not now:
                 self.say("tf-propio", fox.OWN_TF)
         for c in self.clients:
-            c.subs = {sid: cid for sid, cid in c.subs.items() if cid not in gone}
+            for cid in gone:
+                if cid in c.by_channel:
+                    c.drop(c.by_channel[cid])
         self.subs_changed_locked()
         if gone:                           # primero se retira: Foxglove no acepta dos canales con el mismo topic
             self._tell({"op": "unadvertise", "channelIds": gone})
         if new:
             self._tell({"op": "advertise", "channels": [ch.advert() for ch in new]})
-        for key, text in tree.notices:
-            self.say(("arbol", key), text)
+        self.notices.tree(tree)
         self._send_fixed(self.tf_subs)     # el árbol nuevo se ve ya, sin esperar al siguiente segundo
 
     # ------------------------------------------------------------------
@@ -263,7 +262,7 @@ class FoxgloveFeed:
                 chans.append(self.tf.advert())
             if chans:
                 c.ws.send_text(json.dumps({"op": "advertise", "channels": chans}))
-            for text in self.said:         # MAX_NOTICES, como mucho
+            for text in self.notices.texts:              # los ya dichos (fox.MAX_NOTICES, como mucho)
                 c.ws.send_text(json.dumps({"op": "status", "level": 1, "message": text}))
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, daemon=True, name="panel-foxglove")
@@ -275,20 +274,47 @@ class FoxgloveFeed:
             self.subs_changed_locked()
         self.wake.set()
 
-    def known_locked(self) -> set[int]:
-        """Los canales que un cliente puede pedir."""
-        ids = {ch.id for ch in self.channels.values() if self._offered(ch)}
-        return ids if self.tf is None else ids | {self.tf.id}
+    def subscribe(self, c: FoxgloveClient, subs: list[tuple[int, int]]) -> tuple[list[int], int]:
+        """Suscribe a `c`: [(suscripción, canal)]. Devuelve los canales que no existen y cuántas suscripciones se
+        ignoraron por repetidas: el protocolo de Foxglove acepta una por canal, y no repetir un id que está en uso."""
+        wanted: dict[int, int] = {}        # canal → suscripción
+        used: set[int] = set()
+        repeated = 0
+        for sid, cid in subs:              # sin el candado: esto sí crece con lo que mandó el cliente
+            if cid in wanted or sid in used:
+                repeated += wanted.get(cid) != sid
+            else:
+                wanted[cid] = sid
+                used.add(sid)
+        with self.lock:
+            known = {ch.id for ch in self.channels.values() if self._offered(ch)}
+            if self.tf is not None:
+                known.add(self.tf.id)
+            newest = self.next_channel
+            for cid in known:              # y esto, con los topics del robot
+                sid = wanted.get(cid)
+                if sid is None or c.by_channel.get(cid) == sid:
+                    continue
+                if cid in c.by_channel or sid in c.subs:
+                    repeated += 1
+                else:
+                    c.subs[sid], c.by_channel[cid] = cid, sid
+            self.subs_changed_locked()
+        # Un canal que existió y se retiró no es un error de quien lo pide: el aviso ya va en camino.
+        return [cid for cid in wanted if cid not in known and not 0 < cid < newest], repeated
 
-    def retired_locked(self, cid: int) -> bool:
-        """¿Ese canal existió y se retiró? Quien lo pide todavía no lee el aviso, que ya va en camino."""
-        return 0 < cid < self.next_channel
+    def unsubscribe(self, c: FoxgloveClient, sids: list[int]) -> None:
+        gone = set(sids)
+        with self.lock:
+            for sid in [s for s in c.subs if s in gone]:
+                c.drop(sid)
+            self.subs_changed_locked()
 
     def subs_changed_locked(self) -> None:
         """Alguien se suscribió o dejó de estarlo. Quien acaba de pedir /tf recibe los fijos de una vez."""
-        before = self.tf_subs
-        self.tf_subs = [(c, sid) for c in self.clients for sid, cid in c.subs.items()
-                        if self.tf is not None and cid == self.tf.id]
+        before = set(self.tf_subs)
+        tf = self.tf.id if self.tf is not None else None
+        self.tf_subs = [(c, c.by_channel[tf]) for c in self.clients if tf in c.by_channel]
         if not self.tf_subs:
             self.pending.clear()
         new = [s for s in self.tf_subs if s not in before]
@@ -298,7 +324,9 @@ class FoxgloveFeed:
 
     def _send_fixed(self, subs: list) -> None:
         if subs and self.tree is not None and self.tree.fixed:
-            self._send_tf(self.tree.fixed_json(self.tree_t), self.tree_t, subs)
+            if self.fixed[:2] != (self.tree, self.tree_t):       # una vez por /frames, no por cada quien lo pide
+                self.fixed = (self.tree, self.tree_t, self.tree.fixed_json(self.tree_t))
+            self._send_tf(self.fixed[2], self.tree_t, subs)
 
     def _send_tf(self, data: bytes, t: int, subs: list | None = None) -> None:
         for c, sid in self.tf_subs if subs is None else subs:
@@ -308,36 +336,50 @@ class FoxgloveFeed:
     # El hilo: existe solo mientras hay un Foxglove conectado
     # ------------------------------------------------------------------
     def _run(self) -> None:
-        next_tree = next_joints = 0.0
-        next_fixed = time.monotonic() + FIXED_PERIOD_S        # al suscribirse ya se mandaron
+        self.next_tree = self.next_joints = 0.0
+        self.next_fixed = time.monotonic() + FIXED_PERIOD_S       # al suscribirse ya se mandaron
         while True:
             self.wake.clear()
-            now = time.monotonic()
-            waits = [60.0]
-            if self.dirty:                 # (solo este hilo y connect() lo apagan)
-                if now >= next_tree:
-                    self.refresh_tree()
-                    next_tree = now + TREE_PERIOD_S
-                else:
-                    waits.append(next_tree - now)
-            work, tree = {}, None
-            with self.lock:
-                if not self.clients:
-                    self.thread = None
-                    return
-                if self.tf_subs:
-                    if now >= next_fixed:
-                        self._send_fixed(self.tf_subs)
-                        next_fixed = now + FIXED_PERIOD_S
-                    waits.append(next_fixed - now)
-                    if self.pending and now >= next_joints:
-                        work, self.pending, tree = self.pending, {}, self.tree
-                        next_joints = now + JOINT_PERIOD_S
-                    elif self.pending:
-                        waits.append(next_joints - now)
-            if work:
-                self._joints(work, tree)
-            self.wake.wait(max(0.0, min(waits) - (time.monotonic() - now)))
+            try:
+                wait = self._step(time.monotonic())
+            except Exception as e:         # que un error no deje a Foxglove sin marcos hasta reiniciar, ni calle
+                with self.lock:
+                    self.pending.clear()
+                    self.say(("hilo", type(e).__name__), f"error al armar los marcos para Foxglove (sigo): "
+                                                         f"{type(e).__name__}: {ff.show(str(e))}")
+                time.sleep(RETRY_S)
+                continue
+            if wait is None:
+                return
+            self.wake.wait(wait)
+
+    def _step(self, now: float) -> float | None:
+        """Una vuelta del hilo: lo que ya toca. Devuelve cuánto esperar, o None si no queda ningún Foxglove."""
+        waits = [60.0]
+        if self.dirty:                     # (solo este hilo y connect() lo apagan)
+            if now >= self.next_tree:
+                self.next_tree = now + TREE_PERIOD_S
+                self.refresh_tree()
+            else:
+                waits.append(self.next_tree - now)
+        work, tree = {}, None
+        with self.lock:
+            if not self.clients:
+                self.thread = None
+                return None
+            if self.tf_subs:
+                if now >= self.next_fixed:
+                    self.next_fixed = now + FIXED_PERIOD_S
+                    self._send_fixed(self.tf_subs)
+                waits.append(self.next_fixed - now)
+                if self.pending and now >= self.next_joints:
+                    work, self.pending, tree = self.pending, {}, self.tree
+                    self.next_joints = now + JOINT_PERIOD_S
+                elif self.pending:
+                    waits.append(self.next_joints - now)
+        if work:
+            self._joints(work, tree)
+        return max(0.0, min(waits) - (time.monotonic() - now))
 
     def _joints(self, work: dict, tree: ff.Tree) -> None:
         """Los marcos que mueven las articulaciones. Las cuentas van sin el candado del puente."""

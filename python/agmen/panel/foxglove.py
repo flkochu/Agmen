@@ -28,6 +28,7 @@ FRAMES_TOPIC, TF_TOPIC = "/frames", "/tf"
 FRAME_TREE = msgs.FrameTree.SCHEMA_ID
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
+MAX_NOTICES = 100                          # avisos distintos sobre los marcos, como mucho
 SOURCE_TIMEOUT_NS = 3_000_000_000          # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
 
 # ----------------------------------------------------------------------
@@ -203,6 +204,52 @@ def _joint_states(row: dict, t: int, names: list[str]) -> dict:
     return {"timestamp": _time(t), "joints": joints}
 
 
+class Notices:
+    """Los avisos sobre los marcos: cada uno se dice una sola vez, y en total MAX_NOTICES, para que un árbol hostil no
+    llene los logs. `say(texto)` lo dice; `texts` guarda los ya dichos."""
+
+    def __init__(self, say) -> None:
+        self._say = say
+        self.keys: set = set()
+        self.frames: set[int] = set()      # hash de (motivo, marco): los nombres pueden ser muchos
+        self.texts: list[str] = []
+
+    def once(self, key, text: str) -> None:
+        if key not in self.keys and len(self.texts) < MAX_NOTICES:
+            self.keys.add(key)
+            self._tell(text)
+
+    def tree(self, tree: ff.Tree) -> None:
+        """Lo que no sirvió de un árbol: por motivo, los marcos que todavía no se han dicho."""
+        for why, names in tree.problems.items():
+            new = [n for n in names if hash((why, n)) not in self.frames]
+            if new and len(self.texts) < MAX_NOTICES:
+                self.frames.update(hash((why, n)) for n in new)
+                self._tell(f"/frames: no uso {ff.show_some(new)}: {why}")
+
+    def bad_tree(self, why: str, keeps: str) -> None:
+        self.once("arbol-malo", f"/frames no sirve y no se usa ({keeps}): {why}")
+
+    def other_type(self, layout: schema.Layout) -> None:
+        self.once("arbol-tipo", f"/frames llega con el tipo {ff.show(layout.name)}, que no es el FrameTree de esta "
+                                f"versión de Agmen (¿lo publica otra versión, o un nodo tuyo?): no se usa, y Foxglove "
+                                f"no recibe los marcos")
+
+    def why(self, topic: str, view: "View", tree: ff.Tree | None) -> None:
+        """Por qué `topic` va con su tipo de Agmen. Sin árbol, una vez para todos los topics; y si ya se dijo que el
+        /frames que llega no sirve, no se dice que falta."""
+        if tree is not None:
+            self.once(("tipo", topic), view.why)
+        elif not self.keys & {"arbol-malo", "arbol-tipo"}:
+            self.once("arbol-falta", view.why)
+
+    def _tell(self, text: str) -> None:
+        if len(self.texts) == MAX_NOTICES - 1:
+            text += f". Van {MAX_NOTICES} avisos distintos: ya no digo más"
+        self.texts.append(text)
+        self._say(text)
+
+
 def nan_notice(topic: str) -> str:
     return (f"{ff.show(topic)} trae NaN o infinito en su pose: Foxglove no puede recibirla así, y esos mensajes no se "
             f"le mandan")
@@ -310,13 +357,16 @@ class Exporter:
     Cada mensaje usa el árbol que valía cuando se grabó; los anteriores al primero, el primero. /tf se escribe si se
     exporta también /frames (al exportar todo, siempre). El ritmo es el de la grabación (log_time).
 
-    `layouts`: los topics que se exportan; `recorded`: los nombres de todos los de la grabación; `trees`: cada
+    `layouts`: los topics que se exportan; `recorded`: todos los de la grabación, igual; `trees`: cada
     /frames grabado, (log_time, t_data, source_id, payload)."""
 
-    def __init__(self, writer, layouts: dict[str, schema.Layout], recorded, trees, say) -> None:
+    def __init__(self, writer, layouts: dict[str, schema.Layout],
+                 recorded: dict[str, schema.Layout], trees, say) -> None:
         self.w, self.layouts = writer, layouts
-        self.notices: set = set()
-        self._say = say
+        self.notices = Notices(say)
+        self.say = self.notices.once
+        if FRAMES_TOPIC in recorded and recorded[FRAMES_TOPIC].schema_id != FRAME_TREE:
+            self.notices.other_type(recorded[FRAMES_TOPIC])
         self.written = self.transforms = 0
         self.trees: list[tuple[int, int, ff.Tree]] = []        # (log_time, t_data, árbol)
         last = tree = None
@@ -329,14 +379,13 @@ class Exporter:
                 try:
                     tree = decode_tree(payload)
                 except ff.TreeError as e:
-                    self.say(("arbol", str(e)), f"/frames no sirve y no se usa: {e}")
+                    self.notices.bad_tree(str(e), "sigo con el anterior" if tree else "Foxglove no recibe los marcos")
                 else:
-                    for key, text in tree.notices:
-                        self.say(("arbol", key), text)
+                    self.notices.tree(tree)
             if tree is not None:           # si el nuevo no sirve, sigue el anterior
                 self.trees.append((log_time, t_data, tree))
         if only.alternate:
-            self.say(("arbol", "dos"), TWO_SOURCES)
+            self.say("arbol-dos", TWO_SOURCES)
         self.at = 0                        # el árbol que vale ahora
         self.tree = self.trees[0][2] if self.trees else None
         self.views: dict[str, View] = {}
@@ -348,20 +397,14 @@ class Exporter:
         elif self.tf:
             missing = sorted(set().union(*(t.movers for _, _, t in self.trees)) & set(recorded) - set(layouts))
             if missing:
-                more = f" y {len(missing) - 5} más" if len(missing) > 5 else ""
-                self.say("tf-incompleto", f"en {TF_TOPIC} faltan los marcos que mueven "
-                                          f"{', '.join(map(ff.show, missing[:5]))}{more}: agrégalos a la lista de topics")
+                self.say("tf-incompleto", f"en {TF_TOPIC} faltan los marcos que mueven {ff.show_some(missing)}: "
+                                          f"agrégalos a la lista de topics")
         for topic in layouts:
             if not self._own_tf(topic):
                 self._channel(topic)       # también los topics sin mensajes
         self.next_fixed = self.next_joints = None
         self.pending: dict[str, tuple] = {}
         self.log_time = 0
-
-    def say(self, key, text: str) -> None:
-        if key not in self.notices:
-            self.notices.add(key)
-            self._say(text)
 
     def _own_tf(self, topic: str) -> bool:
         if topic != TF_TOPIC or not self.tf:
@@ -401,7 +444,7 @@ class Exporter:
         rows = layout.unpack_rows(payload)
         view, cid = self._channel(topic)
         if view.why and rows:
-            self.say(("arbol", "falta") if self.tree is None else ("tipo", topic), view.why)
+            self.notices.why(topic, view, self.tree)
         for row in rows:
             out = view.convert(row, env.t_data)
             if out is None:

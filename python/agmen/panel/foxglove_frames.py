@@ -3,7 +3,7 @@
 Funciones puras: ni red, ni hilos, ni reloj. Reciben un FrameTree ya decodificado (lo que va en /frames, como el
 diccionario que da Layout.unpack) y dan lo que necesita el canal /tf de Foxglove (foxglove.FrameTransforms):
 
-    tree = read_tree(row)                  revisa el árbol; lo que no sirve queda fuera y se dice en tree.notices
+    tree = read_tree(row)                  revisa el árbol; lo que no sirve queda fuera y se dice en tree.problems
     tree.fixed_json(t)                     los marcos fijos
     pose_of(kind, row)                     la transformación que trae una Odometry, Pose o Transform
     joint_transform(..., value)            dónde queda un marco movido por una articulación
@@ -24,7 +24,7 @@ QUAT_TOLERANCE = 1e-3                      # cuánto puede apartarse de 1 la lon
 MAX_TREE_BYTES = 1 << 20                   # un robot de 20 marcos son unos pocos KB
 MAX_FRAMES = 2000
 MAX_NAME = 200
-_SHOWN = 5                                 # cuántos marcos nombra un aviso, como mucho
+_SHOWN = 5                                 # cuántos nombres lleva un aviso, como mucho
 
 
 class TreeError(ValueError):
@@ -35,6 +35,11 @@ def show(name) -> str:
     """Un nombre que llegó por la red, para un aviso: corto y sin caracteres invisibles."""
     text = ascii(name) if not str(name).isprintable() else f"'{name}'"
     return text if len(text) <= 60 else text[:59] + "…"
+
+
+def show_some(names: list) -> str:
+    more = f" y {len(names) - _SHOWN} más" if len(names) > _SHOWN else ""
+    return ", ".join(map(show, names[:_SHOWN])) + more
 
 
 # ----------------------------------------------------------------------
@@ -141,7 +146,7 @@ class JointFrame:
     head: str
 
 
-@dataclass
+@dataclass(eq=False)
 class Tree:
     """Un FrameTree ya revisado, con lo que hace falta a la mano por topic."""
     frame_of: dict[str, str] = field(default_factory=dict)              # topic → el marco en que se mide
@@ -150,7 +155,7 @@ class Tree:
     joint_frames: dict[str, list[JointFrame]] = field(default_factory=dict)   # topic del estado → lo que mueve
     left_out: dict[str, str] = field(default_factory=dict)              # topic → su marco, si quedó fuera del árbol
     fixed: int = 0                                                      # cuántos marcos fijos (sin las raíces)
-    notices: list[tuple[str, str]] = field(default_factory=list)        # (clave, texto): lo que no sirvió
+    problems: dict[str, list[str]] = field(default_factory=dict)        # motivo → los marcos que no sirvieron
     _fixed_parts: list[str] = field(default_factory=list)
 
     @property
@@ -184,12 +189,12 @@ class Tree:
 
 def read_tree(row: dict) -> Tree:
     """Un FrameTree decodificado (Layout.unpack) → Tree. TreeError si no sirve entero; un marco suelto que no
-    sirve queda fuera, con los que cuelgan de él, y se dice en `notices`."""
+    sirve queda fuera, con los que cuelgan de él, y se dice en `problems`."""
     frames = row["frames"]
     if len(frames) > MAX_FRAMES:
         raise TreeError(f"trae {len(frames)} marcos (el máximo es {MAX_FRAMES})")
     tree = Tree()
-    said: dict[str, list[str]] = {}        # motivo → los marcos
+    said = tree.problems
 
     where: dict[str, tuple[str, int]] = {}                 # articulación → (topic del estado, su lugar)
     for g in row["joints"]:
@@ -247,9 +252,6 @@ def read_tree(row: dict) -> Tree:
         else:
             said.setdefault("el marco de un topic, que no está en el árbol", []).append(
                 f"{t['frame']} (de {t['topic']})")
-    for why, who in said.items():
-        more = f" y {len(who) - _SHOWN} más" if len(who) > _SHOWN else ""
-        tree.notices.append((why, f"/frames: no uso {', '.join(show(n) for n in who[:_SHOWN])}{more}: {why}"))
     return tree
 
 

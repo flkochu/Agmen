@@ -355,30 +355,26 @@ class Bridge:
             return "mensaje inválido: se espera JSON con 'op'"
         op = m["op"]
         is_id = lambda v: type(v) is int and 0 <= v < 1 << 32   # noqa: E731  (u32 en el protocolo de Foxglove)
-        with self.lock:
-            known = self.foxglove.known_locked()
-            if op == "subscribe":
-                subs = m.get("subscriptions", [])
-                if not isinstance(subs, list) or not all(isinstance(s, dict) for s in subs):
-                    return "subscribe: 'subscriptions' debe ser una lista de {id, channelId}"
-                if not all(is_id(s.get("id")) for s in subs):
-                    return "subscribe: cada 'id' debe ser un entero de 0 a 4294967295"
-                bad = []
-                for s in subs:
-                    if is_id(s.get("channelId")) and s["channelId"] in known:
-                        f.subs[s["id"]] = s["channelId"]
-                    elif not is_id(s.get("channelId")) or not self.foxglove.retired_locked(s["channelId"]):
-                        bad.append(s.get("channelId"))
-                self.foxglove.subs_changed_locked()
-                return f"canales desconocidos: {show_value(bad, 80)}" if bad else None
-            if op == "unsubscribe":
-                sids = m.get("subscriptionIds", [])
-                if not isinstance(sids, list) or not all(is_id(s) for s in sids):
-                    return "unsubscribe: 'subscriptionIds' debe ser una lista de enteros"
-                for sid in sids:
-                    f.subs.pop(sid, None)
-                self.foxglove.subs_changed_locked()
-                return None
+        if op == "subscribe":
+            subs = m.get("subscriptions", [])
+            if not isinstance(subs, list) or not all(isinstance(s, dict) for s in subs):
+                return "subscribe: 'subscriptions' debe ser una lista de {id, channelId}"
+            if not all(is_id(s.get("id")) for s in subs):
+                return "subscribe: cada 'id' debe ser un entero de 0 a 4294967295"
+            bad = [s.get("channelId") for s in subs if not is_id(s.get("channelId"))]
+            unknown, repeated = self.foxglove.subscribe(f, [(s["id"], s["channelId"]) for s in subs
+                                                            if is_id(s.get("channelId"))])
+            errs = [f"canales desconocidos: {show_value(bad + unknown, 80)}"] if bad or unknown else []
+            if repeated:
+                errs.append(f"ignoré {repeated} suscripciones repetidas: es una por canal, y cada una con su propio id "
+                            f"(cancela la anterior con unsubscribe)")
+            return "; ".join(errs) or None
+        if op == "unsubscribe":
+            sids = m.get("subscriptionIds", [])
+            if not isinstance(sids, list) or not all(is_id(s) for s in sids):
+                return "unsubscribe: 'subscriptionIds' debe ser una lista de enteros"
+            self.foxglove.unsubscribe(f, sids)
+            return None
         return f"Agmen todavía no soporta {show_value(op)} desde Foxglove (por ahora es solo lectura)"
 
     # ------------------------------------------------------------------

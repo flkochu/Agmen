@@ -1527,6 +1527,55 @@ class TestFoxglove(PanelCase):
                             and (llegan.append(m) or len(llegan) >= 50))
             self.assertLess(time.monotonic() - t0, 3.0)
 
+    def test_el_vigilante_no_espera_a_un_foxglove_hostil(self):
+        """RFC 0013, reto 11: con decenas de miles de suscripciones y canales inventados, sin parar, el alto por
+        falta de señal (300 ms) sale a tiempo. Antes, 30 000 hacia /tf congelaban el puente 6 s."""
+        from agmen import msgs
+
+        # Un mundo aparte: con teleoperación, que PanelCase arma en setUp.
+        self.panel.teleop = Teleop(f"127.0.0.1:{free_udp()}", 0.8)
+        frames = [msgs.Frame(name="r")] + [msgs.Frame(name=f"m{i}", parent="r") for i in range(50)]
+        self.pub(msgs.FrameTree, "/frames").publish(msgs.FrameTree(frames=frames))
+        time.sleep(0.3)
+        malos = [self.connect(protocol="foxglove.websocket.v1") for _ in range(2)]
+        c = malos[0]
+        c.recv()
+        tf = next(x["id"] for x in json.loads(c.recv())["channels"] if x["topic"] == "/tf")
+        subs = [json.dumps({"op": "subscribe", "subscriptions": [{"id": i, "channelId": canal(i)} for i in range(25_000)]})
+                for canal in (lambda i: tf, lambda i: 10_000 + i)]
+        bajas = json.dumps({"op": "unsubscribe", "subscriptionIds": list(range(100_000))})
+        parar = threading.Event()
+
+        def atacar(c):
+            while not parar.is_set():
+                for m in (*subs, bajas):
+                    c.send_text(m)
+                time.sleep(0.05)
+
+        nav = self.connect()
+        peor = 0.0
+        hilos = [threading.Thread(target=atacar, args=(c,), daemon=True) for c in malos]
+        try:
+            for h in hilos:
+                h.start()
+            time.sleep(0.3)
+            for _ in range(3):
+                nav.send_text(json.dumps({"op": "teleop", "left": 0.5, "right": 0.5}))
+                end = time.monotonic() + 10
+                while self.panel.teleop.last_cmd == (0.0, 0.0) and time.monotonic() < end:
+                    time.sleep(0.002)
+                t0 = time.monotonic()
+                while self.panel.teleop.last_cmd != (0.0, 0.0) and time.monotonic() < end:
+                    time.sleep(0.002)
+                self.assertEqual(self.panel.teleop.last_cmd, (0.0, 0.0), "el alto nunca salió")
+                peor = max(peor, time.monotonic() - t0)
+        finally:
+            parar.set()
+            for h in hilos:
+                h.join(5)
+        # 300 ms, más los 100 del reloj del vigilante, más lo que tarde una máquina ocupada.
+        self.assertLess(peor, 2.0)
+
     def test_foxglove_desde_pagina_ajena_no(self):
         with self.assertRaises(ws.WebSocketError):
             self.connect(protocol="foxglove.websocket.v1", headers={"Origin": "https://pagina-mala.com"})

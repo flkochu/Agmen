@@ -11,7 +11,7 @@
     agmen record [TOPIC...]    graba topics en un .mcap (RFC 0010)
     agmen info ARCHIVO.mcap    resume una grabación (--reparar si quedó cortada)
     agmen play ARCHIVO.mcap    la reproduce con su tiempo original
-    agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap
+    agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap (/tf pide /frames)
     agmen node list            los nodos registrados
     agmen version              muestra la versión
 """

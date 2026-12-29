@@ -620,6 +620,8 @@ def add_parser(sub) -> None:
     what = p.add_mutually_exclusive_group(required=True)
     what.add_argument("--parquet", metavar="CARPETA",
                       help="una tabla .parquet por topic (necesita pip install agmen[datasets])")
-    what.add_argument("--foxglove", metavar="SALIDA.mcap", help="otro MCAP con los mensajes en JSON, para Foxglove")
+    what.add_argument("--foxglove", metavar="SALIDA.mcap",
+                      help="otro MCAP con los mensajes en JSON, para Foxglove. Los marcos van en /tf: si eliges topics, "
+                           "agrega /frames y los que mueven marcos")
     p.add_argument("--compress", choices=["zstd", "lz4"], help="con --foxglove: comprimir (pip install agmen[grabar])")
     p.set_defaults(func=cmd_export)

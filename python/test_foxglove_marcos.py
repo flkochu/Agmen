@@ -463,6 +463,25 @@ class TestTf(Caso):
         (aviso,) = self.panel.logs.lineas
         self.assertIn("'/d' mueve al marco 'd', pero llega con el tipo 'Twist'", aviso)
 
+    def test_el_cuaternion_se_manda_midiendo_1(self):
+        """Se acepta hasta una milésima de diferencia, pero lo que sale mide 1 (los fijos, los de topics y los de
+        articulaciones)."""
+        q = Q(0.6003, 0, 0, 0.8004)
+        a = brazo()
+        a.frames[1].rotation = a.frames[3].rotation = q
+        a.frames.append(F(name="t", parent="base", kind=TOPIC, topic="/t"))
+        self.arbol(a)
+        for topic, cls in (("/t", msgs.Transform), ("/brazo/estado", msgs.JointState[2])):
+            self.anunciar(topic, cls)
+        f = self.foxglove("/tf")
+        self.mandar("/t", msgs.Transform(V(), q))
+        self.mandar("/brazo/estado", msgs.JointState[2](position=[1, 0]))
+        got = esperar(lambda: {x["child_frame_id"]: x["rotation"] for _, m in f.mensajes("/tf")
+                                     for x in m["transforms"]} if len(f.ws.datos) >= 3 else None)
+        self.assertEqual(set(got), {"a", "b", "punta", "t"})
+        for nombre, r in got.items():
+            self.assertAlmostEqual(math.hypot(*r.values()), 1.0, places=14, msg=nombre)
+
     def test_fijos_una_vez_por_segundo_y_al_suscribirse(self):
         self.arbol(dos_ruedas())
         with mock.patch.object(live, "FIXED_PERIOD_S", 0.2):
@@ -641,9 +660,9 @@ class TestArbolNuevo(Caso):
         self.assertEqual(len(primero.estados()), 1)
         self.assertEqual(segundo.estados(), primero.estados())
         self.assertEqual(len(self.panel.logs.lineas), 1, "en los logs no se repite")
-        for k in range(live.MAX_NOTICES * 2):
+        for k in range(fox.MAX_NOTICES * 2):
             self.b.foxglove.say(k, f"aviso {k}")
-        self.assertEqual(len(self.foxglove().estados()), live.MAX_NOTICES)
+        self.assertEqual(len(self.foxglove().estados()), fox.MAX_NOTICES)
 
     def test_dos_publicadores_no_hacen_parpadear(self):
         f = self.foxglove("/tf")
@@ -657,6 +676,155 @@ class TestArbolNuevo(Caso):
             self.arbol(brazo(), source=2)
         self.assertEqual(list(self.b.foxglove.tree.joint_frames), ["/brazo/estado"])
         self.assertEqual(f.tipo("/tf"), "foxglove.FrameTransforms")
+
+
+class TestHilo(Caso):
+    """El hilo de los marcos, paso a paso: `quieto` no lo deja arrancar y la prueba da las vueltas."""
+
+    def quieto(self, *topics):
+        with mock.patch.object(live.FoxgloveFeed, "_run", lambda self: None):
+            f = self.foxglove(*topics)
+        self.fg = self.b.foxglove
+        return f
+
+    def tearDown(self):
+        self.b.foxglove.thread = None
+        super().tearDown()
+
+    def estado(self, v=0.5, t=T0):
+        self.mandar("/brazo/estado", msgs.JointState[2](position=[v, 0]), t=t)
+
+    def movidos(self, f):
+        return [x["child_frame_id"] for _, m in f.mensajes("/tf") for x in m["transforms"]
+                if x["child_frame_id"] in ("a", "b", "c")]
+
+    def test_un_arbol_nuevo_vacia_lo_que_esperaba(self):
+        """El estado se midió con el árbol anterior: con el nuevo podría mover otra cosa."""
+        self.arbol(brazo())
+        self.anunciar("/brazo/estado", msgs.JointState[2])
+        f = self.quieto("/tf")
+        self.estado()
+        self.assertEqual(list(self.fg.pending), ["/brazo/estado"])
+        self.arbol(dos_ruedas(), aplicar=False)
+        self.fg.refresh_tree()
+        self.assertEqual(self.fg.pending, {})
+        self.fg._step(time.monotonic())
+        self.assertEqual(self.movidos(f), [])
+
+    def test_las_cuentas_de_un_arbol_viejo_no_se_mandan(self):
+        self.arbol(brazo())
+        self.anunciar("/brazo/estado", msgs.JointState[2])
+        f = self.quieto("/tf")
+        self.estado()
+        trabajo, viejo = dict(self.fg.pending), self.fg.tree
+        nuevo = brazo()
+        nuevo.frames[1].translation = V(5, 0, 0)
+        self.arbol(nuevo, aplicar=False)
+        self.fg.refresh_tree()                        # …mientras el hilo hacía las cuentas con el viejo
+        self.fg._joints(trabajo, viejo)
+        self.assertEqual(self.movidos(f), [])
+        self.fg._joints(trabajo, self.fg.tree)
+        self.assertEqual(self.movidos(f), ["a", "b"])
+
+    def test_se_va_el_que_miraba_y_se_vacia_todo(self):
+        self.arbol(brazo())
+        self.anunciar("/brazo/estado", msgs.JointState[2])
+        f = self.quieto("/tf")
+        for irse in (lambda: self.b._fox_op(f.c, '{"op": "unsubscribe", "subscriptionIds": [1]}'),
+                     lambda: (self.foxes.remove(f), self.fg.disconnect(f.c))):
+            self.b._fox_op(f.c, json.dumps({"op": "subscribe", "subscriptions": [
+                {"id": 1, "channelId": self.fg.tf.id}]}))
+            self.estado()
+            self.assertEqual((len(self.fg.tf_subs), len(self.fg.pending)), (1, 1))
+            irse()
+            self.assertEqual((self.fg.tf_subs, self.fg.pending), ([], {}))
+            f.limpiar()
+            self.estado()
+            self.mandar("/odom", msgs.Odometry())
+            self.assertEqual((self.fg.pending, f.ws.datos), ({}, []))
+
+    def test_las_cuentas_van_sin_el_candado(self):
+        self.arbol(brazo())
+        self.anunciar("/brazo/estado", msgs.JointState[2])
+        f = self.quieto("/tf")
+        self.estado()
+        tomado, de_verdad = [], ff.joint_transform
+
+        def cuenta(*a):
+            tomado.append(self.b.lock.locked())
+            return de_verdad(*a)
+        with mock.patch.object(ff, "joint_transform", cuenta):
+            self.fg._step(time.monotonic())
+        self.assertEqual((tomado, self.movidos(f)), ([False, False], ["a", "b"]))
+        leido, de_verdad_arbol = [], fox.decode_tree
+        with mock.patch.object(fox, "decode_tree", lambda p: leido.append(self.b.lock.locked()) or de_verdad_arbol(p)):
+            self.arbol(dos_ruedas(), aplicar=False)
+            self.fg._step(time.monotonic())
+        self.assertEqual(leido, [False])
+
+    def test_el_arbol_se_lee_dos_veces_por_segundo_como_mucho(self):
+        self.quieto("/tf")
+        with mock.patch.object(fox, "decode_tree", wraps=fox.decode_tree) as leer:
+            for k in range(1000):                     # 10 s simulados, un árbol distinto cada 10 ms
+                a = brazo()
+                a.version = k
+                self.arbol(a, aplicar=False)
+                self.fg._step(1000 + k * 0.01)
+        self.assertEqual(leer.call_count, 20)
+
+    def test_un_error_no_mata_al_hilo_ni_se_calla(self):
+        self.arbol(brazo())
+        self.anunciar("/brazo/estado", msgs.JointState[2])
+        with mock.patch.object(live, "RETRY_S", 0.01):
+            f = self.foxglove("/tf")
+            with mock.patch.object(ff, "joint_transform", side_effect=KeyError("ups")):
+                for _ in range(3):
+                    self.estado()
+                    esperar(lambda: self.avisos("error al armar los marcos"))
+                    time.sleep(0.05)
+            f.limpiar()
+            esperar(lambda: (self.estado(), time.sleep(0.02), self.movidos(f))[2])
+        (aviso,) = self.panel.logs.lineas
+        self.assertRegex(aviso, "KeyError: .*ups")
+        self.assertEqual(len(f.estados()), 1)
+        self.foxes.remove(f)
+        self.b.foxglove.disconnect(f.c)
+        esperar(lambda: self.b.foxglove.thread is None)
+
+
+class TestSuscripciones(Caso):
+    """Lo que manda un cliente no puede hacer crecer lo que se hace con el candado del puente (reto 11)."""
+
+    def pedir(self, f, op, valor):
+        clave = "subscriptions" if op == "subscribe" else "subscriptionIds"
+        return self.b._fox_op(f.c, json.dumps({"op": op, clave: valor}))
+
+    def test_una_por_canal(self):
+        """El protocolo de Foxglove: "a client may only have one subscription for each channel at a time"."""
+        self.arbol(dos_ruedas())
+        self.anunciar("/odom", msgs.Odometry)
+        f = self.foxglove()
+        tf, odom = self.b.foxglove.tf.id, next(i for i, c in f.canales.items() if c["topic"] == "/odom")
+        err = self.pedir(f, "subscribe", [{"id": i, "channelId": tf} for i in range(30_000)])
+        self.assertIn("ignoré 29999 suscripciones repetidas", err)
+        self.assertEqual(f.c.subs, {0: tf})
+        self.assertIsNone(self.pedir(f, "subscribe", [{"id": 0, "channelId": tf}]), "la misma otra vez no es un error")
+        self.assertIn("ignoré 1 ", self.pedir(f, "subscribe", [{"id": 5, "channelId": tf}]))
+        self.assertIn("ignoré 1 ", self.pedir(f, "subscribe", [{"id": 0, "channelId": odom}]), "ese id está en uso")
+        self.assertEqual(f.c.subs, {0: tf})
+        self.assertEqual(len(f.ws.datos), 1, "los fijos, una sola vez")
+        self.assertIsNone(self.pedir(f, "unsubscribe", [*range(20_000)]))
+        self.assertEqual((f.c.subs, f.c.by_channel, self.b.foxglove.tf_subs), ({}, {}, []))
+        self.assertIsNone(self.pedir(f, "subscribe", [{"id": 0, "channelId": odom}, {"id": 1, "channelId": tf}]))
+        self.assertEqual(f.c.subs, {0: odom, 1: tf})
+
+    def test_canales_que_no_son(self):
+        f = self.foxglove()
+        for malo in (None, -1, 1.5, "1", [], {}, 1 << 40):
+            self.assertIn("canales desconocidos", self.pedir(f, "subscribe", [{"id": 1, "channelId": malo}]))
+        err = self.pedir(f, "subscribe", [{"id": i, "channelId": i + 1000} for i in range(30_000)])
+        self.assertLess(len(err), 200)
+        self.assertEqual(f.c.subs, {})
 
 
 class TestClienteLento(Caso):
@@ -702,7 +870,9 @@ class TestHostil(Caso):
         for nombre, (frames, avisos) in _hostiles().items():
             with self.subTest(nombre), mock.patch.object(live, "TREE_PERIOD_S", 0.0):
                 self.panel.logs.lineas.clear()
-                self.b.foxglove.notices.clear()
+                self.b.foxglove.notices.keys.clear()
+                self.b.foxglove.notices.frames.clear()
+                self.b.foxglove.notices.texts.clear()
                 f.limpiar()
                 frames = [*frames, F(name="bueno", parent="r")]
                 a = msgs.FrameTree(frames=frames, joints=[msgs.JointGroup(state="/e", names=["j_a"])])
@@ -739,6 +909,34 @@ class TestHostil(Caso):
         self.assertEqual(len(self.avisos("(kind = 200)")), 1)
         self.assertIsNone(f.tipo("/tf"))
 
+    def test_cada_marco_que_queda_fuera_se_dice(self):
+        """El mismo motivo con otro marco es otro aviso; el mismo marco, no. Con tope."""
+        self.foxglove("/tf")
+        with mock.patch.object(live, "TREE_PERIOD_S", 0.0):
+            for malos in (["uno"], ["uno", "dos"], ["uno", "dos"], ["dos"]):
+                self.arbol(msgs.FrameTree(frames=[F(name="r"), *(F(name=n, parent="nada") for n in malos)]))
+        self.assertEqual(self.panel.logs.lineas,
+                         [f"panel: /frames: no uso '{n} (cuelga de nada)': su padre no existe" for n in ("uno", "dos")])
+        avisos = []
+        n = fox.Notices(avisos.append)
+        for k in range(300):
+            n.tree(ff.Tree(problems={"motivo": [f"m{k}_{i}" for i in range(50)]}))
+        self.assertEqual(len(avisos), fox.MAX_NOTICES)
+        self.assertLessEqual(len(n.frames), 50 * fox.MAX_NOTICES)
+        self.assertIn("y 45 más", avisos[0])
+
+    def test_un_nombre_rechazado_no_sirve_de_frame_id(self):
+        """400 000 caracteres: el marco no entra, y su nombre tampoco como marco de un topic."""
+        largo = "x" * 400_000
+        a = msgs.FrameTree(frames=[F(name="r"), F(name=largo, parent="r"), F(name="ok", parent="r")],
+                           topics=[msgs.TopicFrame("/p", largo)])
+        self.arbol(a)
+        self.anunciar("/p", msgs.Pose)
+        f = self.foxglove("/p")
+        self.mandar("/p", POSE)
+        self.assertEqual((f.tipo("/p"), f.mensajes("/p")), ("Pose", [(T0, POSE_JSON)]))
+        self.assertTrue(all(len(x) < 400 for x in self.panel.logs.lineas), self.panel.logs.lineas)
+
     def test_arbol_enorme_o_roto_no_reemplaza_al_bueno(self):
         f = self.foxglove("/tf")
         self.arbol(dos_ruedas())
@@ -750,6 +948,13 @@ class TestHostil(Caso):
             self.assertEqual(self.b.foxglove.tree.fixed, 3)
         self.assertEqual(len(self.avisos("/frames no sirve")), 1)
         self.assertEqual(f.tipo("/tf"), "foxglove.FrameTransforms")
+
+    def test_un_arbol_de_mas_de_1_mb_ni_se_lee(self):
+        self.foxglove("/tf")
+        with mock.patch.object(fox, "decode_tree", wraps=fox.decode_tree) as leer:
+            self.mandar_crudo(payload=b"\0" * (ff.MAX_TREE_BYTES + 1))
+        leer.assert_not_called()
+        self.assertEqual(len(self.avisos("mide 1048577 bytes (el máximo es 1048576)")), 1)
 
     def test_bytes_al_azar(self):
         """Un /frames con bytes cambiados: lo que sea, menos una excepción."""
@@ -777,9 +982,9 @@ class TestHostil(Caso):
         self.assertEqual(len(self.avisos("/frames llega con el tipo 'Pose'")), 1)
 
     def test_los_avisos_tienen_tope(self):
-        for k in range(live.MAX_NOTICES * 2):
+        for k in range(fox.MAX_NOTICES * 2):
             self.b.foxglove.say(k, f"aviso {k}")
-        self.assertEqual(len(self.panel.logs.lineas), live.MAX_NOTICES)
+        self.assertEqual(len(self.panel.logs.lineas), fox.MAX_NOTICES)
         self.assertIn("ya no digo más", self.panel.logs.lineas[-1])
 
 
@@ -827,7 +1032,7 @@ class TestContraNumPy(unittest.TestCase):
             orden = list(rnd.permutation(n))           # el orden del estado no es el del árbol
             a = msgs.FrameTree(frames=frames, joints=[msgs.JointGroup(state="/e", names=[f"j{i}" for i in orden])])
             tree = fox.decode_tree(a.encode_payload())
-            self.assertEqual(tree.notices, [])
+            self.assertEqual(tree.problems, {})
             Estado = msgs.JointState[n]
             payload = Estado(position=[float(q32[i]) for i in orden]).encode_payload()
             items = fox.joint_transforms("/e", tree, Estado.LAYOUT, payload, T0, self.fail)
@@ -967,6 +1172,29 @@ class TestExport(unittest.TestCase):
         self.assertEqual([("frame_id" in m) for _, m in datos["/meta"]], [True, False])
         self.assertEqual([m["transforms"][0]["translation"]["x"] for _, m in datos["/tf"]], [0.05, 9.0])
         self.assertIn("no dice en qué marco está", err)
+
+    def test_frames_de_otro_tipo_o_que_no_sirve(self):
+        """No es cierto que falte /frames: se dice qué tiene de malo, y solo eso."""
+        _, tipos, _, err = self.exportar(self.grabar([(0, "/frames", msgs.Twist()), (1, "/odom", msgs.Odometry())]))
+        self.assertEqual(tipos, {"/frames": ["Twist"], "/odom": ["Odometry"]})
+        self.assertIn("/frames llega con el tipo 'Twist', que no es el FrameTree de esta versión de Agmen", err)
+        self.assertEqual(err.count("\n"), 1, err)
+        muchos = msgs.FrameTree(frames=[F(name=str(i)) for i in range(ff.MAX_FRAMES + 1)])
+        _, _, _, err = self.exportar(self.grabar([(0, "/frames", muchos), (1, "/odom", msgs.Odometry())]))
+        self.assertIn("/frames no sirve y no se usa (Foxglove no recibe los marcos): trae 2001 marcos", err)
+        self.assertEqual(err.count("\n"), 1, err)
+
+    def test_el_estado_que_esperaba_usa_su_arbol(self):
+        """Al cambiar de árbol, el estado que esperaba turno se escribe con el suyo, no con el nuevo."""
+        otro = brazo()
+        otro.frames[1].name = otro.frames[2].parent = "otro"
+        e = lambda v: msgs.JointState[2](position=[v, 0])      # noqa: E731
+        _, _, datos, err = self.exportar(self.grabar([
+            (0, "/frames", brazo()), (1, "/brazo/estado", e(0)), (5, "/brazo/estado", e(1)),
+            (10, "/frames", otro), (50, "/brazo/estado", e(2))]))
+        mueve = [(x["child_frame_id"], x["timestamp"]["nsec"] - T0_JSON["nsec"]) for _, m in datos["/tf"]
+                 for x in m["transforms"] if x["child_frame_id"] in ("a", "otro")]
+        self.assertEqual((mueve, err), ([("a", MS - 1), ("a", 5 * MS - 1), ("otro", 50 * MS - 1)], ""))
 
     def test_nan_y_arboles_malos(self):
         roto = dos_ruedas()
