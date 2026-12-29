@@ -120,8 +120,10 @@ class _Cpp:
 
     def default(self, fd: FieldDef) -> str:
         """Inicializador del miembro: ' = …', '{…}' o '{}' (cero)."""
-        if fd.kind in ("struct", "bytes", "tensor"):
-            return "{}"            # los valores por defecto del struct; bytes y tensor empiezan vacíos
+        if fd.kind == "tensor":    # vacío, con su forma (N ceros, como en Python): se puede publicar sin llenarlo
+            return "{{" + ", ".join("0" * fd.type.tensor[1]) + "}, {}}"
+        if fd.kind in ("struct", "bytes"):
+            return "{}"            # los valores por defecto del struct; bytes empieza vacío
         dims = fd.type.dims
         if fd.kind == "string":
             return f" = {_cpp_string(fd.default)}" if fd.default and not dims else "{}"

@@ -475,8 +475,10 @@ def _tensor_parts(v, n: _Node, where: str):
         data = (np.frombuffer(mv, dtype=_NP_DTYPES[n.child.prim]) if np is not None
                 else mv.cast(S.PRIMITIVES[n.child.prim][0]))
     if len(shape) != n.ndim:
+        # Quien quería dejarlo vacío (np.array([]), Tensor((), [])) solo olvidó la forma (la misma pista en C++).
+        hint = f": para dejarlo vacío, agmen.Tensor({(0,) * n.ndim}, [])" if not shape or 0 in shape else ""
         raise S.SchemaError(f"'{where}' es tensor<{n.child.prim},{n.ndim}> y llegó con {len(shape)} "
-                            f"dimensiones {shape}")
+                            f"dimensiones {shape}{hint}")
     want = 1
     for d in shape:
         if d < 0:

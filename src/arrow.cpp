@@ -100,6 +100,14 @@ bool shape_elems(const Shape& shape, std::size_t elem_size, std::uint64_t& out) 
     return true;
 }
 
+/// La pista para quien quería un tensor vacío y no le dio su forma ("" si traía datos).
+std::string empty_hint(const std::vector<std::int32_t>& shape, std::uint32_t ndim) {
+    if (!shape.empty() && std::find(shape.begin(), shape.end(), 0) == shape.end()) return {};
+    std::string zeros;
+    for (std::uint32_t k = 0; k < ndim; ++k) zeros += k == 0 ? "0" : ", 0";
+    return ": para dejarlo vacío, shape = {" + zeros + "}";
+}
+
 const char* prim_label(Prim p) {
     static thread_local std::string s;
     s = std::string(schema::prim_name(p));
@@ -496,7 +504,8 @@ struct Writer {
                     }
                     if (v.shape.size() != n.ndim) {
                         throw SchemaError("'" + w + "' es tensor<" + prim_label(n.prim) + "," + std::to_string(n.ndim) +
-                                          "> y llegó con " + std::to_string(v.shape.size()) + " dimensiones");
+                                          "> y llegó con " + std::to_string(v.shape.size()) + " dimensiones" +
+                                          empty_hint(v.shape, n.ndim));
                     }
                     for (auto d : v.shape) {
                         if (d < 0) throw SchemaError("'" + w + "': forma inválida");
