@@ -83,12 +83,15 @@ void Owner::hear(std::int64_t now, std::int64_t real) {
 
 std::int64_t Owner::period(std::size_t which) const {
     if (count_ < 2) return 0;
-    std::array<std::int64_t, kHeard> gaps{};
+    std::array<std::int64_t, kHeard - 1> gaps{};
     const std::size_t first = next_ + kHeard - count_, n = count_ - 1;
-    for (std::size_t i = 0; i < n; ++i) {
-        gaps[i] = heard_[(first + i + 1) % kHeard][which] - heard_[(first + i) % kHeard][which];
+    // Ordenados al entrar. (Con std::sort, GCC 15 no ve que n no pasa de 8 y avisa de un acceso fuera, -Warray-bounds.)
+    for (std::size_t i = 0; i < std::min(n, gaps.size()); ++i) {
+        const std::int64_t gap = heard_[(first + i + 1) % kHeard][which] - heard_[(first + i) % kHeard][which];
+        std::size_t at = i;
+        for (; at > 0 && gaps[at - 1] > gap; --at) gaps[at] = gaps[at - 1];
+        gaps[at] = gap;
     }
-    std::sort(gaps.begin(), gaps.begin() + static_cast<std::ptrdiff_t>(n));
     return gaps[n / 2];
 }
 
