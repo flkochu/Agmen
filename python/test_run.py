@@ -2498,11 +2498,44 @@ class TestSalidaDeUnNodo(unittest.TestCase):
     def test_solo_en_la_salida_de_agmen_run(self):
         self.assertEqual(self.modo(), "False")
         self.assertEqual(self.modo(AGMEN_RUN_OUTPUT=None, AGMEN_NODE="n"), "True")       # AGMEN_NODE lo ponen otros
-        with tempfile.TemporaryFile() as f:
-            self.assertEqual(self.modo(salida=f), "True")
-        if os.name == "posix":       # un programa que corre el nodo, con su propio tubo: quien lo lee espera lo de siempre
-            self.assertEqual(self.modo(error=subprocess.PIPE), "True")
-            self.assertEqual(self.modo(error=None), "True")
+
+    def test_un_programa_que_lanza_el_nodo_no_cambia(self):
+        """Con su propio tubo: pregunta algo sin salto de línea y espera la respuesta. Lo que pregunta llega al momento."""
+        hijo = "import agmen, sys; print('> ', end=''); sys.stdin.readline(); print('listo')"
+        for error in ("STDOUT", "PIPE"):
+            with self.subTest(stderr=error):
+                lineas, codigo = self.corre(f"""
+                    import subprocess, sys, threading
+                    import agmen
+                    p = subprocess.Popen([sys.executable, "-c", {hijo!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.{error})
+                    reloj = threading.Timer(20, p.kill)
+                    reloj.start()
+                    print("recibí", p.stdout.read(2))
+                    print("luego", p.communicate(b"si\\n")[0].split())
+                    reloj.cancel()
+                """)
+                self.assertEqual((codigo, lineas), (0, ["recibí b'> '", "luego [b'listo']"]))
+
+    def test_el_aviso_de_ciclos_saltados_sale_en_una_escritura(self):
+        """Tiene varios renglones: si el último salto saliera aparte, el aviso de otro hilo quedaría pegado."""
+        lineas, codigo = self.corre("""
+            import os, sys, time
+            os.environ["AGMEN_BACKEND"] = "pure"
+            import agmen
+            escrito = []
+            class Salida:
+                def write(self, x): escrito.append(x)
+                def flush(self): pass
+            node = agmen.Node("lento")
+            node.every(0.005, lambda: time.sleep(0.03))
+            sys.stderr = Salida()
+            node.spin_for(1.8)
+            sys.stderr = sys.__stderr__
+            suyo = [x for x in escrito if x]
+            print(len(suyo), [x.count("\\n") for x in suyo], suyo[0].endswith("\\n"))
+        """)
+        self.assertEqual((codigo, lineas), (0, ["1 [2] True"]))
 
     def test_nunca_impide_importar_agmen(self):
         for antes in ("sys.stdout = None; sys.stderr = None", "sys.stdout = io.StringIO()", "sys.stdout.close(); sys.stderr.close()",

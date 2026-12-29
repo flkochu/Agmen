@@ -26,7 +26,6 @@ mensajes, o una tabla de pyarrow por topic.
 
 import io
 import os
-import stat
 import sys
 
 from . import clock, schema, wire
@@ -70,14 +69,9 @@ def _write_whole_lines() -> None:
     así print() escribe el texto y su salto por separado: si dos hilos avisan a la vez, sus líneas salen pegadas. Con
     line_buffering la línea sale entera, igual de pronto.
 
-    Solo si la salida de verdad es la del lanzador: a un programa que corre el nodo, con su propio tubo, no lo cambia."""
-    if not os.environ.get("AGMEN_RUN_OUTPUT"):
-        return
-    try:
-        out, err = os.fstat(1), os.fstat(2)
-        if not (stat.S_ISFIFO(out.st_mode) and os.path.samestat(out, err)):
-            return
-    except OSError:                                    # sin stdout o sin stderr
+    La variable es solo para este proceso, y se quita: un programa que lance el nodo, con su propio tubo, no la hereda. Si
+    no, un print("> ", end="") suyo se quedaría guardado, y quien lo espera, esperando para siempre."""
+    if not os.environ.pop("AGMEN_RUN_OUTPUT", None):
         return
     for stream in (sys.stdout, sys.stderr):
         try:                                           # tu programa pudo cambiarlos, cerrarlos o quitarlos (None)

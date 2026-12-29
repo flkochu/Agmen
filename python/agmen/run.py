@@ -1723,7 +1723,7 @@ class Node:
         cwd = self.cfg.cwd or self.base_dir
         env = {**os.environ, **self.cfg.env,
                "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "AGMEN_NODE": self.cfg.name,
-               "AGMEN_RUN_OUTPUT": "1"}         # stdout y stderr son el tubo de abajo: ver agmen._write_whole_lines
+               "AGMEN_RUN_OUTPUT": "1"}         # ver agmen._write_whole_lines
         # Las ganancias de [[joints]] (RFC 0013 §5.1, B2): siempre las de este robot.toml, o ninguna. Nunca las de un
         # agmen run de afuera (os.environ) ni las de `env` del nodo.
         env = {k: v for k, v in env.items() if not _is_gains_env(k)}

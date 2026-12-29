@@ -139,7 +139,9 @@ cada `[[mux]]` publica quién manda en `/mux/<nombre>` (RFC 0012).
   terminal lo recibe `agmen` y los detiene en orden, en vez de que cada uno
   muera por su cuenta.
 - Variables que reciben los nodos: `PYTHONUNBUFFERED=1` (para que los logs
-  de Python salgan al momento), `PYTHONIOENCODING=utf-8` y `AGMEN_NODE=<nombre>`.
+  de Python salgan al momento), `PYTHONIOENCODING=utf-8` y `AGMEN_NODE=<nombre>`. Desde 2026-12-29, también
+  `AGMEN_RUN_OUTPUT=1`: con ella, `import agmen` hace que cada línea de Python salga
+  en una sola escritura, y la quita para que no la hereden los programas que lance el nodo.
 
 ### 4.1 Paralelismo (0.3.0)
 
