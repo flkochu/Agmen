@@ -172,7 +172,7 @@ class TestLoGrande(unittest.TestCase):
 
     def setUp(self):
         self.ahora = 100.0
-        reloj = mock.patch.object(ws, "time", mock.Mock(monotonic=lambda: self.ahora))
+        reloj = mock.patch.object(ws, "time", mock.Mock(spec=["perf_counter"], perf_counter=lambda: self.ahora))
         reloj.start()
         self.addCleanup(reloj.stop)
         self.sock = SocketFalso()

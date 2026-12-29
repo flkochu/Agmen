@@ -258,7 +258,7 @@ class Summaries:
                     self.thread = None
                     return
                 work, self.waiting = self.waiting, {}
-            start = time.monotonic()
+            start = time.perf_counter()        # monotonic avanza a saltos de 15.6 ms en Windows (Python ≤ 3.12)
             for topic, layout, env, payload, sockets in work.values():
                 try:
                     msg = summary(topic, layout, env, payload)
@@ -266,7 +266,7 @@ class Summaries:
                     msg = summary(topic, layout, env, None, f"no pude resumirlo: {type(e).__name__}: {_clip(e, 300)}")
                 for ws in sockets:
                     ws.send_text(msg)
-            time.sleep(REST * (time.monotonic() - start))
+            time.sleep(REST * (time.perf_counter() - start))
 
 
 def summary(topic: str, layout: schema.Layout, env: wire.Envelope, payload, problem: str = "") -> str:

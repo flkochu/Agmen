@@ -220,23 +220,26 @@ class TestHilo(unittest.TestCase):
     ENV = wire.Envelope(schema_id=msgs.PointCloud.SCHEMA_ID, source_id=7, topic_id=1)
 
     def test_descansa(self):
-        """Una nube de un millón de puntos tarda; el hilo no pasa de una quinta parte de un núcleo."""
-        s, veces = summaries.Summaries(threading.Lock()), []
+        """Una nube de un millón de puntos tarda; el hilo no pasa de una quinta parte de un núcleo. Con un reloj de mentira:
+        solo se usa perf_counter, porque monotonic avanza a saltos en Windows y el descanso saldría corto."""
+        s, ahora, descansos, listo = summaries.Summaries(threading.Lock()), [100.0], [], threading.Event()
+        reloj = mock.Mock(spec=["perf_counter", "sleep"], perf_counter=lambda: ahora[0],
+                          sleep=lambda t: (descansos.append(t), listo.set()))
 
         def lento(*_):
-            veces.append(time.monotonic())
-            time.sleep(0.05)
+            ahora[0] += 0.05
             return "{}"
-        with mock.patch.object(summaries, "summary", lento), mock.patch.object(summaries, "IDLE_S", 0.05):
-            fin = time.monotonic() + 1.2
-            while time.monotonic() < fin:
+        with mock.patch.object(summaries, "summary", lento), mock.patch.object(summaries, "time", reloj), \
+                mock.patch.object(summaries, "IDLE_S", 0.05):
+            for _ in range(3):
+                listo.clear()
                 with s.lock:
                     s.put_locked("/nube", None, self.ENV, b"", [])
-                time.sleep(0.005)
-            while s.thread is not None:
+                self.assertTrue(listo.wait(5))
+            fin = time.monotonic() + 5
+            while s.thread is not None and time.monotonic() < fin:
                 time.sleep(0.01)
-        self.assertGreater(len(veces), 1)
-        self.assertGreaterEqual(min(b - a for a, b in zip(veces, veces[1:])), 0.05 * (1 + summaries.REST) * 0.99)
+        self.assertEqual([round(d, 6) for d in descansos], [0.2] * 3)
 
     def test_el_que_ya_esperaba_recibe_el_mas_nuevo(self):
         """A dos navegadores les toca en momentos distintos: el segundo no le quita el suyo al primero."""

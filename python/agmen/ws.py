@@ -46,6 +46,7 @@ BIG = 64 << 10                 # desde aquí un mensaje es grande: espera aparte
 # Lo grande que puede ir en camino, sin que el navegador haya dicho que llegó (siempre cabe uno). Con varios, una red
 # lejana (la respuesta tarda 100 ms) no baja de 5 MB/s; a 5 MB/s, medio mega son 0.1 s de espera para lo chico.
 IN_FLIGHT = 512 << 10
+# Los tiempos se miden con perf_counter: en Windows, hasta Python 3.12, monotonic avanza a saltos de 15.6 ms.
 SLOW_S = 0.4                   # si uno grande tarda más en llegar, atrasa todo lo demás
 REST_FROM_S = 0.05             # si tardó más que esto, el siguiente espera otro tanto
 # Cuánto se deja de mandar lo de una clave lenta: la primera vez puede ser un tropiezo del WiFi; desde la segunda seguida
@@ -259,7 +260,7 @@ class WebSocket:
             else:
                 self._queued += size
                 self.waiting.small(size)
-                self._data.append((frame, time.monotonic()))
+                self._data.append((frame, time.perf_counter()))
             self._cv.notify()
         return True
 
@@ -269,7 +270,7 @@ class WebSocket:
             return not self.closed and (n < BIG or self._takes(key, n))
 
     def _takes(self, key, n: int) -> bool:
-        now = time.monotonic()
+        now = time.perf_counter()
         if self._flying and now - max(self._flying[0][3], self._answered) > STUCK_S:
             for k in list(self._bigs):           # ya son viejos
                 self._forget_big(k)
@@ -307,7 +308,7 @@ class WebSocket:
     def late_s(self) -> float:
         """Desde hace cuánto espera lo más viejo de lo chico."""
         with self._cv:
-            return time.monotonic() - self._data[0][1] if self._data else 0.0
+            return time.perf_counter() - self._data[0][1] if self._data else 0.0
 
     def _big_wait(self) -> float | None:
         """Cuánto falta para mandar lo grande que sigue. None: hay que esperar una respuesta, o no hay nada."""
@@ -317,7 +318,7 @@ class WebSocket:
             n = len(next(iter(self._bigs.values()))[1])
             if n + sum(f[2] for f in self._flying) > IN_FLIGHT:
                 return None
-        return max(0.0, self._rest_until - time.monotonic())
+        return max(0.0, self._rest_until - time.perf_counter())
 
     def _write_loop(self) -> None:
         while True:
@@ -337,7 +338,7 @@ class WebSocket:
                     key = next(iter(self._bigs))
                     head, big = self._bigs.pop(key)
                     self._flights += 1
-                    self._flying.append((self._flights, key, len(big), time.monotonic()))
+                    self._flying.append((self._flights, key, len(big), time.perf_counter()))
                     parts = (head, big, self._frame(OP_PING, struct.pack("!Q", self._flights)))
             try:
                 for part in parts:
@@ -360,7 +361,7 @@ class WebSocket:
         """El navegador recibió todo hasta ese ping: lo grande que iba antes ya llegó."""
         if len(payload) != 8:
             return
-        number, now, told = struct.unpack("!Q", payload)[0], time.monotonic(), []
+        number, now, told = struct.unpack("!Q", payload)[0], time.perf_counter(), []
         with self._cv:
             while self._flying and self._flying[0][0] <= number:
                 _, key, n, start = self._flying.popleft()
