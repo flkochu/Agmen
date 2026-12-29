@@ -217,6 +217,25 @@ class TestContraMuJoCo(Caso):
                 self.assertEqual((cfg.warnings, len(cfg.frames)), ([], marcos))
                 self.comparar(texto, grupo + "\n" + tablas, "brazo.xml", "world")
 
+    def test_list_con_las_tablas_y_nadie_que_lea(self):
+        """agmen frame list robot.toml | head -1, también con las tablas del final: sale con 0 y sin quejarse."""
+        toml = self.poner(MJCF.replace('pos="0.1 0 0"', 'pos="0.1 0.05 -0.02"'), BRAZO, "brazo.xml")
+        cmd = [sys.executable, "-m", "agmen", "frame", "list", str(toml)]
+        kw = {"env": {**os.environ, "PYTHONPATH": str(HERE), "PYTHONUTF8": "1"}, "text": True, "encoding": "utf-8",
+              "timeout": 30}
+        entero = subprocess.run(cmd, capture_output=True, **kw)
+        self.assertEqual(entero.returncode, 0, entero.stderr)
+        self.assertIn("Los [[frame]] exactos", entero.stdout)
+        for juntos in (False, True):
+            with self.subTest(juntos=juntos):
+                lee, escribe = os.pipe()
+                os.close(lee)
+                try:
+                    p = subprocess.run(cmd, stdout=escribe, stderr=escribe if juntos else subprocess.PIPE, **kw)
+                finally:
+                    os.close(escribe)
+                self.assertEqual((p.returncode, p.stderr or ""), (0, "" if juntos else entero.stderr))
+
     def test_brazo_urdf(self):
         """El URDF, contra el mismo leído por MuJoCo (que necesita masas y no juntar las piezas fijas)."""
         import mujoco
