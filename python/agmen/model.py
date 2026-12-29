@@ -45,7 +45,12 @@ Reglas de los nombres (nada se descarta callado: lo que no salió tal cual está
   - El mismo nombre en dos clases (MuJoCo lo permite): se lo queda el cuerpo; después, la
     cámara; después, su _optical; al final, el site. Al que ya no le toca se le agrega su
     clase: <nombre>_camera o <nombre>_site.
-  - '/' está reservado en los nombres de marcos: es un ModelError.
+  - Es un ModelError un nombre que robot.toml tampoco acepta: con '/' (está reservado), en blanco, con
+    un espacio al principio o al final, o con un carácter que no se ve.
+
+La rotación sale con el signo fijo (q y −q son el mismo giro): w > 0; si w es 0, el primero de x, y, z
+que no sea 0 es positivo. Así, un giro de media vuelta sale igual aunque el último bit cambie entre dos
+computadoras.
 
 Un URDF se lee con la biblioteca estándar. Un MJCF pide el paquete mujoco
 (pip install "agmen[sim]"), que se importa solo al leer uno.
@@ -53,9 +58,14 @@ Un URDF se lee con la biblioteca estándar. Un MJCF pide el paquete mujoco
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import functools
 import math
+import os
 import re
+import stat
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from xml.parsers import expat
@@ -67,6 +77,8 @@ _CERO = (0.0, 0.0, 0.0)
 _SIN_GIRO = (0.0, 0.0, 0.0, 1.0)              # x, y, z, w
 _MEDIA_VUELTA_X = (1.0, 0.0, 0.0, 0.0)        # de "mira a −z, y arriba" a "mira a +z, y abajo"
 _FUERA_DEL_EJE = 1e-10                        # m: más cerca que esto, el pos de una articulación está sobre su eje
+_ES_CERO = 1e-9                               # un número de un cuaternión más chico que esto no decide su signo
+_MAX_BYTES = 32 << 20                         # un modelo de verdad mide KB; las mallas van en otros archivos
 
 
 class ModelError(ValueError):
@@ -119,20 +131,16 @@ class Model:
 
 def load_model(path) -> Model:
     """Lee la cinemática de un URDF o de un MJCF; cuál es, lo dice su primer elemento y no la extensión."""
-    try:
-        data = Path(path).read_bytes()
-    except FileNotFoundError:
-        raise ModelError(path, 0, "el archivo del modelo no existe", "Revisa la ruta") from None
-    except OSError as e:
-        raise ModelError(path, 0, f"no se puede leer el modelo ({e.strerror or e})",
-                         "Revisa que sea un archivo y sus permisos") from None
+    data = _read(path)
     if str(path).lower().endswith(".xacro"):
         raise _es_xacro(path, 0)
     root = _root_tag(data)
-    if root == "robot":
-        return _load_urdf(str(path), data)
-    if root == "mujoco":
-        return _load_mjcf(str(path))
+    if root in ("robot", "mujoco"):
+        model = _load_urdf(str(path), data) if root == "robot" else _load_mjcf(str(path), data)
+        for f in model.frames:                          # números enormes que se desbordan al juntarlos
+            if f.kind != UNSUPPORTED:
+                _check_finite(f.translation + f.rotation + (f.axis or ()), f.file, f.line, f"el marco {_q(f.name)}")
+        return model
     if root == "mujocoinclude":
         raise ModelError(path, 0, "es un pedazo de modelo (<mujocoinclude>), no un modelo completo",
                          "Da el XML principal, el que lo incluye con <include file=...>")
@@ -141,10 +149,32 @@ def load_model(path) -> Model:
                      "El primer elemento debe ser <robot> (URDF) o <mujoco> (MJCF)")
 
 
+def _read(path) -> bytes:
+    """El archivo completo. Solo archivos normales y con un tope: una tubería se queda esperando, y /dev/zero no acaba."""
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ModelError(path, 0, "no es un archivo normal" + (" (es una carpeta)" if os.path.isdir(path) else ""),
+                             "Da la ruta del .urdf o del .xml")
+        with open(path, "rb") as f:
+            data = f.read(_MAX_BYTES + 1)
+    except FileNotFoundError:
+        raise ModelError(path, 0, "el archivo del modelo no existe", "Revisa la ruta") from None
+    except ModelError:
+        raise
+    except (OSError, ValueError) as e:                  # ValueError: una ruta con un carácter nulo
+        raise ModelError(path, 0, f"no se puede leer el modelo ({getattr(e, 'strerror', None) or e})",
+                         "Revisa la ruta y sus permisos") from None
+    if len(data) > _MAX_BYTES:
+        raise ModelError(path, 0, f"mide más de {_MAX_BYTES >> 20} MB, el máximo para un modelo",
+                         "Revisa que sea el modelo; las mallas van en archivos aparte (<mesh file=...>)")
+    return data
+
+
 # ---------------------------------------------------------------------------
 # Textos
 
 def _donde(file: str, line: int) -> str:
+    file = "".join(c if c.isprintable() else "?" for c in file)
     return f"{file}:{line}" if line else file
 
 
@@ -178,10 +208,25 @@ def _es_xacro(path, line: int) -> ModelError:
                       f"Luego da ese .urdf como modelo")
 
 
-def _check_slash(name: str, file: str, line: int, what: str) -> None:
+def _check_name(name: str, file: str, line: int, what: str) -> None:
+    """La misma regla que el name de un [[frame]] en robot.toml."""
+    if not name.strip():
+        raise ModelError(file, line, f"{what} tiene el nombre en blanco", "Ponle uno, ej. 'base_link'")
+    if not name.isprintable():
+        raise ModelError(file, line, f"{what} {_q(name)} tiene en el nombre un carácter que no se ve (un control, un salto "
+                         f"de línea o un espacio raro), y nadie podría escribirlo igual", "Bórralo")
+    if name != name.strip():
+        raise ModelError(file, line, f"{what} {_q(name)} tiene un espacio al principio o al final del nombre: casi no se "
+                         f"nota, y nadie lo escribiría igual", "Bórralo")
     if "/" in name:
-        raise ModelError(file, line, f"{what} {_q(name)} tiene '/', que está reservado en los nombres de marcos",
-                         f"Cámbiale el nombre en el modelo, ej. {_q(name.replace('/', '_'))}")
+        raise ModelError(file, line, f"{what} {_q(name)} lleva '/' en el nombre, que está reservado en los marcos",
+                         f"Usa otro signo, ej. {_q(name.strip('/').replace('/', '_') or 'base_link')}")
+
+
+def _check_finite(values, file: str, line: int, what: str) -> None:
+    if not all(map(math.isfinite, values)):
+        raise ModelError(file, line, f"{what} tiene un número que no es finito (nan, inf o uno demasiado grande)",
+                         "Revisa sus números en el modelo: posición, giro, eje y ref u offset")
 
 
 def _unsupported(name: str, parent: str, problem: str, file: str, line: int) -> Frame:
@@ -211,9 +256,10 @@ def _turn(axis, angle: float):
 
 
 def _unit(q):
-    """El cuaternión con longitud 1 y w ≥ 0 (q y −q son el mismo giro), sin ceros negativos."""
+    """El cuaternión con longitud 1 y sin ceros negativos. El signo (q y −q son el mismo giro) lo decide w o, si es 0, el
+    primero de x, y, z que no lo sea. Con un margen: en media vuelta, w sale 6e-17 o −6e-17 según la computadora."""
     n = math.hypot(*q)
-    n = -n if q[3] < 0 else n
+    n = -n if next((c for c in (q[3], *q[:3]) if abs(c) > _ES_CERO), 1) < 0 else n
     return tuple(c / n + 0.0 for c in q)
 
 
@@ -335,7 +381,7 @@ def _load_urdf(path: str, data: bytes) -> Model:
     if not links:
         raise err(robot, "el URDF no tiene ningún <link>", "Agrega al menos uno")
     for name, node in links.items():
-        _check_slash(name, path, node.line, "la pieza (<link>)")
+        _check_name(name, path, node.line, "la pieza (<link>)")
 
     moved_by: dict[str, str] = {}                       # link hijo → su articulación
     children: dict[str, list[str]] = {n: [] for n in links}
@@ -437,9 +483,10 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, err,
     if (axis_node := child(node, "axis", what)) is not None:
         attr(axis_node, "xyz", f"el <axis> de {what}")
         axis = numbers(axis_node, "xyz", 3)
-        if (n := math.hypot(*axis)) < 1e-9:
+        if (big := max(map(abs, axis))) < 1e-9:
             raise err(axis_node, f"el <axis> de {what} mide 0", "Di sobre qué eje se mueve, ej. xyz=\"0 0 1\"")
-        axis = tuple(a / n + 0.0 for a in axis)
+        axis = tuple(a / big for a in axis)             # así no se desborda con números enormes
+        axis = tuple(a / math.hypot(*axis) + 0.0 for a in axis)
     joint_type, joint = _URDF_1DOF[kind], name
 
     if (mimic := child(node, "mimic", what)) is not None:
@@ -464,7 +511,7 @@ def _urdf_frame(path: str, link: str, parent: str, name: str, joints: dict, err,
 # ---------------------------------------------------------------------------
 # MJCF
 
-def _load_mjcf(path: str) -> Model:
+def _load_mjcf(path: str, data: bytes) -> Model:
     try:
         import mujoco
     except Exception as e:
@@ -477,86 +524,159 @@ def _load_mjcf(path: str) -> Model:
     if not hasattr(getattr(mujoco, "MjSpec", None), "from_file"):
         raise ModelError(path, 0, f"mujoco {mujoco.__version__} es muy viejo para leer el modelo",
                          "Actualízalo: pip install --upgrade \"agmen[sim]\"")
-    m, spec = _compile(mujoco, path)
-    return _MjcfReader(mujoco, path, m, spec).read()
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        raise ModelError(path, 0, "está en UTF-16, y MuJoCo solo lee UTF-8", "Guárdalo en UTF-8")
+    lines = _named_lines(path)
+    try:
+        with _quiet(mujoco):
+            m, spec = _compile(mujoco, path, lines)
+            return _MjcfReader(mujoco, path, m, spec, lines).read()
+    except UnicodeDecodeError:                          # MuJoCo no convierte el texto, aunque el XML diga su encoding
+        try:
+            data.decode("utf-8")
+            line, where = 0, " (está en uno de los archivos que incluye)"
+        except UnicodeDecodeError as e:
+            line, where = data.count(b"\n", 0, e.start) + 1, ""
+        raise ModelError(path, line, f"hay un nombre con letras que no están en UTF-8, y MuJoCo solo lee UTF-8{where}",
+                         "Guarda el archivo en UTF-8 (y si empieza con <?xml ... encoding=...?>, que diga utf-8)") from None
 
 
-def _compile(mujoco, path: str):
-    """(modelo compilado, su MjSpec). Se compila solo la cinemática, para no necesitar las mallas; si así no se
-    puede, se compila todo, y entonces el error es el mismo que daría el simulador."""
-    aligned = ""
+@contextlib.contextmanager
+def _quiet(mujoco):
+    """Sin los avisos de MuJoCo: son sobre simular (aquí no se simula) y los escribe en un MUJOCO_LOG.TXT en la
+    carpeta actual. Los errores sí salen: son excepciones."""
+    before = mujoco.get_mju_user_warning()
+    mujoco.set_mju_user_warning(lambda text: None)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        mujoco.set_mju_user_warning(before)
+
+
+def _compile(mujoco, path: str, lines):
+    """(modelo compilado, su MjSpec), sin abrir las mallas: solo hace falta la cinemática. Si así no se puede, se intenta
+    con todo; si tampoco, el error que vale es el primero (el segundo puede ser solo una malla que falta)."""
+    aligned, error = "", None
     try:
         spec = mujoco.MjSpec.from_file(path)
-        aligned = _aligned_body(mujoco, path, spec)
-        if not aligned:
-            try:
-                _only_kinematics(mujoco, spec)
-                return spec.compile(), spec
-            except Exception:
-                spec = mujoco.MjSpec.from_file(path)
-        spec.compiler.fusestatic = False                # con true, los cuerpos que no se mueven desaparecen
+        bodies = [(b, b.joints) for b in spec.bodies]   # una sola vez: MuJoCo recorre el árbol cada vez que se piden
+        aligned = _aligned_body(mujoco, path, spec, bodies)
+        try:
+            _check_numbers(path, bodies, lines)
+            _easy_to_compile(mujoco, spec, bodies)
+            _without_files(mujoco, spec, bodies)
+            m = spec.compile()
+            if not aligned:
+                return m, spec
+        except (ModelError, UnicodeDecodeError):
+            raise
+        except Exception as e:
+            error = e
+        spec = mujoco.MjSpec.from_file(path)
+        _easy_to_compile(mujoco, spec, [(b, b.joints) for b in spec.bodies])
         return spec.compile(), spec
-    except ModelError:
+    except (ModelError, UnicodeDecodeError):
         raise
     except Exception as e:                              # según la versión: ValueError, FatalError, UnicodeEncodeError...
         fix = f"Corrígelo hasta que abra con: python -m mujoco.viewer --mjcf={path}"
-        if aligned:
+        if aligned and error is None:
             fix = (f"El cuerpo {_q(aligned)} usa align o alignfree, que mueve su marco a su centro de masa: por eso aquí "
                    f"hacen falta también las mallas. Ponle align=\"false\" a su <freejoint>, o copia las mallas")
-        raise ModelError(path, 0, f"MuJoCo no puede leer el modelo: {' '.join(str(e).split())}", fix) from e
+        text = " ".join(str(error or e).split())
+        raise ModelError(path, 0, f"MuJoCo no puede leer el modelo: {text}", fix) from e
 
 
-def _aligned_body(mujoco, path: str, spec) -> str:
+def _aligned_body(mujoco, path: str, spec, bodies) -> str:
     """El primer cuerpo libre que MuJoCo va a mover a su centro de masa (align o alignfree); "" si no hay. Ahí las
     masas sí cambian el marco del cuerpo, así que hay que compilar todo."""
-    for body in spec.bodies:
-        for j in body.joints:
-            if j.type != mujoco.mjtJoint.mjJNT_FREE or not (int(j.align) == 1 or
-                                                            (int(j.align) == 2 and spec.compiler.alignfree)):
-                continue
-            if spec.compiler.fusestatic and body.bodies:
-                raise ModelError(path, 0, f"el cuerpo {_q(body.name)} usa alignfree junto con fusestatic, y según la "
-                                 f"versión de MuJoCo su marco queda en otro lugar", "Quita uno de los dos en <compiler>, "
-                                 "o ponle align=\"false\" a su <freejoint>")
-            if not body.bodies:                         # con cuerpos hijos no lo mueve
-                return body.name or "(sin nombre)"
+    def moved(j) -> bool:
+        return j.type == mujoco.mjtJoint.mjJNT_FREE and (int(j.align) == 1 or
+                                                         (int(j.align) == 2 and bool(spec.compiler.alignfree)))
+
+    for body, joints in bodies:
+        if not any(map(moved, joints)):
+            continue
+        if spec.compiler.fusestatic and body.bodies:
+            raise ModelError(path, 0, f"el cuerpo {_q(body.name)} usa alignfree junto con fusestatic, y según la "
+                             f"versión de MuJoCo su marco queda en otro lugar", "Quita uno de los dos en <compiler>, "
+                             "o ponle align=\"false\" a su <freejoint>")
+        if not body.bodies:                             # con cuerpos hijos no lo mueve
+            return body.name or "(sin nombre)"
     return ""
 
 
-def _only_kinematics(mujoco, spec) -> None:
-    """Quita del modelo todo lo que no dice dónde está un marco: así no hacen falta las mallas ni las texturas."""
-    spec.compiler.fusestatic = False
+def _check_numbers(path: str, bodies, lines) -> None:
+    """Antes de compilar: con un nan, MuJoCo unas veces no dice nada y otras dice que la simulación es inestable."""
+    for body, joints in bodies:
+        file, line = lines.get(("body", body.name), (path, 0))
+        _check_finite((*body.pos, *body.quat), file, line, f"el cuerpo {_q(body.name)}")
+        for j in joints:
+            _check_finite((*j.pos, *j.axis, j.ref), file, line, f"la articulación {_q(j.name)}")
+
+
+def _easy_to_compile(mujoco, spec, bodies) -> None:
+    """Lo que no cambia dónde está cada marco y puede impedir compilar (aquí no se simula nada)."""
+    spec.compiler.fusestatic = False                    # con true, los cuerpos que no se mueven desaparecen
+    spec.memory = mujoco.MjSpec().memory                # la que haga falta
+    for _, joints in bodies:
+        for joint in joints:                            # dos articulaciones sobre el mismo eje, sin esto, no compilan
+            joint.armature = 1.0
+
+
+def _without_files(mujoco, spec, bodies) -> None:
+    """Deja el modelo sin nada que abrir (mallas, texturas...) y sin que las masas importen. No borra elementos, los
+    cambia por algo trivial: borrar uno recorre todo el modelo, y con miles tarda minutos."""
+    def named(item, file: str) -> None:                 # sin name, se llama como su archivo
+        item.name = item.name or re.sub(r".*[/\\]|\.[^.]*$", "", file)
+
     spec.compiler.inertiafromgeom = 0
-    spec.memory = mujoco.MjSpec().memory                # la que haga falta: aquí no se simula nada
-    for kind in ("sensors", "actuators", "tendons", "equalities", "pairs", "excludes", "keys", "tuples", "skins",
-                 "geoms", "meshes", "hfields", "textures"):
-        for item in list(getattr(spec, kind, ())):
-            spec.delete(item) if hasattr(spec, "delete") else item.delete()
-    for material in spec.materials:
-        material.textures = [""] * len(material.textures)
-    for site in spec.sites:
-        if getattr(site, "meshname", ""):               # MuJoCo 4: un site con forma de malla
-            site.meshname, site.type = "", mujoco.mjtGeom.mjGEOM_SPHERE
-    for body in spec.bodies:
-        if body.name != "world":                        # sin geoms no hay masa, y un cuerpo que se mueve la pide
+    for mesh in spec.meshes:
+        if mesh.file:
+            named(mesh, mesh.file)
+            mesh.file, mesh.content_type, mesh.scale = "", "", [1, 1, 1]
+            mesh.uservert, mesh.userface = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+    for field in spec.hfields:
+        if field.file:
+            named(field, field.file)
+            field.file, field.content_type, field.nrow, field.ncol, field.userdata = "", "", 2, 2, [0, 0, 0, 1]
+    for texture in spec.textures:
+        sides = range(len(texture.cubefiles))
+        if texture.file or any(texture.cubefiles[i] for i in sides):
+            named(texture, texture.file)
+            texture.file, texture.content_type, texture.gridsize = "", "", [1, 1]
+            for i in sides:
+                texture.cubefiles[i] = ""
+            texture.builtin = mujoco.mjtBuiltin.mjBUILTIN_FLAT
+            texture.width, texture.height = 1, 1 if texture.type == mujoco.mjtTexture.mjTEXTURE_2D else 6
+    for skin in [k for k in spec.skins if k.file]:      # nadie apunta a una piel, y casi nunca hay
+        spec.delete(skin) if hasattr(spec, "delete") else skin.delete()
+    for body, _ in bodies:
+        if body.name != "world":
             body.explicitinertial, body.mass, body.inertia = True, 1.0, [1.0, 1.0, 1.0]
             body.fullinertia = [math.nan] * 6
 
 
 class _MjcfReader:
-    def __init__(self, mujoco, path: str, m, spec):
+    def __init__(self, mujoco, path: str, m, spec, lines):
         self.mj, self.path, self.m = mujoco, path, m
         self.frames: list[Frame] = []
         self.notes: list[str] = []
         self.taken: dict[str, str] = {}                 # nombre del marco → de qué clase es
         # por cuerpo: el marco del que cuelga lo suyo, dónde está visto desde ese marco, y por qué no se sabe
         self.anchor: list[tuple[str, tuple, str]] = []
-        self.lines = _named_lines(path)
-        # la línea de los que no tienen nombre (o vienen de un attach), si esta versión de MuJoCo la dice
-        self.spec_lines = {(tag, item.id): int(found[1])
-                           for tag, items in (("body", spec.bodies), ("camera", spec.cameras), ("site", spec.sites))
-                           for item in items
-                           if hasattr(item, "id") and (found := re.search(r"line (\d+)", item.info or ""))}
+        self.lines = lines
+        self.names = {self.name(tag, i) for tag, n in (("body", m.nbody), ("camera", m.ncam), ("site", m.nsite))
+                      for i in range(n)}
+        self.spec = spec
+
+    @functools.cached_property
+    def spec_lines(self) -> dict[tuple[str, int], int]:
+        """La línea de los que no tienen nombre (o vienen de un attach), si esta versión de MuJoCo la dice."""
+        return {(tag, item.id): int(found[1])
+                for tag, items in (("body", self.spec.bodies), ("camera", self.spec.cameras), ("site", self.spec.sites))
+                for item in items if hasattr(item, "id") and (found := re.search(r"line (\d+)", item.info or ""))}
 
     def name(self, tag: str, i: int) -> str:
         obj = {"body": "mjOBJ_BODY", "camera": "mjOBJ_CAMERA", "site": "mjOBJ_SITE", "joint": "mjOBJ_JOINT"}[tag]
@@ -564,12 +684,13 @@ class _MjcfReader:
 
     def where(self, tag: str, i: int) -> tuple[str, int]:
         name = self.name(tag, i)
-        return self.lines.get((tag, name)) or (self.path, self.spec_lines.get((tag, i), 0))
+        found = self.lines.get((tag, name))             # la de spec_lines cuesta: solo si hace falta
+        return found or (self.path, self.spec_lines.get((tag, i), 0))
 
     def claim(self, name: str, tag: str, i: int, what: str) -> str:
         """El nombre del marco: el suyo, o con su clase al final si otro ya lo tiene."""
         file, line = self.where(tag, i)
-        _check_slash(name, file, line, what)
+        _check_name(name, file, line, what)
         if name in self.taken:
             new = f"{name}_{tag}"
             if new in self.taken:
@@ -581,9 +702,10 @@ class _MjcfReader:
         self.taken[name] = f"{what}" + (f" de {_donde(file, line)}" if line else "")
         return name
 
-    def pose(self, kind: str, i: int):
+    def pose(self, kind: str, i: int, file: str, line: int, what: str):
         x, y, z = (float(v) for v in getattr(self.m, f"{kind}_pos")[i])
         w, qx, qy, qz = (float(v) for v in getattr(self.m, f"{kind}_quat")[i])       # MuJoCo pone w primero
+        _check_finite((x, y, z, w, qx, qy, qz), file, line, what)
         return (x, y, z), _unit((qx, qy, qz, w))
 
     def read(self) -> Model:
@@ -630,18 +752,19 @@ class _MjcfReader:
         if problem := (lost and f"{lost}. Ponle name a ese cuerpo") or problem:
             self.frames.append(_unsupported(name, parent, problem, file, line))
         else:
-            self.frames.append(Frame(name, parent, FIXED, *_compose(at, self.pose(kind, i)), file=file, line=line))
+            pose = self.pose(kind, i, file, line, f"el marco {_q(name)}")
+            self.frames.append(Frame(name, parent, FIXED, *_compose(at, pose), file=file, line=line))
 
     def body(self, i: int) -> None:
         m, name = self.m, self.name("body", i)
-        file, line = self.where("body", i)
         if i == 0:
             self.taken[name] = "el mundo"
             self.frames.append(Frame(name, "", FIXED, _CERO, _SIN_GIRO, file=self.path))
             self.anchor.append((name, (_CERO, _SIN_GIRO), ""))
             return
+        file, line = self.where("body", i)
         parent, at, lost = self.anchor[int(m.body_parentid[i])]
-        fixed = _compose(at, self.pose("body", i))
+        fixed = _compose(at, self.pose("body", i, file, line, f"el cuerpo {_q(name)}"))
         first = int(m.body_jntadr[i])
         joints = range(first, first + int(m.body_jntnum[i]))
         mocap = int(m.body_mocapid[i]) >= 0
@@ -659,7 +782,7 @@ class _MjcfReader:
         elif not joints:
             frame = Frame(name, parent, FIXED, *fixed, file=file, line=line)
         elif len(joints) > 1:
-            which = ", ".join(_q(self.name("joint", j)) for j in joints)
+            which = ", ".join(_q(self.name("joint", j) or "sin nombre") for j in joints)
             frame = _unsupported(name, parent, f"el cuerpo tiene {len(joints)} articulaciones ({which}), y un marco se "
                                  f"mueve con una sola. "
                                  f"{_write_frame(name)} (y otro por cada articulación de más), o usa un cuerpo por "
@@ -680,18 +803,21 @@ class _MjcfReader:
         joint_type = REVOLUTE if int(m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_HINGE else PRISMATIC
         axis = tuple(float(v) + 0.0 for v in m.jnt_axis[j])
         # en MuJoCo, con q = ref el cuerpo está donde dice su pos: ese desfase va en la parte fija
-        back = _shift(joint_type, axis, -float(m.qpos0[m.jnt_qposadr[j]]))
-        pos = tuple(float(v) for v in m.jnt_pos[j])
+        ref, pos = float(m.qpos0[m.jnt_qposadr[j]]), tuple(float(v) for v in m.jnt_pos[j])
+        _check_finite((*axis, *pos, ref), file, line, f"la articulación {_q(joint)}")
+        back = _shift(joint_type, axis, -ref)
         along = sum(p * a for p, a in zip(pos, axis))
         if joint_type == REVOLUTE and math.dist(pos, [along * a for a in axis]) > _FUERA_DEL_EJE:
             # exacto, pero con dos marcos: uno que gira en la articulación y el cuerpo, fijo a él
             hinge = _compose(_compose(fixed, (pos, _SIN_GIRO)), back)
+            tries = (f"{name}_eje{n if n > 1 else ''}" for n in range(1, len(self.names) + 2))
+            eje = next(e for e in tries if e not in self.names)
             return _unsupported(
                 name, parent, f"la articulación {_q(joint)} no gira en el origen del cuerpo (su pos es {_nums(pos)}), y un "
                 f"marco gira en su origen. En el modelo, pon el origen del cuerpo en la articulación; o escribe en "
-                f"robot.toml dos [[frame]]: \"{_clean(name)}_eje\" (parent = \"{parent}\", xyz = {_nums(hinge[0])}, "
+                f"robot.toml dos [[frame]]: \"{_clean(eje)}\" (parent = \"{parent}\", xyz = {_nums(hinge[0])}, "
                 f"quat = {_nums(hinge[1])}, joint = \"{_clean(joint)}\", axis = {_nums(axis)}) y \"{_clean(name)}\" "
-                f"(parent = \"{_clean(name)}_eje\", xyz = {_nums(-v + 0.0 for v in pos)})", file, line)
+                f"(parent = \"{_clean(eje)}\", xyz = {_nums(-v + 0.0 for v in pos)})", file, line)
         return Frame(name, parent, JOINT, *_compose(fixed, back), joint, joint_type, axis, file=file, line=line)
 
 
@@ -711,10 +837,9 @@ def _named_lines(path: str) -> dict[tuple[str, str], tuple[str, int]]:
             if node.tag in ("body", "camera", "site") and node.attrs.get("name"):
                 out.setdefault((node.tag, node.attrs["name"]), (str(file), node.line))
             elif node.tag == "include" and node.attrs.get("file"):
-                pending.extend(p for p in (folder / node.attrs["file"], file.parent / node.attrs["file"]) if p.is_file())
+                pending.extend(p for p in (folder / node.attrs["file"], file.parent / node.attrs["file"]) if p.exists())
 
-        try:
-            _parse_xml(str(file), file.read_bytes(), start)
-        except (ModelError, OSError):
-            pass
+        data = _read(file)                              # un <include> de una tubería colgaría también a MuJoCo
+        with contextlib.suppress(ModelError):
+            _parse_xml(str(file), data, start)
     return out

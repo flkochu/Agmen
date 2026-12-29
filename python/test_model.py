@@ -448,6 +448,44 @@ class TestURDF(Base):
             with self.subTest(texto):
                 self.falla(texto, *partes, linea=linea)
 
+    def test_numeros_enormes(self):
+        """Lo que se desborda al hacer la cuenta: se escala, o es un error; nunca un eje 0 ni un inf."""
+        b = marcos(self.leer(self.urdf(self.junta('<axis xyz="1.7e308 0 1.7e308"/>'))))["b"]
+        self.assertLess(math.dist(b.axis, (math.sqrt(0.5), 0, math.sqrt(0.5))), 1e-15)
+        self.falla(self.urdf(self.junta() + self.junta('<origin xyz="1e308 0 0"/><mimic joint="j" offset="1.7e308"/>', "prismatic",
+                                                       "k", "b", "c"), "abc"), "'c'", "no es finito", linea=3)
+
+    def test_nombres_como_en_robot_toml(self):
+        for nombre, parte in (("  ", "en blanco"), ("a ", "un espacio al principio o al final"), (" a", "un espacio al principio"),
+                              ("a&#10;b", "que no se ve"), ("a&#x200b;", "que no se ve"), ("/", "'base_link'")):
+            with self.subTest(nombre):
+                e = self.falla(f'<robot>\n<link name="{nombre}"/></robot>', parte, linea=2)
+                self.assertTrue(str(e).isprintable())
+        self.assertEqual(self.leer('<robot><link name="mi pieza"/></robot>').frames[0].name, "mi pieza")
+
+    def test_signo_de_la_rotacion(self):
+        """q y −q son el mismo giro: sale siempre el mismo. En media vuelta w es ±6e-17, y no puede decidir él."""
+        def q(origen):
+            return marcos(self.leer(self.urdf(self.junta(f"<origin {origen}/>", "fixed"))))["b"].rotation
+
+        for a, b in (('rpy="3.141592653589793 0 0"', 'rpy="-3.141592653589793 0 0"'),
+                     ('rpy="0 3.141592653589793 0"', 'rpy="0 -3.141592653589793 0"'),
+                     ('rpy="0 0 3.141592653589793"', 'rpy="0 0 -3.141592653589793"'),
+                     ('quat_xyzw="0 -0.6 0.8 0"', 'quat_xyzw="0 0.6 -0.8 0"'),
+                     ('quat_xyzw="0.6 0 0.8 1e-17"', 'quat_xyzw="0.6 0 0.8 -1e-17"'),
+                     ('quat_xyzw="-0.6 0 0 -0.8"', 'quat_xyzw="0.6 0 0 0.8"')):
+            with self.subTest(a):
+                self.assertLess(math.dist(q(a), q(b)), 1e-15)
+                self.assertGreater(next(c for c in (q(a)[3], *q(a)[:3]) if abs(c) > 1e-9), 0)
+
+    def test_orden_de_los_hermanos(self):
+        """Los hijos salen en el orden de sus <joint> en el archivo, y cada uno con los suyos antes que su hermano."""
+        j = self.junta
+        m = self.leer(self.urdf(j(nombre="2", hijo="c") + j(nombre="1", hijo="b") + j(nombre="4", padre="c", hijo="e")
+                                + j(nombre="3", hijo="d"), "abcde"))
+        self.assertEqual([f.name for f in m.frames], ["a", "c", "e", "b", "d"])
+        self.assertEqual(m.joints, ("2", "4", "1", "3"))
+
     def test_sensor(self):
         """El <sensor> de un URDF no da marco, y se dice."""
         m = self.leer(self.urdf(self.junta(), antes='\n<sensor name="laser"><parent link="a"/></sensor>'))
@@ -495,8 +533,27 @@ class TestArchivo(Base):
     def test_no_se_puede_leer(self):
         with self.assertRaisesRegex(ModelError, r"nada\.urdf: el archivo del modelo no existe\. Revisa la ruta"):
             load_model(self.dir / "nada.urdf")
-        with self.assertRaisesRegex(ModelError, "no se puede leer el modelo"):
+        with self.assertRaisesRegex(ModelError, r"no es un archivo normal \(es una carpeta\)"):
             load_model(self.dir)
+        with self.assertRaisesRegex(ModelError, r"a\?b\.urdf: no se puede leer el modelo") as c:
+            load_model(self.dir / "a\0b.urdf")
+        self.assertNotIn("\0", str(c.exception))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and os.path.exists("/dev/zero"), "aquí no hay tuberías con nombre ni /dev/zero")
+    def test_archivos_que_no_acaban(self):
+        """Una tubería colgaría a quien la lee, y /dev/zero llenaría la memoria (también desde un <include>)."""
+        os.mkfifo(self.dir / "tubo.urdf")
+        for ruta in ("/dev/zero", self.dir / "tubo.urdf"):
+            with self.assertRaisesRegex(ModelError, "no es un archivo normal"):
+                load_model(ruta)
+        if HAY_MUJOCO:
+            with self.assertRaisesRegex(ModelError, r"tubo\.urdf: no es un archivo normal"):
+                self.leer('<mujoco><include file="tubo.urdf"/></mujoco>')
+
+    def test_tope_de_tamano(self):
+        with mock.patch("agmen.model._MAX_BYTES", 1 << 20):
+            self.leer(b'<robot><link name="a"/></robot>'.ljust(1 << 20))
+            self.falla(b'<robot><link name="a"/></robot>'.ljust((1 << 20) + 1), "mide más de 1 MB")
 
     def test_codificaciones(self):
         for cod in ("utf-8-sig", "utf-16"):
@@ -592,6 +649,85 @@ class TestMJCF(Base):
         self.assertAlmostEqual(ancho / 2 + f * x / z, columna, delta=1.0)
         self.assertAlmostEqual(alto / 2 + f * y / z, fila, delta=1.0)
 
+    def test_numeros_que_no_son_finitos(self):
+        """MuJoCo deja pasar nan e inf: aquí son un error, nunca un marco."""
+        for dentro, atributos in (("", 'name="b" pos="inf 0 0"'), ("", 'name="b" pos="0 nan 0"'), ("", 'pos="0 nan 0"'),
+                                  ('<site name="s" pos="0 nan 0"/>', 'name="b"'), ('<camera name="s" pos="0 0 -inf"/>', 'name="b"'),
+                                  ('<joint name="j" ref="nan"/>', 'name="b"'), ('<joint name="j" axis="nan 0 1"/>', 'name="b"'),
+                                  ('<joint name="j" type="slide" ref="inf"/>', 'name="b"'),
+                                  ('<joint name="j" pos="nan 0 0"/>', 'name="b"'), ("<freejoint/>", 'name="b" pos="nan 0 0"')):
+            with self.subTest(dentro + atributos):
+                self.falla(self.cuerpo(dentro, atributos), "no es finito", nombre="robot.xml")
+        self.falla(self.cuerpo("", 'pos="1.7e308 0 0"').replace("</body>", '<site name="s" pos="1.7e308 0 0"/></body>'),
+                   "el marco 's'", "no es finito", nombre="robot.xml")
+
+    def test_no_esta_en_utf8(self):
+        """MuJoCo no convierte el texto, diga lo que diga el encoding: un nombre con ñ en cp1252 no se puede leer."""
+        texto = "\n" + self.cuerpo("", 'name="muñeca"')
+        for cabeza in ("", '<?xml version="1.0" encoding="windows-1252"?>'):
+            self.falla((cabeza + texto).encode("cp1252"), "MuJoCo solo lee UTF-8", "Guarda el archivo en UTF-8", linea=3,
+                       nombre="robot.xml")
+        self.archivo('<mujocoinclude><body name="muñeca"/></mujocoinclude>'.encode("cp1252"), "parte.xml")
+        self.falla('<mujoco><worldbody><include file="parte.xml"/></worldbody></mujoco>', "archivos que incluye", nombre="robot.xml")
+        self.falla(self.cuerpo("").encode("utf-16"), "UTF-16", "UTF-8", nombre="robot.xml")
+        self.assertIn("muñeca", marcos(self.leer(texto)))
+        self.leer(("<!-- muñeca -->" + self.cuerpo("")).encode("cp1252"))       # en un comentario no estorba
+
+    def test_nombres_como_en_robot_toml(self):
+        for dentro, parte in (('<body name=" "/>', "en blanco"), ('<site name="a "/>', "al principio o al final"),
+                              ('<camera name="a&#x9;b"/>', "que no se ve")):
+            with self.subTest(dentro):
+                self.falla(self.cuerpo(dentro), parte, nombre="robot.xml")
+
+    def test_grande_y_rapido(self):
+        """6000 geoms con mallas que no están y 1000 cuerpos. Borrándolos uno por uno eran 30 s."""
+        import mujoco
+        ruta = self.archivo('<mujoco><asset><mesh name="m" file="no.stl"/></asset><worldbody><body name="b">'
+                            + '<geom type="mesh" mesh="m"/>' * 6000 + "</body>"
+                            + "".join(f'<body name="b{i}"><joint name="j{i}"/><geom type="mesh" mesh="m"/></body>' for i in range(1000))
+                            + "</worldbody></mujoco>")
+        t0 = time.monotonic()
+        mujoco.MjSpec.from_file(str(ruta))                   # MuJoCo 3.3 a 3.8 tardan segundos solo en abrirlo
+        t1 = time.monotonic()
+        self.assertEqual(len(load_model(ruta).frames), 1002)
+        self.assertLess(time.monotonic() - t1, 8 + 2 * (t1 - t0))
+
+    def test_archivos_de_todas_las_clases(self):
+        """Mallas, campos de altura, texturas y pieles que no están, con name y sin él: no hace falta ninguno."""
+        m = self.leer('<mujoco><asset><mesh file="d/m.obj" scale="1e-6 1e-6 1e-6"/><mesh name="n" file="n.stl"/>'
+                      '<hfield name="h" file="h.png" size="1 1 1 1"/><texture type="2d" file="d\\t.png"/>'
+                      '<texture name="c" type="cube" file="c.png" gridsize="3 4" gridlayout=".U..LFRB.D.."/>'
+                      '<texture name="s" type="skybox" fileright="a.png" fileup="b.png"/><material name="q" texture="t"/>'
+                      '<skin name="k" file="k.skn"/></asset><worldbody><geom type="hfield" hfield="h"/><body name="b" pos="1 2 3">'
+                      '<joint name="j"/><geom type="mesh" mesh="m" material="q"/><geom type="box" mesh="n"/></body></worldbody></mujoco>')
+        self.assertEqual((marcos(m)["b"].translation, m.joints), ((1, 2, 3), ("j",)))
+
+    def test_el_error_verdadero(self):
+        """Un eje 0 y además una malla que no está: el error es el del eje."""
+        texto = ('<mujoco><asset><mesh name="m" file="no_esta.stl"/></asset><worldbody><body name="b"><joint name="j" axis="0 0 0"/>'
+                 '<geom type="mesh" mesh="m"/></body></worldbody></mujoco>')
+        for t in (texto, texto.replace("</worldbody>", '<body name="l"><freejoint align="true"/><geom size="1"/></body></worldbody>')):
+            self.assertNotIn("no_esta.stl", str(self.falla(t, "axis", nombre="robot.xml")))
+
+    def test_sin_avisos_ni_archivos_ajenos(self):
+        """Dos articulaciones sobre el mismo eje: MuJoCo avisa y escribe MUJOCO_LOG.TXT (o ni compila); aquí, nada. También
+        cuando hay que compilar todo (align), y con un nan."""
+        texto = ('<mujoco><compiler settotalmass="1"/><asset><mesh name="m" file="no.stl"/></asset><worldbody><body name="b">'
+                 '<joint name="x"/><joint name="y"/><geom type="mesh" mesh="m"/></body></worldbody></mujoco>')
+        completo = texto.replace('file="no.stl"', 'vertex="0 0 0 1 0 0 0 1 0 0 0 1"').replace(
+            "</worldbody>", '<body name="l"><freejoint align="true"/><geom size="1"/></body></worldbody>')
+        aparte = self.dir / "aparte"
+        aparte.mkdir()
+        nan = texto.replace('name="b"', 'name="b" pos="nan 0 0"')
+        for nombre, t, sale in (("sin_malla.xml", texto, "('x', 'y')"), ("align.xml", completo, "('x', 'y')"),
+                                ("nan.xml", nan, "error")):
+            with self.subTest(nombre):
+                r = subprocess.run([sys.executable, "-W", "always", "-c", "import sys; from agmen.model import *\n"
+                                    "try: print(load_model(sys.argv[1]).joints)\nexcept ModelError: print('error')", str(self.archivo(t, nombre))], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", timeout=60, cwd=aparte,
+                                   env={**os.environ, "PYTHONPATH": str(RAIZ / "python")})
+                self.assertEqual((r.stdout.strip(), r.stderr, list(aparte.iterdir())), (sale, "", []))
+
     def test_varias_articulaciones(self):
         m = self.leer(self.cuerpo('<joint name="x" type="slide"/>\n<joint name="y"/>\n<body name="c"><joint name="z"/>'
                                   '<geom size="0.1"/></body><site name="s" pos="1 2 3"/>'))
@@ -621,6 +757,16 @@ class TestMJCF(Base):
             r = por(matriz(quat), giro(axis, q))
             self.assertLess(math.dist(mover(xyz, r, xyz2), d.body("b").xpos), TOL)
             self.assertLess(distancia((xyz, r), (xyz, d.body("b").xmat.reshape(3, 3).tolist())), TOL)
+
+    def test_el_marco_sugerido_no_choca(self):
+        m = self.leer(self.cuerpo('<joint name="x" pos="1 0 0"/><site name="b_eje"/><camera name="b_eje2"/>'))
+        self.assertIn('[[frame]]: "b_eje3" (parent', marcos(m)["b"].problem)
+        self.assertIn('(parent = "b_eje3"', marcos(m)["b"].problem)
+
+    def test_sin_nombre_dentro_de_otro(self):
+        """Dos cuerpos sin nombre que se mueven, uno dentro del otro: se dice el de más afuera."""
+        m = self.leer(self.cuerpo('<joint name="x"/>\n<body><joint name="y"/><geom size="0.1"/><body name="c"/></body>', ""))
+        self.assertRegex(self.problema(m, "c").problem, r"robot\.xml(:2)?\)")      # MuJoCo 3.2.7 no dice la línea
 
     def test_sin_nombre(self):
         """Sin nombre y sin moverse: no hay marco y se dice. Sin nombre y se mueve: lo que cuelga sale con su problema."""
@@ -689,6 +835,10 @@ class TestMJCF(Base):
         self.falla(texto.format(malla, "", 'mesh="m"').replace('type="box"', 'type="mesh"'), "'b' usa align", 'align="false"',
                    "no_esta.stl", nombre="robot.xml")
         self.leer(texto.format(malla, 'align="false"', 'mesh="m"').replace('type="box"', 'type="mesh"')).check()
+        # ahí se compila todo, y fusestatic tampoco debe borrar los cuerpos que no se mueven
+        fijo = '<body name="f" pos="1 2 3"><geom size="1"/></body></worldbody>'
+        m = self.leer(texto.format("", "", "").replace("/>", ' fusestatic="true"/>', 1).replace("</worldbody>", fijo))
+        self.assertEqual(marcos(m)["f"].translation, (1, 2, 3))
         self.falla('<mujoco><compiler alignfree="true" fusestatic="true"/><worldbody><body name="b"><freejoint/><geom size="1"/>'
                    '<body name="c"/></body></worldbody></mujoco>', "alignfree junto con fusestatic", nombre="robot.xml")
 
