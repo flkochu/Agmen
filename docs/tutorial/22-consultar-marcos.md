@@ -531,8 +531,8 @@ estuvo.
 alguien, haz que espere a que una persona le dé permiso.
 
 ⚠ **Esto no basta si se cae `seguir`.** Su última orden fue avanzar, y ya nadie manda el 0. Quien
-mueve los motores tiene que frenar solo cuando dejan de llegar órdenes, como el `motor` del
-[capítulo 2](02-tu-primer-nodo.md), que frena si pasa medio segundo sin ninguna.
+mueve los motores tiene que frenar por su cuenta en cuanto dejan de llegar órdenes, como el
+`motor` del [capítulo 2](02-tu-primer-nodo.md), que frena si pasa medio segundo sin ninguna.
 
 ## 7. Lo mismo en C++
 
@@ -839,6 +839,6 @@ escoger cuánto historial guardar. Y si necesitas conectar los dos, todavía no 
 - Puntos con `apply`, velocidades con `apply_vector`, poses con `apply_pose`.
 - Si no se sabe, Agmen dice por qué. No inventa una pose.
 - Sin pose, o con una vieja, el robot se detiene. Con `LATEST`, revisa `r.age`.
-- Quien mueve los motores frena solo si dejan de llegar órdenes.
+- Quien mueve los motores tiene que frenar por su cuenta en cuanto dejan de llegar órdenes.
 
 El diseño y sus porqués están en el [RFC 0013](../rfc/0013-mensajes-estandar-y-marcos.md), §3.8 y §5.4.
