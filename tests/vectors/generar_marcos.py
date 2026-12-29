@@ -1005,6 +1005,36 @@ def otro_marco_del_mismo_topic():
     return c.pide("sombra", "base", s(14), reason="NOT_YET")
 
 
+def lo_malo_de_antes():
+    """Lo último de un topic no sirvió, y eso solo se dice de los marcos que ya salían de él."""
+    arbol = {"frames": [marco("mapa"), marco("odom", "mapa"), marco("base", "odom", topic="/odom")]}
+    malo = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    dice = {"reason": "NO_DATA", "text": "lo que llega por /odom, de donde sale base, no sirve: su cuaternión mide 0 y una "
+                                          "rotación mide 1"}
+    c = Caso("lo malo de antes no es del marco nuevo, y lo de después sí", arbol).escucha("base", "odom")
+    c.muestra("/odom", s(1), malo).pide("base", "odom", s(1), **dice)
+    c.arbol({"frames": [*arbol["frames"][:2], marco("base", "mapa", topic="/odom")]})
+    c.pide("base", "mapa", s(1), reason="NO_DATA", text="acabo de empezar a escuchar /odom, de donde sale base, y todavía no "
+                                                               "llega nada. Pregunta otra vez en un momento, o usa @frames.on, que espera")
+    return c.muestra("/odom", s(2), malo).pide("base", "mapa", s(2), **dice)
+
+
+def otro_tipo_en_el_topic():
+    """Si cambia lo que trae un topic, es otro: sus cuentas y su última hora no siguen."""
+    def brazo(*nombres):
+        return {"frames": [marco("o"), *(marco(n, "o", joint=n, axis=[0.0, 0.0, 1.0]) for n in nombres)],
+                "joints": [{"name": "g", "state": "/x", "names": list(nombres)}]}
+
+    c = Caso("un topic pasa de pose a articulaciones, y de una a dos", {"frames": [marco("o"), marco("a", "o", topic="/x")]})
+    c.escucha("a", "o").muestra("/x", s(5), pose(1)).paso(counts="/x", received=1, used=1, discarded={})
+    for i, nombres in enumerate((["a"], ["a", "b"]), 1):
+        c.arbol(brazo(*nombres)).paso(counts="/x", received=0, used=0, discarded={})
+        c.o.log = {}
+        c.muestra("/x", s(5 - i / 2), [0.5] * i).pide("a", "o", s(5 - i / 2))
+        c.paso(counts="/x", received=1, used=1, discarded={})
+    return c
+
+
 def tope_de_muestras():
     c = Caso("el tiempo casi no avanza: se guardan las 20 000 últimas", ROBOT).escucha("base_link", "odom")
     c.muestra("/odom", s(1), pose(1), every=1000, repeat=20_001)
@@ -1236,7 +1266,7 @@ def uno_al_azar(k):
 def casos():
     yield from (motivos(), no_sirve(), tilde(), sostener(), lento(), desorden(), otro_arbol(), grabacion(), usos())
     yield from espera()
-    yield from (otro_marco_del_mismo_topic(), tope_de_muestras())
+    yield from (otro_marco_del_mismo_topic(), lo_malo_de_antes(), otro_tipo_en_el_topic(), tope_de_muestras())
     yield from reinicios()
     yield from dos_fuentes()
     yield from dos_horas()

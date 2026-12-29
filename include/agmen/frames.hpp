@@ -241,6 +241,8 @@ public:
     [[nodiscard]] std::vector<FrameTopicStats> topics() const;
 
     /// Deja de escuchar y termina su hilo; consultar después es std::logic_error. Lo hace el destructor.
+    /// Se puede desde cualquier hilo, también desde tu función de log::set_sink al recibir un aviso. Destruir Frames ahí
+    /// no: los avisos de los marcos salen en su propio hilo, así que se dice y el programa termina (std::abort).
     void close();
 
 private:

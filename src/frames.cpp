@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <set>
@@ -431,6 +432,7 @@ struct Live {
         }
         subs.clear();   // y el hub deja de mandar
         tree.reset();
+        receiver = std::thread::id();   // su número lo puede tener después otro hilo
     }
 
     Handles wait(std::int64_t timeout) {
@@ -632,6 +634,17 @@ struct Live {
         join();
     }
 
+    /// Destruir Frames desde su propio hilo no tiene arreglo: seguiría usando lo que ya no existe. Se dice, y se termina. A
+    /// stderr directo: aquí se está adentro de quien recibe los avisos.
+    void not_from_its_own_thread() const {
+        if (receiver != std::this_thread::get_id()) return;
+        std::fprintf(stderr, "[%s] ⚠ marcos: destruiste Frames en su propio hilo (en tu función de log::set_sink, al recibir un "
+                             "aviso suyo), y un hilo no puede esperar a que termine él mismo: termino el programa. Ahí usa "
+                             "close(), y destruye Frames después, desde otro hilo.\n", who.c_str());
+        std::fflush(stderr);
+        std::abort();
+    }
+
     /// Espera a que termine su hilo. Desde él mismo (quien recibe un aviso puede cerrar) no: lo espera el destructor.
     void join() {
         if (receiver == std::this_thread::get_id()) return;
@@ -668,7 +681,10 @@ Frames::Frames(Node& node) : live_(std::make_shared<frames::Live>(node)) {
     live_->thread = std::thread([live = live_.get()] { live->run(); });
 }
 
-Frames::~Frames() { close(); }
+Frames::~Frames() {
+    live_->not_from_its_own_thread();
+    close();
+}
 
 void Frames::close() { live_->close(); }
 

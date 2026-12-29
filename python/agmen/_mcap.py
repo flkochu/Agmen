@@ -60,7 +60,8 @@ class McapError(ValueError):
 # De Agmen, los generadores solo se limpian en los módulos de grabaciones: los suyos (messages, los chunks) ya
 # terminaron cuando aparecen en un traceback. Un generador de otro módulo de Agmen podría estar suspendido y
 # seguir en uso, y en Python 3.11/3.12 frame.clear() lo daría por terminado: esos no se tocan.
-_RECORDING_MODULES = frozenset({"agmen._mcap", "agmen.recording", "agmen.play"})
+# (Los de agmen.frames son los que recorren la grabación de Frames.from_recording.)
+_RECORDING_MODULES = frozenset({"agmen._mcap", "agmen.recording", "agmen.play", "agmen.frames"})
 _GENERATOR_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 
 

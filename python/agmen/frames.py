@@ -33,6 +33,7 @@ No pide NumPy: solo r.apply() lo usa, si le das un arreglo suyo.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import math
 import operator
 import os
@@ -231,8 +232,16 @@ class Frames:
         10 s). Cada topic se lee entero la primera vez que se consulta. Sigue abierta: la cierras tú.
 
         `segment`: si en la grabación el tiempo vuelve a empezar (la simulación se reinició), un mismo instante pasa en
-        varios tramos, y hay que decir cuál: 1 es el primero. Sin él es un ValueError que dice cuáles hay."""
-        return _RecordedFrames(rec, segment)
+        varios tramos, y hay que decir cuál: 1 es el primero. Sin él es un ValueError que dice cuáles hay.
+
+        Nunca contesta con una lectura a medias. Si la interrumpes (Ctrl+C), la consulta siguiente lee otra vez; si una parte
+        está dañada, es un ValueError que dice hasta dónde se lee bien. Si a la grabación le falta el final, se avisa hasta
+        dónde llega y se usa lo que hay."""
+        try:
+            return _RecordedFrames(rec, segment)
+        except BaseException as e:
+            _mcap._clear_own_frames(e.__traceback__)           # como rec.messages(): guardar el error no retiene el archivo
+            raise
 
     def _say_once(self, key, text: str) -> None:
         with self._told_lock:
@@ -619,8 +628,10 @@ class _RecordedFrames(Frames):
         self._ons = []
         self._reading = threading.RLock()                      # consultar desde varios hilos: uno lee y los demás esperan
         self._buffer = Buffer(keep=None, say=self._say_once, on_topics=self._load, recorded=True)
-        self._loaded: set[str] = set()
+        self._loaded: set[str] = set()                         # los topics que ya se leyeron enteros
+        self._halfway = False                                  # ¿se quedó a medias una consulta?
         self._segment = None
+        self._say_if_cut()
         trees, problem = self._read_trees()
         self._segment, self._which = self._pick(trees, segment)
         if self._segment is not None:                          # en su tramo manda quien habla ahí, aunque sea corto
@@ -639,7 +650,64 @@ class _RecordedFrames(Frames):
 
     def _answer(self, *args) -> FrameResult:
         with self._reading:
-            return super()._answer(*args)
+            self._finish()
+            self._halfway = True
+            try:
+                out = super()._answer(*args)
+            except BaseException as e:
+                _mcap._clear_own_frames(e.__traceback__)
+                raise
+            self._halfway = False
+            return out
+
+    def _finish(self) -> None:
+        """Si la consulta anterior no terminó (Ctrl+C, un error al leer), lo que alcanzó a leer no cuenta."""
+        if self._halfway:
+            self._buffer.keep_only(self._loaded)
+            self._halfway = False
+
+    def topics(self) -> list[TopicStats]:
+        with self._reading:
+            self._finish()
+            return super().topics()
+
+    def _say_if_cut(self) -> None:
+        """A la grabación le falta el final: se dice hasta dónde se pudo leer."""
+        r = self._rec._r
+        r._check_open()
+        if r.complete or not (r.truncated or r._data_end == len(r._b)):        # con su índice, o sin él y hasta su final
+            return
+        why, at = "se cortó al grabar, o se sigue grabando", r._record_at(r._data_end)
+        if at is not None and at[0] == _mcap.OP_CHUNK:
+            try:
+                for _ in r._chunk_records(r._chunk_info(r._data_end, *at[1:])):
+                    pass
+            except _mcap.McapError as e:
+                why = str(e)
+        until = self._until(r.chunks)
+        self._say_once("cortada", f"⚠ no se puede leer {os.path.basename(self._rec.path)} completa ({why}). " +
+                       (f"{until}, y contesto solo con eso" if until else "Hasta ahí no trae ningún mensaje"))
+
+    def _until(self, chunks) -> str:
+        """La hora de lo último que se lee bien en esos bloques ("" si nada)."""
+        r = self._rec._r
+
+        def last(packets) -> str:
+            t = None
+            with contextlib.suppress(_mcap.McapError):
+                for data in packets:
+                    with contextlib.suppress(wire.WireError):
+                        env = wire.parse(data)[0]
+                        t = t if env.encoding == wire.ENC_SCHEMA else env.t_data
+            return "" if t is None else f"Se lee bien hasta t = {seconds(t)}"
+
+        if r._loose:                                           # de otro programa, sin bloques
+            _, start, end = r._record_at(r._loose[-1])
+            return last([r._b[start + 22:end]])
+        for info in sorted(chunks, key=lambda c: c.start, reverse=True):
+            if found := last(rec[5] for rec in r._chunk_records(info) if rec[0] == _mcap.OP_MESSAGE):
+                return found
+        return ""
 
     def _in_order(self, topics):
         """(topic, cuándo se grabó, paquete) en el orden en que llegaron. No por log_time, como rec.messages(): si la
@@ -656,9 +724,18 @@ class _RecordedFrames(Frames):
         for info in sorted(r.chunks, key=lambda c: c.start):
             if info.channels and info.channels.isdisjoint(wanted):
                 continue
-            for rec in r._chunk_records(info):
-                if rec[0] == _mcap.OP_MESSAGE and rec[1] in wanted:
-                    yield wanted[rec[1]], rec[3], rec[5]
+            if info.compression:
+                _mcap._need(info.compression)                  # sin su paquete no se puede leer, y no está dañada
+            try:
+                for rec in r._chunk_records(info):
+                    if rec[0] == _mcap.OP_MESSAGE and rec[1] in wanted:
+                        yield wanted[rec[1]], rec[3], rec[5]
+            except _mcap.McapError as e:
+                _mcap._clear_own_frames(e.__traceback__)       # va dentro del otro error, y guarda vistas del archivo
+                until = self._until([c for c in r.chunks if c.start < info.start])
+                raise _mcap.McapError(f"{os.path.basename(self._rec.path)} está dañada: {e}. {until or 'No se lee nada'}, y no "
+                                      f"contesto con una parte. Cópiala otra vez de donde la grabaste; si ahí está igual, lo "
+                                      f"que falta se perdió") from None
 
     def _read_trees(self) -> tuple[list, str]:
         """[(qué mensaje de /frames es, su árbol, su reloj)] del tramo, uno por cada cambio; y por qué no se pudo leer alguno."""
@@ -746,6 +823,8 @@ class _RecordedFrames(Frames):
             self._say_once("árboles", f"⚠ la grabación trae {len(mine)} árboles distintos en /frames: uso el último para "
                                       f"todas las consultas. Cambió: {'; '.join(changes[:4])}"
                                       f"{f'; y {len(changes) - 4} cosas más' if len(changes) > 4 else ''}")
+        if mine and problem:
+            self._say_once("/frames", f"⚠ un /frames de la grabación {problem}: uso los demás")
         for tree, self._buffer.clock in reversed(mine.values()):
             if _set_tree(self._buffer, tree, self._say_once):
                 return
@@ -758,13 +837,13 @@ class _RecordedFrames(Frames):
         for feed in self._buffer.feeds():
             if feed.topic in self._loaded:
                 continue
-            self._loaded.add(feed.topic)
             feed.note = "silent" if feed.topic in self._rec.topics else "missing"
             self._names.update({c.SCHEMA_ID: c.NAME for c in self._rec.topics.values()})
             first, last = self._range(feed.topic)
             for i, (_, now, data) in enumerate(self._in_order({feed.topic})):
                 if first <= i < last:
                     _take(self._buffer, feed, data, self._names, now)
+            self._loaded.add(feed.topic)                       # hasta el final: a medias no cuenta (_finish)
 
 
 # --- Al salir, y después de un fork -----------------------------------------------------------------------------

@@ -3,6 +3,8 @@
 // palabra por palabra; los tramos de una grabación; y qué se usa de un /frames que pudo mandar cualquiera
 // (tests/vectors/marcos_arbol.json).
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <agmen/frames.hpp>
@@ -459,6 +462,60 @@ void test_limits() {
     CHECK(said.size() == 1026);
 }
 
+/// Un topic que acelera después de recortar: los bloques crecen con la primera muestra en cualquiera de ellos.
+void test_history_grows_after_trimming() {
+    constexpr std::int64_t kMs = 1'000'000;
+    for (int slow = 0; slow < 2048; slow += 100) {
+        fr::History h(1, 10'000 * kMs, static_cast<std::size_t>(slow));
+        std::int64_t t = 0;
+        std::uint64_t n = 0;
+        const auto add = [&](std::int64_t step) {
+            const double v = static_cast<double>(++n);
+            h.add(t += step, &v, n);
+        };
+        for (int i = 0; i < slow; ++i) add(20 * kMs);   // 50 Hz: caben 500, en 2 o 3 de sus 4 bloques
+        for (int i = 0; i < 3'000; ++i) add(kMs);
+        bool right = h.size() >= 3'000 && h.order(h.size() - 1) == n && h.time(h.size() - 1) == t;
+        for (std::size_t i = 0; right && i < h.size(); ++i) {
+            const std::uint64_t order = n - (h.size() - 1 - i);
+            const std::int64_t back = static_cast<std::int64_t>(n - order);
+            right = h.order(i) == order && h.value(i)[0] == static_cast<double>(order) &&
+                    h.time(i) == t - (back < 3'000 ? back * kMs : 2'999 * kMs + kMs + (back - 3'000) * 20 * kMs);
+        }
+        if (!right) fail("un topic que acelera", "se perdió el orden con " + std::to_string(slow) + " muestras lentas", "todas en su lugar");
+    }
+}
+
+/// Un camino que se pide mientras se arma el árbol nuevo no se pierde.
+void test_paths_asked_while_the_tree_changes() {
+    constexpr int kFrames = 2'000;
+    m::Frame o;
+    o.name = "o";
+    m::FrameTree t;
+    t.frames = {o};
+    for (int i = 0; i < kFrames; ++i) {
+        m::Frame f;
+        f.name = "f" + std::to_string(i), f.parent = "o", f.kind = m::FrameKind::TOPIC, f.topic = "/t" + std::to_string(i);
+        t.frames.push_back(f);
+    }
+    fr::Buffer b;
+    b.set_tree(t);
+    const auto ask = [&](int i) { (void)b.lookup("f" + std::to_string(i), "o", 0, 0, 0); };
+    int next = 0;
+    for (; next < kFrames / 2; ++next) ask(next);   // para que armarlo tarde
+    std::atomic<bool> done{false};
+    std::thread changes([&] {
+        for (int i = 0; i < 3; ++i) b.set_tree(t);
+        done = true;
+    });
+    while (!done && next < kFrames) {
+        ask(next++);
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    changes.join();
+    equal("los topics pedidos mientras cambiaba el árbol", std::to_string(b.topics().size()), std::to_string(next));
+}
+
 /// Horas de los extremos de int64, que ningún reloj de verdad da: ninguna resta se desborda (en el CI, con UBSan).
 void test_far_times() {
     constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min(), kMax = std::numeric_limits<std::int64_t>::max();
@@ -494,6 +551,8 @@ int main(int argc, char** argv) {   // test_frames [consulta.json arbol.json]: o
         test_trees(json::load(argc == 3 ? argv[2] : AGMEN_ARBOL_FILE));
         test_limits();
         test_far_times();
+        test_history_grows_after_trimming();
+        test_paths_asked_while_the_tree_changes();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "  FALLA: %s\n", e.what());
         ++g_failures;
