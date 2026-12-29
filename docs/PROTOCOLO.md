@@ -220,6 +220,7 @@ Algunos topics los publica Agmen mismo. No hace falta declararlos en
 |---|---|---|
 | `/clock` | `Clock{time t;f64 speed;bool paused}` | `agmen run` (`[clock] source = "agmen"`), tu simulador o `agmen play`: el tiempo de la simulación o de la grabación ([RFC 0006](rfc/0006-executor-y-reloj.md)) |
 | `/mux/<nombre>` (desde 0.13) | `agmen.msgs.MuxEstado{string mux;string entrada;string topic;i32 prioridad;time desde;string antes;bool callada;u64 fuente;u32 cambios}` (`arrow`) | Cada `[[mux]]`: quién manda, cada vez que cambia y una vez por segundo ([RFC 0012](rfc/0012-mandos-del-panel-y-quien-manda.md)). `entrada = ""` si nadie manda; `callada = true` si el cambio fue porque `antes` dejó de hablar |
+| `/frames` (desde 0.15.0) | `agmen.msgs.FrameTree{string robot;string profile;u64 version;Frame[] frames;JointGroup[] joints;TopicFrame[] topics}` (`arrow`: tiene listas) | `agmen run`, una vez por segundo, cada vez que el árbol cambia y a cada suscriptor nuevo; `agmen frame publish` si no hay `agmen run`; `agmen run --play` manda el de la grabación. El panel rechaza un `kind` o un `joint_type` fuera de rango, y un árbol de más de 1 MiB o de más de 2000 marcos entero ([RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §3.7) |
 
 El nombre de `/mux/<nombre>` sale del nombre del `[[mux]]`, con las letras
 que no valen en un topic cambiadas por `_`.
