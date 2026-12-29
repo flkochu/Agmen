@@ -551,8 +551,9 @@ model = "../sim/robot.xml"     # MJCF o URDF
   y sensores que el modelo declare. No se copia nada a `robot.toml`.
 - **Las cámaras de MuJoCo miran hacia −z, con y hacia arriba**, y la imagen se
   mide con z al frente y y hacia abajo (§3.2). Cada cámara del modelo da dos
-  marcos: el suyo, tal cual, y `<nombre>_optical`, girado media vuelta sobre
-  x. Se prueba con una imagen de verdad.
+  marcos: el suyo, con x al frente como los de `robot.toml`, y
+  `<nombre>_optical`, el de la imagen (§5.2; antes el suyo salía tal cual). Se
+  prueba con una imagen de verdad.
 - **Lo que no cabe en "un eje por marco" no se adivina**: una articulación
   libre (el cuerpo de un robot de patas) es un marco por topic, y hay que
   decir cuál. Una articulación de bola, o dos articulaciones en un mismo
