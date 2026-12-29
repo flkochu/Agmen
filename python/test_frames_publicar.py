@@ -41,6 +41,7 @@ from agmen import frames_math as fm  # noqa: E402
 from agmen import hubproto as hp  # noqa: E402
 from agmen.record import Recorder  # noqa: E402
 from agmen.run import ConfigError, load_config, prepare_hub  # noqa: E402
+from puertos_prueba import puerto_libre  # noqa: E402
 
 try:
     import numpy as np
@@ -1373,10 +1374,8 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         Path(self.dir, "nada.py").write_text("import time; time.sleep(60)", encoding="utf-8")
         Path(self.dir, "robot.toml").write_text('[robot]\nname = "r"\n\n[[node]]\nname = "n"\ncmd = "python nada.py"\n\n'
                                                 '[web]\nenabled = false\n', encoding="utf-8")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
-                   "AGMEN_HUB": f"127.0.0.1:{s.getsockname()[1]}"}
+        env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+               "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         p = subprocess.Popen([sys.executable, "-u", "-m", "agmen", "run", "robot.toml", "--play", self.path], cwd=self.dir,
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", **kw)

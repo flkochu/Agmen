@@ -94,11 +94,16 @@ class TestPuro(unittest.TestCase):
             with self.subTest(nombre), mock.patch.object(
                     wire, "udp_socket", lambda: Agotado(socket.AF_INET, socket.SOCK_DGRAM)):
                 hilos = set(threading.enumerate())
-                with self.assertRaisesRegex(OSError, "sin puertos"):
+                try:
                     abre()
-                self.assertEqual(set(threading.enumerate()) - hilos, set())
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:      # la entrada del mux se cerró
-            s.bind(("127.0.0.1", entrada))
+                    self.fail("abrió sin puertos")
+                except OSError as e:
+                    # Aquí dentro, con la excepción viva: al soltarla (assertRaises la suelta), Python borra el objeto a
+                    # medias y cierra sus sockets, y no se vería que nadie los cerró.
+                    self.assertIn("sin puertos", str(e))
+                    self.assertEqual(set(threading.enumerate()) - hilos, set())
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:      # la entrada del mux se cerró
+                        s.bind(("127.0.0.1", entrada))
 
     def test_el_puerto_de_fabrica_no_se_reparte(self):
         """Linux reparte de fábrica desde el 32768; Windows y macOS, desde el 49152."""
