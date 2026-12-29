@@ -1874,6 +1874,9 @@ class TestUtf8Invalido(unittest.TestCase):
         with self.assertRaisesRegex(hp.ProtocolError, "el campo 'a\\?b' no es texto UTF-8"):   # clave sin controles
             hp.parse_line(f"{hp.PREFIX} ping a\x1bb=%FF")
         self.assertEqual(hp.unquote("%C3%B1"), "ñ")    # UTF-8 bueno: como siempre
+        # Los tramos sin '%' se copian juntos: al principio, en medio, al final y sin ninguno.
+        for value, text in (("a" * 9000, "a" * 9000), ("abc%2Cde%2C%2Cñf", "abc,de,,ñf"), ("%20", " "), ("", "")):
+            self.assertEqual(hp.unquote(value), text)
 
     def test_el_nodo_tampoco_se_cae(self):
         """Un Publisher puro lee las respuestas del hub con hp.parse: un datagrama con %FF del hub no lo tumba."""

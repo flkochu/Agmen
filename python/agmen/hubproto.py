@@ -116,9 +116,13 @@ def _show_key(key: str) -> str:
 def unquote(value: str, key: str = "") -> str:
     """'a%2Cb' → 'a,b'. ProtocolError si un '%' está mal escrito o si los bytes que quedan no son UTF-8 (ej. '%FF'):
     nunca otra excepción. `key` es el nombre del campo, para el mensaje."""
+    raw = value.encode()
+    if b"%" not in raw:
+        return value
+    # De un '%' al siguiente se copia todo junto: byte por byte, un datagrama de 18 KB le costaba al hub más de 1 ms, y
+    # con mil por segundo se atrasaba, se le llenaba el búfer y el sistema tiraba los mensajes de los demás.
     out = bytearray()
     i = 0
-    raw = value.encode()
     while i < len(raw):
         if raw[i] == 0x25:   # '%'
             try:
@@ -132,8 +136,10 @@ def unquote(value: str, key: str = "") -> str:
                                     f"de dos dígitos hexadecimales, ej. %2C para una coma") from None
             i += 3
         else:
-            out.append(raw[i])
-            i += 1
+            end = raw.find(b"%", i)
+            end = len(raw) if end < 0 else end
+            out += raw[i:end]
+            i = end
     try:
         return out.decode()
     except UnicodeDecodeError as e:

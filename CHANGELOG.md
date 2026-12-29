@@ -143,6 +143,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   coincidía con el de su robot.toml, y rechazaba siempre la sesión.
   Ahora los nombres se comparan tal cual. El tope es de 1 024 caracteres y no se admite
   U+0000: un nombre así se rechaza con un error que dice cuál es.
+- **El hub ya no se atrasa si le llegan muchos mensajes grandes y mal hechos.** Leer uno de
+  18 KB le costaba 1.4 ms; con mil por segundo se le llenaba el búfer y el sistema tiraba los
+  mensajes de los demás. Ahora cuesta unas 20 veces menos. Ya pasaba en la 0.14.0.
 - **El `[[mux]]` ya no se queda sordo en un robot de dos computadoras.** Antes, 1 o 2 s
   después de conectarse las dos, el mux decía "nadie manda" y no volvía a recibir nada, ni
   siquiera de un nodo de su misma computadora; reiniciarlo no ayudaba. Ya pasaba en la 0.14.0.
