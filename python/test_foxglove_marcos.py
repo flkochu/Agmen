@@ -10,6 +10,7 @@
     python -m unittest discover -s python
 """
 
+import base64
 import contextlib
 import io
 import json
@@ -27,7 +28,7 @@ from unittest import mock
 
 from agmen import _mcap, msgs, schema, wire
 from agmen import frames_math as fm
-from agmen.frames_tree import LIST_MAX, checked_tree
+from agmen.frames_tree import LIST_MAX, BadTree, checked_tree
 from agmen.panel import bridge as bridge_mod
 from agmen.panel import foxglove as fox
 from agmen.panel import foxglove_frames as ff
@@ -54,8 +55,10 @@ def oficial(nombre: str) -> dict:
 def errores(valor, esquema: dict, en: str = "$") -> list[str]:
     """Un validador de JSON Schema chico: lo que usan los esquemas de Foxglove. Además no acepta campos que el
     esquema no tenga: Foxglove los ignoraría sin decir nada. Lo que no conoce del esquema, lo dice."""
+    if "oneOf" in esquema:                 # un enum de Foxglove
+        return [] if type(valor) is int and valor in [x["const"] for x in esquema["oneOf"]] else [f"{en}: {valor!r} no está"]
     raros = set(esquema) - {"type", "properties", "required", "items", "minimum", "maximum", "minItems", "maxItems",
-                            "title", "description", "$comment", "$schema"}
+                            "title", "description", "$comment", "$schema", "contentEncoding"}
     out = [f"{en}: el validador no conoce {raros}"] if raros else []
     tipo = esquema["type"]
     if tipo == "object":
@@ -77,6 +80,11 @@ def errores(valor, esquema: dict, en: str = "$") -> list[str]:
     elif tipo == "string":
         if not isinstance(valor, str):
             out.append(f"{en}: no es texto")
+        elif esquema.get("contentEncoding") == "base64":
+            try:
+                base64.b64decode(valor, validate=True)
+            except ValueError as e:
+                out.append(f"{en}: no es base64: {e}")
     elif isinstance(valor, bool) or not isinstance(valor, int if tipo == "integer" else (int, float)):
         out.append(f"{en}: {valor!r} no es {tipo}")
     elif not esquema.get("minimum", valor) <= valor <= esquema.get("maximum", valor):
@@ -95,6 +103,7 @@ class FalsoWS:
 
     def __init__(self, acepta=True):
         self.acepta, self.textos, self.datos, self.dropped = acepta, [], [], 0
+        self.max_queue_bytes = 4 << 20
 
     def send_text(self, t):
         self.textos.append(json.loads(t))
@@ -251,6 +260,11 @@ T0_JSON = {"sec": 1_700_000_000, "nsec": 123_456_789}
 class TestEsquemas(unittest.TestCase):
     def test_los_anunciados_no_contradicen_al_oficial(self):
         def dentro(mio, suyo, en):
+            if "oneOf" in suyo:
+                self.assertEqual(mio, {"title": suyo["title"], "oneOf": [
+                    {"title": x["title"], "const": x["const"]} for x in suyo["oneOf"]]}, en)
+                return
+            self.assertEqual(mio.get("contentEncoding"), suyo.get("contentEncoding"), en)
             self.assertEqual(mio["type"], suyo["type"], en)
             if mio["type"] == "object":
                 self.assertLessEqual(set(mio["properties"]), set(suyo["properties"]), en)
@@ -263,7 +277,8 @@ class TestEsquemas(unittest.TestCase):
                 dentro(mio["items"], suyo["items"], en + "[]")
 
         self.assertEqual(set(fox.SCHEMAS), {"foxglove.PoseInFrame", "foxglove.Odometry", "foxglove.JointStates",
-                                            "foxglove.FrameTransforms"})
+                                            "foxglove.FrameTransforms", "foxglove.LaserScan", "foxglove.PointCloud",
+                                            "foxglove.Grid", "foxglove.PosesInFrame"})
         for nombre, mio in fox.SCHEMAS.items():
             suyo = oficial(nombre)
             self.assertEqual((mio["title"], suyo["title"]), (nombre, nombre))
@@ -346,7 +361,7 @@ class TestMensajesChicos(Caso):
             self.mandar("/odom", msgs.Odometry(msgs.Pose(V(1, 0, 0), Q(0, 0, 0, 1.01)), V(), V()))
         self.assertEqual(len(f.mensajes("/odom")), 5, "el cuaternión no mide 1, pero son números: Odometry pasa")
         self.assertEqual([x for x in f.mensajes("/tf") if "base_link" == x[1]["transforms"][0]["child_frame_id"]], [])
-        self.assertEqual(len(self.avisos("trae NaN o infinito en su pose")), 1)
+        self.assertEqual(len(self.avisos("trae NaN o infinito en una pose")), 1)
         self.assertEqual(len(self.avisos("el marco 'base_link' no se manda")), 1)
 
     def test_sin_arbol_como_hoy_y_se_dice_una_vez(self):
@@ -550,14 +565,14 @@ class TestTf(Caso):
         self.assertEqual(len(self.panel.logs.lineas), 1)
         self.assertFalse([1 for _, m in f.mensajes("/tf") for x in m["transforms"] if x["child_frame_id"] in "ab"])
 
-    def test_el_tf_de_agmen_no_se_ofrece_aparte(self):
+    def test_un_tf_de_otro_tipo_no_se_ofrece_junto_al_de_los_marcos(self):
         self.mandar("/tf", POSE)
         f = self.foxglove("/tf")
-        self.assertEqual(f.tipo("/tf"), "Pose", "sin árbol, como hoy")
+        self.assertEqual(f.tipo("/tf"), "Pose", "sin árbol, como cualquier topic")
         self.arbol(dos_ruedas())
         self.assertEqual(f.tipo("/tf"), "foxglove.FrameTransforms")
-        (aviso,) = self.avisos("el topic /tf de Agmen no se ofrece")
-        self.assertIn("todavía no se mezclan en ese canal", aviso)
+        (aviso,) = self.avisos("el topic /tf llega con el tipo 'Pose' y debe ser FrameTransforms")
+        self.assertIn("Publícalo en otro topic", aviso)
         self.arbol(msgs.FrameTree(frames=[F(name="solo")]))
         self.assertEqual(f.tipo("/tf"), "Pose", "un árbol con pura raíz no tiene nada que mandar")
 
@@ -799,7 +814,7 @@ class TestHilo(Caso):
             with mock.patch.object(fm, "parent_from_frame", side_effect=KeyError("ups")):
                 for _ in range(3):
                     self.estado()
-                    esperar(lambda: self.avisos("error al armar los marcos"))
+                    esperar(lambda: self.avisos("error al preparar un mensaje o los marcos"))
                     time.sleep(0.05)
             f.limpiar()
             esperar(lambda: (self.estado(), time.sleep(0.02), self.movidos(f))[2])
@@ -923,7 +938,7 @@ class TestHostil(Caso):
             with self.subTest(campo):
                 valores = msgs.FrameTree.LAYOUT.unpack(brazo().encode_payload())
                 valores["frames"][2][campo] = valor
-                with self.assertRaisesRegex(ff.BadTree, f"'{campo}' llegó con {valor}"):
+                with self.assertRaisesRegex(BadTree, f"'{campo}' llegó con {valor}"):
                     ff.read_tree(msgs.FrameTree.LAYOUT.pack(valores))
         self.arbol(brazo())
         f = self.foxglove("/tf")
@@ -1011,7 +1026,7 @@ class TestHostil(Caso):
             b = bytearray(bueno)
             for _ in range(rnd.randint(1, 6)):
                 b[rnd.randrange(len(b))] = rnd.randrange(256)
-            with contextlib.suppress(ff.BadTree):
+            with contextlib.suppress(BadTree):
                 t = ff.read_tree(bytes(b))
                 json_estricto(t.fixed_json(T0))
                 for topic in t.joint_frames:
@@ -1180,7 +1195,7 @@ class TestExport(unittest.TestCase):
         path = self.grabar(self.recorrido())
         _, tipos, _, err = self.exportar(path, ["/meta"])
         self.assertEqual(tipos, {"/meta": ["foxglove.PoseInFrame"]})
-        self.assertIn("no escribo los marcos en /tf: agrega /frames a la lista", err)
+        self.assertIn("no escribo los marcos de robot.toml en /tf: agrega /frames a la lista", err)
         self.assertEqual(err.count("\n"), 1)
         _, tipos, _, err = self.exportar(path, ["/frames"])
         self.assertEqual(sorted(tipos), ["/frames", "/tf"])
@@ -1259,12 +1274,11 @@ class TestExport(unittest.TestCase):
             self.assertEqual(err.count(aviso), 1, err)
         self.assertNotIn("rueda", json.dumps(datos["/tf"]))
 
-    def test_un_tf_grabado_no_se_mezcla(self):
+    def test_un_tf_grabado_de_otro_tipo(self):
         ms = [(0, "/frames", dos_ruedas()), (1, "/tf", POSE), (2, "/tf", POSE)]
         n, tipos, _, err = self.exportar(self.grabar(ms))
         self.assertEqual((n, tipos["/tf"]), (1, ["foxglove.FrameTransforms"]))
-        self.assertEqual(err.count("el topic /tf de Agmen no se ofrece"), 1)
-        self.assertEqual(err.count("todavía no se mezclan en ese canal"), 1)
+        self.assertEqual(err.count("el topic /tf llega con el tipo 'Pose'"), 1)
 
 
 class TestDocumentados(unittest.TestCase):

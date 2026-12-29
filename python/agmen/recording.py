@@ -530,9 +530,11 @@ class Recording:
         """Escribe otro MCAP con los mensajes en JSON, que Foxglove abre directo
         (RFC 0010 §3.6): lo mismo que el puente del panel le manda en vivo (las
         imágenes de agmen.msgs como foxglove.RawImage y foxglove.CompressedImage;
-        con el /frames de la grabación, las poses en su marco, las articulaciones
-        con su nombre y los marcos en /tf, RFC 0013 §3.10). /tf se escribe si se
-        exporta /frames. Lleva los metadatos y los adjuntos de la grabación.
+        LaserScan, PointCloud, Grid y PosesInFrame, con el mismo nombre; con el
+        /frames de la grabación, las poses en su marco, las articulaciones con
+        su nombre y los marcos en /tf, RFC 0013 §3.10). Los marcos de robot.toml
+        se escriben en /tf si se exporta /frames; los que un nodo publicó en
+        /tf, si se exporta /tf. Lleva los metadatos y los adjuntos de la grabación.
         Devuelve cuántos mensajes de la grabación escribió (sin contar /tf)."""
         from .panel.foxglove import FRAME_TREE, FRAMES_TOPIC, Exporter
 

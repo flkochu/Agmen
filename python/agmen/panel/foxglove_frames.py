@@ -17,11 +17,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-from .. import frames_math as fm
-from ..frames_tree import BadTree, checked_tree
-from ..msgs import Frame, FrameTree
 from ..run import _clip
+
+if TYPE_CHECKING:            # (al correr se cargan al usarlos: sin marcos, el panel arranca sin ellos)
+    from .. import frames_math as fm
+    from ..msgs import Frame
 
 # Lo más grande que lee el panel, que además de Foxglove vigila la teleoperación. Un robot de 20 marcos son unos pocos KB.
 MAX_TREE_BYTES = 1 << 20
@@ -31,6 +33,10 @@ _SHOWN = 5                                 # cuántos nombres lleva un aviso, co
 def show(name) -> str:
     """Un nombre que llegó por la red, para un aviso: corto y sin caracteres invisibles."""
     return f"'{_clip(name, 60)}'"
+
+
+def clip(text, n: int) -> str:
+    return _clip(text, n)
 
 
 def show_some(names: list) -> str:
@@ -44,6 +50,8 @@ POSE_KINDS = ("Odometry", "Pose", "Transform")      # los tipos que pueden mover
 def pose_of(kind: str, row: dict) -> fm.Rigid:
     """La transformación que trae una fila de Odometry, Pose o Transform. fm.BadSample si no se puede usar: trae NaN o
     infinito, o su cuaternión no mide 1 (§3.7: lo que llega mal no entra)."""
+    from .. import frames_math as fm
+
     if kind == "Transform":
         t, q = row["translation"], row["rotation"]
     else:
@@ -91,6 +99,8 @@ class Tree:
     # topic del estado → lo que mueve: (el marco, cuál articulación del grupo, head)
     joint_frames: dict[str, list[tuple[Frame, int, str]]] = field(default_factory=dict)
     left_out: dict[str, str] = field(default_factory=dict)              # topic → su marco o su [[joints]], si no sirvió
+    names: set[str] = field(default_factory=set)                        # los marcos que sirven, con las raíces
+    declared: set[str] = field(default_factory=set)                     # todos los que llegaron, también los que no sirven
     fixed: int = 0                                                      # cuántos marcos fijos (sin las raíces)
     problems: list[str] = field(default_factory=list)                   # qué quedó fuera y por qué, una frase cada uno
     _fixed_parts: list[str] = field(default_factory=list)
@@ -113,6 +123,8 @@ class Tree:
     def joints_json(self, topic: str, position: list, t_ns: int) -> tuple[list[str], list[str]]:
         """Los marcos que mueve el estado de `topic`, con sus N posiciones. Devuelve sus transformaciones en JSON
         y las articulaciones sin posición (NaN o infinito): sus marcos no se mandan."""
+        from .. import frames_math as fm
+
         out, missing = [], []
         for f, index, names in self.joint_frames.get(topic, ()):
             try:
@@ -124,12 +136,18 @@ class Tree:
 
 def read_tree(payload: bytes) -> Tree:
     """El payload de un /frames → Tree. BadTree si no sirve nada; lo que no sirve queda fuera y se dice en `problems`."""
+    from .. import frames_math as fm
+    from ..frames_tree import BadTree, checked_tree
+    from ..msgs import FrameTree
+
     if len(payload) > MAX_TREE_BYTES:
         raise BadTree(f"mide {len(payload)} bytes (el máximo es {MAX_TREE_BYTES})")
     checked, problems = checked_tree(payload)
     math = fm.Tree(checked)
     tree = Tree(frame_of={t.topic: t.frame for t in checked.topics},
                 joints={g.state: g.names for g in checked.joints if g.state}, problems=problems)
+    tree.names = {f.name for f in checked.frames}
+    tree.declared = tree.names
     lost = []
     for f in checked.frames:
         if not f.parent:
@@ -152,6 +170,7 @@ def read_tree(payload: bytes) -> Tree:
                         f"(no están en ningún [[joints]] con state)")
     if problems:                           # los topics que nombraban algo de lo que quedó fuera
         sent = FrameTree.decode_payload(payload)
+        tree.declared = {f.name for f in sent.frames}
         pairs = [(f.topic, f.name) for f in sent.frames if f.kind == fm.TOPIC and f.topic not in tree.moved]
         pairs += [(t.topic, t.frame) for t in sent.topics if t.topic not in tree.frame_of]
         pairs += [(g.state, g.name) for g in sent.joints if g.state not in tree.joints]

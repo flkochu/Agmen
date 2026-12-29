@@ -6,7 +6,9 @@ subprotocolo que pida el cliente:
 - **`agmen.ws.v1`** (el panel de Agmen). El puente reenvía los **bytes de Agmen
   sin tocarlos** (sobre + payload, el mismo datagrama que llegó por UDP) y el
   navegador los decodifica con `agmen.js`. El robot no convierte nada: solo
-  copia bytes y descarta los que sobran (`max_hz`).
+  copia bytes y descarta los que sobran (`max_hz`). La excepción, si el navegador
+  la pide: de los mensajes grandes (una nube, un mapa) recibe un resumen, y no
+  los megas (summaries.py).
 - **`foxglove.websocket.v1`** (Foxglove, Lichtblick). Solo lectura. Foxglove no
   conoce el formato `compact`, así que para sus clientes (y solo para ellos)
   el puente convierte cada mensaje a JSON y anuncia el esquema como JSON
@@ -38,6 +40,8 @@ from ..ws import WebSocket
 from .command import show_value
 from .foxglove import foxglove_name, foxglove_row, foxglove_schema  # noqa: F401 — se importan también de aquí
 from .foxglove_live import FoxgloveClient, FoxgloveFeed
+from .summaries import MAX_HZ as SUMMARY_HZ
+from .summaries import Summaries, is_big
 
 AGMEN_PROTOCOL = "agmen.ws.v1"
 FOXGLOVE_PROTOCOL = "foxglove.websocket.v1"
@@ -137,6 +141,7 @@ class AgmenClient:
     ws: WebSocket
     peer: str
     subs: dict = field(default_factory=dict)          # topic_id (o "*") → max_hz
+    summary: set = field(default_factory=set)         # las suscripciones que prefieren un resumen de lo grande
     last_sent: dict = field(default_factory=dict)     # (topic_id, source_id) → time.monotonic()
     announced: set = field(default_factory=set)       # (topic_id, source_id, schema_id)
     teleop_at: float = 0.0                            # último comando distinto de alto
@@ -148,6 +153,9 @@ class AgmenClient:
             return self.subs[topic_id]
         return self.subs.get("*")
 
+    def wants_summary(self, topic_id: int) -> bool:
+        return (topic_id if topic_id in self.subs else "*") in self.summary
+
 
 class Bridge:
     """Lo que el panel conoce del sistema y a quién reenviarlo."""
@@ -158,6 +166,7 @@ class Bridge:
         self.agmen: list[AgmenClient] = []
         self.announcements: dict[tuple[int, int], _Announcement] = {}    # (topic_id, source_id)
         self.foxglove = FoxgloveFeed(self.lock, lambda text: panel.logs.add("agmen", f"panel: {text}", "agmen"))
+        self.summaries = Summaries(self.lock)
         self.fox = self.foxglove.clients     # los Foxglove conectados (la misma lista)
         self.session = uuid.uuid4().hex[:12]
         self.total_dropped = 0
@@ -188,11 +197,15 @@ class Bridge:
 
     def on_data(self, data: bytes, env: wire.Envelope, payload: bytes, layout: schema.Layout | None) -> None:
         now = time.monotonic()
+        big, short = is_big(env.schema_id), []
         with self.lock:
             for c in self.agmen:
                 max_hz = c.wants(env.topic_id)
                 if max_hz is None:
                     continue
+                summary = big and c.wants_summary(env.topic_id)
+                if summary:
+                    max_hz = min(max_hz or SUMMARY_HZ, SUMMARY_HZ)
                 key = (env.topic_id, env.source_id)
                 if max_hz > 0:
                     # Con margen: una cámara a 30 fps y max_hz = 30 debe pasar entera aunque un
@@ -202,8 +215,12 @@ class Bridge:
                         continue
                 c.last_sent[key] = now
                 self._announce_to(c, key)
-                if c.ws.send_binary(data):
+                if summary:
+                    short.append(c.ws)
+                elif c.ws.send_binary(data):
                     c.sent += 1
+            if short and layout is not None and (ann := self.announcements.get((env.topic_id, env.source_id))):
+                self.summaries.put_locked(ann.topic, layout, env, payload, short)
             self.foxglove.data_locked(env, payload, layout)
 
     # ------------------------------------------------------------------
@@ -292,6 +309,7 @@ class Bridge:
             with self.lock:
                 if op == "unsubscribe":
                     c.subs.pop(key, None)
+                    c.summary.discard(key)
                     return None
                 try:
                     max_hz = client_number(m.get("max_hz", 0), "max_hz")
@@ -300,6 +318,7 @@ class Bridge:
                 if not 0 <= max_hz <= MAX_HZ_LIMIT:
                     return f"max_hz fuera de rango (0 a {MAX_HZ_LIMIT:g})"
                 c.subs[key] = max_hz
+                (c.summary.add if m.get("summary") is True else c.summary.discard)(key)
                 for akey in list(self.announcements):
                     if key == "*" or akey[0] == key:
                         self._announce_to(c, akey)
@@ -389,7 +408,7 @@ class Bridge:
     def info(self) -> dict:
         with self.lock:
             return {"clients": len(self.agmen), "foxglove": len(self.fox),
-                    "dropped": self.total_dropped + sum(c.ws.dropped for c in self.agmen + self.fox)}
+                    "dropped": self.total_dropped + self.foxglove.skipped + sum(c.ws.dropped for c in self.agmen + self.fox)}
 
     def ticker(self, stop: threading.Event) -> None:
         _, log_idx = self.panel.logs.since(10**18)

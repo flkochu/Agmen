@@ -132,6 +132,7 @@
   .insp .row { display: flex; gap: 10px; }
   .insp .f { color: var(--muted); white-space: pre; }
   .insp .val { margin-left: auto; text-align: right; white-space: nowrap; }
+  .insp .val.wrap { white-space: normal; overflow-wrap: anywhere; }
   .insp .env { color: var(--muted); border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 6px; }
   .topicsec { display: grid; gap: 10px; }
   .topicsec > h3 { margin: 4px 0 0; font: 600 13px var(--mono); display: flex; gap: 10px; align-items: baseline; }
@@ -329,6 +330,7 @@ function connect() {
     const m = JSON.parse(ev.data);
     if (m.op === "state") onState(m);
     else if (m.op === "logs") appendLogs(m.lines);
+    else if (m.op === "summary") onSummary(m);
     else if (m.op === "error") toast(m.msg);
     else if (m.op === "hello") {
       $("ver").textContent = "v" + m.version;
@@ -816,7 +818,9 @@ function T(topic) {
   return tstate[topic];
 }
 function liveSend(obj) { if (!rec) send(obj); }    // viendo una grabación no se le pide nada al robot
-function resubscribe() { for (const t of selected) liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t) }); }
+// summary: de un mensaje grande (una nube, un mapa) llega un resumen para el inspector, y no los megas.
+function subscribe(t) { liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t), summary: true }); }
+function resubscribe() { for (const t of selected) subscribe(t); }
 function toggleTopic(t, ev) {
   if (selected.has(t) && focus === t) {               // clic al que ya tiene el foco: lo quita
     selected.delete(t); liveSend({ op: "unsubscribe", topic: t });
@@ -825,7 +829,7 @@ function toggleTopic(t, ev) {
   } else if (selected.has(t)) {
     focus = t;                                        // clic a otro elegido: solo cambia el foco
   } else {
-    selected.add(t); focus = t; liveSend({ op: "subscribe", topic: t, max_hz: rateFor(t) });
+    selected.add(t); focus = t; subscribe(t);
   }
   lastTopicsKey = ""; layoutCharts(); renderInspector(true);
   if (rec) recSeek(rec.pos);                          // la historia del topic nuevo, desde el archivo
@@ -941,13 +945,26 @@ function onPacket(buf) {
   try { m = dec.feed(new Uint8Array(buf)); } catch (e) { onPacket.lastError = "panel: " + e.message; return; }
   if (m.kind === "data") handleData(m, performance.now());
 }
+// Con dos emisores en un topic se muestra uno solo, mientras no se calle.
+function follow(ts, src, srcNow) {
+  ts.lastSeen[src] = srcNow;
+  if (ts.followSrc === null || srcNow - (ts.lastSeen[ts.followSrc] || 0) > 500) { ts.followSrc = src; ts.buf.length = 0; }
+  return src === ts.followSrc;
+}
+// Un mensaje grande, resumido por el panel (summaries.py): sus renglones van al inspector.
+function onSummary(m) {
+  if (rec || !selected.has(m.topic)) return;
+  const ts = T(m.topic), now = performance.now();
+  if (!follow(ts, m.source, now)) return;
+  ts.last = { sum: m, at: now };
+  if (ts.groupsKey !== "summary|" + m.type) layoutCharts();
+  lastData = now;
+}
 // srcNow: el tiempo con que se decide a qué emisor seguir (en vivo, el de ahora; en una grabación, el suyo).
 function handleData(m, srcNow) {
   if (!selected.has(m.topic)) return;
-  const ts = T(m.topic), now = performance.now(), src = Agmen.hex64(m.env.sourceId);
-  ts.lastSeen[src] = srcNow;
-  if (ts.followSrc === null || srcNow - (ts.lastSeen[ts.followSrc] || 0) > 500) { ts.followSrc = src; ts.buf.length = 0; }
-  if (src !== ts.followSrc) return;
+  const ts = T(m.topic), now = performance.now();
+  if (!follow(ts, Agmen.hex64(m.env.sourceId), srcNow)) return;
   const row = m.rows[m.rows.length - 1];
   const kind = imageKind(m.layout);
   if (kind) {                                          // una cámara: a la tarjeta, no a las gráficas
@@ -1073,6 +1090,14 @@ function layoutCharts() {
     const ts = T(topic), last = ts.buf[ts.buf.length - 1];
     const sec = document.createElement("div"); sec.className = "topicsec panel wide";
     const st = (stats.topics || {})[topic] || {};
+    if (ts.last && ts.last.sum) {                      // un mensaje grande: sus números, en el inspector
+      const type = ts.last.sum.type;
+      sec.innerHTML = `<h3>${esc(topic)} <small>${esc(type)}</small></h3><div class="empty">Es un mensaje grande: su resumen ` +
+        "está en el inspector" + (topic === focus ? "" : " (clic en el topic, arriba)") + ". Para verlo dibujado, conecta Foxglove.</div>";
+      ts.groups = []; ts.groupsKey = "summary|" + type; ts.cam = null;
+      box.appendChild(sec);
+      continue;
+    }
     const camKind = ts.last && imageKind(ts.last.m.layout);
     if (camKind) {                                     // una cámara: la imagen, no gráficas
       const mb = st.bytes_s ? ` · ${(st.bytes_s / 1e6).toFixed(1)} MB/s` : "";
@@ -1157,7 +1182,8 @@ function treeRows(value, depth, name, out) {
       out.push(`<div class="row"><span class="f">${pad}${esc(name)}</span><span class="val">[${value.length} números]</span></div>`);
     } else {
       out.push(`<div class="row"><span class="f">${pad}${esc(name)}</span><span class="val">[${value.length}]</span></div>`);
-      value.forEach((v, k) => treeRows(v, depth + 1, `[${k}]`, out));
+      value.slice(0, 64).forEach((v, k) => treeRows(v, depth + 1, `[${k}]`, out));
+      if (value.length > 64) out.push(`<div class="row"><span class="f">${pad}  …</span><span class="val">y ${value.length - 64} más</span></div>`);
     }
   } else if (value !== null && typeof value === "object") {
     if (name) out.push(`<div class="row"><span class="f">${pad}${esc(name)}</span></div>`);
@@ -1172,6 +1198,14 @@ function renderInspector(force) {
   $("insptopic").textContent = focus ? `· ${focus}` : "";
   const ts = focus && tstate[focus];
   if (!ts || !ts.last) { box.innerHTML = '<div class="empty">' + (focus ? "esperando mensajes de " + esc(focus) + "…" : "Elige un topic arriba: aquí aparece el último mensaje con todos sus campos.") + "</div>"; return; }
+  if (ts.last.sum) {
+    const s = ts.last.sum;
+    box.innerHTML = `<div class="env">${esc(s.type)} · seq ${esc(s.seq)} · emisor ${esc(s.source)} · ${fmtTime(BigInt(s.t_data))} · ` +
+      `${fmtBytes(s.bytes)}, resumidos por el panel<br>${esc(s.schema)}</div>` +
+      s.lines.map(([depth, name, text]) => `<div class="row"><span class="f">${"  ".repeat(depth)}${esc(name)}</span>` +
+                                           `<span class="val${name === "⚠" ? " wrap" : ""}">${esc(text)}</span></div>`).join("");
+    return;
+  }
   const { m, row } = ts.last, e = m.env;
   const out = [`<div class="env">${esc(m.layout.name)} · seq ${e.seq} · emisor ${Agmen.hex64(e.sourceId)} · ` +
                `${fmtTime(e.tData)} · ${e.payloadLen + e.headerLen} bytes` +

@@ -7,9 +7,11 @@ tipo cuando lo hay. Lo usan el puente en vivo (foxglove_live.py) y `agmen export
     Pose                     → foxglove.PoseInFrame    si /frames dice en qué marco está el topic
     Odometry                 → foxglove.Odometry       si el topic mueve un marco (así se saben el padre y el hijo)
     JointState<N>            → foxglove.JointStates    si el topic es el estado de un [[joints]] con N nombres
-    los marcos               → un solo canal /tf, foxglove.FrameTransforms
+    LaserScan, PointCloud, Grid, PosesInFrame, FrameTransforms
+                             → foxglove.… con el mismo nombre                 (los mismos campos, RFC 0013 §3.5)
+    los marcos, y el /tf de Agmen → un solo canal /tf, foxglove.FrameTransforms
 
-El tiempo sale del sobre (t_data); el marco y los nombres, del árbol. Lo que falta no se inventa: sin árbol, o si
+En los mensajes chicos, el tiempo sale del sobre (t_data); el marco y los nombres, del árbol. Lo que falta no se inventa: sin árbol, o si
 el topic no está en él, el mensaje se ofrece con su tipo de Agmen, y View.why dice por qué.
 """
 
@@ -21,12 +23,15 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .. import frames_math as fm
-from .. import msgs, schema, wire
+from .. import schema, wire
+from ..hub import FRAME_TREE_SCHEMA, POSE_SCHEMAS
+from . import foxglove_big as big
 from . import foxglove_frames as ff
+from .summaries import BIG_SCHEMAS
 
 FRAMES_TOPIC, TF_TOPIC = "/frames", "/tf"
-FRAME_TREE = msgs.FrameTree.SCHEMA_ID
+# El panel carga este módulo siempre: agmen.msgs y los de marcos, solo al usarlos.
+FRAME_TREE = int(FRAME_TREE_SCHEMA, 16)
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
 MAX_NOTICES = 100                          # avisos distintos sobre los marcos, como mucho
@@ -68,6 +73,10 @@ def foxglove_row(layout: schema.Layout, row: dict) -> dict:
 # Los esquemas de Foxglove que se completan con el árbol. Los mismos nombres y tipos que los oficiales
 # (github.com/foxglove/foxglove-sdk, schemas/jsonschema); test_foxglove_marcos.py los compara con una copia
 # ----------------------------------------------------------------------
+def _list(items: dict) -> dict:
+    return {"type": "array", "items": items}
+
+
 def _obj(required: str | None = None, **props) -> dict:
     return {"type": "object", "properties": props, "required": required.split() if required else list(props)}
 
@@ -77,19 +86,30 @@ def _title(name: str, obj: dict) -> dict:
 
 
 _NUM, _TEXT = {"type": "number"}, {"type": "string"}
+_UINT, _BYTES = {"type": "integer", "minimum": 0}, {"type": "string", "contentEncoding": "base64"}
 _TIME = {"type": "object", "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}}
 _VEC = _obj(x=_NUM, y=_NUM, z=_NUM)
 _QUAT = _obj(x=_NUM, y=_NUM, z=_NUM, w=_NUM)
 _POSE = _obj(position=_VEC, orientation=_QUAT)
+_FIELDS = _list(_obj(name=_TEXT, offset=_UINT, type={"title": "foxglove.NumericType", "oneOf": [
+    {"title": name, "const": k} for k, name in enumerate(
+        ("UNKNOWN", "UINT8", "INT8", "UINT16", "INT16", "UINT32", "INT32", "FLOAT32", "FLOAT64", "FLOAT16"))]}))
 
 SCHEMAS = {name: _title(name, obj) for name, obj in {
     "foxglove.PoseInFrame": _obj(timestamp=_TIME, frame_id=_TEXT, pose=_POSE),
     "foxglove.Odometry": _obj("timestamp frame_id body_frame_id pose", timestamp=_TIME, frame_id=_TEXT,
                               body_frame_id=_TEXT, pose=_POSE, linear_velocity=_VEC, angular_velocity=_VEC),
-    "foxglove.JointStates": _obj(timestamp=_TIME, joints={"type": "array", "items": _obj(
-        "name", name=_TEXT, position=_NUM, velocity=_NUM, effort=_NUM)}),
-    "foxglove.FrameTransforms": _obj(transforms={"type": "array", "items": _obj(
-        timestamp=_TIME, parent_frame_id=_TEXT, child_frame_id=_TEXT, translation=_VEC, rotation=_QUAT)}),
+    "foxglove.JointStates": _obj(timestamp=_TIME, joints=_list(_obj(
+        "name", name=_TEXT, position=_NUM, velocity=_NUM, effort=_NUM))),
+    "foxglove.FrameTransforms": _obj(transforms=_list(_obj(
+        timestamp=_TIME, parent_frame_id=_TEXT, child_frame_id=_TEXT, translation=_VEC, rotation=_QUAT))),
+    "foxglove.LaserScan": _obj(timestamp=_TIME, frame_id=_TEXT, pose=_POSE, start_angle=_NUM, end_angle=_NUM,
+                               ranges=_list(_NUM), intensities=_list(_NUM)),
+    "foxglove.PointCloud": _obj(timestamp=_TIME, frame_id=_TEXT, pose=_POSE, point_stride=_UINT, fields=_FIELDS,
+                                data=_BYTES),
+    "foxglove.Grid": _obj(timestamp=_TIME, frame_id=_TEXT, pose=_POSE, column_count=_UINT, cell_size=_obj(x=_NUM, y=_NUM),
+                          row_stride=_UINT, cell_stride=_UINT, fields=_FIELDS, data=_BYTES),
+    "foxglove.PosesInFrame": _obj(timestamp=_TIME, frame_id=_TEXT, poses=_list(_POSE)),
 }.items()}
 
 
@@ -105,7 +125,7 @@ def _finite(d: dict) -> bool:
 # ----------------------------------------------------------------------
 # Qué es cada topic
 # ----------------------------------------------------------------------
-_SMALL = {msgs.Pose.SCHEMA_ID: "Pose", msgs.Odometry.SCHEMA_ID: "Odometry", msgs.Transform.SCHEMA_ID: "Transform"}
+_SMALL = {int(schema_id, 16): name for name, schema_id in POSE_SCHEMAS.items()}
 _JOINTS = re.compile(re.escape(schema.PREFIX)
                      + r"JointState\{f32\[(\d+)\] position;f32\[\1\] velocity;f32\[\1\] effort\}")
 
@@ -121,16 +141,61 @@ def kind_of(layout: schema.Layout) -> tuple[str, int]:
 
 @dataclass
 class View:
-    """Cómo se le ofrece a Foxglove un topic. `convert(fila, t_data)` da su JSON, o None si la fila no se puede
-    decir en ese tipo (un NaN donde Foxglove pide un número)."""
+    """Cómo se le ofrece a Foxglove un topic. `convert(fila, t_data)` da su mensaje (los bytes, tal cual), o None si la
+    fila no se puede decir en ese tipo (un NaN donde Foxglove pide un número)."""
     name: str
     schema: dict
     convert: Callable[[dict, int], dict | None]
     why: str = ""                          # por qué va con su tipo de Agmen, si Foxglove tiene uno mejor
+    no_number: str = "null"                # big.to_json
+
+    def json(self, row: dict, t: int) -> bytes | None:
+        out = self.convert(row, t)
+        return None if out is None else big.to_json(out, self.no_number)
+
+
+# Un rayo sin eco es +inf, y JSON no tiene infinito. 1e999 es un número válido en JSON que no cabe en un f64: JSON.parse,
+# que es lo que usa Foxglove, lo lee como infinito, y ese rayo no se dibuja. Un null se dibujaría a 0 m, en el láser.
+_INFINITE = "1e999"
+
+
+def _stamped(row: dict, t: int) -> dict:
+    return {**row, "timestamp": _time(row["timestamp"])}
+
+
+def _scan(row: dict, t: int) -> dict | None:
+    ok = math.isfinite(row["start_angle"]) and math.isfinite(row["end_angle"]) and _pose_ok(row["pose"])
+    return _stamped(row, t) if ok else None
+
+
+def _cloud(row: dict, t: int) -> dict | None:
+    return _stamped(row, t) if _pose_ok(row["pose"]) else None
+
+
+def _grid(row: dict, t: int) -> dict | None:
+    return _stamped(row, t) if _pose_ok(row["pose"]) and _finite(row["cell_size"]) else None
+
+
+def _poses(row: dict, t: int) -> dict | None:
+    return _stamped(row, t) if all(map(_pose_ok, row["poses"])) else None
+
+
+def _named(row: dict, t: int) -> dict | None:
+    """Un FrameTransforms en otro topic que no es /tf (ese va en el canal de los marcos: big.NamedFrames)."""
+    ok = all(_finite(x["translation"]) and _finite(x["rotation"]) for x in row["transforms"])
+    return {"transforms": [_stamped(x, t) for x in row["transforms"]]} if ok else None
+
+
+NAMED = BIG_SCHEMAS["FrameTransforms"]
+_BIG = {BIG_SCHEMAS[name]: (f"foxglove.{name}", fn) for name, fn in (
+    ("LaserScan", _scan), ("PointCloud", _cloud), ("Grid", _grid), ("PosesInFrame", _poses), ("FrameTransforms", _named))}
 
 
 def view_of(topic: str, layout: schema.Layout, tree: ff.Tree | None) -> View:
-    plain = View(foxglove_name(layout), foxglove_schema(layout), lambda row, t: foxglove_row(layout, row))
+    if layout.schema_id in _BIG:
+        return _view(*_BIG[layout.schema_id])
+    image = foxglove_name(layout) != layout.name
+    plain = View(foxglove_name(layout), foxglove_schema(layout), _stamped if image else lambda row, t: row)
     kind, n = kind_of(layout)
     if kind not in ("Pose", "Odometry", "JointState"):
         return plain
@@ -177,7 +242,7 @@ def view_of(topic: str, layout: schema.Layout, tree: ff.Tree | None) -> View:
 
 
 def _view(name: str, convert) -> View:
-    return View(name, SCHEMAS[name], convert)
+    return View(name, SCHEMAS[name], convert, no_number=_INFINITE if name == "foxglove.LaserScan" else "null")
 
 
 def _pose_ok(pose: dict) -> bool:
@@ -252,8 +317,22 @@ class Notices:
 
 
 def nan_notice(topic: str) -> str:
-    return (f"{ff.show(topic)} trae NaN o infinito en su pose: Foxglove no puede recibirla así, y esos mensajes no se "
-            f"le mandan")
+    return (f"{ff.show(topic)} trae NaN o infinito en una pose, en sus ángulos o en el tamaño de sus celdas: Foxglove no "
+            f"puede recibirlo así, y esos mensajes no se le mandan")
+
+
+def unreadable_notice(topic: str, e: Exception) -> str:
+    return f"{ff.show(topic)} trae mensajes que no se pueden leer, y no se le mandan a Foxglove: {ff.clip(str(e), 300)}"
+
+
+def big_tf_notice(size: int) -> str:
+    return (f"un mensaje de {TF_TOPIC} mide {size} bytes (el máximo es {big.MAX_TF_BYTES}): no se manda a Foxglove. ¿Un nodo "
+            f"publica ahí marcos de más?")
+
+
+def own_tf_type_notice(layout: schema.Layout) -> str:
+    return (f"el topic {TF_TOPIC} llega con el tipo {ff.show(layout.name)} y debe ser FrameTransforms, de agmen.msgs: no se "
+            f"junta con los marcos del robot, que usan ese mismo nombre, y Foxglove no lo ve. Publícalo en otro topic")
 
 
 def tf_notice(topic: str, child: str) -> str:
@@ -276,9 +355,6 @@ def missing_notice(topic: str, joint: str) -> str:
             f"mueve no se mandan a Foxglove mientras siga así")
 
 
-OWN_TF = (f"el topic {TF_TOPIC} de Agmen no se ofrece a Foxglove: ese nombre lo usa el canal con los marcos del robot "
-          f"(foxglove.FrameTransforms), que arma Agmen con /frames. Los marcos que publiques ahí todavía no se mezclan "
-          f"en ese canal, así que Foxglove no los ve")
 TWO_SOURCES = ("dos publicadores se alternan en /frames (¿dos agmen run?): Foxglove usa el del que llegó primero, "
                "mientras siga publicando")
 
@@ -307,6 +383,8 @@ class OneSource:
 
 def topic_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, rows: list[dict], t: int, say) -> list[str]:
     """Lo que dice `topic` del marco que mueve, como foxglove.FrameTransform. `say(clave, texto)` avisa una vez."""
+    from ..frames_math import BadSample
+
     child = tree.moved[topic][0][1]
     kind = kind_of(layout)[0]
     if kind not in ff.POSE_KINDS:
@@ -316,7 +394,7 @@ def topic_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, rows: lis
     for row in rows:
         try:
             pose = ff.pose_of(kind, row)
-        except fm.BadSample:
+        except BadSample:
             say(("tf-nan", topic), tf_notice(topic, child))
         else:
             out += [ff.transform_json(names, pose, t) for names in heads]
@@ -352,6 +430,8 @@ class Exporter:
 
     def __init__(self, writer, layouts: dict[str, schema.Layout],
                  recorded: dict[str, schema.Layout], trees, say) -> None:
+        from ..frames_tree import BadTree
+
         self.w, self.layouts = writer, layouts
         self.notices = Notices(say)
         self.say = self.notices.once
@@ -368,7 +448,7 @@ class Exporter:
                 last = payload
                 try:
                     tree = ff.read_tree(payload)
-                except ff.BadTree as e:
+                except BadTree as e:
                     self.notices.bad_tree(str(e), "sigo con el anterior" if tree else "Foxglove no recibe los marcos")
                 else:
                     self.notices.tree(tree)
@@ -383,24 +463,35 @@ class Exporter:
         has_tf = any(t.has_transforms for _, _, t in self.trees)
         self.tf = has_tf and FRAMES_TOPIC in layouts
         if has_tf and not self.tf:
-            self.say("tf-sin-frames", f"no escribo los marcos en {TF_TOPIC}: agrega {FRAMES_TOPIC} a la lista de topics")
+            self.say("tf-sin-frames", f"no escribo los marcos de robot.toml en {TF_TOPIC}: agrega {FRAMES_TOPIC} a la "
+                                      f"lista de topics")
         elif self.tf:
-            missing = sorted(set().union(*(t.movers for _, _, t in self.trees)) & set(recorded) - set(layouts))
+            movers = set().union(*(t.movers for _, _, t in self.trees))
+            if TF_TOPIC in recorded and recorded[TF_TOPIC].schema_id == NAMED:
+                movers.add(TF_TOPIC)
+            missing = sorted(movers & set(recorded) - set(layouts))
             if missing:
                 self.say("tf-incompleto", f"en {TF_TOPIC} faltan los marcos que mueven {ff.show_some(missing)}: "
                                           f"agrégalos a la lista de topics")
-        for topic in layouts:
-            if not self._own_tf(topic):
-                self._channel(topic)       # también los topics sin mensajes
+        self.named = big.NamedFrames()
+        for topic in layouts:              # también los topics sin mensajes
+            if self._own_tf(topic):
+                self._tf_channel()
+            elif self._offered(topic):
+                self._channel(topic)
         self.next_fixed = self.next_joints = None
         self.pending: dict[str, tuple] = {}
         self.log_time = 0
 
     def _own_tf(self, topic: str) -> bool:
+        """El /tf de Agmen: va dentro del canal /tf de los marcos."""
+        return topic == TF_TOPIC and self.layouts[topic].schema_id == NAMED
+
+    def _offered(self, topic: str) -> bool:
         if topic != TF_TOPIC or not self.tf:
-            return False
-        self.say("tf-propio", OWN_TF)
-        return True
+            return True
+        self.say("tf-tipo-propio", own_tf_type_notice(self.layouts[topic]))
+        return False
 
     def _add_channel(self, topic: str, name: str, js: dict) -> int:
         cid = self.chans.get((topic, name))
@@ -415,14 +506,17 @@ class Exporter:
             view = self.views[topic] = view_of(topic, self.layouts[topic], self.tree)
         return view, self._add_channel(topic, view.name, view.schema)
 
+    def _tf_channel(self) -> int:
+        return self._add_channel(TF_TOPIC, "foxglove.FrameTransforms", SCHEMAS["foxglove.FrameTransforms"])
+
     def _write_tf(self, data: bytes, t: int, seq: int = 0) -> None:
-        cid = self._add_channel(TF_TOPIC, "foxglove.FrameTransforms", SCHEMAS["foxglove.FrameTransforms"])
-        self.w.add_message(cid, self.log_time, max(0, t), seq, data)
+        self.w.add_message(self._tf_channel(), self.log_time, max(0, t), seq, data)
         self.transforms += 1
 
     def message(self, topic: str, log_time: int, env: wire.Envelope, payload) -> None:
         layout = self.layouts[topic]
-        if env.schema_id != layout.schema_id or self._own_tf(topic):
+        own = self._own_tf(topic)
+        if env.schema_id != layout.schema_id or not (own or self._offered(topic)):
             return
         self.log_time = log_time
         while self.at + 1 < len(self.trees) and self.trees[self.at + 1][0] <= log_time:
@@ -432,19 +526,32 @@ class Exporter:
                 self.tree, self.next_fixed = self.trees[self.at][2], None
                 self.views.clear()
         rows = layout.unpack_rows(payload)
+        if own:
+            self._named(env, payload, rows)
+        else:
+            self._message(topic, env, rows)
+        if self.tf and self.tree is not None:
+            self._transforms(topic, layout, env, payload, rows)
+
+    def _message(self, topic: str, env: wire.Envelope, rows: list[dict]) -> None:
         view, cid = self._channel(topic)
         if view.why and rows:
             self.notices.why(topic, view, self.tree)
         for row in rows:
-            out = view.convert(row, env.t_data)
-            if out is None:
+            data = view.json(row, env.t_data)
+            if data is None:
                 self.say(("nan", topic), nan_notice(topic))
                 continue
-            data = json.dumps(out, separators=(",", ":"), ensure_ascii=False).encode()
-            self.w.add_message(cid, log_time, max(0, env.t_pub), env.seq & 0xFFFFFFFF, data)
+            self.w.add_message(cid, self.log_time, max(0, env.t_pub), env.seq & 0xFFFFFFFF, data)
             self.written += 1
-        if self.tf and self.tree is not None:
-            self._transforms(topic, layout, env, payload, rows)
+
+    def _named(self, env: wire.Envelope, payload, rows: list[dict]) -> None:
+        if len(payload) > big.MAX_TF_BYTES:
+            self.say("tf-grande", big_tf_notice(len(payload)))
+            return
+        items = [x for row in rows for x in self.named.accept(row["transforms"], self.tree, self.log_time, self.say)]
+        if items:
+            self._write_tf(ff.transforms_json(items), env.t_data, env.seq & 0xFFFFFFFF)
 
     def _transforms(self, topic: str, layout, env, payload, rows) -> None:
         tree, now = self.tree, self.log_time
