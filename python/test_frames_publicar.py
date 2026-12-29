@@ -666,10 +666,9 @@ class TestReproduccion(ConHub):
 
     def test_la_misma(self):
         """El árbol del perfil real, reproducido en replay: es el mismo."""
-        tree, lines, player = self.plan(self.grabar([arbol()] * 3))
+        tree, lines, _ = self.plan(self.grabar([arbol()] * 3))
         self.assertIsNone(tree)
         self.assertEqual(lines, ["marcos: manda el /frames de la grabación, igual al de robot.toml"])
-        self.assertEqual(player.checked_names, {"/patas/estado", "/patas/cmd", "/brazo/estado"})
 
     def test_distinta(self):
         """B4: los nombres de las articulaciones, y los marcos."""
@@ -701,13 +700,10 @@ class TestReproduccion(ConHub):
         from agmen import _mcap
 
         path = self.grabar([arbol()], ["/frames", "/pose"])
-        leer = _mcap.Reader.messages
 
-        def messages(reader, topics=None, **kw):
-            if topics == ["/frames"]:
-                raise _mcap.McapError("chunk dañado")
-            return leer(reader, topics, **kw)
-        with mock.patch.object(_mcap.Reader, "messages", messages):
+        def messages(reader, topic):
+            raise _mcap.McapError("chunk dañado")
+        with mock.patch.object(_mcap, "indexed_messages", messages):
             tree, (linea,), _ = self.plan(path, topics=["/pose"])
         self.assertIsNotNone(tree)
         self.assertIn("⚠ el /frames de la grabación no sirve: no se puede leer completo (chunk dañado)", linea)
@@ -725,6 +721,208 @@ class TestReproduccion(ConHub):
         tree, lines, _ = self.plan(self.grabar([arbol()]), [])
         self.assertIsNone(tree)
         self.assertEqual(lines, ["marcos: los de la grabación (7 marcos, 3 articulaciones); robot.toml no declara ninguno"])
+
+
+# --- --play con otras articulaciones (RFC 0013 §5.2) -------------------------------------------------------------
+
+T0 = 1_700_000_000_000_000_000
+MUX = '''
+[[mux]]
+name = "m"
+output = "/patas/cmd"
+[[mux.input]]
+name = "politica"
+topic = "/politica/cmd"
+priority = 1
+'''
+
+
+def grabacion(path, *trees, n=2, topics=("/patas/estado", "/patas/cmd", "/imu"), **kw):
+    """Un .mcap con un /frames por segundo (los `trees`, en orden) y un mensaje de cada topic cada 100 ms."""
+    from agmen import _mcap
+
+    w = _mcap.Writer(path, profile="agmen", chunk_size=2000, **kw)
+    w.add_attachment("robot.toml", "text/plain", b"[robot]")
+    tipos = {t: msgs.JointState[n] if "estado" in t else msgs.JointCommand[n] if "cmd" in t else msgs.Imu for t in topics}
+    if trees:
+        tipos["/frames"] = msgs.FrameTree
+    ch = {t: w.add_channel(t, "agmen", w.add_schema(c.LAYOUT.name, "agmen", c.SCHEMA_TEXT.encode()))
+          for t, c in tipos.items()}
+    for i in range(10 * max(1, len(trees))):
+        t = T0 + i * 100_000_000
+        for topic, clase in tipos.items():
+            if topic == "/frames":
+                if i % 10 == 0:
+                    w.add_message(ch[topic], t, t, i, wire.encode(trees[i // 10], i, t, t, topic=topic, source_id=5))
+                continue
+            m = clase()
+            if clase is not msgs.Imu:
+                m = clase(position=[0.0] * n, **({"velocity": [0.0] * n, "effort": [0.0] * n} if "estado" in topic else
+                                                 {"kp": [0.0] * n, "kd": [0.0] * n}))
+            w.add_message(ch[topic], t, t, i, wire.encode(m, i, t, t, topic=topic, source_id=6))
+    w.close()
+    return path
+
+
+class TestPlayOtrasArticulaciones(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+        self.path = os.path.join(d.name, "vuelta.mcap")
+
+    def con(self, *nombres, grupo="patas"):
+        """Un árbol con esa lista en el grupo de /patas/estado y /patas/cmd."""
+        t = arbol()
+        t.joints[0].names, t.joints[0].name = list(nombres), grupo
+        t.joints[0].kp = t.joints[0].kd = []
+        return t
+
+    def revisar(self, tablas=(TABLAS[2],), topics=None):
+        """(las líneas, el Player) de play_names.check; ValueError si no arranca."""
+        from agmen import play_names
+        from agmen.run import joint_names_table
+
+        cfg = cargar(MINIMO + "".join(tablas), "replay")
+        p = play.Player(self.path, topics, paused=True, quiet=True, from_run=True, names=joint_names_table(cfg))
+        try:
+            trees = frames_pub.recorded_trees(p)[0] if p.has_topic("/frames") else []
+            return play_names.check(cfg, p, trees, "robot.toml"), p
+        finally:
+            p.reader.close()
+
+    def falla(self, *textos, **kw) -> str:
+        with self.assertRaises(ValueError) as e:
+            self.revisar(**kw)
+        for t in textos:
+            self.assertIn(t, str(e.exception))
+        return str(e.exception)
+
+    def test_la_misma_lista(self):
+        """También si el grupo se llama de otra forma: se compara por topic."""
+        grabacion(self.path, self.con("cadera", "rodilla", grupo="piernas"))
+        lines, p = self.revisar()
+        self.assertEqual(lines, [])
+        self.assertEqual(p.checked_names, {"/patas/estado", "/patas/cmd"})
+        self.assertEqual(p.names["/patas/cmd"], ("cadera", "rodilla"))
+
+    def test_otro_orden(self):
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        texto = self.falla("'/patas/cmd', '/patas/estado': se grabó con otra lista", "en la grabación: rodilla, cadera\n",
+                           "en robot.toml:   cadera, rodilla\n", "No arranco nada",
+                           "la primera diferencia es la articulación 1: 'rodilla' en la grabación, 'cadera' en robot.toml",
+                           "el robot.toml del día en que se grabó (viene adjunto en la grabación",
+                           f"agmen run robot.toml --play {self.path} --play-topic /imu")
+        self.assertFalse(texto.rstrip().endswith("/frames"))          # el comando sugerido va sin el árbol de ese día
+
+    def test_solo_los_que_se_reproducen(self):
+        """Se compara con el /frames grabado aunque --play-topic no lo incluya; lo que no se reproduce no estorba."""
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        self.assertEqual(self.revisar(topics=["/imu"])[0], [])
+        self.assertEqual(self.revisar(topics=["/imu", "/frames"])[0], [])
+        self.assertNotIn("/patas/estado", self.falla("'/patas/cmd'", topics=["/patas/cmd"]))
+
+    def test_el_comando_sugerido_sirve(self):
+        import shlex
+
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        orden = shlex.split(self.falla().split("solo lo demás: ")[1])
+        pedidos = [b for a, b in zip(orden, orden[1:], strict=False) if a == "--play-topic"]
+        self.assertEqual(self.revisar(topics=pedidos)[0], [])
+
+    def test_cambia_a_media_grabacion(self):
+        """Basta un /frames distinto, sea el primero o el último."""
+        for trees in ([("cadera", "rodilla"), ("rodilla", "cadera")], [("rodilla", "cadera"), ("cadera", "rodilla")]):
+            grabacion(self.path, *(self.con(*x) for x in trees))
+            self.falla("(y la lista cambia a media grabación)", "en la grabación: rodilla, cadera")
+
+    def test_otro_numero(self):
+        grabacion(self.path, n=3)                                     # sin /frames: lo dice el tipo grabado
+        self.falla("'/patas/cmd', '/patas/estado': se grabó con 3 articulaciones y robot.toml dice 2", "cadera, rodilla")
+        grabacion(self.path, self.con("a", "b", "c"), n=3)
+        self.falla("en la grabación: a, b, c")
+        self.assertEqual(self.revisar(topics=["/imu"])[0], [])
+
+    def test_entrada_de_mux(self):
+        """/politica/cmd no está en /frames: hereda la lista del command al que va su [[mux]]."""
+        tablas = (TABLAS[2], MUX)
+        grabacion(self.path, self.con("rodilla", "cadera"), topics=("/politica/cmd", "/imu"))
+        self.falla("'/politica/cmd': se grabó con otra lista", tablas=tablas)
+        grabacion(self.path, self.con("cadera", "rodilla"), topics=("/politica/cmd", "/imu"))
+        lines, p = self.revisar(tablas)
+        self.assertEqual((lines, p.checked_names), ([], {"/politica/cmd"}))
+        grabacion(self.path, topics=("/politica/cmd",), n=5)
+        self.falla("'/politica/cmd': se grabó con 5 articulaciones y robot.toml dice 2", tablas=tablas)
+
+    def test_ya_no_esta_en_joints(self):
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        lines, p = self.revisar((TABLAS[4],))
+        self.assertEqual(p.names, {"/patas/cmd": ("rodilla", "cadera"), "/patas/estado": ("rodilla", "cadera")})
+        self.assertIn("'/patas/cmd' ya no está en [[joints]] de robot.toml: lo reproduzco declarando la lista de la "
+                      "grabación (rodilla, cadera (2 nombres))", lines)
+        grabacion(self.path, self.con("rodilla", "cadera"), self.con("cadera", "rodilla"))
+        lines, p = self.revisar((TABLAS[4],))
+        self.assertEqual(p.names, {})
+        self.assertIn("cambia a la mitad: lo reproduzco sin declarar ninguna", lines[0])
+
+    def test_sin_frames_avisa(self):
+        grabacion(self.path)
+        lines, p = self.revisar()
+        self.assertEqual((lines, p.checked_names), ([], set()))       # el aviso (⚠) lo da el Player al empezar: test_play
+
+    def test_muchos_topics_y_nombres(self):
+        otros = tuple(f"/t{i}" for i in range(30))
+        muchos = [f"j{i}" for i in range(100)]
+        grabacion(self.path, self.con(*muchos), n=100, topics=("/patas/cmd", *otros))
+        texto = self.falla("y 36 más", "un --play-topic por cada topic que quieras, sin /patas/cmd ni /frames")
+        self.assertLess(len(texto), 2500)
+
+    def test_agmen_run_no_corre_nada(self):
+        """Ni [robot] before, ni los nodos: sale con 2 y lo dice."""
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        Path(self.dir, "huella.py").write_text("import sys; open(sys.argv[1], 'w').close()", encoding="utf-8")
+        texto = ('[robot]\nname = "r"\nbefore = ["python huella.py before"]\n\n[[node]]\nname = "n"\n'
+                 'cmd = "python huella.py nodo"\n\n[web]\nenabled = false\n' + TABLAS[2])
+        Path(self.dir, "robot.toml").write_text(texto, encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+               "AGMEN_HUB": "127.0.0.1:9"}
+        p = subprocess.run([sys.executable, "-m", "agmen", "run", "robot.toml", "--play", self.path], cwd=self.dir, env=env,
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual((p.returncode, p.stdout), (2, ""), p.stderr)
+        self.assertTrue(p.stderr.startswith("error: --play: la grabación y robot.toml no tienen las mismas"), p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["huella.py", "robot.toml", "vuelta.mcap"])
+
+    def test_por_el_indice(self):
+        """Leer /frames por el índice da lo mismo que recorrer todo; cortada (sin índice), también."""
+        from agmen import _mcap
+
+        try:
+            import zstandard  # noqa: F401
+            formatos = ("", "zstd")
+        except ImportError:
+            formatos = ("",)
+        trees = [self.con(f"a{i}", "b") for i in range(12)]
+
+        def leer(it):
+            return [(m.channel.id, m.sequence, m.log_time, m.publish_time, bytes(m.data)) for m in it]
+        for comp in formatos:
+            grabacion(self.path, *trees, compression=comp)
+            with _mcap.Reader(self.path) as r:
+                self.assertGreater(len(r.chunks), 5)
+                self.assertTrue(all(c.index for c in r.chunks))
+                todo = leer(r.messages(["/frames"]))
+                with mock.patch.object(r, "messages", side_effect=AssertionError("recorrió todo")):
+                    self.assertEqual(leer(_mcap.indexed_messages(r, "/frames")), todo)
+                self.assertEqual(len(todo), 12)
+        grabacion(self.path, *trees)
+        cortada = os.path.join(self.dir, "cortada.mcap")
+        Path(cortada).write_bytes(Path(self.path).read_bytes()[:-3000])
+        with _mcap.Reader(cortada) as r:
+            self.assertFalse(r.complete)
+            n = len(leer(_mcap.indexed_messages(r, "/frames")))
+            self.assertGreater(n, 5)
+            self.assertEqual(n, len(leer(r.messages(["/frames"]))))
 
 
 # --- agmen frame ------------------------------------------------------------------------------------------------
@@ -787,6 +985,21 @@ class TestComandos(ConHub):
             self.assertEqual(code, 1)
             self.assertIn("no declara marcos", err)
             self.assertEqual(self.correr("list", os.path.join(d, "no.toml"))[0], 2)
+
+    def test_topic_list(self):
+        """/frames es de Agmen: con [[topic]] declarados no se marca como ajeno a robot.toml; los demás, sí."""
+        from agmen.cli import main
+
+        self.hub.expected["/imu"] = hub.Expected("/imu", "", False)
+        self.publicar()
+        self.abrir(agmen.Publisher(Otro, "/otro"))
+        self.assertTrue(esperar(lambda: {e.topic for e in list(self.hub.endpoints.values())} == {"/frames", "/otro"}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["topic", "list"]), 0)
+        lineas = {x.split()[0]: x for x in out.getvalue().splitlines() if x.startswith("/")}
+        self.assertNotIn("robot.toml", lineas["/frames"])
+        self.assertIn("no está en robot.toml", lineas["/otro"])
 
     def test_dos_publicadores_distintos(self):
         self.publicar()

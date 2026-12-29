@@ -129,7 +129,7 @@ def recorded_trees(player) -> tuple[list[FrameTree], str]:
         problem = "no es el FrameTree de esta versión de Agmen"
     seen: dict[bytes, FrameTree] = {}
     try:
-        for m in player.reader.messages([TOPIC]) if ids else ():
+        for m in _mcap.indexed_messages(player.reader, TOPIC) if ids else ():
             if m.channel.id not in ids:
                 continue
             data = bytes(m.data)
@@ -149,8 +149,9 @@ def _list(differences: list[str]) -> str:
     return "; ".join(differences[:DIFFERENCES]) + (f"; y {more} más" if more > 0 else "")
 
 
-def plan(config, player=None) -> tuple[FrameTree | None, list[str]]:
-    """El árbol que publica agmen run (o None) y lo que hay que decir. `player`: el de --play."""
+def plan(config, player=None, trees=None) -> tuple[FrameTree | None, list[str]]:
+    """El árbol que publica agmen run (o None) y lo que hay que decir. `player`: el de --play. `trees`: lo que dio
+    recorded_trees(player), si ya se leyó."""
     tree = frame_tree(config)
     if not config.hub:
         return None, (["⚠ sin hub ([hub] enabled = false) no hay topics: los marcos de robot.toml no se publican en "
@@ -160,7 +161,7 @@ def plan(config, player=None) -> tuple[FrameTree | None, list[str]]:
     if not player.has_topic(TOPIC):
         return tree, ["la grabación no trae /frames: publico el árbol de robot.toml"] if tree is not None else []
     replayed = TOPIC in player.topics
-    recorded, problem = recorded_trees(player)
+    recorded, problem = trees if trees is not None else recorded_trees(player)
     if not recorded:
         what = "publico el árbol de robot.toml" if tree is not None else "robot.toml no declara marcos ni articulaciones"
         return tree, [f"⚠ el /frames de la grabación no sirve: {problem}. {what[0].upper()}{what[1:]}"] \
@@ -170,8 +171,6 @@ def plan(config, player=None) -> tuple[FrameTree | None, list[str]]:
         if replayed:
             lines.append(f"marcos: los de la grabación ({_count(recorded[-1])}); robot.toml no declara ninguno")
         return None, lines
-    # B4: la grabación sí guarda las listas de nombres de estos topics, y aquí se comparan.
-    player.checked_names.update(t for r in recorded for g in r.joints for t in (g.state, g.command) if t)
     differences = next((d for d in (tree_diff(r, tree) for r in recorded) if d), [])
     several = f" (trae {len(recorded)} árboles distintos: digo el primero que cambia)" if len(recorded) > 1 else ""
     if replayed:
@@ -180,8 +179,12 @@ def plan(config, player=None) -> tuple[FrameTree | None, list[str]]:
                      "marcos: manda el /frames de la grabación, igual al de robot.toml")
         return None, lines
     if differences:
+        # Si cambiaron las articulaciones, sus topics no se reproducen (play_names.check): con el árbol grabado, los de
+        # hoy se leerían en el orden de ese día. Entonces no se sugiere.
+        same = all({tuple(g.names) for g in r.joints} == {tuple(g.names) for g in tree.joints} for r in recorded)
         lines.append(f"⚠ publico el árbol de robot.toml, porque --play-topic no incluye /frames, y es distinto del de la "
-                     f"grabación{several}: {_list(differences)}. Para usar el de la grabación agrega --play-topic /frames")
+                     f"grabación{several}: {_list(differences)}"
+                     + (". Para usar el de la grabación agrega --play-topic /frames" if same else ""))
     return tree, lines
 
 

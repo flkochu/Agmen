@@ -191,27 +191,30 @@ def _run(args) -> int:
             n.autostart = False             # se puede arrancar desde el panel
         if args.play:                       # RFC 0010: todos con el tiempo de la grabación
             n.env.update({"AGMEN_CLOCK": "replay", "AGMEN_CLOCK_SOURCE": "agmen"})
+    player, tree, play_lines = None, None, []
+    if args.play:   # la grabación se revisa antes que nada: ni la red, ni [robot] before, ni los nodos
+        from .play import Player
+
+        try:
+            with ctrl_c.interruptible():   # una grabación cortada se recorre entera: puede tardar
+                player = Player(args.play, args.play_topic or None, paused=True, out=None, from_run=True,
+                                names=joint_names_table(config))
+                tree, play_lines = _plan_play(config, args, player)
+        except KeyboardInterrupt:
+            if player is not None:
+                player.stop()
+            return _cancelled("mientras abría la grabación", "no arrancó nada")
+        except (ValueError, OSError) as e:
+            if player is not None:
+                player.stop()
+            print(f"error: --play: {e}", file=sys.stderr)
+            return _cancelled_or(2, "mientras abría la grabación", "no arrancó nada")
     places = {}   # RFC 0011 §3.4: dónde corre cada [[machine]]; nunca medio robot en silencio.
     # Después de los errores del archivo: esta consulta puede tardar hasta 1.5 s (DNS)
-    player = None
     remotes: dict = {}   # [[machine]] de otra computadora → su agmen agent (agent.AgentLink)
     if config.machines:
         from .machines import address_error, place_machines
 
-        if args.play:   # la grabación tampoco depende de la red: se revisa antes
-            from .play import Player
-
-            try:
-                with ctrl_c.interruptible():   # una grabación cortada se recorre entera: puede tardar
-                    player = Player(args.play, args.play_topic or None, paused=True, from_run=True,
-                                    names=joint_names_table(config))
-            except KeyboardInterrupt:
-                if player is not None:
-                    player.stop()
-                return _cancelled("mientras abría la grabación", "no arrancó nada")
-            except (ValueError, OSError) as e:
-                print(f"error: --play: {e}", file=sys.stderr)
-                return _cancelled_or(2, "antes de conectarme", "no arrancó nada")
         places = place_machines(config)
         remote = address_error(config, places)
         keys = {}
@@ -343,28 +346,9 @@ def _run(args) -> int:
             player.stop()
         return 1
     if args.play:
-        if player is not None:      # ya revisada antes de la consulta de red ([[machine]])
-            player.out = out
-        else:
-            from .play import Player
-
-            try:
-                with ctrl_c.interruptible():   # una grabación cortada se recorre entera: puede tardar
-                    player = Player(args.play, args.play_topic or None, paused=True, out=out, from_run=True,
-                                    names=joint_names_table(config))
-            except KeyboardInterrupt:
-                return cancel_before_nodes("mientras abría la grabación")
-            except (ValueError, OSError) as e:
-                for link in remotes.values():   # (aquí no hay: con [[machine]] la grabación se abre antes)
-                    link.finish()
-                launcher.printer.close()
-                print(f"error: --play: {e}", file=sys.stderr)
-                return _cancelled_or(2)
-        try:
-            with ctrl_c.interruptible():       # si la grabación trae /frames, se recorre
-                tree = _frames_for(config, launcher, player)
-        except KeyboardInterrupt:
-            return cancel_before_nodes("mientras leía los marcos de la grabación")
+        player.out = out
+        for line in play_lines:
+            launcher.say(line)
         if config.clock.mode == "sim":
             launcher.say("⚠ --play usa el tiempo de la grabación: no aplica [clock] mode = \"sim\"")
         player.start()
@@ -481,17 +465,31 @@ def _run(args) -> int:
     return 1 if lost else 0
 
 
-def _frames_for(config, launcher, player=None):
+def _frames_for(config, launcher):
     """El árbol que agmen run publica en /frames (RFC 0013 §3.7), o None si no publica ninguno; y dice lo que haya que
-    decir. Sin marcos ni articulaciones (tampoco en la grabación), nada: ni una línea."""
-    if not (config.frames or config.joints or (player is not None and player.has_topic("/frames"))):
+    decir. Sin marcos ni articulaciones, nada: ni una línea."""
+    if not (config.frames or config.joints):
         return None                          # (un [[topic]] con frame necesita un [[frame]])
     from .frames_pub import plan
 
-    tree, lines = plan(config, player)
+    tree, lines = plan(config)
     for line in lines:
         launcher.say(line)
     return tree
+
+
+def _plan_play(config, args, player):
+    """Con --play: (el árbol que publica agmen run o None, lo que hay que decir). ValueError si la grabación trae otra
+    lista de articulaciones que robot.toml (RFC 0013 §5.2). Sin marcos ni articulaciones en ningún lado, nada."""
+    if not (config.frames or config.joints or player.has_topic("/frames")):
+        return None, []
+    from .frames_pub import plan, recorded_trees
+    from .play_names import check
+
+    trees = recorded_trees(player) if player.has_topic("/frames") else ([], "")
+    lines = check(config, player, trees[0], args.archivo, args.profile)
+    tree, more = plan(config, player, trees)
+    return tree, lines + more
 
 
 def _forget_key(config, name: str, archivo: str) -> int:
