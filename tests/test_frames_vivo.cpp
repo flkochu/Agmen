@@ -824,7 +824,7 @@ void test_when_a_clock_is_known() {
             CHECK(h.asked() == 3);
             std::lock_guard lock(mu);
             CHECK(std::count_if(seen.begin(), seen.end(), [](const auto& x) { return x.find("Viene de robot: su reloj va") != x.npos; }) > 50);
-            CHECK(logs.count("⚠ /odom llega 50.0 ms") + logs.count("⚠ /odom llega 49.") == 1);   // el otro toca a los 30 s
+            CHECK(logs.count("⚠ /odom llega ") == 1);   // el otro toca a los 30 s. (Cuánto dice: 50 ms, menos lo que tardó en llegar)
         }
     }
     set_env("AGMEN_NET_IP", "");
