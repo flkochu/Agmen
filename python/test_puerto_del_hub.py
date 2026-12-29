@@ -194,6 +194,7 @@ class TestErrorDelHub(unittest.TestCase):
                 self.assertLess(time.monotonic(), fin, "el hub no arrancó")
                 time.sleep(0.05)
             q.send_signal(signal.SIGSTOP)
+            os.waitpid(q.pid, os.WUNTRACED)      # hasta que de verdad se detenga: con carga tarda, y alcanza a contestar
             texto = self.falla(addr)
         finally:
             q.kill()
