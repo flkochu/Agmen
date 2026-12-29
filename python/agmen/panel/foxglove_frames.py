@@ -1,40 +1,36 @@
 """agmen.panel.foxglove_frames — el árbol de marcos, listo para Foxglove (RFC 0013 §3.7 y §3.10).
 
-Funciones puras: ni red, ni hilos, ni reloj. Reciben un FrameTree ya decodificado (lo que va en /frames, como el
-diccionario que da Layout.unpack) y dan lo que necesita el canal /tf de Foxglove (foxglove.FrameTransforms):
+Funciones puras: ni red, ni hilos, ni reloj. De un /frames que llegó, lo que necesita el canal /tf de Foxglove
+(foxglove.FrameTransforms):
 
-    tree = read_tree(row)                  revisa el árbol; lo que no sirve queda fuera y se dice en tree.problems
+    tree = read_tree(payload)              BadTree si no sirve nada; lo que quedó fuera se dice en tree.problems
     tree.fixed_json(t)                     los marcos fijos
+    tree.joints_json(topic, position, t)   los que mueve una articulación
     pose_of(kind, row)                     la transformación que trae una Odometry, Pose o Transform
-    joint_transform(..., value)            dónde queda un marco movido por una articulación
 
-El árbol puede venir de cualquiera (es un topic): nada de lo que traiga puede tumbar al panel. Un marco que no se
-puede ubicar queda fuera junto con los que cuelgan de él, como los del modelo (RFC 0013 §5.2).
+Qué marcos sirven lo decide agmen.frames_tree.checked_tree, y las cuentas son las de agmen.frames_math: lo mismo que
+usan agmen frame y agmen run.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
-FIXED, TOPIC, JOINT = 0, 1, 2              # agmen.msgs.FrameKind
-REVOLUTE, PRISMATIC = 0, 1                 # agmen.msgs.JointType
-QUAT_TOLERANCE = 1e-3                      # cuánto puede apartarse de 1 la longitud de un cuaternión (§3.7)
-MAX_TREE_BYTES = 1 << 20                   # un robot de 20 marcos son unos pocos KB
-MAX_FRAMES = 2000
-MAX_NAME = 200
+from .. import frames_math as fm
+from ..frames_tree import BadTree, checked_tree
+from ..msgs import Frame, FrameTree
+from ..run import _clip
+
+# Lo más grande que lee el panel, que además de Foxglove vigila la teleoperación. Un robot de 20 marcos son unos pocos KB.
+MAX_TREE_BYTES = 1 << 20
 _SHOWN = 5                                 # cuántos nombres lleva un aviso, como mucho
-
-
-class TreeError(ValueError):
-    """El árbol entero no sirve; el texto dice por qué."""
 
 
 def show(name) -> str:
     """Un nombre que llegó por la red, para un aviso: corto y sin caracteres invisibles."""
-    text = ascii(name) if not str(name).isprintable() else f"'{name}'"
-    return text if len(text) <= 60 else text[:59] + "…"
+    return f"'{_clip(name, 60)}'"
 
 
 def show_some(names: list) -> str:
@@ -42,67 +38,18 @@ def show_some(names: list) -> str:
     return ", ".join(map(show, names[:_SHOWN])) + more
 
 
-# ----------------------------------------------------------------------
-# Las cuentas. Vectores (x, y, z) y cuaterniones (x, y, z, w), como en los mensajes
-# ----------------------------------------------------------------------
-def quat_mul(a, b) -> tuple[float, float, float, float]:
-    """a ∘ b: primero b, después a."""
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-            aw * bw - ax * bx - ay * by - az * bz)
-
-
-def rotate(q, v) -> tuple[float, float, float]:
-    """El vector v girado por q (que mide 1)."""
-    x, y, z, w = q
-    tx, ty, tz = 2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])
-    return (v[0] + w * tx + y * tz - z * ty,
-            v[1] + w * ty + z * tx - x * tz,
-            v[2] + w * tz + x * ty - y * tx)
-
-
-def joint_transform(translation, rotation, axis, joint_type: int, value: float):
-    """(traslación, rotación) de un marco visto desde su padre: primero la parte fija y después el giro (value en
-    rad) o el deslizamiento (value en m) sobre `axis`, que mide 1 (RFC 0013 §3.6)."""
-    if joint_type == PRISMATIC:
-        d = rotate(rotation, (axis[0] * value, axis[1] * value, axis[2] * value))
-        return (translation[0] + d[0], translation[1] + d[1], translation[2] + d[2]), rotation
-    s = math.sin(value / 2)
-    return translation, quat_mul(rotation, (axis[0] * s, axis[1] * s, axis[2] * s, math.cos(value / 2)))
-
-
-def unit(v) -> tuple | None:
-    """v con longitud exactamente 1, o None si trae NaN o infinito, o si se aparta de 1 más de una milésima."""
-    if not all(map(math.isfinite, v)):
-        return None
-    n = math.hypot(*v)
-    return tuple(c / n for c in v) if abs(n - 1.0) <= QUAT_TOLERANCE else None
-
-
-def _xyz(d: dict) -> tuple[float, float, float]:
-    return d["x"], d["y"], d["z"]
-
-
-def _xyzw(d: dict) -> tuple[float, float, float, float]:
-    return d["x"], d["y"], d["z"], d["w"]
-
-
 POSE_KINDS = ("Odometry", "Pose", "Transform")      # los tipos que pueden mover un marco (§3.6)
 
 
-def pose_of(kind: str, row: dict):
-    """(traslación, rotación) de una fila de Odometry, Pose o Transform, o None si no se puede usar: trae NaN o
+def pose_of(kind: str, row: dict) -> fm.Rigid:
+    """La transformación que trae una fila de Odometry, Pose o Transform. fm.BadSample si no se puede usar: trae NaN o
     infinito, o su cuaternión no mide 1 (§3.7: lo que llega mal no entra)."""
     if kind == "Transform":
-        t, q = _xyz(row["translation"]), _xyzw(row["rotation"])
+        t, q = row["translation"], row["rotation"]
     else:
         pose = row["pose"] if kind == "Odometry" else row
-        t, q = _xyz(pose["position"]), _xyzw(pose["orientation"])
-    q = unit(q)
-    return (t, q) if q is not None and all(map(math.isfinite, t)) else None
+        t, q = pose["position"], pose["orientation"]
+    return fm.rigid(SimpleNamespace(**t), SimpleNamespace(**q))
 
 
 # ----------------------------------------------------------------------
@@ -112,7 +59,8 @@ def head(parent: str, child: str) -> str:
     return f'"parent_frame_id":{json.dumps(parent)},"child_frame_id":{json.dumps(child)}'
 
 
-def _place(t, q) -> str:
+def _place(pose: fm.Rigid) -> str:
+    t, q = pose
     return (f'"translation":{{"x":{t[0]!r},"y":{t[1]!r},"z":{t[2]!r}}},'
             f'"rotation":{{"x":{q[0]!r},"y":{q[1]!r},"z":{q[2]!r},"w":{q[3]!r}}}}}')
 
@@ -122,9 +70,9 @@ def _when(t_ns: int) -> str:
     return f'{{"timestamp":{{"sec":{t_ns // 1_000_000_000},"nsec":{t_ns % 1_000_000_000}}},'
 
 
-def transform_json(names: str, t, q, t_ns: int) -> str:
+def transform_json(names: str, pose: fm.Rigid, t_ns: int) -> str:
     """Un foxglove.FrameTransform; `names` es head(padre, hijo)."""
-    return f"{_when(t_ns)}{names},{_place(t, q)}"
+    return f"{_when(t_ns)}{names},{_place(pose)}"
 
 
 def transforms_json(items: list[str]) -> bytes:
@@ -134,28 +82,17 @@ def transforms_json(items: list[str]) -> bytes:
 # ----------------------------------------------------------------------
 # El árbol
 # ----------------------------------------------------------------------
-@dataclass(slots=True)
-class JointFrame:
-    name: str
-    joint: str
-    index: int                             # cuál articulación del grupo
-    joint_type: int
-    translation: tuple
-    rotation: tuple
-    axis: tuple
-    head: str
-
-
 @dataclass(eq=False)
 class Tree:
     """Un FrameTree ya revisado, con lo que hace falta a la mano por topic."""
     frame_of: dict[str, str] = field(default_factory=dict)              # topic → el marco en que se mide
-    moved: dict[str, tuple[str, str]] = field(default_factory=dict)     # topic → (padre, hijo) del marco que mueve
+    moved: dict[str, list[tuple[str, str]]] = field(default_factory=dict)     # topic → [(padre, hijo)] de lo que mueve
     joints: dict[str, list[str]] = field(default_factory=dict)          # topic del estado → nombres, en orden
-    joint_frames: dict[str, list[JointFrame]] = field(default_factory=dict)   # topic del estado → lo que mueve
-    left_out: dict[str, str] = field(default_factory=dict)              # topic → su marco, si quedó fuera del árbol
+    # topic del estado → lo que mueve: (el marco, cuál articulación del grupo, head)
+    joint_frames: dict[str, list[tuple[Frame, int, str]]] = field(default_factory=dict)
+    left_out: dict[str, str] = field(default_factory=dict)              # topic → su marco o su [[joints]], si no sirvió
     fixed: int = 0                                                      # cuántos marcos fijos (sin las raíces)
-    problems: dict[str, list[str]] = field(default_factory=dict)        # motivo → los marcos que no sirvieron
+    problems: list[str] = field(default_factory=list)                   # qué quedó fuera y por qué, una frase cada uno
     _fixed_parts: list[str] = field(default_factory=list)
 
     @property
@@ -177,122 +114,47 @@ class Tree:
         """Los marcos que mueve el estado de `topic`, con sus N posiciones. Devuelve sus transformaciones en JSON
         y las articulaciones sin posición (NaN o infinito): sus marcos no se mandan."""
         out, missing = [], []
-        for f in self.joint_frames.get(topic, ()):
-            value = position[f.index]
-            if not math.isfinite(value):
+        for f, index, names in self.joint_frames.get(topic, ()):
+            try:
+                out.append(transform_json(names, fm.parent_from_frame(f, position[index]), t_ns))
+            except fm.BadSample:
                 missing.append(f.joint)
-                continue
-            t, q = joint_transform(f.translation, f.rotation, f.axis, f.joint_type, value)
-            out.append(transform_json(f.head, t, q, t_ns))
         return out, missing
 
 
-def read_tree(row: dict) -> Tree:
-    """Un FrameTree decodificado (Layout.unpack) → Tree. TreeError si no sirve entero; un marco suelto que no
-    sirve queda fuera, con los que cuelgan de él, y se dice en `problems`."""
-    frames = row["frames"]
-    if len(frames) > MAX_FRAMES:
-        raise TreeError(f"trae {len(frames)} marcos (el máximo es {MAX_FRAMES})")
-    tree = Tree()
-    said = tree.problems
-
-    where: dict[str, tuple[str, int]] = {}                 # articulación → (topic del estado, su lugar)
-    for g in row["joints"]:
-        if not g["state"]:
-            continue                       # nadie publica su estado: sus marcos no se pueden ubicar
-        if g["state"] in tree.joints:
-            said.setdefault("[[joints]] con el mismo topic que otro grupo (vale el primero)", []).append(g["name"])
-            continue
-        tree.joints[g["state"]] = g["names"]
-        for i, joint in enumerate(g["names"]):
-            where.setdefault(joint, (g["state"], i))
-
-    good: dict[str, dict] = {}
-    topics: set[str] = set()
-    names: set[str] = set()
-    for f in frames:
-        why = _frame_problem(f, names, topics, where)
-        names.add(f["name"])
-        if why:
-            said.setdefault(why, []).append(f["name"])
-            continue
-        good[f["name"]] = f
-        if f["parent"] and f["kind"] == TOPIC:
-            topics.add(f["topic"])
-
-    # Solo los que llegan a una raíz: así quedan fuera, sin recursión, los ciclos, los huérfanos y sus hijos.
-    children: dict[str, list[str]] = {}
-    for f in good.values():
-        children.setdefault(f["parent"], []).append(f["name"])
-    reached: dict[str, None] = dict.fromkeys(children.get("", ()))
-    todo = list(reached)
-    while todo:
-        for c in children.get(todo.pop(), ()):
-            reached[c] = None
-            todo.append(c)
-    lost = [f for n, f in good.items() if n not in reached]
-    orphans = [f"{f['name']} (cuelga de {f['parent']})" for f in lost if f["parent"] not in names]
-    if orphans:
-        said["su padre no existe"] = orphans
-    others = [f["name"] for f in lost if f["parent"] in names]
-    if others:
-        said["no llegan a ninguna raíz (están en un ciclo, o cuelgan de un marco que quedó fuera)"] = others
-
-    for name, f in good.items():           # en el orden del árbol
-        if name in reached and f["parent"]:
-            _add(tree, f, where)
-    for f in frames:
-        if f["parent"] and f["kind"] == TOPIC and f["topic"] not in tree.moved:
-            tree.left_out.setdefault(f["topic"], f["name"])
-    for t in row["topics"]:
-        if t["frame"] in reached:          # no basta con que esté declarado: tiene que haber quedado en el árbol
-            tree.frame_of.setdefault(t["topic"], t["frame"])
-        elif t["frame"] in names:
-            tree.left_out.setdefault(t["topic"], t["frame"])
+def read_tree(payload: bytes) -> Tree:
+    """El payload de un /frames → Tree. BadTree si no sirve nada; lo que no sirve queda fuera y se dice en `problems`."""
+    if len(payload) > MAX_TREE_BYTES:
+        raise BadTree(f"mide {len(payload)} bytes (el máximo es {MAX_TREE_BYTES})")
+    checked, problems = checked_tree(payload)
+    math = fm.Tree(checked)
+    tree = Tree(frame_of={t.topic: t.frame for t in checked.topics},
+                joints={g.state: g.names for g in checked.joints if g.state}, problems=problems)
+    lost = []
+    for f in checked.frames:
+        if not f.parent:
+            continue                       # una raíz: no hay respecto a qué ponerla
+        names = head(f.parent, f.name)
+        if f.kind == fm.FIXED:
+            tree.fixed += 1
+            tree._fixed_parts.append(f"{names},{_place(fm.parent_from_frame(f))}")
+        elif f.kind == fm.TOPIC:
+            tree.moved.setdefault(f.topic, []).append((f.parent, f.name))
         else:
-            said.setdefault("el marco de un topic, que no está en el árbol", []).append(
-                f"{t['frame']} (de {t['topic']})")
+            try:
+                state = math.topic_of(f)
+            except fm.FrameError:
+                lost.append(f.name)
+            else:
+                tree.joint_frames.setdefault(state, []).append((f, math.joints[f.joint][1], names))
+    if lost:
+        problems.append(f"no mando a Foxglove los marcos {show_some(lost)}: nadie dice dónde están sus articulaciones "
+                        f"(no están en ningún [[joints]] con state)")
+    if problems:                           # los topics que nombraban algo de lo que quedó fuera
+        sent = FrameTree.decode_payload(payload)
+        pairs = [(f.topic, f.name) for f in sent.frames if f.kind == fm.TOPIC and f.topic not in tree.moved]
+        pairs += [(t.topic, t.frame) for t in sent.topics if t.topic not in tree.frame_of]
+        pairs += [(g.state, g.name) for g in sent.joints if g.state not in tree.joints]
+        for topic, name in pairs:
+            tree.left_out.setdefault(topic, name)
     return tree
-
-
-def _frame_problem(f: dict, names: set, topics: set, where: dict) -> str | None:
-    """Por qué no sirve este marco (sin mirar de quién cuelga), o None."""
-    if not f["name"] or len(f["name"]) > MAX_NAME:
-        return f"su nombre está vacío o pasa de {MAX_NAME} caracteres"
-    if f["name"] in names:
-        return "está declarado dos veces (vale el primero)"
-    if not f["parent"]:
-        return None                        # una raíz: no hay respecto a qué ponerla
-    kind = f["kind"]
-    if kind not in (FIXED, TOPIC, JOINT):
-        return f"es de una clase que esta versión no conoce (kind = {kind}). ¿El robot tiene un Agmen más nuevo?"
-    if kind == TOPIC:
-        if not f["topic"]:
-            return "lo mueve un topic, pero no dice cuál"
-        return "lo mueve un topic que ya mueve a otro marco" if f["topic"] in topics else None
-    if not all(map(math.isfinite, _xyz(f["translation"]))) or unit(_xyzw(f["rotation"])) is None:
-        return "su parte fija trae NaN o infinito, o un cuaternión que no mide 1"
-    if kind == JOINT:
-        if f["joint_type"] not in (REVOLUTE, PRISMATIC):
-            return (f"su articulación es de un tipo que esta versión no conoce (joint_type = {f['joint_type']}). "
-                    f"¿El robot tiene un Agmen más nuevo?")
-        if f["joint"] not in where:
-            return "su articulación no está en ningún [[joints]] con state"
-        if unit(_xyz(f["axis"])) is None:
-            return "su eje (axis) no mide 1"
-    return None
-
-
-def _add(tree: Tree, f: dict, where: dict) -> None:
-    names = head(f["parent"], f["name"])
-    if f["kind"] == TOPIC:
-        tree.moved[f["topic"]] = (f["parent"], f["name"])
-        return
-    t, q = _xyz(f["translation"]), unit(_xyzw(f["rotation"]))
-    if f["kind"] == FIXED:
-        tree.fixed += 1
-        tree._fixed_parts.append(f"{names},{_place(t, q)}")
-        return
-    topic, index = where[f["joint"]]
-    tree.joint_frames.setdefault(topic, []).append(
-        JointFrame(f["name"], f["joint"], index, f["joint_type"], t, q, unit(_xyz(f["axis"])), names))

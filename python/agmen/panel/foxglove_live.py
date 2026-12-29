@@ -201,11 +201,11 @@ class FoxgloveFeed:
                 raw, size, self.dirty = self.raw, self.raw_size, False
             try:
                 if size > ff.MAX_TREE_BYTES:
-                    raise ff.TreeError(f"mide {size} bytes (el máximo es {ff.MAX_TREE_BYTES})")
-                tree = fox.decode_tree(raw)
+                    raise ff.BadTree(f"mide {size} bytes (el máximo es {ff.MAX_TREE_BYTES})")
+                tree = ff.read_tree(raw)
                 moved = {wire.topic_id(t): t for t in tree.moved}
                 joints = {wire.topic_id(t): t for t in tree.joint_frames}
-            except ff.TreeError as e:
+            except ff.BadTree as e:
                 with self.lock:
                     keeps = "sigo con el árbol anterior" if self.tree else "Foxglove no recibe los marcos"
                     self.notices.bad_tree(str(e), keeps)

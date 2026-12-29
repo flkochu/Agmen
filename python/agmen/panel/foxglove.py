@@ -21,6 +21,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .. import frames_math as fm
 from .. import msgs, schema, wire
 from . import foxglove_frames as ff
 
@@ -29,7 +30,6 @@ FRAME_TREE = msgs.FrameTree.SCHEMA_ID
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
 MAX_NOTICES = 100                          # avisos distintos sobre los marcos, como mucho
-MAX_NOTED = 10_000                         # marcos que no sirvieron que se recuerdan, para no repetir su aviso
 SOURCE_TIMEOUT_NS = 3_000_000_000          # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
 
 # ----------------------------------------------------------------------
@@ -139,12 +139,16 @@ def view_of(topic: str, layout: schema.Layout, tree: ff.Tree | None) -> View:
         plain.why = (f"Foxglove recibe {shown} como datos, sin dibujarlo: no ha llegado /frames, que dice los marcos y "
                      f"los nombres de las articulaciones. Lo publica agmen run")
         return plain
-    if topic in tree.left_out and kind != "JointState":
+    if topic in tree.left_out and kind == "JointState":
+        plain.why = (f"Foxglove recibe {shown} (JointState) sin nombres: su [[joints]], "
+                     f"{ff.show(tree.left_out[topic])}, no se puede usar. El aviso de /frames dice por qué")
+        return plain
+    if topic in tree.left_out:
         plain.why = (f"Foxglove recibe {shown} ({kind}) como datos, sin dibujarla: su marco "
-                     f"{ff.show(tree.left_out[topic])} quedó fuera del árbol. El aviso de /frames dice por qué")
+                     f"{ff.show(tree.left_out[topic])} no se puede usar. El aviso de /frames dice por qué")
         return plain
     if kind == "Pose":
-        frame = tree.moved[topic][0] if topic in tree.moved else tree.frame_of.get(topic)
+        frame = tree.moved[topic][0][0] if topic in tree.moved else tree.frame_of.get(topic)
         if frame is None:
             plain.why = (f"Foxglove recibe {shown} (Pose) como datos, sin dibujarla: robot.toml no dice en qué marco "
                          f"está. Agrega frame = \"<un marco>\" al [[topic]] de {shown}")
@@ -158,7 +162,7 @@ def view_of(topic: str, layout: schema.Layout, tree: ff.Tree | None) -> View:
                          f"parent = {ff.show(tree.frame_of.get(topic, 'odom'))}, "
                          f"topic = {shown}" + (f", y quita frame del [[topic]] de {shown}" if topic in tree.frame_of else ""))
             return plain
-        parent, child = tree.moved[topic]
+        parent, child = tree.moved[topic][0]
         return _view("foxglove.Odometry", lambda row, t: _odometry(row, t, parent, child))
     names = tree.joints.get(topic)
     if names is None:
@@ -212,7 +216,6 @@ class Notices:
     def __init__(self, say) -> None:
         self._say = say
         self.keys: set = set()
-        self.frames: set[int] = set()      # hash de (motivo, marco): los nombres pueden ser muchos
         self.texts: list[str] = []
 
     def once(self, key, text: str) -> None:
@@ -221,18 +224,9 @@ class Notices:
             self._tell(text)
 
     def tree(self, tree: ff.Tree) -> None:
-        """Lo que no sirvió de un árbol: por motivo, los marcos que todavía no se han dicho. Con MAX_NOTED marcos
-        ya no se dice más: sin recordar los demás, se repetirían sin fin."""
-        for why, names in tree.problems.items():
-            room = MAX_NOTED - len(self.frames)
-            if not room or len(self.texts) >= MAX_NOTICES:
-                return
-            new = [n for n in names if hash((why, n)) not in self.frames]
-            if new:
-                self.frames.update(hash((why, n)) for n in new[:room])
-                full = "" if len(self.frames) < MAX_NOTED else (f". Van {MAX_NOTED} marcos que no sirven: ya no digo "
-                                                                f"cuáles más")
-                self._tell(f"/frames: no uso {ff.show_some(new)}: {why}{full}")
+        """Lo que no sirvió de un árbol, una frase cada cosa (frames_tree.checked_tree dice 12 y cuántas más hay)."""
+        for problem in tree.problems:
+            self.once(problem, f"/frames: {problem}")
 
     def bad_tree(self, why: str, keeps: str) -> None:
         self.once("arbol-malo", f"/frames no sirve y no se usa ({keeps}): {why}")
@@ -313,18 +307,19 @@ class OneSource:
 
 def topic_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, rows: list[dict], t: int, say) -> list[str]:
     """Lo que dice `topic` del marco que mueve, como foxglove.FrameTransform. `say(clave, texto)` avisa una vez."""
-    parent, child = tree.moved[topic]
+    child = tree.moved[topic][0][1]
     kind = kind_of(layout)[0]
     if kind not in ff.POSE_KINDS:
         say(("tf-tipo", topic), tf_type_notice(topic, child, layout))
         return []
-    out, names = [], ff.head(parent, child)
+    out, heads = [], [ff.head(*pair) for pair in tree.moved[topic]]
     for row in rows:
-        pose = ff.pose_of(kind, row)
-        if pose is None:
+        try:
+            pose = ff.pose_of(kind, row)
+        except fm.BadSample:
             say(("tf-nan", topic), tf_notice(topic, child))
         else:
-            out.append(ff.transform_json(names, *pose, t))
+            out += [ff.transform_json(names, pose, t) for names in heads]
     return out
 
 
@@ -341,18 +336,6 @@ def joint_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, payload, 
     for joint in missing:
         say(("tf-articulacion", topic, joint), missing_notice(topic, joint))
     return out
-
-
-def decode_tree(payload) -> ff.Tree:
-    """El payload de /frames → Tree. ff.TreeError si no sirve, sea por lo que sea."""
-    if len(payload) > ff.MAX_TREE_BYTES:
-        raise ff.TreeError(f"mide {len(payload)} bytes (el máximo es {ff.MAX_TREE_BYTES})")
-    try:
-        return ff.read_tree(msgs.FrameTree.LAYOUT.unpack(payload))
-    except ff.TreeError:
-        raise
-    except Exception as e:                 # bytes hostiles: ninguno puede tumbar a quien lee
-        raise ff.TreeError(f"no se puede leer: {ff.show(str(e) or type(e).__name__)}") from None
 
 
 # ----------------------------------------------------------------------
@@ -384,8 +367,8 @@ class Exporter:
             if payload != last:            # casi siempre es el mismo, una vez por segundo
                 last = payload
                 try:
-                    tree = decode_tree(payload)
-                except ff.TreeError as e:
+                    tree = ff.read_tree(payload)
+                except ff.BadTree as e:
                     self.notices.bad_tree(str(e), "sigo con el anterior" if tree else "Foxglove no recibe los marcos")
                 else:
                     self.notices.tree(tree)
