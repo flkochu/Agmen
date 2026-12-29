@@ -29,6 +29,7 @@ FRAME_TREE = msgs.FrameTree.SCHEMA_ID
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
 MAX_NOTICES = 100                          # avisos distintos sobre los marcos, como mucho
+MAX_NOTED = 10_000                         # marcos que no sirvieron que se recuerdan, para no repetir su aviso
 SOURCE_TIMEOUT_NS = 3_000_000_000          # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
 
 # ----------------------------------------------------------------------
@@ -220,12 +221,18 @@ class Notices:
             self._tell(text)
 
     def tree(self, tree: ff.Tree) -> None:
-        """Lo que no sirvió de un árbol: por motivo, los marcos que todavía no se han dicho."""
+        """Lo que no sirvió de un árbol: por motivo, los marcos que todavía no se han dicho. Con MAX_NOTED marcos
+        ya no se dice más: sin recordar los demás, se repetirían sin fin."""
         for why, names in tree.problems.items():
+            room = MAX_NOTED - len(self.frames)
+            if not room or len(self.texts) >= MAX_NOTICES:
+                return
             new = [n for n in names if hash((why, n)) not in self.frames]
-            if new and len(self.texts) < MAX_NOTICES:
-                self.frames.update(hash((why, n)) for n in new)
-                self._tell(f"/frames: no uso {ff.show_some(new)}: {why}")
+            if new:
+                self.frames.update(hash((why, n)) for n in new[:room])
+                full = "" if len(self.frames) < MAX_NOTED else (f". Van {MAX_NOTED} marcos que no sirven: ya no digo "
+                                                                f"cuáles más")
+                self._tell(f"/frames: no uso {ff.show_some(new)}: {why}{full}")
 
     def bad_tree(self, why: str, keeps: str) -> None:
         self.once("arbol-malo", f"/frames no sirve y no se usa ({keeps}): {why}")

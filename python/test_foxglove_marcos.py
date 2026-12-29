@@ -491,6 +491,10 @@ class TestTf(Caso):
             time.sleep(1.1)
         n = len(f.mensajes("/tf"))
         self.assertTrue(4 <= n <= 7, n)
+        for t, m in (f.mensajes("/tf")[0], f.mensajes("/tf")[-1]):       # los dos tiempos, el de afuera y el del JSON
+            self.assertEqual(len(m["transforms"]), 3)
+            for x in m["transforms"]:
+                self.assertEqual(x["timestamp"], {"sec": t // 10**9, "nsec": t % 10**9})
         self.assertEqual(f.mensajes("/tf")[-1][0], T0 + 9)
 
     def test_articulaciones_30_por_segundo_y_la_ultima_llega(self):
@@ -924,6 +928,19 @@ class TestHostil(Caso):
         self.assertEqual(len(avisos), fox.MAX_NOTICES)
         self.assertLessEqual(len(n.frames), 50 * fox.MAX_NOTICES)
         self.assertIn("y 45 más", avisos[0])
+
+    def test_los_marcos_que_se_recuerdan_tienen_tope(self):
+        """Cada árbol trae nombres malos distintos: con 52 000 en cada uno, recordarlos todos gastaba 180 MB."""
+        avisos = []
+        n = fox.Notices(avisos.append)
+        for k in range(30):
+            n.tree(ff.Tree(problems={"motivo": [f"m{k}_{i}" for i in range(fox.MAX_NOTED * 2 // 5)]}))
+            self.assertLessEqual(len(n.frames), fox.MAX_NOTED)
+        self.assertEqual(len(avisos), 3)
+        self.assertIn("ya no digo cuáles más", avisos[-1])
+        self.assertNotIn("ya no digo", avisos[0] + avisos[1])
+        n.once("otro", "otro aviso")                     # lo demás se sigue diciendo
+        self.assertEqual(avisos[-1], "otro aviso")
 
     def test_un_nombre_rechazado_no_sirve_de_frame_id(self):
         """400 000 caracteres: el marco no entra, y su nombre tampoco como marco de un topic."""

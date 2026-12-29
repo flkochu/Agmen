@@ -1560,10 +1560,12 @@ class TestFoxglove(PanelCase):
                 h.start()
             time.sleep(0.3)
             for _ in range(3):
-                nav.send_text(json.dumps({"op": "teleop", "left": 0.5, "right": 0.5}))
+                # Como el navegador, cada 50 ms: el mando ignora lo que llega a menos de 15 ms del anterior.
                 end = time.monotonic() + 10
                 while self.panel.teleop.last_cmd == (0.0, 0.0) and time.monotonic() < end:
-                    time.sleep(0.002)
+                    nav.send_text(json.dumps({"op": "teleop", "left": 0.5, "right": 0.5}))
+                    time.sleep(0.05)
+                self.assertEqual(self.panel.teleop.last_cmd, (0.5, 0.5), "el comando nunca salió")
                 t0 = time.monotonic()
                 while self.panel.teleop.last_cmd != (0.0, 0.0) and time.monotonic() < end:
                     time.sleep(0.002)
