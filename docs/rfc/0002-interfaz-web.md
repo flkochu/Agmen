@@ -147,8 +147,8 @@ solo para ellos**, el puente convierte a JSON:
   un láser, que sale como `1e999` (un lector de JSON que no conoce el infinito lo rechazaría).
   `JointTrajectory` no se manda: Foxglove no tiene tipo para ella. Un mensaje con `nan` o
   infinito en una pose, en los ángulos o en el tamaño de una celda, o con un cuaternión que no
-  mide 1, no se manda, y el aviso dice por qué. En vivo, un `PosesInFrame` tiene un tope de 5000
-  poses por mensaje (la grabación y `agmen export` van todas).
+  mide 1, no se manda, y el aviso dice por qué. En vivo, un `PosesInFrame` de más de 5000
+  poses no se manda (la grabación y `agmen export` van todas).
 - `serverInfo` sin capacidades: no se publica desde Foxglove todavía.
 - Se prueba en el CI con el **cliente oficial** `@foxglove/ws-protocol`
   (`scripts/foxglove_check.py`).

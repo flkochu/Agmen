@@ -51,9 +51,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   (este último en `/tf`) con sus esquemas oficiales. `JointTrajectory` no va a Foxglove:
   Foxglove no tiene un tipo para ella. Un mensaje que Foxglove no puede dibujar no se manda,
   y el aviso dice por qué: un `nan` o un infinito en una pose, en los ángulos o en el tamaño
-  de una celda, un cuaternión que no mide 1, o un `frame_id` que no está en `/frames` ni en
-  `/tf`. Un rayo sin eco sale como `1e999`. Un `PosesInFrame` en vivo tiene un tope de 5000
-  poses por mensaje (la grabación y `agmen export` las escriben todas).
+  de una celda, o un cuaternión que no mide 1. Si el `frame_id` no está en `/frames` ni en
+  `/tf`, se manda y se avisa: no se puede dibujar junto al robot. Un rayo sin eco sale como `1e999`. Un `PosesInFrame` en vivo con más de 5000
+  poses no se manda, y se avisa (la grabación y `agmen export` las escriben todas).
 - **Red lenta en el panel y en Foxglove**: lo chico pasa primero. De un topic grande que la
   red no alcanza, llega solo el más nuevo, y dos cámaras van por turnos. Un navegador que no
   lee no le quita la imagen a nadie. Entre todas las conexiones se guardan hasta 128 MiB de

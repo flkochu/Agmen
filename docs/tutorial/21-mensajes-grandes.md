@@ -16,8 +16,9 @@ Hay tres ideas que te ahorran errores:
    nanosegundos enteros (`agmen.clock.now_ns()`), y el `frame_id` dice en qué
    marco están los datos (capítulo 20).
 2. **`inf` y `nan` son respuestas válidas.** En un láser, `inf` quiere decir "el
-   rayo no tocó nada" y `nan` quiere decir "la lectura salió mal". Nunca los
-   cambies por `0`: el `0` es una distancia de verdad.
+   rayo no tocó nada", `-inf` quiere decir "hay algo **demasiado cerca** para
+   medirlo" y `nan` quiere decir "la lectura salió mal". Nunca los cambies por
+   `0`: el `0` es una distancia de verdad.
 3. **Si algo no cuadra, Agmen da error y dice cómo arreglarlo.** No adivina la
    forma de tus datos.
 
@@ -64,9 +65,11 @@ Dos cosas para entender:
   `points(keep_invalid=True)` quedan como `nan`, y el punto k sigue siendo el del
   rayo k.
 
-💡 **Cuidado con las comparaciones.** Con NumPy, `-inf` es menor que cualquier número,
-y `nan` no es igual a nada. Por eso, para saber si hay un obstáculo a menos de 0.5 m,
-un rayo sin eco (`-inf`) cuenta, pero una lectura mala (`nan`) no:
+⚠️ **Para frenar ante un obstáculo, compara las distancias, no los puntos.** Con
+`ranges < 0.5`, un rayo con algo **demasiado cerca** (`-inf`) cuenta como obstáculo, que
+es lo que quieres. `points()` lo deja fuera, igual que a los rayos sin eco. Una lectura
+mala (`nan`) no cuenta en ninguna comparación: si todo el láser da `nan`, no quiere decir
+que el camino esté libre, así que revísalo aparte con `np.isnan`:
 
 <!-- tutorial_check: comparar-inf -->
 ```python
@@ -394,8 +397,8 @@ cosas que no se mandan, y el panel lo dice:
 - **Un mensaje con `nan` o infinito en una pose, en los ángulos o en el tamaño de
   una celda.** Foxglove no lo puede dibujar: el mensaje no se manda, y lo que ves
   es el último bueno.
-- **Un `PosesInFrame` con más de 5000 poses** (un camino largo): en vivo, Foxglove
-  recibe hasta 5000 por mensaje. El aviso dice cómo publicarlo (una de cada tantas).
+- **Un `PosesInFrame` con más de 5000 poses** (un camino largo): en vivo, ese mensaje
+  no se manda. El aviso dice cómo publicarlo (una de cada tantas).
   En la grabación y con `agmen export` sí van todas.
 
 Dos detalles que parecen raros:
@@ -403,8 +406,8 @@ Dos detalles que parecen raros:
 - Un rayo sin eco sale en Foxglove como `1e999`. JSON no tiene un número infinito,
   y Foxglove lee `1e999` como infinito. Un lector de JSON muy estricto puede
   rechazar el archivo exportado: por eso el aviso cuenta esos rayos.
-- Un marco que no está en `/frames` ni en `/tf` se avisa. El capítulo 20 dice
-  cómo declararlo.
+- Si el `frame_id` no está en `/frames` ni en `/tf`, el mensaje sí llega, pero Foxglove
+  no puede dibujarlo junto al robot, y sale un aviso. El capítulo 20 dice cómo declararlo.
 
 ## 9. Red lenta: por qué una cámara sin comprimir puede no caber
 
