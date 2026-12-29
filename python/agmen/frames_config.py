@@ -122,7 +122,13 @@ def _short_from(file: str, here: str) -> str:
         path = os.path.normpath(file)
         if path != file and os.path.lexists(file) and not os.path.samefile(path, file):
             return file                                              # "enlace/.." no es la carpeta del enlace
-        return min(os.path.relpath(path, here), path, key=len)
+        short = os.path.relpath(path, here)
+        if short.split(os.sep)[0] == os.pardir:                      # ¿está dentro, pero con otro nombre de la carpeta?
+            folder, name = os.path.split(path)                       # (un enlace, o C:\Users\RUNNER~1 en Windows)
+            inside = os.path.relpath(os.path.join(os.path.realpath(folder), name), os.path.realpath(here))
+            if inside.split(os.sep)[0] != os.pardir:
+                return inside
+        return min(short, path, key=len)
     except (OSError, ValueError):                                    # (ValueError: en otra unidad de Windows)
         return file
 
