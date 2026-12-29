@@ -224,7 +224,12 @@ class RobotConfig:
         return out
 
 
-def _check_keys(table: dict, allowed: set[str], where: str) -> None:
+def _check_keys(table, allowed: set[str], where: str) -> None:
+    """Que sea una tabla y que no traiga claves desconocidas."""
+    if not isinstance(table, dict):
+        header = (re.findall(r"\[+[\w.]+\]+", where) or [where])[-1]
+        raise ConfigError(f"{where} es una tabla, y llegó {_show(table)}. Escribe {header} en una línea y sus claves "
+                          f"debajo, una por línea (clave = valor)")
     for key in table:
         if key not in allowed:
             hint = difflib.get_close_matches(key, allowed, n=1)
@@ -890,6 +895,65 @@ def joints_lines(config: RobotConfig) -> list[str]:
     return out
 
 
+# Lo que ningún robot.toml necesita y que Python no aguanta: un entero de miles de cifras (no se puede ni escribir en un
+# error) y miles de listas o tablas una dentro de otra (recursión).
+INT_DIGITS_MAX = 4000
+LEVELS_MAX = 64
+_LONG_NUMBER = re.compile(r"[0-9A-Fa-f_]{3000,}")
+
+
+def _read_toml(path: Path) -> tuple[str, dict]:
+    """(el texto, las tablas) de un robot.toml. ConfigError si no se puede leer, no es UTF-8 o no es TOML."""
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise ConfigError(f"no se puede leer {path}: {e.strerror or e}") from None
+    how = ("Vuelve a guardarlo en UTF-8: en el Bloc de notas, Archivo > Guardar como… > Codificación: UTF-8; en VS "
+           "Code, el botón de la codificación (abajo a la derecha) > Guardar con codificación > UTF-8")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise ConfigError(f"{path.name} está guardado en UTF-16 (\"Unicode\" en Windows), y un robot.toml va en UTF-8. "
+                          f"{how}")
+    try:
+        text = raw.decode("utf-8-sig")       # con o sin BOM (el Bloc de notas lo pone en "UTF-8 con BOM")
+    except UnicodeDecodeError as e:
+        raw = e.object                       # (utf-8-sig cuenta desde después del BOM)
+        line = raw.count(b"\n", 0, e.start) + 1
+        char = raw[e.start:e.start + 1].decode("cp1252", "replace")
+        seems = f", que en ANSI es '{char}'" if char.isprintable() and char != "\ufffd" else ""
+        raise ConfigError(f"{path.name}:{line}: el archivo no está guardado en UTF-8 (el byte 0x{raw[e.start]:02X}{seems}; "
+                          f"suele pasar con acentos en Windows). {how}") from None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def huge(key: str = "") -> ConfigError:
+        found = _LONG_NUMBER.findall(text)   # con uno solo se sabe cuál es, y su línea
+        line = text.count("\n", 0, text.index(found[0])) + 1 if len(found) == 1 else 0
+        return ConfigError(f"{path.name}{f':{line}' if line else ''}: {f'{_clip(key)!r} trae' if key else 'hay'} un entero "
+                           f"de más de {INT_DIGITS_MAX} cifras. Ningún valor de robot.toml es tan grande: corrígelo")
+
+    levels = (f"{path.name}: {{}}hay más de {LEVELS_MAX} listas o tablas una dentro de otra. Ningún valor de robot.toml las "
+              f"necesita: quita las que sobran")
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path.name} no es TOML válido: {e}") from None
+    except RecursionError:
+        raise ConfigError(levels.format("")) from None
+    except ValueError as e:                  # Python no lee un entero decimal de más de 4300 cifras
+        raise (huge() if _LONG_NUMBER.search(text) else ConfigError(f"{path.name} no es TOML válido: {e}")) from None
+    limit = 10 ** INT_DIGITS_MAX
+    pending = [("", data, 0)]                # sin recursión
+    while pending:
+        key, value, level = pending.pop()
+        if isinstance(value, int) and not -limit < value < limit:
+            raise huge(key)
+        if isinstance(value, (dict, list)):
+            if level > LEVELS_MAX:
+                raise ConfigError(levels.format(f"en {_clip(key)!r} "))
+            pending += ([(k, v, level + 1) for k, v in value.items()] if isinstance(value, dict)
+                        else [(key, v, level + 1) for v in value])
+    return text, data
+
+
 def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     """Lee robot.toml y lo resuelve para un perfil (RFC 0011): nodes, muxes y
     topics traen solo lo que corre en él. Sin `profile`, usa [robot] profile o
@@ -897,16 +961,17 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
     path = Path(path).resolve()
     if not path.exists():
         raise ConfigError(f"no existe el archivo {path}")
-    try:
-        text = path.read_text(encoding="utf-8")
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
-        raise ConfigError(f"{path.name} no es TOML válido: {e}") from None
-
+    text, data = _read_toml(path)
     _check_keys(data, {"robot", "node", "mux", "topic", "hub", "web", "clock", "record", "profile", "machine",
                        "joints", "frame"}, path.name)
     robot = data.get("robot", {})
     _check_keys(robot, {"name", "before", "profile"}, "[robot]")
+    if not isinstance(robot.get("name", ""), str):
+        raise ConfigError(f"[robot] name es el nombre del robot, un texto, ej. name = \"mi_robot\"; llegó "
+                          f"{_show(robot['name'])}")
+    if not isinstance(robot.get("before", []), list):
+        raise ConfigError(f"[robot] before es una lista de comandos que corren antes de los nodos, ej. before = "
+                          f"[\"cmake --build build\"]; llegó {_show(robot['before'])}")
     base_dir = path.parent
     machines = _parse_machines(data)
 
@@ -935,6 +1000,9 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         env = raw.get("env", {})
         if not isinstance(env, dict):
             raise ConfigError(f"{where}: 'env' debe ser una tabla, ej. env = {{ NIVEL = \"3\" }}")
+        if not isinstance(raw.get("cwd", ""), str):
+            raise ConfigError(f"{where}: cwd es la carpeta donde corre, un texto relativo a {path.name}, ej. cwd = "
+                              f"\"nodos\"; llegó {_show(raw['cwd'])}")
         nodes.append(NodeConfig(
             name=name,
             cmd=_parse_cmd(raw["cmd"], where),
@@ -971,8 +1039,11 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
         machine = _parse_machine(raw, where, machines)
         if "output" not in raw:
             raise ConfigError(f"{where}: falta 'output' (a dónde reenviar), ej. output = \"127.0.0.1:7500\"")
+        if not isinstance(raw["output"], str):
+            raise ConfigError(f"{where}: output es a dónde reenviar, un topic (\"/cmd\") o una dirección "
+                              f"(\"127.0.0.1:7500\"); llegó {_show(raw['output'])}")
         hold_ms = raw.get("hold_ms", 300)
-        if not isinstance(hold_ms, (int, float)) or hold_ms <= 0:
+        if not isinstance(hold_ms, (int, float)) or hold_ms <= 0 or (isinstance(hold_ms, int) and hold_ms > 1e300):
             raise ConfigError(f"{where}: hold_ms debe ser un número de milisegundos mayor que 0")
         inputs = raw.get("input", [])
         if not isinstance(inputs, list) or not inputs:
@@ -992,6 +1063,14 @@ def load_config(path: str | Path, profile: str | None = None) -> RobotConfig:
             for key in ("name", "listen", "priority"):
                 if key not in inp:
                     raise ConfigError(f"{where}: a una entrada le falta '{key}'")
+            if not isinstance(inp["name"], (str, int)):
+                raise ConfigError(f"{where}: el name de una entrada es un texto, ej. name = \"teleop\"; llegó "
+                                  f"{_show(inp['name'])}")
+            if not isinstance(inp["listen"], str):
+                key = "topic" if "topic" in inp else "listen"
+                raise ConfigError(f"{where}: el {key} de la entrada '{inp['name']}' es un texto, ej. "
+                                  + ("topic = \"/cmd/teleop\"" if key == "topic" else "listen = \"127.0.0.1:7510\"")
+                                  + f"; llegó {_show(inp['listen'])}")
             if not isinstance(inp["priority"], int):
                 raise ConfigError(f"{where}: priority debe ser un entero (más alto = manda más)")
             if inp["name"] in names:
@@ -1218,6 +1297,10 @@ def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
     token = web_raw.get("token")
     if token is not None and (not isinstance(token, str) or len(token) < 8):
         raise ConfigError(f"{where} token: debe ser un texto de al menos 8 caracteres (o quítalo y se genera uno solo)")
+    for key, example in (("http", "127.0.0.1:8080"), ("listen", "127.0.0.1:7400")):
+        if not isinstance(web_raw.get(key, ""), str):
+            raise ConfigError(f"{where} {key} es una dirección, un texto con su puerto, ej. {key} = \"{example}\"; llegó "
+                              f"{_show(web_raw[key])}")
     origins = web_raw.get("allow_origins", [])
     if not isinstance(origins, list) or not all(isinstance(o, str) for o in origins):
         raise ConfigError(f'{where} allow_origins: una lista de textos, ej. ["https://mi-visor.local"]')
@@ -1230,7 +1313,15 @@ def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
         if t.get("type", "MotorCommand") != "MotorCommand":
             raise ConfigError(f"{sub}.teleop] maneja con W A S D y manda MotorCommand. Para otro tipo usa "
                               "[[web.command]]: botones y deslizadores de cualquier tipo de tu .agmen (RFC 0012)")
-        teleop = TeleopConfig(target=t["target"], max_speed=float(t.get("max_speed", 1.0)))
+        if not isinstance(t["target"], str):
+            raise ConfigError(f"{sub}.teleop]: target es a dónde manda, un topic (\"/cmd/teleop\") o una dirección "
+                              f"(\"127.0.0.1:7500\"); llegó {_show(t['target'])}")
+        try:
+            max_speed = float(t.get("max_speed", 1.0))
+        except (TypeError, ValueError, OverflowError):
+            raise ConfigError(f"{sub}.teleop]: max_speed es un número, ej. max_speed = 1.0; llegó "
+                              f"{_show(t['max_speed'])}") from None
+        teleop = TeleopConfig(target=t["target"], max_speed=max_speed)
     commands = []
     raw_commands = web_raw.get("command", [])
     if not isinstance(raw_commands, list):
@@ -1242,6 +1333,9 @@ def _parse_web(web_raw, base_dir: Path, where: str = "[web]") -> WebConfig:
             commands.append(parse_command(raw, k, base_dir))
         except CommandError as e:
             raise ConfigError(str(e) if where == "[web]" else f"{where}: {e}") from None
+        except OSError as e:                 # messages con una ruta que el sistema no admite
+            raise ConfigError(f"[{sub}.command]] #{k + 1}: no se puede leer messages: {e.strerror or e}. Es la ruta de un "
+                              f".agmen, relativa a robot.toml") from None
     names_seen = [c.name for c in commands]
     dup = next((n for n in names_seen if names_seen.count(n) > 1), None)
     if dup:
@@ -1278,6 +1372,9 @@ def _parse_record(raw, where: str = "[record]") -> RecordConfig:
             parse_split(str(split))
         except ValueError as e:
             raise ConfigError(f"{where} split: {e}") from None
+        except OverflowError:
+            raise ConfigError(f"{where} split: {_show(split)} es demasiado grande. Usa un tamaño o un tiempo, ej. split = "
+                              f"\"1GiB\" o split = \"10min\"") from None
     return RecordConfig(topics=topics or ["*"], dir=str(raw.get("dir", "grabaciones")),
                         split=str(split) if split is not None else None, compress=compress,
                         auto=bool(raw.get("auto", True)))
