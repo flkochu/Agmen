@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agmen import wire, ws  # noqa: E402
 from agmen.panel import MotorCommand, Panel, Teleop  # noqa: E402
+from agmen.panel.bridge import client_json  # noqa: E402
 from agmen.pubsub import Publisher  # noqa: E402
 
 
@@ -659,8 +660,8 @@ class TestJsonDelCliente(PanelCase):
         self.assertLess(len(err), 200)
 
     def test_cuerpo_demasiado_grande(self):
-        """Más de 1 MiB declarado: 413 sin leer nada (antes se intentaba reservar todo ese cuerpo)."""
-        for cl in (ws.MAX_MESSAGE + 1, 10**12, 2**63, 10**30, int("9" * 40)):
+        """Más de 128 KiB declarados: 413 sin leer nada (antes se intentaba reservar todo ese cuerpo)."""
+        for cl in (ws.MAX_CLIENT_MESSAGE + 1, 1 << 20, 10**12, 2**63, 10**30, int("9" * 40)):
             with self.subTest(cl=cl):
                 s = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
                 with s:
@@ -669,7 +670,20 @@ class TestJsonDelCliente(PanelCase):
                     resp = recv_all(s)                   # el panel cierra después de contestar
                 head, _, body = resp.partition("\r\n\r\n")
                 self.assertIn(" 413 ", head.split("\r\n")[0])
-                self.assertIn("el máximo es 1048576 bytes", json.loads(body)["error"])
+                self.assertIn("el máximo es 131072 bytes (128 KiB)", json.loads(body)["error"])
+
+    def test_cuerpo_justo_del_maximo(self):
+        """128 KiB sí se leen, y un cuerpo que no cabe se rechaza aunque venga completo, con un error que sí llega."""
+        for sobra, status, dice in ((0, 400, "teleoperación no configurada"), (1, 413, "cuerpo demasiado grande")):
+            with self.subTest(sobra=sobra), \
+                    mock.patch("agmen.panel.server.client_json", wraps=client_json) as leer:
+                req = urllib.request.Request(f"http://{self.base}/api/teleop", method="POST", headers={"X-Agmen": "1"},
+                                             data=b'{"left": 0, "right": 0}'.ljust(ws.MAX_CLIENT_MESSAGE + sobra))
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(cm.exception.code, status)
+                self.assertIn(dice, json.load(cm.exception)["error"])
+                self.assertEqual(leer.call_count, 1 - sobra)
 
     def test_mensaje_de_json_invalido_en_espanol(self):
         c = self.connect()

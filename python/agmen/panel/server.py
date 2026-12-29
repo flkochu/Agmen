@@ -44,9 +44,9 @@ from .bridge import (FOXGLOVE_PROTOCOL, MAX_NAME, PROTOCOLS, Bridge, ClientError
                      client_number)
 from .command import show_value
 
-# Lo más grande que se lee de un POST (1 MiB). Los POST del panel son comandos de unos cientos de bytes; más que esto
-# no se lee (413), para que nadie haga reservar memoria al panel.
-MAX_POST_BODY = wsmod.MAX_MESSAGE
+# Lo más grande que se lee de un POST: lo mismo que un mensaje del WebSocket (128 KiB), y por lo mismo. Los POST del
+# panel son comandos de unos cientos de bytes (un mando con 100 articulaciones, 17 KB); más que esto no se lee (413).
+MAX_POST_BODY = wsmod.MAX_CLIENT_MESSAGE
 _DIGITS = re.compile(r"[0-9]+")
 
 HERE = Path(__file__).resolve().parent
@@ -955,7 +955,7 @@ class Panel:
                     shown = declared if len(declared) <= 20 else declared[:19] + "…"
                     self._post_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                                      f"cuerpo demasiado grande ({shown} bytes): el máximo es {MAX_POST_BODY} bytes "
-                                     f"({MAX_POST_BODY >> 20} MiB); no se leyó ni se hizo nada", unread=True)
+                                     f"({MAX_POST_BODY >> 10} KiB); no se leyó ni se hizo nada", unread=True)
                     return
                 raw = self.rfile.read(length) if length else b""
                 try:
