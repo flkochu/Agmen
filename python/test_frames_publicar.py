@@ -1587,6 +1587,20 @@ class TestComandos(ConHub):
         self.assertEqual((code, out, len(err.splitlines())), (1, "", 2), err)
         self.assertLess(time.monotonic() - t0, 5)
 
+    def test_llega_mas_rapido_de_lo_que_se_lee(self):
+        """La cola nunca se vacía: poll() vuelve igual, y wait() mira su plazo."""
+        feed, n = self.abrir(frames_cmd.TreeFeed(self.logs.append)), iter(range(10 ** 9))
+        malo = msgs.FrameTree(frames=[F(name="a", kind=9)])
+
+        def siempre(timeout):
+            if time.monotonic() - t0 > 8:
+                return None                                                       # (que la prueba no se quede colgada)
+            return wire.encode(malo, next(n), 1, topic="/frames", source_id=7), "x"
+        with mock.patch.object(feed.rx, "receive_raw", siempre), mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.5):
+            t0 = time.monotonic()
+            self.assertIn("no sirve", feed.wait())
+            self.assertLess(time.monotonic() - t0, 5)
+
     def test_se_usa_el_ultimo(self):
         """Lo que se saltó no importa, pero el último sí: al dejar de cambiar, queda ese."""
         *_, ultimo = trees = self.enormes(5)
