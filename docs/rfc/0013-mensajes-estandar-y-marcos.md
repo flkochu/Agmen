@@ -472,6 +472,9 @@ message JointTrajectory {    # sin equivalente en Foxglove (D16)
 
 ```toml
 [[frame]]
+name = "map"                   # LA RAÍZ: no cuelga de nadie, así que no lleva parent (§5.2)
+
+[[frame]]
 name = "base_link"             # el centro del robot
 parent = "odom"
 topic = "/odom"                # SE MUEVE: su pose llega por /odom (Odometry, Pose o Transform)
@@ -955,6 +958,18 @@ distinto en cada `robot.toml`, la laptop no sabe que ese topic los exige, y un n
   compara con el suyo; un `[[mux]]` que está en uno solo también es una diferencia.
 - Si comparó, el agente lo dice en `sesion_ok` con `muxes: 1`.
 - Con una versión anterior, la misma regla: la sesión abre y el lado nuevo avisa.
+
+### 5.2 Lo que quedó por decidir en el bloque 3
+
+**El marco raíz se declara (lo decidió Adán el 2026-12-29).** Es un `[[frame]]` con
+`name` y sin `parent`. Un `parent` que no está declarado (ni en el modelo, D18) siempre
+es un error, con la sugerencia del nombre más parecido: así un nombre mal escrito nunca
+crea otra raíz.
+
+- Un marco raíz no lleva `xyz`, `rpy_deg`, `quat`, `optical`, `topic` ni `joint`: no hay
+  respecto a qué ponerlo.
+- Puede haber más de una raíz. Entre dos árboles no hay camino, y una consulta lo dice
+  (`NO_PATH`, §3.8).
 
 ## 6. Las partes difíciles
 
