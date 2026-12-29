@@ -1275,6 +1275,7 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         """Sin el --skip, el nodo y la grabación publicarían lo mismo a la vez."""
         import shlex
 
+        from agmen._shell import shell_command
         from agmen.cli import main
 
         grabacion(self.path, self.con("rodilla", "cadera"))
@@ -1287,7 +1288,10 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
                 self.assertEqual(main(["run", toml, *puestas, "--play", self.path, "--play-topic", "/imu",
                                        "--play-topic", "/patas/cmd"]), 2)
             orden = err.getvalue().split("con los marcos de robot.toml: ")[1].splitlines()[0]
-            self.assertEqual(shlex.split(orden), ["agmen", "run", toml, *puestas, "--play", self.path, "--play-topic", "/imu"])
+            partes = ["agmen", "run", toml, *puestas, "--play", self.path, "--play-topic", "/imu"]
+            self.assertEqual(orden, shell_command(*partes))
+            if os.name != "nt":      # shlex lee como bash: en Windows se comería las \ de las rutas (test_comillas.py)
+                self.assertEqual(shlex.split(orden), partes)
 
     def test_solo_en_el_arbol(self):
         """La grabación no trae los topics de las articulaciones, pero sí /frames con otra lista (consejo, §5.2)."""
@@ -1459,6 +1463,44 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
             n = len(leer(_mcap.indexed_messages(r, "/frames")))
             self.assertGreater(n, 5)
             self.assertEqual(n, len(leer(r.messages(["/frames"]))))
+
+
+class RelojDeMentira:
+    """El tiempo, los mensajes y el "para ya" de un FrameEcho, sin hilos ni red: nada depende de lo cargada que esté la
+    máquina. Hace de time, de select y de stop (threading.Event) en frames_cmd; el tiempo solo pasa cuando FrameEcho
+    espera. `llegan`: {topic: [(cuándo, mensaje)]}. `paron`: (cuándo, cuánto): ese rato el proceso no corre, y lo que
+    llega se queda en la cola, como con la máquina cargada."""
+
+    def __init__(self, llegan, hasta: float, paron=None) -> None:
+        self.ahora, self.hasta, self.paron = 0.0, hasta, paron
+        self.colas = {topic: [(t, wire.encode(m, i, 1, topic=topic, source_id=7)) for i, (t, m) in enumerate(ms)]
+                      for topic, ms in llegan.items()}
+
+    def monotonic(self) -> float:
+        return self.ahora
+
+    def pasa(self, segundos: float) -> None:
+        self.ahora += max(segundos, 0.001)
+        if self.paron is not None and self.ahora >= self.paron[0]:
+            self.ahora, self.paron = self.ahora + self.paron[1], None
+
+    sleep = wait = pasa
+
+    def is_set(self) -> bool:
+        return self.ahora >= self.hasta
+
+    def select(self, leen, _escriben, _errores, segundos):
+        self.pasa(min([segundos, *(cola[0][0] - self.ahora for cola in self.colas.values() if cola)]))
+        return leen, [], []
+
+    def suscriptor(self, topic):
+        cola = self.colas[topic]
+
+        def receive_raw(timeout=0):
+            if timeout and not (cola and cola[0][0] <= self.ahora):
+                self.pasa(min([timeout, *(t - self.ahora for t, _ in cola[:1])]))
+            return (cola.pop(0)[1], "127.0.0.1:1") if cola and cola[0][0] <= self.ahora else None
+        return mock.Mock(receive_raw=receive_raw, filenos=lambda: [0])
 
 
 # --- agmen frame ------------------------------------------------------------------------------------------------
@@ -1799,8 +1841,10 @@ class TestComandos(ConHub):
             self.assertIn("1992 marcos", out)
             self.assertLessEqual(len(veces), 2)
             veces.clear()
-            _, say = self.eco("c", "odom", hasta="nada que lo diga", segundos=3.0, falla=False)
-            self.assertLessEqual(len(veces), 9)
+            t0 = time.monotonic()
+            with mock.patch.object(frames_cmd, "CHANGE_SAY_S", 60.0):      # aunque la máquina vaya cargada y tarde más
+                _, say = self.eco("c", "odom", hasta="nada que lo diga", segundos=3.0, falla=False)
+            self.assertLessEqual(len(veces), 1 + (time.monotonic() - t0) / frames_cmd.TREE_PERIOD_S)
         self.assertEqual(sum("cambió" in x for x in say), 1, say)
 
     def test_uno_que_no_sirve_y_no_para(self):
@@ -1859,19 +1903,61 @@ class TestComandos(ConHub):
         self.assertEqual(len(dicho), frames_cmd.NOTICES_MAX + 1)
         self.assertIn("ya no digo más", dicho[-1])
 
+    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5):
+        """Un FrameEcho de "a" vista desde "r" con el reloj de RelojDeMentira. Devuelve (lo que mostró, [(cuándo, lo que
+        avisó)])."""
+        odom = [(0.02 * i, msgs.Pose()) for i in range(int(segundos / 0.02))]
+        reloj = RelojDeMentira({"/frames": frames, "/odom": odom}, segundos, paron)
+        out, say = [], []
+        with mock.patch.object(frames_cmd, "time", reloj), mock.patch.object(frames_cmd, "select", reloj), \
+                mock.patch.object(pubsub, "RawSubscriber", reloj.suscriptor), \
+                mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma):
+            eco = frames_cmd.FrameEcho("a", "r", 0, out.append, lambda x: say.append((round(reloj.ahora, 1), x)))
+            self.assertEqual(eco.run(reloj), 0)
+        return out, say
+
+    @staticmethod
+    def cambios(desde: float, hasta: float, cada: float = 0.01):
+        """[(cuándo, árbol)]: un /frames que cambia sin parar."""
+        base = [F(name="r"), por_topic("m", "/odom", "r")]
+        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i % 5, 0, 0))]))
+                for i in range(round((hasta - desde) / cada))]
+
+    RESUMEN = r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica"
+
     def test_echo_resume_los_cambios(self):
         """El primero, enseguida; si sigue cambiando, cuántas veces y cada vez más espaciado."""
-        base = [F(name="r"), por_topic("m", "/odom", "r")]
-        self.emitir("/odom", msgs.Pose, msgs.Pose())
-        self.inundar(*(msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i, 0, 0))]) for i in range(5)))
-        with mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", 0.5):
-            out, say = self.eco("a", "r", hasta="nada que lo diga", segundos=5.0, falla=False)
-        self.assertEqual(say[1:2], ["# cambió el árbol de /frames"], say)
-        for x in say[2:]:
-            self.assertRegex(x, r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica")
-        self.assertIn(len(say), (4, 5), say)                    # a los 0.5, 1.5 y 3.5 s
+        out, say = self.eco_de_mentira(self.cambios(0, 5))
+        self.assertEqual(say[1][1], "# cambió el árbol de /frames", say)
+        for _, x in say[2:]:
+            self.assertRegex(x, self.RESUMEN)
+        t0 = say[1][0]
+        self.assertLessEqual(t0, 0.2)
+        self.assertEqual([round(t - t0, 1) for t, _ in say[1:]], [0.0, 0.5, 1.5, 3.5], say)
         self.assertGreater(len(out), 50)                        # y las poses siguen saliendo
-        self.assertFalse(any("NO_DATA" in x for x in say))
+        self.assertFalse(any("NO_DATA" in x for _, x in say))
+
+    def test_echo_parado_no_es_quieto(self):
+        """Este proceso se queda parado (la máquina va cargada) y el árbol nunca dejó de cambiar: sigue el resumen."""
+        for paron in ((0.3, 1.2), (0.6, 2.5), (1.0, 3.0), (1.7, 5.0)):
+            with self.subTest(paron=paron):
+                _, say = self.eco_de_mentira(self.cambios(0, 12), 12.0, paron)
+                self.assertEqual(say[1][1], "# cambió el árbol de /frames", say)
+                self.assertGreater(len(say), 3)
+                for _, x in say[2:]:
+                    self.assertRegex(x, self.RESUMEN)
+
+    def test_echo_vuelve_a_empezar_si_estuvo_quieto(self):
+        """Si de verdad dejó de cambiar un rato, lo siguiente se dice enseguida y la espera vuelve a la de antes. Sigue
+        llegando el mismo árbol cada segundo, como con agmen run."""
+        fijo = self.cambios(0, 1)[-1][1]
+        latidos = [(1.0 + i, fijo) for i in range(8)]
+        _, say = self.eco_de_mentira([*self.cambios(0, 1), *latidos, *self.cambios(9, 11)], 11.0)
+        otra = [(t, x) for t, x in say if t >= 9]
+        self.assertEqual(otra[0][1], "# cambió el árbol de /frames", say)
+        self.assertLess(otra[0][0], 9.2)
+        self.assertRegex(otra[1][1], self.RESUMEN)
+        self.assertEqual(round(otra[1][0] - otra[0][0], 1), 0.5, say)
 
     def test_ctrl_c_mientras_revisa(self):
         """Un árbol enorme se está revisando y llega Ctrl+C: sale con 0, como siempre, y no como si hubiera un error."""

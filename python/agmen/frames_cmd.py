@@ -152,7 +152,9 @@ class TreeFeed:
     una vez y no lo usa mientras el primero siga vivo. Un árbol que no se puede usar no cambia nada: sigue el anterior.
 
     /frames puede llegar más rápido de lo que se revisa: de cada publicador solo se revisa lo más nuevo, y no más de
-    una vez cada TREE_PERIOD_S. self.changes cuenta los que llegaron, también los que no se revisaron."""
+    una vez cada TREE_PERIOD_S. self.changes cuenta los que llegaron, también los que no se revisaron, y self.quiet es el
+    mayor rato que pasó sin cambios antes de uno de ellos: solo cuenta el tiempo en que se miró y no había nada (si este
+    proceso se quedó parado, no se sabe). Quien lee los dos los vuelve a poner en cero."""
 
     def __init__(self, say) -> None:
         from .msgs import FrameTree
@@ -165,6 +167,8 @@ class TreeFeed:
         self.clock = wire.CLOCK_REAL
         self.unusable = False                # ¿llegó algo que no sirve? (ya se dijo por qué)
         self.changes = 0                     # cuántas veces cambió lo que manda quien se usa
+        self.quiet = 0.0                     # y cuánto estuvo quieto antes, en segundos
+        self._changed_at = self._looked_at = 0.0       # cuándo llegó el último cambio; cuándo se miró y no había nada
         self._source, self._heard, self._payload, self._told = None, 0.0, None, set()
         self._new: dict = {}                 # publicador → (sobre, payload, de dónde): lo más nuevo, sin revisar
         self._next: dict = {}                # publicador → cuándo se le puede revisar otro
@@ -201,6 +205,7 @@ class TreeFeed:
                     self._keep(env, payload, got[1])
             if time.monotonic() >= end:
                 return
+        self._looked_at = time.monotonic()
 
     def _keep(self, env, payload, origin: str) -> None:
         source = env.source_id
@@ -210,6 +215,8 @@ class TreeFeed:
             if payload == before:                            # el de siempre, una vez por segundo
                 return
             self.changes += 1
+            self.quiet = max(self.quiet, self._looked_at - self._changed_at)
+            self._changed_at = self._heard
         if source not in self._new and len(self._new) >= SOURCES_MAX:
             del self._new[next(s for s in self._new if s != self._source)]
         self._new[source] = env, payload, origin
@@ -260,6 +267,7 @@ class TreeFeed:
             return False
         if source != self._source:
             self._source, self._heard, self._payload = source, time.monotonic(), bytes(payload)
+            self._changed_at = self._heard
         if self.tree is not None and tree.version == self.version:
             return False
         self.tree, self.version, self.clock = tree, tree.version, env.clock
@@ -601,7 +609,7 @@ class FrameEcho:
         ago = now - self._said
         if not self._changed or ago < (PATH_SAY_S if moved else self._calm):
             return
-        if n <= 1 or ago > 2 * self._calm:                  # llevaba un rato quieto
+        if n <= 1 or ago == math.inf or self.feed.quiet > 2 * self._calm:      # el primero, o llevaba un rato quieto
             self._calm = CHANGE_SAY_S
             self.say("# cambió el árbol de /frames")
         else:
@@ -609,7 +617,7 @@ class FrameEcho:
                 self._calm = min(2 * self._calm, CHANGE_SAY_MAX_S)
             self.say(f"# el árbol de /frames cambió {n} veces en {ago:.0f} s. Mira quién lo publica con agmen topic info "
                      f"/frames")
-        self._changed, self.feed.changes, self._said = False, 0, now
+        self._changed, self.feed.changes, self.feed.quiet, self._said = False, 0, 0.0, now
         if moved:
             self._title()
 

@@ -79,6 +79,7 @@ from pathlib import Path
 from xml.parsers import expat
 
 from . import frames_config
+from ._shell import shell_command
 from .frames_config import Move
 from .run import ConfigError
 
@@ -259,7 +260,8 @@ def _es_xacro(path, line: int) -> ModelError:
     name = Path(path).name
     base = name.split(".")[0] or "robot"
     return ModelError(path, line, "es un xacro, y hay que convertirlo antes a URDF",
-                      f"Conviértelo con: xacro {name} -o {base}.urdf   (viene con ROS; sin ROS: pip install xacro). "
+                      f"Conviértelo con: {shell_command('xacro', name, '-o', base + '.urdf')}   (viene con ROS; "
+                      f"sin ROS: pip install xacro). "
                       f"Luego da ese .urdf como modelo")
 
 
@@ -634,7 +636,7 @@ def _compile(mujoco, path: str, lines, alignfree: bool):
     """(modelo compilado, su MjSpec). Primero sin abrir las mallas, que casi nunca hacen falta: solo importan si MuJoCo
     mueve un cuerpo libre a su centro de masa (align o alignfree), y entonces se compila todo de verdad. Si lo mueve o
     no se ve en lo compilado, no en el XML: con <attach> manda el <compiler> del submodelo."""
-    fix = f"Corrígelo hasta que abra con: python -m mujoco.viewer --mjcf={path}"
+    fix = f"Corrígelo hasta que abra con: {shell_command('python', '-m', 'mujoco.viewer', f'--mjcf={path}')}"
     try:
         spec = mujoco.MjSpec.from_file(path)
         _check_numbers(path, spec, lines)

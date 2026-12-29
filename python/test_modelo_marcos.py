@@ -1093,6 +1093,52 @@ class TestErrores(Caso):
         if Path(por_enlace).read_text(encoding="utf-8") == "el de verdad":           # Windows quita el ".." antes de abrir
             self.assertEqual(corta(por_enlace, str(base)), por_enlace)
 
+    def otro_nombre(self, carpeta: Path) -> str | None:
+        """La misma carpeta con otro nombre: por un enlace; en Windows, con su nombre corto (C:\\Users\\RUNNER~1)."""
+        if os.name == "nt":
+            import ctypes
+
+            corto = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(str(carpeta), corto, 1024) and corto.value != str(carpeta):
+                return corto.value
+        enlace = str(carpeta) + "_enlace"
+        try:
+            os.symlink(carpeta, enlace, target_is_directory=True)
+        except OSError:
+            return None                                              # Windows sin nombres cortos ni permiso para enlaces
+        self.addCleanup(os.unlink, enlace)
+        return enlace
+
+    def test_la_ruta_si_la_carpeta_tiene_otro_nombre(self):
+        """La carpeta actual y la ruta pueden nombrar la misma carpeta de dos maneras: sale la relativa igual."""
+        base = Path(os.path.realpath(self.dir)) / "una carpeta larga"
+        (base / "sim").mkdir(parents=True)
+        (base / "robot").mkdir()
+        malo = base / "sim" / "malo.urdf"
+        malo.write_text("<robot>\n<link name='a'/>\n<link name='a/b'/></robot>", encoding="utf-8")
+        (base / "robot" / "robot.toml").write_text(ROBOT.format("../sim/malo.urdf"), encoding="utf-8")
+        otro = self.otro_nombre(base)
+        if otro is None:
+            self.skipTest("esta computadora no deja darle otro nombre a una carpeta")
+        corta, espera = frames_config._short_from, os.path.join("sim", "malo.urdf")
+        self.assertEqual(corta(str(malo), otro), espera)                                              # así falló en Windows
+        self.assertEqual(corta(os.path.join(otro, "sim", "malo.urdf"), str(base)), espera)
+        self.assertEqual(corta(os.path.join(otro, "sim", "no_existe.xml"), str(base)), os.path.join("sim", "no_existe.xml"))
+        self.assertEqual(corta(os.path.join(otro, "sim", "malo.urdf"), otro), espera)
+        fuera = str(base / "sim" / "malo.urdf")
+        self.assertIn(corta(fuera, os.path.join(otro, "robot")),                                       # no está dentro
+                      (fuera, os.path.relpath(fuera, os.path.join(otro, "robot"))))
+        antes = os.getcwd()
+        self.addCleanup(os.chdir, antes)
+        os.chdir(otro)
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(os.path.join(otro, "robot", "robot.toml"))
+        self.assertIn(f"[robot] model: {espera}:3: ", str(ctx.exception))
+        with self.assertRaises(agmen_model.ModelError) as ctx:
+            agmen_model.load_model(os.path.join(otro, "sim", "malo.urdf"))
+        self.assertTrue(str(ctx.exception).startswith(f"{espera}:3: "), ctx.exception)
+        os.chdir(antes)
+
     def test_modelo_roto(self):
         self.error("", "brazo.urdf:3: ", modelo="<robot>\n<link name='a'/>\n<link name='a/b'/></robot>", linea=3)
         self.error("", "brazo.urdf:2: ", "u0301", linea=3,
