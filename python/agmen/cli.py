@@ -26,32 +26,27 @@ import sys
 import threading
 
 from . import _backend
+from ._signals import SLICE_S, StopEvent
 from ._version import __version__
 
 
 def _wait_for_ctrl_c(stop: threading.Event, got: list | None = None) -> None:
     """Espera a Ctrl+C (o Ctrl+Break, SIGTERM) o a que alguien prenda `stop`. En `got`, si se da,
     queda el número de la señal que llegó."""
+    seen: list = []
+
     def handler(signum, frame):
-        if got is not None and not got:
-            got.append(signum)
-        stop.set()
+        seen.append(signum)   # y nada más: aquí stop.set() podría colgar el programa (ver _signals)
 
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
     if hasattr(signal, "SIGBREAK"):  # Windows
         signal.signal(signal.SIGBREAK, handler)
-    while not stop.wait(0.3):
+    while not seen and not stop.wait(SLICE_S):
         pass
-
-
-def _ctrl_break_like_ctrl_c() -> None:
-    """Windows: Ctrl+Break (CTRL_BREAK_EVENT, lo único que se le puede mandar a un grupo de
-    procesos) llega como SIGBREAK, y Python no le pone manejador: el de la consola termina
-    el proceso en el acto (código 0xC000013A), sin limpiar nada. Con esto Ctrl+Break es lo
-    mismo que Ctrl+C: un KeyboardInterrupt. No hace nada fuera de Windows."""
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    if seen and got is not None and not got:
+        got.append(seen[0])
+    stop.set()
 
 
 # Las señales cuyo manejador cambia agmen run (_CtrlC, _wait_for_ctrl_c); cmd_run deja las de antes al salir.
@@ -59,36 +54,53 @@ _RUN_SIGNALS = tuple(getattr(signal, s) for s in ("SIGINT", "SIGTERM", "SIGBREAK
 
 
 class _CtrlC:
-    """Ctrl+C (en Windows también Ctrl+Break) mientras agmen run arranca, hasta que empieza a
+    """Ctrl+C (o SIGTERM; en Windows también Ctrl+Break) mientras agmen run arranca, hasta que empieza a
     esperar en _wait_for_ctrl_c (RFC 0011, parte 3b; regla 1).
 
     Con catch(), Ctrl+C no corta a la mitad lo que se está haciendo (un nodo recién arrancado
-    que nadie anotó quedaría vivo): se anota en `pressed`, se prende `stop` y cmd_run lo revisa
+    que nadie anotó quedaría vivo): se anota en `pressed` y en `stop`, y cmd_run lo revisa
     entre una fase y otra. Solo lo que puede tardar sin fin y sabe cancelarse (pedir la clave,
     conectarse, los comandos de [robot] before) corre dentro de interruptible(), donde Ctrl+C es
-    el KeyboardInterrupt de siempre. Un segundo Ctrl+C mientras se limpia solo se anota."""
+    el KeyboardInterrupt de siempre, pero una sola vez: un segundo Ctrl+C mientras se limpia (matar
+    el comando de before, despedirse) solo se anota."""
 
-    def __init__(self, stop: threading.Event) -> None:
+    def __init__(self, stop: StopEvent) -> None:
         self.stop = stop
         self.pressed = False
+        self.cut = False     # interruptible() ya lanzó su KeyboardInterrupt
+        self.term = False    # la que llegó primero fue SIGTERM (kill, systemd), no Ctrl+C
 
     def _note(self, signum, frame) -> None:
+        if not self.pressed:
+            self.term = signum == signal.SIGTERM
         self.pressed = True
-        self.stop.set()
+        self.stop.ask()      # nunca stop.set() (ver _signals)
+
+    def _interrupt(self, signum, frame) -> None:
+        if self.cut:         # ya se está limpiando por la primera: cortar eso dejaría procesos vivos
+            return
+        self.cut, self.term = True, signum == signal.SIGTERM
+        raise KeyboardInterrupt
 
     def catch(self) -> None:
-        signal.signal(signal.SIGINT, self._note)
-        if hasattr(signal, "SIGBREAK"):  # Windows
-            signal.signal(signal.SIGBREAK, self._note)
+        for s in _RUN_SIGNALS:   # también SIGTERM: si no, mata a agmen run y deja vivos los nodos ya arrancados
+            signal.signal(s, self._note)
 
     @contextlib.contextmanager
     def interruptible(self):
-        try:   # dentro del try: si Ctrl+C llega recién puesto default_int_handler, el finally pone el que anota
-            signal.signal(signal.SIGINT, signal.default_int_handler)
-            _ctrl_break_like_ctrl_c()
+        self.cut = False
+        try:   # dentro del try: si Ctrl+C llega recién puesto _interrupt, el finally pone el que anota
+            for s in _RUN_SIGNALS:
+                signal.signal(s, self._interrupt)
             if self.pressed:   # se anotó justo antes de entrar: que no se pierda
                 raise KeyboardInterrupt
             yield
+            if self.cut:       # alguien se tragó el KeyboardInterrupt (ej. una biblioteca que lo cambia por otra cosa)
+                raise KeyboardInterrupt
+        except Exception:
+            if self.cut:       # una falla por cortarla a la mitad (ej. MuJoCo a medio cargar) no es un error que contar
+                raise KeyboardInterrupt from None
+            raise
         finally:   # queda una ventana de microsegundos: un Ctrl+C ya aquí dentro, antes de que catch() ponga
             self.catch()   # el que anota, sale como KeyboardInterrupt; en Python no se puede cerrar del todo
 
@@ -103,9 +115,9 @@ def _finish_all(remotes: dict) -> str:
     return " (les avisé a las otras computadoras)" if told else ""
 
 
-def _cancelled(when: str, what: str) -> int:
-    print(f"\nagmen │ cancelado (Ctrl+C) {when}: {what}", file=sys.stderr)
-    return 130
+def _cancelled(when: str, what: str, term: bool = False) -> int:
+    print(f"\nagmen │ cancelado ({'SIGTERM' if term else 'Ctrl+C'}) {when}: {what}", file=sys.stderr)
+    return 143 if term else 130
 
 
 def cmd_run(args) -> int:
@@ -128,10 +140,19 @@ def cmd_run(args) -> int:
 
 
 def _run(args) -> int:
+    stop = StopEvent()
+    ctrl_c = _CtrlC(stop)
+    ctrl_c.catch()   # desde aquí Ctrl+C se revisa entre fases (y corta lo que puede tardar sin fin)
+
+    def cancelled(when: str, what: str) -> int:
+        return _cancelled(when, what, ctrl_c.term)
+
+    def _cancelled_or(code: int, when: str = "antes de arrancar los nodos", what: str = "no arrancó ningún nodo") -> int:
+        """Si Ctrl+C ya se anotó, gana la cancelación (130), aunque además haya salido un error."""
+        return cancelled(when, what) if ctrl_c.pressed else code
+
     from .panel import Panel, Teleop
     from .run import ConfigError, Launcher, joint_names_table, load_config, prepare_hub
-
-    _ctrl_break_like_ctrl_c()   # mientras lee el archivo: Ctrl+Break como Ctrl+C (luego, _CtrlC)
 
     # El perfil (RFC 0011 §3.2): --profile X, --sim (= --profile sim) o, con --play, "replay".
     if args.sim and args.profile not in (None, "sim"):
@@ -148,7 +169,10 @@ def _run(args) -> int:
         profile = "replay"                  # en reproducción no corren los nodos 'real'
 
     try:
-        config = load_config(args.archivo, profile)
+        with ctrl_c.interruptible():   # un modelo grande (o cargar MuJoCo) puede tardar
+            config = load_config(args.archivo, profile)
+    except KeyboardInterrupt:
+        return cancelled(f"mientras leía {args.archivo}", "no arrancó nada")
     except ConfigError as e:
         print(f"error en {args.archivo}: {e}", file=sys.stderr)
         return 2
@@ -158,14 +182,6 @@ def _run(args) -> int:
         print(f"error: el perfil replay es el de --play: agmen run {args.archivo} --play ARCHIVO.mcap",
               file=sys.stderr)
         return 2
-    stop = threading.Event()
-    ctrl_c = _CtrlC(stop)
-    ctrl_c.catch()   # desde aquí Ctrl+C se revisa entre fases (y corta lo que puede tardar sin fin)
-
-    def _cancelled_or(code: int, when: str = "antes de arrancar los nodos", what: str = "no arrancó ningún nodo") -> int:
-        """Si Ctrl+C ya se anotó, gana la cancelación (130), aunque además haya salido un error."""
-        return _cancelled(when, what) if ctrl_c.pressed else code
-
     try:
         if config.hub and any(name == "hub" for name, _ in config.skipped):   # igual en todos los perfiles
             raise ConfigError("hay un nodo llamado 'hub': ese nombre lo usa Agmen para el directorio de topics")
@@ -203,7 +219,7 @@ def _run(args) -> int:
         except KeyboardInterrupt:
             if player is not None:
                 player.stop()
-            return _cancelled("mientras abría la grabación", "no arrancó nada")
+            return cancelled("mientras abría la grabación", "no arrancó nada")
         except (ValueError, OSError) as e:
             if player is not None:
                 player.stop()
@@ -224,7 +240,7 @@ def _run(args) -> int:
             if ctrl_c.pressed:   # mientras consultaba dónde está cada [[machine]] (DNS)
                 if player is not None:
                     player.stop()
-                return _cancelled("antes de conectarme", "no arrancó nada")
+                return cancelled("antes de conectarme", "no arrancó nada")
             try:
                 with ctrl_c.interruptible():
                     remotes, keys = _links_for(config, places, args.archivo)
@@ -233,8 +249,9 @@ def _run(args) -> int:
             except (KeyboardInterrupt, KeyPromptCancelled) as e:   # Ctrl+C o Ctrl+D mientras pedía la clave
                 if player is not None:
                     player.stop()
-                tecla = "Ctrl+D" if isinstance(e, KeyPromptCancelled) else "Ctrl+C"
-                print(f"\nagmen │ cancelado ({tecla}) antes de conectarme: no arrancó nada", file=sys.stderr)
+                if not isinstance(e, KeyPromptCancelled):
+                    return cancelled("antes de conectarme", "no arrancó nada")
+                print("\nagmen │ cancelado (Ctrl+D) antes de conectarme: no arrancó nada", file=sys.stderr)
                 return 130
         if remote:
             if player is not None:
@@ -269,7 +286,7 @@ def _run(args) -> int:
             launcher.printer.close()
             if player is not None:
                 player.stop()
-            return _cancelled("antes de conectarme", "no arrancó nada")
+            return cancelled("antes de conectarme", "no arrancó nada")
         # RFC 0011 parte 4b: con hub, "tablas" y cómo se llama esta computadora para los robots (`desde`).
         desde = None
         if config.hub:
@@ -290,9 +307,7 @@ def _run(args) -> int:
             launcher.printer.close()
             if player is not None:
                 player.stop()
-            print("\nagmen │ cancelado (Ctrl+C) mientras me conectaba con las otras computadoras: les avisé y no "
-                  "arrancó nada", file=sys.stderr)
-            return 130
+            return cancelled("mientras me conectaba con las otras computadoras", "les avisé y no arrancó nada")
         if error:
             launcher.printer.close()
             if player is not None:
@@ -321,7 +336,7 @@ def _run(args) -> int:
         launcher.printer.close()
         if player is not None:
             player.stop()
-        return _cancelled(when, f"no arrancó ningún nodo{told}")
+        return cancelled(when, f"no arrancó ningún nodo{told}")
 
     if ctrl_c.pressed:
         return cancel_before_nodes("antes de arrancar los nodos")
@@ -462,7 +477,7 @@ def _run(args) -> int:
         elif clock_server:
             clock_server.close()
     if ctrl_c.pressed:   # antes de "todo arrancado": lo que alcanzó a arrancar ya se detuvo arriba
-        return _cancelled("mientras arrancaba", "detuve todo lo que alcanzó a arrancar")
+        return cancelled("mientras arrancaba", "detuve todo lo que alcanzó a arrancar")
     return 1 if lost else 0
 
 

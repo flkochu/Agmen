@@ -38,6 +38,7 @@ import weakref
 from dataclasses import dataclass
 
 from . import _backend, _tcp, clock, wire
+from ._signals import StopEvent
 from . import hubproto as hp
 from .pubsub import (
     Publisher,
@@ -266,7 +267,7 @@ class _PureNode:
         self.name = name or node_name()
         self._groups: dict[str, _GroupRt] = {"": _GroupRt("")}
         self._pubs: list[Publisher] = []
-        self._stop = threading.Event()
+        self._stop = StopEvent()
         self._running = False
         self._error: BaseException | None = None
         self._err_lock = threading.Lock()
@@ -403,7 +404,7 @@ class _PureNode:
         old = {}
 
         def handler(signum, frame):
-            self._stop.set()
+            self._stop.ask()   # nunca set(): aquí podría colgar el nodo (ver _signals)
             signal.signal(signum, signal.SIG_DFL)   # un segundo Ctrl+C sí mata al proceso
 
         for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
