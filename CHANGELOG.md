@@ -12,11 +12,55 @@ El bloque 1 del plan salió en la 0.14.0. Del bloque 2 están hechas las plantil
 articulaciones, `[[joints]]` en `robot.toml`, los nombres declarados al hub, las
 ganancias de `[[joints]]` para el driver, la herencia de la lista por el `[[mux]]` y el
 aviso de hub anterior (con el capítulo 19
-del tutorial). Faltan los bloques 3 a 7. El mapeo de los mensajes chicos a Foxglove
+del tutorial). Del bloque 3 están hechos los marcos en `robot.toml`, `/frames`, `/tf` en
+Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Faltan los
+bloques 4 a 7. El mapeo de los mensajes chicos a Foxglove
 pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
 1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
 
 ### Agregado
+- **Marcos de referencia en `robot.toml`** (RFC 0013 §3.6, bloque 3). `[[frame]]` declara
+  cada marco con `name` y, salvo la raíz, `parent`. Un marco es fijo (`xyz` con `rpy_deg`,
+  `quat` u `optical`), lo mueve un topic (`topic`, con un mensaje `Odometry`, `Pose` o
+  `Transform`) o lo mueve una articulación de `[[joints]]` (`joint`, `joint_type` y `axis`).
+  También `hold_ms` y `override = true`. `agmen run` revisa el árbol antes de arrancar: un
+  padre que no existe (con el nombre más parecido), ciclos, un marco declarado dos veces,
+  un `joint` que no está en `[[joints]]` y las claves desconocidas. Un árbol tiene 2000
+  marcos como mucho, y un nombre de marco, 200 caracteres.
+- **`[robot] model`** (RFC 0013 §3.6, D18): `agmen run` lee al arrancar el modelo MJCF
+  (necesita el paquete `mujoco`, el de `agmen[sim]`) o URDF (sin dependencias). Cada cuerpo
+  es un marco; cada articulación dice su eje y su tipo; las cámaras salen con su
+  `<nombre>_optical` y los sensores del modelo, solos. `<mimic>` de URDF se sigue. Un cuerpo
+  que no cabe en "un eje por marco" (una articulación de bola, dos en el mismo cuerpo) queda
+  fuera con un aviso, o es un error si `robot.toml` lo nombra. `agmen frame list` da los
+  `[[frame]]` exactos para copiar.
+- **`/frames`** (`agmen.msgs.FrameTree`, RFC 0013 §3.7): el árbol de marcos. `agmen run` lo
+  publica una vez por segundo, cada vez que cambia y a cada suscriptor nuevo; se graba como
+  cualquier topic. Un `/frames` con un `kind` o un `joint_type` que no existe se rechaza. La
+  `version` cabe en 53 bits, para que Foxglove (JSON) no pierda precisión.
+- **`[[topic]] frame`**: dice en qué marco están medidos los datos de un topic (`/imu` en
+  `imu`). Va una sola vez en `robot.toml`, no en cada mensaje.
+- **`agmen frame list [archivo] [--profile]`, `agmen frame echo ORIGEN DESTINO` y `agmen frame
+  publish [archivo]`**: el árbol (de `/frames` o de un `robot.toml`), la pose de un marco vista
+  desde otro, en vivo y con su edad, y `/frames` sin `agmen run`.
+- **Foxglove recibe el canal `/tf`** (`foxglove.FrameTransforms`) con los marcos, y `/odom`
+  como `foxglove.Odometry`. Un marco malo queda fuera con lo que cuelga de él; un árbol
+  ilegible se rechaza entero y sigue valiendo el anterior. Lo comprobó el cliente oficial de
+  Foxglove (`scripts/foxglove_check.py`).
+- **La laptop y el robot comparan sus marcos al conectarse** (`marcos` en `sesion`, y
+  `marcos: 1` en `sesion_ok`). Si no son iguales, `agmen run` no arranca y dice en qué marco
+  difieren. Con una versión anterior, la sesión abre y el lado nuevo avisa una vez.
+- **`agmen run --play` compara las articulaciones por topic** con las de la grabación. Si el
+  orden o el número no coinciden, no arranca y dice las dos listas y qué hacer (con
+  `--play-topic`, sin `/frames`, se usa el árbol de `robot.toml`). Si el `/frames` de la
+  grabación difiere del de hoy, lo avisa.
+- **Los nombres de articulación aceptan `:`** (`robot0:slide0`), para los modelos que los
+  usan. Un hub anterior a 0.15.0 los rechaza (ver PROTOCOLO, `names`).
+- **Mensajes estándar `Frame`, `FrameKind`, `JointType`, `JointGroup`, `TopicFrame` y
+  `FrameTree`** en `agmen/msgs.agmen` (ver "Cambiado" sobre sus nombres).
+- **Capítulo 20 del tutorial** (`docs/tutorial/20-marcos.md`) con el robot
+  `examples/tutorial/robot_marcos.toml`: el mismo robot del capítulo 17, con su modelo y sus
+  marcos.
 - **El `[[mux]]` hereda la lista de `[[joints]]`** (RFC 0013 D6 = d). Si la salida del
   mux es el `command` de un `[[joints]]`, el mux declara su lista al hub en la salida y
   en cada entrada que es un topic. Cadenas de mux también heredan. `agmen run` lo dice al
@@ -112,6 +156,21 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   laptop, hay que volver a correr `agmen run`, porque solo lo lee al arrancar.
 
 ### Cambiado
+- **Ahora son error, en `robot.toml`, valores que antes cargaban**: `before = ""` (ahora
+  `before` es una lista de comandos), `[web] http = 8080` (un número; `http` es un texto con
+  su puerto, también con `enabled = false`), y `name = 1.5` en una entrada de `[[mux.input]]`
+  (un nombre es un texto). Cada error dice cómo escribirlo.
+- **Los nombres `Frame`, `FrameKind`, `JointType`, `JointGroup`, `TopicFrame` y `FrameTree`
+  quedan ocupados** al importar `agmen/msgs.agmen`. Un `.agmen` que importa ese archivo y
+  define uno de esos nombres da error con las dos salidas: usar el de Agmen, o cambiarle el
+  nombre (cambiarlo cambia su `schema_id`).
+- **Un topic que mueve un marco no lleva `frame`**: `[[topic]] name = "/odom"` con `frame`,
+  aunque coincida con el del marco, es un error que pide quitarlo.
+- **Un `[[frame]]` que contradice al modelo es un error** sin `override = true`. Con
+  `override`, lo que no se escribe (`xyz`, `rpy_deg`) se toma del modelo.
+- **Las conexiones WebSocket del panel y de Foxglove aceptan hasta 128 KiB por mensaje** (antes,
+  1 MiB), y los POST al panel, lo mismo. Un mensaje más grande cierra la conexión con el código
+  1009 y dice cuánto medía.
 - **El rechazo del hub por tipo dice en qué cambia la forma**: en vez de solo los
   dos `schema_id`, muestra los dos esquemas alrededor del campo que cambia, por
   ejemplo `JointState{f32[4] position;…}` contra `JointState{f32[2] position;…}`.
@@ -137,6 +196,10 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
+  decía `no es TOML válido`.
+- **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía
+  `'utf-8' codec can't decode byte 0xff`.
 - **Un nodo del robot con un nombre de más de 64 caracteres, o con un carácter que no se
   ve, nunca arrancaba en un robot de dos computadoras.** El agente cortaba a 64 caracteres
   el nombre que le mandaba la laptop y le cambiaba los caracteres que no se ven, así que no
