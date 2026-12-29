@@ -911,9 +911,11 @@ class _MjcfReader:
         elif len(joints) > 1:
             which = ", ".join(_q(self.name("joint", j) or "sin nombre") for j in joints)
             tables = self.chain(name, parent, fixed, joints, file, line)
+            ball = any(int(m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL for j in joints)
             fix = ("o decláralo en robot.toml con un [[frame]] por articulación" if tables else
-                   f"o e{_write_frame(name, parent)[1:]}. Con sus articulaciones solo se puede si todas tienen name y "
-                   f"ninguna es de bola")
+                   "o muévelo con un [[frame]] con topic en robot.toml: con sus articulaciones no se puede, porque una es "
+                   "de bola" if ball else
+                   "o ponle name a cada <joint> y agrégalos a [[joints]] de robot.toml")
             frame = _unsupported(name, parent, f"el cuerpo tiene {len(joints)} articulaciones ({which}), y un marco se "
                                  f"mueve con una sola. Usa un cuerpo por articulación en el modelo, {fix}", file, line,
                                  steps, tables=tables)
@@ -929,7 +931,7 @@ class _MjcfReader:
                                 f"eje. {_write_frame(name, parent)}", file, line, steps)
         if not joint:
             return _unsupported(name, parent, "su articulación no tiene nombre, y el estado de las articulaciones se busca "
-                                f"por nombre. {_write_frame(name, parent)}; o ponle name a ese <joint> en el modelo",
+                                "por nombre. En el modelo, ponle name a ese <joint>, y agrégalo a [[joints]] de robot.toml",
                                 file, line, steps)
         joint_type, axis, pos, back = self.motion(j, file, line)
         if any(pos):

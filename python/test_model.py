@@ -841,7 +841,12 @@ class TestMJCF(Base):
                          [("cuerpos", "2"), ("cámaras", "1"), ("sites", "1")])
 
     def test_articulacion_sin_nombre(self):
-        self.problema(self.leer(self.cuerpo("<joint/>")), "b", "su articulación no tiene nombre")
+        # Fijarlo a mano llevaría a otro aviso: lo que se pide es el nombre
+        for dentro, partes in (("<joint/>", ("su articulación no tiene nombre", "ponle name a ese <joint>", "[[joints]]")),
+                               ('<joint name="x"/><joint axis="0 1 0"/>', ("'sin nombre'", "ponle name a cada <joint>", "[[joints]]")),
+                               ('<joint name="x" type="slide"/><joint type="ball"/>', ("una es de bola", "con topic"))):
+            f = self.problema(self.leer(self.cuerpo(dentro)), "b", *partes)
+            self.assertNotIn("override", f.problem)
 
     def test_nombres_repetidos(self):
         """Un cuerpo, una cámara y un site que se llaman igual: el cuerpo se queda el nombre, y se dice."""
