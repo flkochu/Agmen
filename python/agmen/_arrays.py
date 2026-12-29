@@ -90,6 +90,9 @@ def _time(timestamp, what: str) -> int:
     """El timestamp de un mensaje: si no lo dan, la hora de Agmen."""
     if timestamp is None:
         return wire.now_ns()
+    if schema.is_masked(timestamp):        # operator.index daría lo que tapa la máscara
+        raise wire.WireError(f"{what}: timestamp trae una máscara (np.ma): pon la hora en un entero, o no lo des y lleva "
+                             f"la hora de Agmen")
     try:
         return operator.index(timestamp)
     except TypeError:
@@ -100,6 +103,8 @@ def _time(timestamp, what: str) -> int:
 
 def _whole(value, what: str) -> int:
     """`value` como entero de Python (un numpy.uint32 daría la vuelta al sumarlo)."""
+    if schema.is_masked(value):            # operator.index daría lo que tapa la máscara
+        raise wire.WireError(f"{what} trae una máscara (np.ma): debe ser un entero")
     try:
         return operator.index(value)
     except TypeError:
@@ -581,6 +586,8 @@ def trajectory_check(self) -> None:
                              "su grupo de [[joints]]")
     times = self.time_from_start
     _no_mask(times, "JointTrajectory: time_from_start", _fill_gone)
+    if schema.is_masked(self.timestamp):
+        _whole(self.timestamp, "JointTrajectory: timestamp")
     try:
         T = len(times)
         start = max(operator.index(self.timestamp), 0)

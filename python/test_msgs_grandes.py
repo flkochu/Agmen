@@ -242,6 +242,7 @@ class TestTrayectoria(unittest.TestCase):
             mascara = np.ma.array([[1.0]], mask=[[True]])
             self.assertIn("positions: llegó un arreglo con máscara", error(mascara))
             self.assertIn("effort: llegó un arreglo con máscara", error(np.ones((1, 1)), effort=mascara))
+            self.assertIn("timestamp trae una máscara", error(np.ones((1, 1)), timestamp=np.ma.array(5, mask=True)))
             self.assertEqual(error(np.array([[1.0, 3.4e38]])), "")
             self.assertEqual(error(np.array([[1, 2]])), "")
 
@@ -590,6 +591,7 @@ class TestGrid(ConNumpy):
                 ("de tipo UNKNOWN", {"fields": [PackedElementField("v")]}),
                 ("se enciman", {"fields": [PackedElementField("v", 0, N.FLOAT32), PackedElementField("w", 2, N.INT8)]}),
                 ("column_count es None: debe ser un entero", {"column_count": None}),
+                ("row_stride trae una máscara", {"row_stride": np.ma.array(12, mask=True)}),
                 ("row_stride es '12': debe ser un entero", {"row_stride": "12"}),
                 ("cell_stride es None: debe ser un entero", {"cell_stride": None}),
                 ("mide 17179869180", {"column_count": np.uint32(2**32 - 1), "cell_stride": np.uint32(4)}),
@@ -784,6 +786,7 @@ class TestDesdeUnAgmen(ConNumpy):
                   lambda t: JointTrajectory.from_array([[1.0]], [0], "b", timestamp=t),
                   lambda t: msgs.Imagen.from_array(np.zeros((1, 1), "u1"), timestamp=t)):
             for malo in (1767000000.5, "5", np.float64(1.0)):
+                self.falla("timestamp trae una máscara", f, np.ma.array(5, mask=True))
                 self.falla(f"timestamp es {malo!r}: son nanosegundos, en un entero. La hora de Agmen es "
                            f"agmen.clock.now_ns()", f, malo)
 
