@@ -1097,6 +1097,74 @@ def numeros_raros():
     yield c.pide("base_link", "odom", s(0.005)).pide("base_link", "odom", s(1.495))
 
 
+def lo_que_nadie_miraba():
+    """Lo que encontró el módulo de JavaScript (python/test_panel_js.py) y ningún caso probaba."""
+    for hold in (0, 5000):
+        odom = {"frames": [marco("odom"), marco("base", "odom", topic="/odom", hold_ms=hold)]}
+        c = Caso(f"en una grabación, volver a empezar borra las marcas de cambio de dueño, hold_ms {hold}", odom, grabacion=True)
+        c.escucha("base", "odom")
+        for t, quien in ((0, 1), (2, 1), (9, 2), (1, 2), (4, 2)):    # la marca queda en 2 s, que después es otra hora
+            c.muestra("/odom", s(t), pose(t), source=quien)
+        yield c.pide("base", "odom", s(2.5)) if hold else c.pide("base", "odom", s(2.5), reason="NO_DATA", text="entre t = 1.000 s y "
+            "t = 4.000 s no llegó nada que sirva de /odom (3.0 s): no se sabe dónde estuvo base en t = 2.500 s. Si cambia despacio, "
+            "ponle hold_ms = 3000 o más en su [[frame]]")
+
+    c = Caso("50 s a 100 Hz: el historial se recorta muchas veces, y cada hora sigue con su pose", ROBOT).escucha("FR_hip", "odom")
+    rng, n = random.Random(11), 23                           # cada pose dura 23 muestras
+    for i in range(220):
+        t = s(i * n * 0.01)
+        c.muestra("/odom", t, numeros(rng, 3, 9) + cuaternion_al_azar(rng), repeat=n, every=s(0.01))
+        c.muestra("/patas/estado", t, numeros(rng, 2, 3), repeat=n, every=s(0.01))
+        if i % 11 == 10:
+            fin = s((i * n + n - 1) * 0.01)
+            c.pide("FR_hip", "odom", fin - rng.randrange(s(10))).pide("FR_hip", "odom", t - rng.randrange(s(0.01)))
+    yield c.pide("FR_hip", "odom", fin - s(10)).pide("FR_hip", "odom", fin - s(10) - 1, reason="TOO_OLD")
+
+    c = Caso("a un marco sostenido se le pregunta por el futuro", {"frames": [marco("odom"), marco("base", "odom", topic="/odom",
+                                                                                                   hold_ms=3000)]})
+    c.escucha("base", "odom").muestra("/odom", s(9.9), pose(1)).muestra("/odom", s(10), pose(2)).pide("base", "odom", s(12), s(12))
+    yield c.pide("base", "odom", s(14), s(12), s(12), reason="NOT_YET", text="odom → base: pediste t = 14.000 s y lo último de /odom es "
+                 "de 10.000 s (llega a 10 Hz y su hold_ms, 3000, ya pasó). Ese instante es 2.0 s después de ahora")
+
+    for grabada in (False, True):
+        c = Caso("un hueco de más de 10 s: hold_ms no es para eso" + (", en una grabación" if grabada else ""), ROBOT,
+                 grabacion=grabada).escucha("base_link", "odom").muestra("/odom", s(1), pose(0)).muestra("/odom", s(11) + 1, pose(1))
+        c.pide("base_link", "odom", s(6), reason="NO_DATA", text="entre t = 1.000 s y t = 11.000 s no llegó nada que sirva de /odom "
+               "(10.0 s): no se sabe dónde estuvo base_link en t = 6.000 s")
+        c = c.muestra("/odom", s(21) + 1, pose(2))           # 10 s justos sí
+        yield c.pide("base_link", "odom", s(16), reason="NO_DATA", text="entre t = 11.000 s y t = 21.000 s no llegó nada que sirva de "
+                     "/odom (10.0 s): no se sabe dónde estuvo base_link en t = 16.000 s. Si cambia despacio, ponle hold_ms = 10000 o "
+                     "más en su [[frame]]")
+
+    for nombres in (("abce", "abcf"), ("abcf", "abce")):
+        yield Caso(f"dos nombres igual de parecidos, {' y '.join(nombres)}: el último en orden alfabético", {
+            "frames": [marco(x) for x in nombres]}).pide("abcd", "abce", 0, reason="UNKNOWN_FRAME",
+                                                         text="'abcd' no está en /frames. ¿Quisiste decir 'abcf'?")
+
+    # Las horas salen de las cifras del entero: un double de 2026, en segundos, ya no distingue 100 ns
+    hoy = 1_790_000_000_123_456_789
+    c = Caso("dos horas de 2026 a 37 ns una de otra se escriben distintas", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", hoy, pose(1)).pide("base_link", "odom", hoy + 37, reason="NOT_YET", text="odom → base_link: pediste t = "
+        "1790000000.123456826 s y lo último de /odom es de 1790000000.123456789 s" + ESPERA)
+    c.pide("base_link", "odom", hoy - 200, reason="TOO_OLD", text="pediste t = 1790000000.123456589 s y lo primero que tengo de "
+           "/odom es de 1790000000.123456789 s: empecé a escucharlo después")
+    c.pide("base_link", "odom", hoy + 1500, reason="NOT_YET", text="odom → base_link: pediste t = 1790000000.123458 s y lo último de "
+           "/odom es de 1790000000.123457 s" + ESPERA)
+    yield c.pide("base_link", "odom", hoy + s(0.9999), reason="NOT_YET", text="odom → base_link: pediste t = 1790000001.123 s y lo "
+                 "último de /odom es de 1790000000.123 s" + ESPERA)
+    c = Caso("las horas antes de 1970 y las que redondean al segundo siguiente", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", -hoy, pose(1)).pide("base_link", "odom", 37 - hoy, reason="NOT_YET", text="odom → base_link: pediste t = "
+        "-1790000000.123456752 s y lo último de /odom es de -1790000000.123456789 s" + ESPERA)
+    c.muestra("/odom", s(1_790_000_000) - 400_000, pose(1))
+    yield c.pide("base_link", "odom", s(1_790_000_000) + 1_000_000, reason="NOT_YET", starts="odom → base_link: pediste t = "
+                 "1790000000.001 s y lo último de /odom es de 1790000000.000 s")
+    # En las chicas, a la mitad exacta decide el double, como siempre: 0.0025 es un poco más que su mitad, y 0.0625 no
+    for atras, dice in ((2_500_000, "0.003"), (62_500_000, "0.062")):
+        c = Caso(f"redondear {atras} ns", ROBOT).escucha("base_link", "odom").muestra("/odom", s(1), pose(1))
+        yield c.muestra("/odom", s(1) - atras, pose(1)).paso(said=[f"⚠ /odom trae muestras en desorden (una de {dice} s antes que la "
+                                                                   f"última)" + SIGUE])
+
+
 def grabacion():
     c = Caso("una grabación", ROBOT, grabacion=True).escucha("base_link", "odom").escucha("odom", "map")
     c.paso(note="missing", topic="/localizacion")
@@ -1146,6 +1214,7 @@ def casos():
     yield from interpolar()
     yield from sostenidos()
     yield from numeros_raros()
+    yield from lo_que_nadie_miraba()
     yield from map(uno_al_azar, range(12))
 
 

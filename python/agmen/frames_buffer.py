@@ -94,7 +94,12 @@ LATEST = _Latest()
 
 
 def seconds(ns: int, digits: int = 3) -> str:
-    return f"{ns / SEC:.{digits}f} s"
+    """"12.345 s". Una hora de hoy sale de las cifras del entero: un double de 2026, en segundos, ya no distingue 100 ns, y
+    dos horas distintas se escribirían iguales. Hasta 26 días el double alcanza."""
+    if abs(ns) < 1 << 51:
+        return f"{ns / SEC:.{digits}f} s"
+    whole, rest = divmod(round(abs(ns), digits - 9), SEC)
+    return f"{'-' if ns < 0 else ''}{whole}.{rest:09d}"[:digits - 9 or None] + " s"
 
 
 def _digits(gap: int) -> int:
