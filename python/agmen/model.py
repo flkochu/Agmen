@@ -134,6 +134,10 @@ class Joint:
     frame: str                                        # el marco que mueve ("" si su cuerpo no tiene nombre)
     file: str = ""
     line: int = 0
+    # Por dónde pasa el eje, visto desde el marco, en cero. Si no es 0, un marco solo no la puede seguir, porque gira en su
+    # origen; y tables son los [[frame]] que sí pueden ("" si no se pueden escribir)
+    point: tuple[float, float, float] = _CERO
+    tables: str = ""
 
 
 @dataclass(frozen=True)
@@ -725,6 +729,7 @@ class _MjcfReader:
         self.taken: dict[str, str] = {}                 # nombre del marco → de qué clase es
         # por cuerpo: el marco del que cuelga lo suyo, dónde está visto desde ese marco, y por qué no se sabe
         self.anchor: list[tuple[str, tuple, str]] = []
+        self.tables_of: dict[int, str] = {}             # cuerpo que no cabe → sus [[frame]] exactos
         self.lines = lines
         self.names = {self.name(tag, i) for tag, n in (("body", m.nbody), ("camera", m.ncam), ("site", m.nsite))
                       for i in range(n)}
@@ -775,9 +780,14 @@ class _MjcfReader:
         for i in range(m.nbody):
             self.body(i)
         one_number = (self.mj.mjtJoint.mjJNT_HINGE, self.mj.mjtJoint.mjJNT_SLIDE)
-        joints = [Joint(self.name("joint", j), self.joint_type(j), self.body_axis(j),
-                        self.name("body", int(m.jnt_bodyid[j])), *self.where("body", int(m.jnt_bodyid[j])))
-                  for j in range(m.njnt) if int(m.jnt_type[j]) in one_number and self.name("joint", j)]
+        joints = []
+        for j in range(m.njnt):
+            if int(m.jnt_type[j]) in one_number and self.name("joint", j):
+                body = int(m.jnt_bodyid[j])
+                where = self.where("body", body)
+                axis, point = self.seen(j, *where)
+                joints.append(Joint(self.name("joint", j), self.joint_type(j), axis, self.name("body", body), *where, point,
+                                    self.tables_of.get(body, "") if any(point) else ""))
         kinds = {int(self.mj.mjtJoint.mjJNT_BALL): "ball", int(self.mj.mjtJoint.mjJNT_FREE): "free"}
         others = [Joint(self.name("joint", j), kinds[int(m.jnt_type[j])], None, self.name("body", int(m.jnt_bodyid[j])),
                         *self.where("body", int(m.jnt_bodyid[j])))
@@ -807,16 +817,20 @@ class _MjcfReader:
     def axis(self, j: int) -> tuple[float, float, float]:
         return tuple(float(v) + 0.0 for v in self.m.jnt_axis[j])
 
-    def body_axis(self, j: int) -> tuple[float, float, float]:
-        """El eje, en los ejes del cuerpo con sus articulaciones en cero. Solo cambia si el cuerpo tiene después otra que
-        gira y lleva ref: en MuJoCo se aplican en orden, y cada eje se mide antes de las que siguen."""
-        m, axis = self.m, self.axis(j)
-        for k in range(j + 1, m.njnt):
-            if int(m.jnt_bodyid[k]) != int(m.jnt_bodyid[j]):
-                break
-            if int(m.jnt_type[k]) == self.mj.mjtJoint.mjJNT_HINGE and (ref := float(m.qpos0[m.jnt_qposadr[k]])):
-                axis = tuple(v + 0.0 for v in _rotate(_turn(self.axis(k), ref), axis))
-        return axis
+    def seen(self, j: int, file: str, line: int):
+        """(eje, punto por el que pasa) en los ejes del cuerpo con sus articulaciones en cero; el punto es 0 si un marco,
+        que gira en su origen, la puede seguir. En MuJoCo se aplican en orden: lo que siga en el mismo cuerpo, si lleva
+        ref, mueve al cuerpo respecto a este eje."""
+        m, body = self.m, int(self.m.jnt_bodyid[j])
+        joint_type, axis, pos, _ = self.motion(j, file, line)
+        after = range(j + 1, int(m.body_jntadr[body]) + int(m.body_jntnum[body]))
+        t, q = self.rest((_CERO, _SIN_GIRO), after, file, line)
+        back = (-q[0], -q[1], -q[2], q[3])
+        axis = tuple(v + 0.0 for v in _rotate(back, axis))
+        point = _rotate(back, tuple(p - d for p, d in zip(pos, t)))
+        along = sum(p * a for p, a in zip(point, axis))
+        point = tuple(p - along * a + 0.0 for p, a in zip(point, axis))
+        return axis, _CERO if joint_type == PRISMATIC or math.hypot(*point) <= _FUERA_DEL_EJE else point
 
     def camera_mode(self, i: int) -> str:
         return self.mj.mjtCamLight(int(self.m.cam_mode[i])).name.removeprefix("mjCAMLIGHT_").lower()
@@ -921,7 +935,7 @@ class _MjcfReader:
 
     def chain(self, name: str, parent: str, fixed, joints, file: str, line: int) -> str:
         """Qué escribir en robot.toml para un cuerpo que un solo marco no puede seguir: los [[frame]] exactos, uno por
-        articulación, y el cuerpo fijo al último si ese no gira en su origen."""
+        articulación, y el cuerpo fijo al último si ese no gira en su origen. Las apunta en tables_of."""
         if any(not self.name("joint", j) or int(self.m.jnt_type[j]) == self.mj.mjtJoint.mjJNT_BALL for j in joints):
             return (f"e{_write_frame(name, parent)[1:]}. Con sus articulaciones solo se puede si todas tienen name y "
                     f"ninguna es de bola")
@@ -936,7 +950,8 @@ class _MjcfReader:
             parent, fixed = new, (tuple(-v + 0.0 for v in pos), _SIN_GIRO)
         if parent != name:
             tables.append(_frame_table(name, parent, fixed))
-        return "escribe en robot.toml, con sus articulaciones en [[joints]]:\n\n" + "\n\n".join(tables) + "\n"
+        self.tables_of[int(self.m.jnt_bodyid[joints[0]])] = text = "\n\n".join(tables) + "\n"
+        return f"escribe en robot.toml, con sus articulaciones en [[joints]]:\n\n{text}"
 
 
 def _named_lines(path: str) -> tuple[dict[tuple[str, str], tuple[str, int]], bool, bool]:

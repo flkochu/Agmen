@@ -476,6 +476,27 @@ def _degrees(q) -> tuple:
     return tuple(round(v, 4) + 0.0 for v in rpy_deg(q))
 
 
+def _off_origin(f: FrameConfig, source: Model) -> str:
+    """Un [[frame]] con la articulación que mueve a su cuerpo en el modelo, y que no gira en su origen: un marco solo no la
+    puede seguir (§5.2). ConfigError con los [[frame]] que sí; con override, el aviso ("" si no pasa)."""
+    joint = next((j for j in source.joint_info if j.name == f.joint and j.frame == f.name and any(j.point)), None)
+    if joint is None:
+        return ""
+    name, on = _q(f.name), "agrega override = true"
+    text = (f"{f.place}el marco {name} dice joint = \"{_clip(f.joint, 80)}\", y en el modelo del robot "
+            f"({_place(joint.file, joint.line)[:-2]}) esa articulación no gira en el origen de {name}: pasa por "
+            f"{_numbers_text(joint.point)}, visto desde él. Un marco solo gira en su origen, y al moverse quedaría en otro "
+            f"lugar")
+    if f.override:
+        return (f"{text}. Vale lo de robot.toml, porque dice override = true; si no era a propósito, quítalo, y el error te "
+                f"da los [[frame]] exactos")
+    if not joint.tables:
+        raise ConfigError(f"{text}. Muévelo con topic; o, en el modelo, pon el origen del cuerpo en la articulación. Si de "
+                          f"verdad es así, {on}")
+    raise ConfigError(f"{text}. Cambia este [[frame]] por estos, con sus articulaciones en [[joints]]:\n\n{joint.tables}\n"
+                      f"Si de verdad es así, {on} al tuyo")
+
+
 def _is_out(f: FrameConfig, model: dict[str, FrameConfig], here: Iterable[set[str]]) -> bool:
     """¿En algún perfil el modelo dejó fuera al marco que `f` declara? No cabe, o cuelga de uno que no cabe y que nadie
     declara ahí. `here`: los nombres de los [[frame]] de cada perfil en que corre `f`."""
@@ -669,11 +690,12 @@ def check_frames(declared: Sequence[FrameConfig], profile: str, known: Iterable[
     names = in_model | {f.name for f in declared}
     known = tuple(known)
     here = {x: {f.name for f in frames_of(declared, x)} for x in (profile, *known)}
+    changed = [(f, _off_origin(f, source)) for f in declared if f.kind == "joint" and source is not None]
     for f in declared:
         if f.override or (f.kind == "joint" and f.name in by_name and
                           _is_out(f, by_name, (n for x, n in here.items() if _runs_in(f.profiles, x)))):
             _inherit(f, by_name, names, source)
-    changed = [(f, _complete(f, by_name, source)) for f in declared if f.kind == "joint"]
+    changed += [(f, _complete(f, by_name, source)) for f in declared if f.kind == "joint"]
     for x in (profile, *(p for p in known if p != profile)):
         tree = _Tree(declared, model, joints, topics, places, x, profile, source)
         tree.check()

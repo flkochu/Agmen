@@ -571,6 +571,36 @@ class TestCorregirElModelo(Caso):
         self.error(grupo_de("g") + tabla("b", "world", joint="g", axis=[0, 0, 1]), "no dice xyz ni rpy_deg", "no dice dónde está",
                    modelo=perdido, nombre="m.xml")
 
+    @con_mujoco
+    def test_articulacion_que_no_gira_en_el_origen(self):
+        """Un marco solo gira en su origen: al moverse se apartaría de MuJoCo. Es un error con las tablas exactas, y con
+        override, un aviso. También si la aparta el ref de una deslizante que va después."""
+        cuerpo = ('<mujoco><worldbody><body name="b" pos="1 0 0" euler="0 20 0">{}<geom size=".1"/></body></worldbody></mujoco>')
+        for nombres, dentro, punto in (
+                ("j", '<joint name="j" axis="0 0 1" pos="0.5 0 0"/>', "[0.5, 0, 0]"),
+                ("jk", '<joint name="j" axis="0 0 1"/><joint name="k" type="slide" axis="1 0 0" ref=".3"/>', "[0.3, 0, 0]")):
+            for campos in ({}, {"xyz": [1, 0, 0], "rpy_deg": [0, 20, 0], "axis": [0, 0, 1]}):
+                with self.subTest(punto, campos=campos):
+                    texto, grupo = cuerpo.format(dentro), grupo_de(*nombres)
+                    suyo = tabla("b", "world", joint="j", **campos)
+                    e = self.error(grupo + suyo, "'b' dice joint = \"j\"", "m.xml:1) esa articulación no gira en el origen de 'b'",
+                                   f"pasa por {punto}", "override = true", modelo=texto, nombre="m.xml",
+                                   linea=linea(grupo + suyo, 'joint = "j"', "m.xml"))
+                    tablas = grupo + "\n" + e[e.index("  [[frame]]"):e.index("Si de verdad")]
+                    self.assertEqual(self.cargar(texto, tablas, "m.xml").warnings, [])
+                    TestContraMuJoCo.comparar(self, texto, tablas, "m.xml", "world", veces=5)
+                    avisos = self.cargar(texto, grupo + suyo + "override = true\n", "m.xml").warnings
+                    self.assertEqual(sum(punto in a and "Vale lo de robot.toml" in a for a in avisos), 1)
+        # Sobre su eje, o si la que va después no lleva ref, un marco sí la puede seguir
+        for dentro in ('<joint name="j" axis="0 0 1" pos="0 0 .5"/><joint name="k" axis="1 0 0"/>',
+                       '<joint name="j" axis="0 0 1"/><joint name="k" type="slide" axis="1 0 0"/>'):
+            suyo = grupo_de("j") + tabla("b", "world", joint="j")
+            self.assertEqual(self.cargar(cuerpo.format(dentro), suyo, "m.xml").warnings, [])
+            TestContraMuJoCo.comparar(self, cuerpo.format(dentro), suyo, "m.xml", "world", veces=5)
+        # Con una sin nombre no hay tablas que dar
+        self.error(grupo_de("j") + tabla("b", "world", joint="j"), "no gira en el origen", "Muévelo con topic", nombre="m.xml",
+                   modelo=cuerpo.format('<joint name="j" axis="0 0 1" pos="0.5 0 0"/><joint axis="1 0 0"/>'))
+
     def test_mimic_con_offset(self):
         """Con offset, 'su líder en cero' y 'la suya en cero' no son la misma postura: vale la de la articulación escrita."""
         for multiplier in (1, -1, 2):
