@@ -1,0 +1,438 @@
+// Los marcos en C++ (<agmen/frames.hpp>, RFC 0013 §3.8), sin red: los casos que comparten Python, C++ y JavaScript
+// (tests/vectors/marcos_consulta.json; el formato está en tests/vectors/generar_marcos.py), con sus motivos y sus textos
+// palabra por palabra; los tramos de una grabación; y qué se usa de un /frames que pudo mandar cualquiera
+// (tests/vectors/marcos_arbol.json).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <agmen/frames.hpp>
+
+#include "frames_buffer.hpp"
+#include "frames_tree.hpp"
+#include "json.hpp"
+
+#if !defined(AGMEN_MARCOS_FILE) || !defined(AGMEN_ARBOL_FILE)
+#error "CMake debe definir AGMEN_MARCOS_FILE y AGMEN_ARBOL_FILE"
+#endif
+
+namespace {
+
+namespace fr = agmen::frames;
+namespace m = agmen::msgs;
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                 \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            std::fprintf(stderr, "  FALLA %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++g_failures;                                                           \
+        }                                                                           \
+    } while (0)
+
+void fail(const std::string& where, const std::string& got, const std::string& want) {
+    std::fprintf(stderr, "  FALLA %s:\n    salió    %s\n    esperado %s\n", where.c_str(), got.c_str(), want.c_str());
+    ++g_failures;
+}
+
+void equal(const std::string& where, const std::string& got, const std::string& want) {
+    if (got != want) fail(where, got, want);
+}
+
+double number(const json::Value& v) {
+    if (v.kind == json::Value::Kind::Null) return std::numeric_limits<double>::quiet_NaN();
+    if (v.kind == json::Value::Kind::Text) return v.text == "inf" ? std::numeric_limits<double>::infinity() : std::stod(v.text);
+    return v.number;
+}
+
+std::int64_t ns(const json::Value& v) {
+    return v.kind == json::Value::Kind::Text ? std::stoll(v.text) : static_cast<std::int64_t>(v.number);
+}
+
+std::optional<std::int64_t> maybe_ns(const json::Value* v) {
+    return v == nullptr || v->kind == json::Value::Kind::Null ? std::nullopt : std::optional(ns(*v));
+}
+
+std::string text_or(const json::Value& v, std::string_view key) { return v.has(key) ? v[key].text : std::string(); }
+
+std::vector<double> numbers(const json::Value& v) {
+    std::vector<double> out;
+    for (const auto& x : v.items) out.push_back(number(x));
+    return out;
+}
+
+m::Vector3 vector3(const std::vector<double>& v) { return {v.at(0), v.at(1), v.at(2)}; }
+m::Quaternion quaternion(const std::vector<double>& v, std::size_t i = 0) { return {v.at(i), v.at(i + 1), v.at(i + 2), v.at(i + 3)}; }
+
+std::vector<float> floats(const json::Value& v) {
+    std::vector<float> out;
+    for (const double x : numbers(v)) out.push_back(static_cast<float>(x));
+    return out;
+}
+
+m::FrameTree tree(const json::Value& d) {
+    m::FrameTree out;
+    out.robot = "r", out.profile = "real";
+    for (const auto& f : d["frames"].items) {
+        m::Frame x;
+        x.name = f["name"].text, x.parent = text_or(f, "parent"), x.topic = text_or(f, "topic"), x.joint = text_or(f, "joint");
+        x.kind = static_cast<m::FrameKind>(ns(f["kind"]));
+        if (f.has("translation")) x.translation = vector3(numbers(f["translation"]));
+        if (f.has("rotation")) x.rotation = quaternion(numbers(f["rotation"]));
+        if (f.has("hold_ms")) x.hold_ms = static_cast<std::uint32_t>(f["hold_ms"].number);
+        if (f.has("joint_type")) x.joint_type = static_cast<m::JointType>(ns(f["joint_type"]));
+        if (f.has("axis")) x.axis = vector3(numbers(f["axis"]));
+        out.frames.push_back(x);
+    }
+    if (d.has("joints")) {
+        for (const auto& g : d["joints"].items) {
+            m::JointGroup x;
+            x.name = g["name"].text, x.state = text_or(g, "state"), x.command = text_or(g, "command");
+            for (const auto& n : g["names"].items) x.names.push_back(n.text);
+            if (g.has("kp")) x.kp = floats(g["kp"]);
+            if (g.has("kd")) x.kd = floats(g["kd"]);
+            out.joints.push_back(x);
+        }
+    }
+    if (d.has("topics")) {
+        for (const auto& t : d["topics"].items) out.topics.push_back({t["topic"].text, t["frame"].text});
+    }
+    return out;
+}
+
+bool near(double a, double b, double tolerance) { return std::abs(a - b) <= tolerance; }
+
+void near_all(const std::string& where, const std::vector<double>& got, const std::vector<double>& want, double tolerance) {
+    bool ok = got.size() == want.size();
+    for (std::size_t i = 0; ok && i < got.size(); ++i) ok = near(got[i], want[i], tolerance);
+    if (ok) return;
+    const auto show = [](const std::vector<double>& v) {
+        std::string out;
+        for (const double x : v) out += std::to_string(x) + " ";
+        return out;
+    };
+    fail(where, show(got), show(want));
+}
+
+std::vector<double> list(const m::Vector3& v) { return {v.x, v.y, v.z}; }
+
+/// La rotación con el signo de `like`: q y −q son la misma.
+std::vector<double> list(const m::Quaternion& q, const std::vector<double>& like) {
+    std::vector<double> out{q.x, q.y, q.z, q.w};
+    double dot = 0.0;
+    for (std::size_t i = 0; i < 4; ++i) dot += out[i] * like[i];
+    if (dot < 0) {
+        for (double& x : out) x = -x;
+    }
+    return out;
+}
+
+agmen::Instant instant(const json::Value& v) { return v.text == "LATEST" ? agmen::Instant(agmen::LATEST) : agmen::Instant(ns(v)); }
+
+agmen::FrameResult ask(fr::Buffer& b, const json::Value& q) {
+    const auto now = maybe_ns(q.find("now"));
+    const std::int64_t real = maybe_ns(q.find("real")).value_or(now.value_or(0));
+    if (q.has("fixed")) {
+        return b.lookup_two(q["source"].text, instant(q["source_time"]), q["target"].text, instant(q["target_time"]),
+                            q["fixed"].text, now, real);
+    }
+    return b.lookup(q["source"].text, q["target"].text, instant(q["at"]), now, real);
+}
+
+void check_answer(const std::string& where, const agmen::FrameResult& r, const json::Value& p, double tolerance) {
+    if (p.has("reason")) {
+        equal(where, std::string(r.reason), p["reason"].text);
+        CHECK(!r && std::isnan(r.age) && !r.held);
+        if (p.has("text")) equal(where, r.text, p["text"].text);
+        if (p.has("starts")) equal(where, r.text.substr(0, p["starts"].text.size()), p["starts"].text);
+        try {
+            (void)r.apply(m::Vector3{});
+            fail(where, "apply contestó", "FrameError");
+        } catch (const agmen::FrameError& e) {
+            CHECK(e.reason == r.reason && e.text == r.text);
+        }
+        return;
+    }
+    if (!p.has("translation")) return;
+    if (!r) return fail(where, std::string(r.reason) + ": " + r.text, "una respuesta");
+    const auto q = numbers(p["rotation"]);
+    near_all(where + " (translation)", list(r.transform->translation), numbers(p["translation"]), tolerance);
+    near_all(where + " (rotation)", list(r.transform->rotation, q), q, tolerance);
+    const auto [x, y, z, w] = r.transform->rotation;
+    CHECK(near(std::sqrt(x * x + y * y + z * z + w * w), 1.0, 1e-12));
+    CHECK(r.held == p["held"].truth && r.reason.empty() && r.text.empty());
+    const double age = number(p["age"]);
+    if (!(std::isnan(age) ? std::isnan(r.age) : near(r.age, age, 1e-9))) {
+        fail(where + " (age)", std::to_string(r.age), std::to_string(age));
+    }
+    if (p.has("apply")) {
+        const auto& io = p["apply"].items;
+        near_all(where + " (apply)", list(r.apply(vector3(numbers(io[0])))), numbers(io[1]), tolerance);
+        const std::vector<m::Vector3> many(3, vector3(numbers(io[0])));
+        near_all(where + " (apply)", list(r.apply(many).at(2)), numbers(io[1]), tolerance);
+    }
+    if (p.has("apply_vector")) {
+        const auto& io = p["apply_vector"].items;
+        near_all(where + " (apply_vector)", list(r.apply_vector(vector3(numbers(io[0])))), numbers(io[1]), tolerance);
+        const std::vector<m::Vector3> many(2, vector3(numbers(io[0])));
+        near_all(where + " (apply_vector)", list(r.apply_vector(many).at(1)), numbers(io[1]), tolerance);
+    }
+    if (p.has("apply_pose")) {
+        const auto in = numbers(p["apply_pose"].items[0]), out = numbers(p["apply_pose"].items[1]);
+        const m::Pose pose{vector3(in), quaternion(in, 3)};
+        m::Odometry odometry;
+        odometry.pose = pose;
+        for (const m::Pose& got : {r.apply_pose(pose), r.apply_pose(m::Transform{pose.position, pose.orientation}),
+                                   r.apply_pose(odometry)}) {
+            const std::vector<double> want(out.begin() + 3, out.end());
+            near_all(where + " (apply_pose)", list(got.position), {out[0], out[1], out[2]}, tolerance);
+            near_all(where + " (apply_pose)", list(got.orientation, want), want, tolerance);
+        }
+    }
+}
+
+/// Un caso; los motivos que salieron, en `reasons`.
+void run(const json::Value& c, double tolerance, std::set<std::string>& reasons) {
+    using Waiting = fr::Waiting<int>;
+    const bool recorded = c["grabacion"].truth;
+    std::vector<std::string> said;
+    std::set<std::string> keys;
+    fr::Buffer b(recorded ? std::nullopt : std::optional(fr::kHistoryNs),
+                 [&](const std::string& key, const std::string& text) {
+                     if (keys.insert(key).second) said.push_back(text);
+                 },
+                 {}, recorded);
+    b.set_clock(static_cast<int>(c["clock"].number));
+    std::optional<Waiting> waiting;
+    std::size_t i = 0;
+    for (const auto& p : c["pasos"].items) {
+        const std::string where = c["nombre"].text + ", paso " + std::to_string(i++);
+        if (p.has("tree")) {
+            b.set_tree(tree(p["tree"]));
+        } else if (p.has("tree_note")) {
+            b.set_tree_note(p["tree_note"].text);
+        } else if (p.has("note")) {
+            b.set_note(p["topic"].text, p["note"].text);
+        } else if (p.has("wrong_type")) {
+            const auto source = maybe_ns(p.find("source"));
+            const std::int64_t now = maybe_ns(p.find("now")).value_or(0);
+            b.wrong_type(p["topic"].text, p["wrong_type"].text,
+                         source ? std::optional(static_cast<std::uint64_t>(*source)) : std::nullopt, now,
+                         maybe_ns(p.find("real")).value_or(now));
+        } else if (p.has("sample")) {
+            const std::int64_t t = ns(p["t"]), now = maybe_ns(p.find("now")).value_or(t);
+            const std::int64_t real = maybe_ns(p.find("real")).value_or(now);
+            const std::int64_t every = maybe_ns(p.find("every")).value_or(0), repeat = maybe_ns(p.find("repeat")).value_or(1);
+            const int clock = static_cast<int>(p["clock"].number);
+            const auto source = static_cast<std::uint64_t>(p["source"].number);
+            const auto values = numbers(p.has("pose") ? p["pose"] : p["position"]);
+            for (std::int64_t k = 0; k < repeat; ++k) {
+                const std::int64_t more = k * every;
+                if (p.has("pose")) {
+                    b.add(p["sample"].text, t + more, clock, source, vector3(values), quaternion(values, 3), now + more, real + more);
+                } else {
+                    b.add(p["sample"].text, t + more, clock, source, values, now + more, real + more);
+                }
+            }
+        } else if (p.has("on")) {
+            const json::Value& on = p["on"];
+            waiting.emplace(ns(on["max_wait"]), static_cast<std::size_t>(on["queue"].number), [&b, &on](const Waiting::Held& held) {
+                return b.lookup(on["source"].text, on["target"].text, held.at, std::nullopt, 0);
+            });
+        } else if (p.has("out")) {
+            const std::int64_t now = ns(p.has("pump") ? p["pump"] : p["now"]);
+            if (p.has("message")) waiting->add(static_cast<int>(p["message"].number), ns(p["at"]), now);
+            std::size_t n = 0;
+            const auto& want = p["out"].items;
+            waiting->pump([&] { return now; }, [&](const Waiting::Held& held, const agmen::FrameResult& r) {
+                if (n >= want.size()) return fail(where, "salió de más el " + std::to_string(held.item), "nada");
+                const json::Value& w = want[n++];
+                CHECK(held.item == static_cast<int>(w["id"].number));
+                equal(where, std::string(r.reason), w["reason"].text);
+                if (w.has("text")) equal(where, r.text, w["text"].text);
+            });
+            if (n != want.size()) fail(where, std::to_string(n) + " mensajes", std::to_string(want.size()));
+        } else if (p.has("counts")) {
+            const auto all = b.stats();
+            const auto it = std::find_if(all.begin(), all.end(), [&](const auto& s) { return s.topic == p["counts"].text; });
+            if (it == all.end()) return fail(where, "no se escucha", p["counts"].text);
+            std::map<std::string, std::uint64_t> discarded;
+            for (const auto& [why, n] : p["discarded"].fields) discarded[why] = static_cast<std::uint64_t>(n.number);
+            CHECK(it->received == static_cast<std::uint64_t>(p["received"].number));
+            CHECK(it->used == static_cast<std::uint64_t>(p["used"].number));
+            if (it->discarded != discarded) fail(where, "otras cuentas de lo que se tiró", "las del caso");
+        } else if (p.has("said")) {
+            std::vector<std::string> want;
+            for (const auto& s : p["said"].items) want.push_back(s.text);
+            for (std::size_t k = 0; k < std::max(want.size(), said.size()); ++k) {
+                equal(where + " (avisos)", k < said.size() ? said[k] : "nada", k < want.size() ? want[k] : "nada");
+            }
+        } else {
+            const auto r = ask(b, p["lookup"]);
+            reasons.insert(std::string(r.reason));
+            check_answer(where, r, p, tolerance);
+        }
+    }
+}
+
+void test_cases(const json::Value& data) {
+    std::set<std::string> reasons;
+    CHECK(data["casos"].items.size() > 70);
+    for (const auto& c : data["casos"].items) run(c, data["tolerancia"].number, reasons);
+    CHECK((reasons == std::set<std::string>{"", "NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "NO_TREE",
+                                            "OTHER_CLOCK"}));
+}
+
+void test_segments(const json::Value& data) {
+    CHECK(data["tramos"].items.size() > 8);
+    for (const auto& c : data["tramos"].items) {
+        std::vector<fr::Entry> entries;
+        for (const auto& e : c["mensajes"].items) {
+            entries.push_back({e.items[0].text, maybe_ns(&e.items[1]), static_cast<std::uint64_t>(e.items[2].number), ns(e.items[3])});
+        }
+        std::map<std::string, std::int64_t> silence;
+        for (const auto& [topic, value] : c["silence"].fields) silence[topic] = ns(value);
+        const auto show = [](const auto& ranges, std::int64_t first, std::int64_t last) {
+            std::string out;
+            for (const auto& [topic, r] : ranges) out += topic + " " + std::to_string(r[0]) + "-" + std::to_string(r[1]) + ", ";
+            return out + std::to_string(first) + " a " + std::to_string(last) + "; ";
+        };
+        std::string got, want;
+        for (const auto& s : fr::split_restarts(entries, silence)) got += show(s.ranges, s.first.value_or(-1), s.last.value_or(-1));
+        for (const auto& s : c["tramos"].items) {
+            std::map<std::string, std::array<std::size_t, 2>> ranges;
+            for (const auto& [topic, r] : s["ranges"].fields) {
+                ranges[topic] = {static_cast<std::size_t>(r.items[0].number), static_cast<std::size_t>(r.items[1].number)};
+            }
+            want += show(ranges, ns(s["first"]), ns(s["last"]));
+        }
+        equal("tramos: " + c["nombre"].text, got, want);
+    }
+}
+
+std::string lines(const std::vector<std::string>& list) {
+    std::string out;
+    for (const auto& x : list) out += "\n      " + x;
+    return out;
+}
+
+agmen::wire::Bytes bytes(const std::vector<m::Frame>& frames) {
+    m::FrameTree t;
+    t.frames = frames;
+    agmen::wire::Bytes out;
+    t.encode_payload(out);
+    return out;
+}
+
+/// Qué se usa de cada árbol: los mismos marcos, grupos, topics y problemas que en Python, tal como llega por la red.
+void test_trees(const json::Value& data) {
+    CHECK(data["casos"].items.size() > 50);
+    for (const auto& c : data["casos"].items) {
+        const std::string where = "árbol: " + c["nombre"].text;
+        m::FrameTree received = tree(c["tree"]);
+        if (c.has("veces")) {
+            for (const auto& [list, times] : c["veces"].fields) {
+                const auto n = static_cast<std::size_t>(times.number);
+                if (list == "frames") received.frames.assign(n, m::Frame(received.frames.at(0)));
+                if (list == "joints") received.joints.assign(n, m::JointGroup(received.joints.at(0)));
+                if (list == "topics") received.topics.assign(n, m::TopicFrame(received.topics.at(0)));
+            }
+        }
+        received.version = 7;
+        agmen::wire::Bytes payload;
+        received.encode_payload(payload);
+        fr::CheckedTree got;
+        try {
+            got = fr::checked_tree(payload);
+        } catch (const fr::BadTree& e) {
+            equal(where, e.what(), text_or(c, "error"));
+            continue;
+        }
+        if (c.has("error")) {
+            fail(where, "se usa", c["error"].text);
+            continue;
+        }
+        const auto names = [](const json::Value& v) {
+            std::vector<std::string> out;
+            for (const auto& x : v.items) {
+                out.push_back(x.kind == json::Value::Kind::Text ? x.text
+                                                                : x.items[0].text + " " + std::to_string(static_cast<int>(x.items[1].number)) +
+                                                                      " " + std::to_string(static_cast<int>(x.items[2].number)));
+            }
+            return lines(out);
+        };
+        std::vector<std::string> frames, joints, topics;
+        for (const auto& f : got.tree.frames) {
+            frames.push_back(f.name);
+            const auto& all = received.frames;   // un marco que queda no cambia (en bytes: puede traer NaN donde no se usa)
+            CHECK(std::any_of(all.begin(), all.end(), [&](const m::Frame& x) { return bytes({x}) == bytes({f}); }));
+        }
+        for (const auto& g : got.tree.joints) joints.push_back(g.name + " " + std::to_string(g.kp.size()) + " " + std::to_string(g.kd.size()));
+        for (const auto& t : got.tree.topics) topics.push_back(t.topic);
+        equal(where + " (frames)", lines(frames), names(c["frames"]));
+        equal(where + " (joints)", lines(joints), names(c["joints"]));
+        equal(where + " (topics)", lines(topics), names(c["topics"]));
+        equal(where + " (problems)", lines(got.problems), names(c["problems"]));
+        CHECK(got.tree.version == 7);
+
+        // Lo que queda es un árbol que se puede usar, y ya no le falta nada
+        const auto again = fr::checked_tree(got.tree);
+        CHECK(again.problems.empty() && bytes(again.tree.frames) == bytes(got.tree.frames) && fr::same_tree(again.tree, got.tree));
+        fr::Buffer(std::nullopt).set_tree(got.tree);
+    }
+
+    const auto one = [](double x) {
+        m::FrameTree t;
+        t.frames.resize(2);
+        t.frames[0].name = "a", t.frames[1].name = "b", t.frames[1].parent = "a", t.frames[1].translation.x = x;
+        return t;
+    };
+    m::FrameTree other = one(1.0);
+    std::swap(other.frames[0], other.frames[1]);
+    other.robot = "otro", other.version = 3;
+    CHECK(fr::same_tree(one(1.0), other));             // no cuentan el orden, el robot ni la versión
+    CHECK(fr::same_tree(one(1.0), one(1.0 + 1e-12)));   // ni el último bit de un seno
+    CHECK(!fr::same_tree(one(1.0), one(1.0001)));
+    other.frames.pop_back();
+    CHECK(!fr::same_tree(one(1.0), other));
+
+    // Bytes que no son un árbol
+    for (const agmen::wire::Bytes& junk : {agmen::wire::Bytes{}, agmen::wire::Bytes(64, 0xFF)}) {
+        try {
+            (void)fr::checked_tree(junk);
+            fail("un /frames que no se puede leer", "se usa", "BadTree");
+        } catch (const fr::BadTree& e) {
+            const std::string what = e.what();
+            CHECK(what.starts_with("no se puede leer: ") && what.ends_with(". ¿Lo publica otra versión de Agmen?"));
+        }
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {   // test_frames [consulta.json arbol.json]: otros casos, con el mismo formato
+    std::puts("test_frames");
+    try {
+        const json::Value data = json::load(argc == 3 ? argv[1] : AGMEN_MARCOS_FILE);
+        test_cases(data);
+        test_segments(data);
+        test_trees(json::load(argc == 3 ? argv[2] : AGMEN_ARBOL_FILE));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "  FALLA: %s\n", e.what());
+        ++g_failures;
+    }
+    if (g_failures > 0) {
+        std::fprintf(stderr, "test_frames: %d fallas\n", g_failures);
+        return 1;
+    }
+    std::puts("test_frames: ok");
+    return 0;
+}
