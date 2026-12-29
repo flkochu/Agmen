@@ -5,6 +5,7 @@
 //   - el valor por defecto de C++ (con sus NaN) da EXACTAMENTE los bytes del vector;
 //   - decodificar cada payload y volver a codificar da los mismos bytes (NaN incluidos);
 //   - wxyz() y from_wxyz() de <agmen/geometry.hpp> no cambian el orden por error;
+//   - FrameTree (§3.7, en arrow): lo mismo con sus vectores, y el árbol armado en C++ da los bytes de Python;
 //   - `= nan` en .agmen (tests/valores_nan.agmen: sueltos, arreglos y mezclados)
 //     compila y da los mismos bits que Python (python/test_idl.py, TestNan).
 // Con NaN, un mensaje no es igual a sí mismo (==): aquí se comparan bytes o se usa isnan.
@@ -73,6 +74,26 @@ std::map<std::string, Tipo> load_vectors() {
         }
     }
     return out;
+}
+
+/// Las filas de FrameTree (tipo_arrow, valor_arrow), que viaja en arrow y no tiene tamaño fijo.
+Tipo load_frame_tree() {
+    Tipo t;
+    std::ifstream in(AGMEN_ESTANDAR_FILE);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto cols = columns(line);
+        if (cols.size() < 5 || cols[1] != "FrameTree") continue;
+        if (cols[0] == "tipo_arrow") {
+            t.kind = cols[2];
+            t.text = cols[3];
+            t.id = cols[4];
+        } else if (cols[0] == "valor_arrow") {
+            t.valores[cols[2]] = cols[4];
+        }
+    }
+    return t;
 }
 
 agmen::wire::Bytes from_hex(const std::string& h) {
@@ -157,6 +178,118 @@ bool all_nan(const agmen::msgs::Quaternionf& q) {
     return std::isnan(q.x) && std::isnan(q.y) && std::isnan(q.z) && std::isnan(q.w);
 }
 
+agmen::wire::Bytes payload_of(const agmen::msgs::FrameTree& t) {
+    agmen::wire::Bytes out;
+    t.encode_payload(out);
+    return out;
+}
+
+/// El robot de dos ruedas del RFC 0013 §3.11, armado aquí a mano: debe dar los bytes que armó Python.
+agmen::msgs::FrameTree dos_ruedas() {
+    using namespace agmen::msgs;
+    FrameTree t;
+    t.robot = "tortuga";
+    t.profile = "real";
+    t.version = 0x0123456789ABCDEFULL;
+    Frame odom;
+    odom.name = "odom";
+    Frame base;
+    base.name = "base_link";
+    base.parent = "odom";
+    base.kind = FrameKind::TOPIC;
+    base.topic = "/odom";
+    base.hold_ms = 200;
+    Frame imu;
+    imu.name = "imu";
+    imu.parent = "base_link";
+    imu.translation = {0.05, 0.0, 0.03};
+    imu.rotation = {0.0, 0.0, 1.0, 0.0};
+    Frame camara;
+    camara.name = "camara";
+    camara.parent = "base_link";
+    camara.translation = {0.08, 0.0, 0.06};
+    Frame optical;
+    optical.name = "camara_optical";
+    optical.parent = "camara";
+    optical.rotation = {-0.5, 0.5, -0.5, 0.5};
+    t.frames = {odom, base, imu, camara, optical};
+    JointGroup ruedas;
+    ruedas.name = "ruedas";
+    ruedas.state = "/ruedas/estado";
+    ruedas.names = {"rueda_izquierda", "rueda_derecha"};
+    t.joints = {ruedas};
+    t.topics = {{"/imu", "imu"}, {"/camara", "camara_optical"}};
+    return t;
+}
+
+void check_frame_tree() {
+    using namespace agmen::msgs;
+    static_assert(agmen::wire::Message<FrameTree>);
+    static_assert(agmen::wire::is_arrow_v<FrameTree>);
+    static_assert(static_cast<int>(FrameKind::FIXED) == 0 && static_cast<int>(FrameKind::TOPIC) == 1 &&
+                  static_cast<int>(FrameKind::JOINT) == 2);
+    static_assert(static_cast<int>(JointType::REVOLUTE) == 0 && static_cast<int>(JointType::PRISMATIC) == 1);
+    CHECK(Frame{}.kind == FrameKind::FIXED && Frame{}.joint_type == JointType::REVOLUTE);
+    CHECK(Frame{}.rotation.w == 1.0);   // un marco sin llenar no gira
+
+    const Tipo v = load_frame_tree();
+    CHECK(v.kind == "message");
+    CHECK(agmen::wire::schema_text<FrameTree>() == v.text);
+    CHECK(hex(agmen::wire::schema_id_v<FrameTree>) == v.id);
+    CHECK(v.valores.size() == 4);
+    std::map<std::string, FrameTree> d;
+    for (const auto& [etiqueta, payload_hex] : v.valores) {
+        const auto payload = from_hex(payload_hex);
+        d[etiqueta] = FrameTree::decode_payload(payload);
+        if (payload_of(d[etiqueta]) != payload) {
+            std::fprintf(stderr, "  FALLA FrameTree %s: volver a codificar no da los mismos bytes\n", etiqueta.c_str());
+            ++g_failures;
+        }
+        std::printf("  ok %-12s %4zu bytes  %s  (arrow, %s: %zu marcos)\n", "FrameTree", payload.size(), v.id.c_str(),
+                    etiqueta.c_str(), d[etiqueta].frames.size());
+    }
+    CHECK(d.at("vacio") == FrameTree{});
+    CHECK(payload_of(FrameTree{}) == from_hex(v.valores.at("vacio")));
+    CHECK(d.at("dos_ruedas") == dos_ruedas());
+    CHECK(payload_of(dos_ruedas()) == from_hex(v.valores.at("dos_ruedas")));
+
+    // Un marco por articulación, 12 en el grupo, y las ganancias sin declarar.
+    const FrameTree& p = d.at("patas");
+    CHECK(p.frames.size() == 20 && p.joints.size() == 1 && p.topics.size() == 2);
+    CHECK(p.joints.at(0).names.size() == 12 && p.joints.at(0).kp.empty() && p.joints.at(0).kd.empty());
+    CHECK(p.joints.at(0).names.at(0) == "FR_hip" && p.joints.at(0).names.at(11) == "RL_calf");
+    std::size_t moved = 0;
+    for (const auto& f : p.frames) {
+        if (f.kind == FrameKind::JOINT) CHECK(f.joint == p.joints.at(0).names.at(moved++));
+    }
+    CHECK(moved == 12);
+
+    // Texto con acentos, y cada número en su campo.
+    const FrameTree& a = d.at("acentos");
+    CHECK(a.robot == "ñandú" && a.profile == "simulación" && a.version == 0xFFFFFFFFFFFFFFFFULL);
+    const Frame& cam = a.frames.at(1);
+    CHECK(cam.name == "cámara" && cam.parent == "chasís" && cam.kind == FrameKind::TOPIC);
+    CHECK(cam.topic == "/visión/pose" && cam.hold_ms == 0xFFFFFFFFU && cam.rotation.x == -0.24643017856379415);
+    const Frame& tel = a.frames.at(2);
+    CHECK(tel.kind == FrameKind::JOINT && tel.joint == "unión_1" && tel.joint_type == JointType::PRISMATIC);
+    CHECK(tel.translation.y == 0.02 && tel.axis.x == 0.6 && tel.axis.z == -0.8);
+    const JointGroup& g = a.joints.at(0);
+    CHECK(g.names == (std::vector<std::string>{"unión_1", "muñeca", "日本 →"}));
+    CHECK(g.kp == (std::vector<float>{20.0f, 0.1f, 5.5f}) && g.kd == (std::vector<float>{0.5f, 0.01f, 0.2f}));
+    CHECK(a.joints.at(1).names.empty() && a.topics.at(0).frame == "cámara");
+
+    // Un enum que no existe, dentro de un marco: error claro, no un valor inventado.
+    FrameTree malo = dos_ruedas();
+    malo.frames[1].kind = static_cast<FrameKind>(7);
+    bool rechazado = false;
+    try {
+        (void)FrameTree::decode_payload(payload_of(malo));
+    } catch (const agmen::wire::WireError& e) {
+        rechazado = std::string(e.what()).find("no es un FrameKind") != std::string::npos;
+    }
+    CHECK(rechazado);
+}
+
 }  // namespace
 
 // Los tamaños del RFC 0013 §3.3, revisados por el compilador.
@@ -191,6 +324,8 @@ int main() {
     const auto v3f = check_type<Vector3f>(vectors, "struct");
     const auto qf = check_type<Quaternionf>(vectors, "struct");
     const auto imu = check_message<Imu>(vectors);
+
+    check_frame_tree();
 
     // Cada número en su campo (un campo cambiado de lugar daría los mismos bytes de ida y vuelta).
     CHECK(v3.at("ejemplo").x == 1.5 && v3.at("ejemplo").y == -2.25 && v3.at("ejemplo").z == 0.125);

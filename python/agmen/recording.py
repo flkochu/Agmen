@@ -59,7 +59,8 @@ class RecordedSample(Sample):
 
 # Los messages de agmen/msgs.agmen, por nombre. Si agregas uno allá, agrégalo aquí:
 # python/test_msgs_estandar.py falla si falta alguno.
-STANDARD_MESSAGES = ("Imagen", "ImagenComprimida", "MuxEstado", "Pose", "Transform", "Twist", "Odometry", "Imu")
+STANDARD_MESSAGES = ("Imagen", "ImagenComprimida", "MuxEstado", "Pose", "Transform", "Twist", "Odometry", "Imu",
+                     "FrameTree")
 
 
 def _known_types() -> dict[int, type]:

@@ -17,6 +17,57 @@
 
 namespace agmen::msgs {
 
+/// Cómo se mueve un marco respecto a su padre.
+enum class FrameKind : std::uint8_t {
+    FIXED = 0,  ///< no se mueve: solo la parte fija
+    TOPIC = 1,  ///< su pose llega por un topic
+    JOINT = 2,  ///< lo mueve una articulación
+};
+
+/// El nombre de cada valor de FrameKind (para logs). "" si no es ninguno.
+[[nodiscard]] constexpr std::string_view to_string(FrameKind v) {
+    switch (v) { case FrameKind::FIXED: return "FIXED"; case FrameKind::TOPIC: return "TOPIC"; case FrameKind::JOINT: return "JOINT"; }
+    return {};
+}
+
+/// El entero que llegó en los bytes → FrameKind. Si no es ninguno de sus valores, error claro.
+[[nodiscard]] inline FrameKind FrameKind_from_raw(std::uint8_t raw, std::string_view campo) {
+    switch (raw) {
+        case 0: case 1: case 2:
+            return static_cast<FrameKind>(raw);
+        default:
+            break;
+    }
+    throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadValue,
+                                 "'" + std::string(campo) + "' llegó con " + std::to_string(raw) +
+                                     ", que no es un FrameKind (FIXED, TOPIC, JOINT)");
+}
+
+/// Cómo se mueve una articulación.
+enum class JointType : std::uint8_t {
+    REVOLUTE = 0,  ///< gira alrededor de su eje (rad)
+    PRISMATIC = 1,  ///< se desliza a lo largo de su eje (m)
+};
+
+/// El nombre de cada valor de JointType (para logs). "" si no es ninguno.
+[[nodiscard]] constexpr std::string_view to_string(JointType v) {
+    switch (v) { case JointType::REVOLUTE: return "REVOLUTE"; case JointType::PRISMATIC: return "PRISMATIC"; }
+    return {};
+}
+
+/// El entero que llegó en los bytes → JointType. Si no es ninguno de sus valores, error claro.
+[[nodiscard]] inline JointType JointType_from_raw(std::uint8_t raw, std::string_view campo) {
+    switch (raw) {
+        case 0: case 1:
+            return static_cast<JointType>(raw);
+        default:
+            break;
+    }
+    throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadValue,
+                                 "'" + std::string(campo) + "' llegó con " + std::to_string(raw) +
+                                     ", que no es un JointType (REVOLUTE, PRISMATIC)");
+}
+
 /// Una imagen sin comprimir, renglón por renglón. En Python, as_array() la da
 /// como numpy.ndarray (alto, ancho, canales) sin copiar, y from_array() la arma
 /// desde uno.
@@ -828,6 +879,229 @@ struct Imu {
 static_assert(agmen::wire::Message<Imu>);
 static_assert(agmen::wire::compact_size_v<Imu> == Imu::kPayloadLen);
 static_assert(agmen::wire::schema_id_v<Imu> == 0xb656f8a397bcbc97ULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Un marco del árbol: dónde está respecto a su padre y qué lo mueve.
+/// Frame · tamaño variable (arrow, por TCP) · Tipo auxiliar: va dentro de otros.
+/// agmen/1 Frame{string name;string parent;u8 kind;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation;string topic;u32 hold_ms;string joint;u8 joint_type;Vector3{f64 x;f64 y;f64 z} axis}
+struct Frame {
+    static constexpr std::string_view kName = "Frame";
+    static constexpr std::string_view kSchema = "Frame{string name;string parent;u8 kind;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation;string topic;u32 hold_ms;string joint;u8 joint_type;Vector3{f64 x;f64 y;f64 z} axis}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::string name{};  ///< cómo se llama (ej. "imu")
+    std::string parent{};  ///< su padre (ej. "base_link"); "" en la raíz
+    FrameKind kind = FrameKind::FIXED;  ///< qué lo mueve: nada, un topic o una articulación
+    Vector3 translation{};  ///< la parte fija: dónde está, visto desde el padre (m)
+    Quaternion rotation{};  ///< la parte fija: cómo está girado, visto desde el padre
+    std::string topic{};  ///< TOPIC: de dónde llega su pose
+    std::uint32_t hold_ms{};  ///< TOPIC: cuánto sigue valiendo la última muestra (0 = nada)
+    std::string joint{};  ///< JOINT: el nombre de la articulación
+    JointType joint_type = JointType::REVOLUTE;  ///< JOINT: si gira o se desliza
+    Vector3 axis{};  ///< JOINT: el eje, después de la parte fija
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::text(name),
+            agmen::arrow::Value::text(parent),
+            agmen::arrow::Value::integer(static_cast<std::int64_t>(kind)),
+            translation.to_value(),
+            rotation.to_value(),
+            agmen::arrow::Value::text(topic),
+            agmen::arrow::Value::uinteger(hold_ms),
+            agmen::arrow::Value::text(joint),
+            agmen::arrow::Value::integer(static_cast<std::int64_t>(joint_type)),
+            axis.to_value(),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a Frame.
+    [[nodiscard]] static Frame from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 10) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'Frame' debía traer 10 campos");
+        }
+        Frame _m;
+        _m.name = std::string(_v.items[0].text());
+        _m.parent = std::string(_v.items[1].text());
+        _m.kind = FrameKind_from_raw(_v.items[2].as<std::uint8_t>(), "kind");
+        _m.translation = Vector3::from_value(_v.items[3]);
+        _m.rotation = Quaternion::from_value(_v.items[4]);
+        _m.topic = std::string(_v.items[5].text());
+        _m.hold_ms = _v.items[6].as<std::uint32_t>();
+        _m.joint = std::string(_v.items[7].text());
+        _m.joint_type = JointType_from_raw(_v.items[8].as<std::uint8_t>(), "joint_type");
+        _m.axis = Vector3::from_value(_v.items[9]);
+        return _m;
+    }
+
+    friend bool operator==(const Frame&, const Frame&) = default;
+};
+
+/// Un grupo de articulaciones ([[joints]] en robot.toml): sus topics y sus nombres.
+/// JointGroup · tamaño variable (arrow, por TCP) · Tipo auxiliar: va dentro de otros.
+/// agmen/1 JointGroup{string name;string state;string command;string[] names;f32[] kp;f32[] kd}
+struct JointGroup {
+    static constexpr std::string_view kName = "JointGroup";
+    static constexpr std::string_view kSchema = "JointGroup{string name;string state;string command;string[] names;f32[] kp;f32[] kd}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::string name{};  ///< el nombre del grupo (ej. "patas")
+    std::string state{};  ///< el topic del estado
+    std::string command{};  ///< el topic del comando ("" si no hay)
+    std::vector<std::string> names{};  ///< EL orden: names[i] es la articulación i del estado y del comando
+    std::vector<float> kp{};  ///< ganancias por defecto, una por articulación (vacío si no se declaran)
+    std::vector<float> kd{};  ///< lo mismo, para kd
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::text(name),
+            agmen::arrow::Value::text(state),
+            agmen::arrow::Value::text(command),
+            agmen::arrow::list_of(names, [&](const auto& _e) { return agmen::arrow::Value::text(_e); }),
+            agmen::arrow::Value::raw<float>(std::span<const float>(kp)),
+            agmen::arrow::Value::raw<float>(std::span<const float>(kd)),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a JointGroup.
+    [[nodiscard]] static JointGroup from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 6) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'JointGroup' debía traer 6 campos");
+        }
+        JointGroup _m;
+        _m.name = std::string(_v.items[0].text());
+        _m.state = std::string(_v.items[1].text());
+        _m.command = std::string(_v.items[2].text());
+        _m.names.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[3], "names")) {
+            std::string _t0{};
+            _t0 = std::string(_e0.text());
+            _m.names.push_back(std::move(_t0));
+        }
+        _m.kp = _v.items[4].numbers<float>();
+        _m.kd = _v.items[5].numbers<float>();
+        return _m;
+    }
+
+    friend bool operator==(const JointGroup&, const JointGroup&) = default;
+};
+
+/// En qué marco se mide lo que llega por un topic.
+/// TopicFrame · tamaño variable (arrow, por TCP) · Tipo auxiliar: va dentro de otros.
+/// agmen/1 TopicFrame{string topic;string frame}
+struct TopicFrame {
+    static constexpr std::string_view kName = "TopicFrame";
+    static constexpr std::string_view kSchema = "TopicFrame{string topic;string frame}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::string topic{};  ///< el topic (ej. "/imu")
+    std::string frame{};  ///< su marco (ej. "imu")
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::text(topic),
+            agmen::arrow::Value::text(frame),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a TopicFrame.
+    [[nodiscard]] static TopicFrame from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 2) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'TopicFrame' debía traer 2 campos");
+        }
+        TopicFrame _m;
+        _m.topic = std::string(_v.items[0].text());
+        _m.frame = std::string(_v.items[1].text());
+        return _m;
+    }
+
+    friend bool operator==(const TopicFrame&, const TopicFrame&) = default;
+};
+
+/// El árbol completo de un robot: sus marcos, los nombres de sus articulaciones
+/// y el marco de cada topic. Va en /frames.
+/// FrameTree · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 FrameTree{string robot;string profile;u64 version;Frame{string name;string parent;u8 kind;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation;string topic;u32 hold_ms;string joint;u8 joint_type;Vector3{f64 x;f64 y;f64 z} axis}[] frames;JointGroup{string name;string state;string command;string[] names;f32[] kp;f32[] kd}[] joints;TopicFrame{string topic;string frame}[] topics}
+struct FrameTree {
+    static constexpr std::string_view kName = "FrameTree";
+    static constexpr std::string_view kSchema = "FrameTree{string robot;string profile;u64 version;Frame{string name;string parent;u8 kind;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation;string topic;u32 hold_ms;string joint;u8 joint_type;Vector3{f64 x;f64 y;f64 z} axis}[] frames;JointGroup{string name;string state;string command;string[] names;f32[] kp;f32[] kd}[] joints;TopicFrame{string topic;string frame}[] topics}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::string robot{};  ///< [robot] name
+    std::string profile{};  ///< el perfil activo (RFC 0011)
+    std::uint64_t version{};  ///< cambia si cambia cualquier cosa de abajo
+    std::vector<Frame> frames{};  ///< los marcos
+    std::vector<JointGroup> joints{};  ///< los grupos de articulaciones
+    std::vector<TopicFrame> topics{};  ///< el marco de cada topic
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::text(robot),
+            agmen::arrow::Value::text(profile),
+            agmen::arrow::Value::uinteger(version),
+            agmen::arrow::list_of(frames, [&](const auto& _e) { return _e.to_value(); }),
+            agmen::arrow::list_of(joints, [&](const auto& _e) { return _e.to_value(); }),
+            agmen::arrow::list_of(topics, [&](const auto& _e) { return _e.to_value(); }),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a FrameTree.
+    [[nodiscard]] static FrameTree from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 6) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'FrameTree' debía traer 6 campos");
+        }
+        FrameTree _m;
+        _m.robot = std::string(_v.items[0].text());
+        _m.profile = std::string(_v.items[1].text());
+        _m.version = _v.items[2].as<std::uint64_t>();
+        _m.frames.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[3], "frames")) {
+            Frame _t0{};
+            _t0 = Frame::from_value(_e0);
+            _m.frames.push_back(std::move(_t0));
+        }
+        _m.joints.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[4], "joints")) {
+            JointGroup _t0{};
+            _t0 = JointGroup::from_value(_e0);
+            _m.joints.push_back(std::move(_t0));
+        }
+        _m.topics.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[5], "topics")) {
+            TopicFrame _t0{};
+            _t0 = TopicFrame::from_value(_e0);
+            _m.topics.push_back(std::move(_t0));
+        }
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static FrameTree decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const FrameTree&, const FrameTree&) = default;
+};
+
+static_assert(agmen::wire::Message<FrameTree>);
+static_assert(agmen::wire::is_arrow_v<FrameTree>);
+static_assert(agmen::wire::schema_id_v<FrameTree> == 0xd97346b4541ac88eULL,
               "el schema_id de C++ no coincide con el de agmen gen");
 
 }  // namespace agmen::msgs

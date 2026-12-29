@@ -1,9 +1,11 @@
-"""Los mensajes estándar chicos de agmen.msgs (RFC 0013 §3.3, bloque 1).
+"""Los mensajes estándar chicos de agmen.msgs (RFC 0013 §3.3, bloque 1) y FrameTree, el de /frames (§3.7).
 
 - Los diez tipos, con los nombres, campos, tamaños y valores por defecto del
   RFC, contra los vectores compartidos (tests/vectors/estandar.txt), que también
   revisan C++ (tests/test_msgs.cpp) y JavaScript (python/test_panel_js.py):
   con el núcleo de C++ y con el de Python puro, los mismos bytes, NaN incluidos.
+- FrameTree (y Frame, JointGroup, TopicFrame, FrameKind y JointType), en arrow: los
+  campos del RFC, los mismos bytes con los dos núcleos, y grabarlo y volverlo a leer.
 - Los tipos que ya existían no cambian (texto canónico y schema_id).
 - wxyz() y from_wxyz(): el cuaternión sin adivinar el orden.
 - Un mensaje con NaN (una IMU sin orientación) pasa por echo --json, el
@@ -15,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import math
@@ -23,10 +26,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import weakref
 from dataclasses import asdict
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -236,6 +242,159 @@ class TestIgualdadConNan(unittest.TestCase):
         self.assertIn("w: float = 1.0", py)
         self.assertIn('encoding: str = \'rgb8\'', py)
         self.assertEqual(py.count('default_factory=lambda: float("nan")'), 4)
+
+
+class TestFrameTree(unittest.TestCase):
+    """FrameTree, lo que va en /frames (RFC 0013 §3.7): lleva texto y listas, así que viaja en arrow."""
+
+    # Los campos en orden, tal como están en el RFC.
+    CAMPOS = {
+        "Frame": "string name;string parent;FrameKind kind;Vector3 translation;Quaternion rotation;string topic;"
+                 "u32 hold_ms;string joint;JointType joint_type;Vector3 axis",
+        "JointGroup": "string name;string state;string command;string[] names;f32[] kp;f32[] kd",
+        "TopicFrame": "string topic;string frame",
+        "FrameTree": "string robot;string profile;u64 version;Frame[] frames;JointGroup[] joints;TopicFrame[] topics",
+    }
+
+    def setUp(self):
+        self.tipo, self.valores = None, {}
+        for line in VECTORS.read_text(encoding="utf-8").splitlines():
+            cols = line.split("\t")
+            if cols[0] == "tipo_arrow":
+                self.tipo = cols[1:]
+            elif cols[0] == "valor_arrow":
+                self.valores[cols[2]] = (json.loads(cols[3]), bytes.fromhex(cols[4]))
+        self.assertEqual(list(self.valores), ["vacio", "dos_ruedas", "patas", "acentos"])
+
+    def test_los_del_rfc(self):
+        for name, campos in self.CAMPOS.items():
+            with self.subTest(name):
+                d = DEFS[name]
+                self.assertEqual(d.kind, "message" if name == "FrameTree" else "struct")
+                self.assertEqual(";".join(f"{f.type.name}{'[]' * len(f.type.dims)} {f.name}" for f in d.fields), campos)
+                self.assertTrue(d.arrow)
+                self.assertEqual(getattr(msgs, name).__module__, "agmen.msgs")
+        self.assertEqual({k: int(v) for k, v in msgs.FrameKind.__members__.items()}, {"FIXED": 0, "TOPIC": 1, "JOINT": 2})
+        self.assertEqual({k: int(v) for k, v in msgs.JointType.__members__.items()}, {"REVOLUTE": 0, "PRISMATIC": 1})
+        self.assertEqual({e.name: e.base for e in idl.parse_file(msgs.PATH).enums}, {"FrameKind": "u8", "JointType": "u8"})
+        t = msgs.FrameTree
+        self.assertEqual(self.tipo, ["FrameTree", "message", t.SCHEMA_TEXT, f"{t.SCHEMA_ID:#018x}"])
+        self.assertEqual(t.LAYOUT.encoding, wire.ENC_ARROW)
+
+    def test_valores_por_defecto(self):
+        f = msgs.Frame()
+        self.assertEqual((f.kind, f.joint_type, f.rotation.w), (msgs.FrameKind.FIXED, msgs.JointType.REVOLUTE, 1.0))
+        self.assertEqual(msgs.FrameTree().encode_payload(), self.valores["vacio"][1])
+        a, b = msgs.FrameTree(), msgs.FrameTree()
+        a.frames.append(f)
+        self.assertEqual(b.frames, [])
+
+    def test_con_el_texto_del_esquema(self):
+        """Como agmen topic echo, sin la clase. Un arrow lo codifica Python con los dos núcleos; C++ revisa estos
+        mismos bytes en tests/test_msgs.cpp."""
+        for label, (values, payload) in self.valores.items():
+            with self.subTest(label):
+                layout = schema.Layout(self.tipo[2])
+                self.assertEqual(layout.pack(values), payload)
+                self.assertEqual(layout.unpack(payload), values)
+
+    def test_tipos_generados(self):
+        """La clase de agmen.msgs (y la de numpy=True) lee cada árbol y vuelve a dar los mismos bytes."""
+        for label, (values, payload) in self.valores.items():
+            for numpy in (False, True) if _has_numpy() else (False,):
+                with self.subTest(f"{label} numpy={numpy}"):
+                    m = msgs.types(numpy).FrameTree.decode_payload(payload)
+                    self.assertEqual(m.encode_payload(), payload)
+                    if not numpy:
+                        self.assertEqual(asdict(m), values)
+                        self.assertEqual(msgs.FrameTree.from_dict(values), m)
+
+    def test_armado_a_mano(self):
+        """Con las clases, como lo va a armar agmen run: los enums, los structs y las listas en su lugar."""
+        patas = msgs.FrameTree.decode_payload(self.valores["patas"][1])
+        self.assertEqual((len(patas.frames), len(patas.joints[0].names)), (20, 12))
+        self.assertEqual((patas.joints[0].kp, patas.joints[0].kd), ([], []))
+        self.assertEqual([f.joint for f in patas.frames if f.kind is msgs.FrameKind.JOINT], patas.joints[0].names)
+        t = msgs.FrameTree(robot="ñandú", version=2**64 - 1,
+                           frames=[msgs.Frame(name="unión", kind=msgs.FrameKind.JOINT, joint="muñeca",
+                                              joint_type=msgs.JointType.PRISMATIC, axis=msgs.Vector3(0, 0, 1))],
+                           joints=[msgs.JointGroup(name="brazo", names=["muñeca"], kp=[1.5], kd=[0.25])],
+                           topics=[msgs.TopicFrame("/cámara", "unión")])
+        back = msgs.FrameTree.decode_payload(t.encode_payload())
+        self.assertEqual(back, t)
+        self.assertIs(back.frames[0].joint_type, msgs.JointType.PRISMATIC)
+
+    def test_enum_que_no_existe(self):
+        values = json.loads(json.dumps(self.valores["dos_ruedas"][0]))
+        values["frames"][1]["kind"] = 7
+        payload = schema.Layout(self.tipo[2]).pack(values)
+        with self.assertRaisesRegex(wire.WireError, r"'kind' llegó con 7, que no es un FrameKind \(FIXED, TOPIC, JOINT\)"):
+            msgs.FrameTree.decode_payload(payload)
+
+    def test_un_arbol_de_20_marcos_son_unos_pocos_kb(self):
+        """RFC 0013 §3.7: "unos pocos KB para un robot de 20 marcos"."""
+        self.assertLess(len(self.valores["patas"][1]), 8 * 1024)
+
+    def test_arrow_de_verdad(self):
+        """pyarrow lee los mismos valores: el payload es un RecordBatch válido."""
+        try:
+            import pyarrow  # noqa: F401
+        except ImportError:
+            self.skipTest("sin pyarrow")
+        from agmen import arrow
+
+        for label, (values, payload) in self.valores.items():
+            with self.subTest(label):
+                batch = arrow.to_pyarrow(schema.Layout(self.tipo[2]).root, payload)
+                batch.validate(full=True)
+                self.assertEqual(batch.to_pylist(), [values])
+
+    def test_grabar_y_volver_a_leer(self):
+        """Con el grabador de verdad (hub, publicador y agmen record): la grabación trae su árbol (RFC 0013 §3.7)."""
+        from agmen import hub, record
+
+        arboles = [msgs.FrameTree.decode_payload(p) for _, p in self.valores.values()]
+        h = hub.Hub("127.0.0.1:0", log=lambda t: None)
+        stop = threading.Event()
+        hilo = threading.Thread(target=h.serve, args=(stop,), daemon=True)
+        hilo.start()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{h.sock.getsockname()[1]}"}):
+            path = os.path.join(d, "marcos.mcap")
+            try:
+                rec = record.Recorder(path, ["/frames"], quiet=True).start()
+                with contextlib.closing(agmen.Publisher(msgs.FrameTree, "/frames")) as pub:
+                    end = time.monotonic() + 5
+                    while pub.subscribers < 1 and time.monotonic() < end:
+                        time.sleep(0.02)
+                    self.assertEqual(pub.subscribers, 1)
+                    for a in arboles:
+                        pub.publish(a)
+                    end = time.monotonic() + 5
+                    while rec.summary.messages < len(arboles) and time.monotonic() < end:
+                        time.sleep(0.02)
+                s = rec.stop()
+            finally:
+                stop.set()
+                hilo.join(5)
+            self.assertEqual((s.messages, s.lost), (len(arboles), 0))
+            with agmen.Recording(path) as r:
+                self.assertIs(r.topics["/frames"], msgs.FrameTree)
+                got = [x.message for x in r.messages("/frames")]
+                self.assertEqual(got, arboles)
+                fox = os.path.join(d, "fox.mcap")
+                self.assertEqual(r.to_foxglove(fox), len(arboles))
+                try:
+                    import pyarrow.parquet as pq
+                except ImportError:
+                    pq = None
+                if pq is not None:
+                    (parquet,) = r.to_parquet(d)
+                    frames = pq.read_table(parquet, columns=["frames"]).column("frames").to_pylist()
+                    self.assertEqual(frames, [v["frames"] for v, _ in self.valores.values()])
+            with _mcap.Reader(fox) as r:
+                datos = [_estricto(bytes(m.data).decode("utf-8")) for m in r.messages()]
+            self.assertEqual(datos, [v for v, _ in self.valores.values()])
 
 
 class TestCuaternion(unittest.TestCase):
