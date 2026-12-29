@@ -460,7 +460,9 @@ class TestManejoConValoresMalos(MotorCase):
                 self._nada()
                 self._manejar(c, 0.4, -0.4)                             # lo bueno sigue
                 self._manejar(c, 0, 0)
-        self.assertEqual(self.panel.teleop.last_cmd, (0.0, 0.0))
+        # Teleop.send publica y luego anota last_cmd, con su candado tomado: el motor puede recibir el comando antes.
+        with self.panel.teleop.lock:
+            self.assertEqual(self.panel.teleop.last_cmd, (0.0, 0.0))
 
     def test_post_rechaza_y_lo_bueno_sigue(self):
         for nombre, raw, msg in MANEJO_MALO:
