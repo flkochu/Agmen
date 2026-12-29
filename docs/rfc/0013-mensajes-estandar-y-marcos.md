@@ -1210,6 +1210,32 @@ si lo viejo sigue siendo cierto. Es mejor no contestar.
   6000 grabaciones simuladas pasó en un tercio de las que tenían corridas de menos de 3 s, y en
   ninguna de las que las tenían más largas.
 
+**En C++ (`<agmen/frames.hpp>`).** Contesta lo mismo que Python, con los mismos motivos y textos.
+Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se votó:
+
+| Qué | Por qué |
+|---|---|
+| Es otra biblioteca de CMake, `agmen::frames` | El núcleo no carga con los marcos (regla 2, D12) |
+| Las consultas van en un solo struct con nombres: `frames.lookup({.source = "laser", .target = "odom", .at = t})`, y las de dos instantes, en el mismo | C++ no tiene argumentos con nombre |
+| Si falta `.at`, o alguno de los tres de dos instantes, lanza `std::invalid_argument` al correr | Es lo que hace Python. Con dos structs fallaría al compilar, pero serían dos nombres más |
+| `r.reason` es texto (`std::string_view`), no un `enum` | Los mismos nombres que en Python; y `NO_DATA` ya es un macro de Windows |
+| `r.transform` es un `std::optional`: vacío si no se pudo contestar | El `None` de Python |
+| Un instante es un entero (ns) o `agmen::LATEST`; uno con decimales no compila | En Python es un error al correr |
+| `frames.on<M>(topic, fn, {.target = …, .max_wait = 200ms, .queue = 8, .group = …})` | Las opciones van como en `node.subscribe` |
+| `lookup` no reserva memoria si puede contestar, salvo la primera vez de cada camino y de cada hilo. Si no puede, sí: arma el texto | Para usarla en un lazo de control |
+| Un tiempo de más de 146 años (±4·10¹⁸ ns) se recorta | Restar dos así se desborda en C++ |
+| No recalcula `FrameTree.version`: para saber si el árbol cambió, compara los marcos | Python usa SHA-256, y sería otra pieza solo para eso |
+| No tiene `Frames.from_recording` | Es para sacar datos de una grabación, y eso se hace en Python |
+| Los avisos dicen `@frames.on`, como en Python | Un solo texto por aviso |
+| Las letras parecidas y las que no se ven salen de unas tablas hechas con Python (`scripts/generar_unicode.py`) | C++ no trae Unicode |
+
+- **`TypeInfo::any`** (en `pubsub.hpp`): recibir un topic sin saber su tipo, que solo usa esta
+  biblioteca. Va apagado de fábrica, no es parte de la API, y `Subscriber`, `Publisher` y `Node` no
+  cambian. La otra opción era repetir en la biblioteca el código que recibe y revisa los paquetes.
+  Lo eligió el orquestador; Adán puede revertirlo.
+- Python y C++ contestan los mismos casos (`marcos_consulta.json`, `marcos_arbol.json`), y
+  `scripts/marcos_interop.py` los pone a consultar a la vez.
+
 **Para después.**
 
 - `max_age=` en `lookup`, para rechazar un `LATEST` demasiado viejo.

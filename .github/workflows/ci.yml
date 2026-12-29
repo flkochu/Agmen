@@ -89,6 +89,9 @@ jobs:
       - name: Marcos (/frames, agmen frame, y --play con otros marcos)
         run: python scripts/marcos_smoke.py
 
+      - name: Consultar marcos (C++ <-> Python contestan lo mismo en vivo)
+        run: python scripts/marcos_interop.py
+
       - name: Mundo de MuJoCo (agmen run --sim con el robot del tutorial; la cámara es obligatoria solo en ubuntu-latest)
         run: python scripts/sim_smoke.py --required ${{ matrix.os == 'ubuntu-latest' && '--camara-requerida' || '' }}
 

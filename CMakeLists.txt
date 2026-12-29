@@ -426,6 +426,11 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_frames_vivo)
     add_test(NAME frames_vivo COMMAND test_frames_vivo)
 
+    # El compañero de C++ de scripts/marcos_interop.py (no es una prueba por sí solo).
+    add_executable(marcos_peer tests/marcos_peer.cpp)
+    target_link_libraries(marcos_peer PRIVATE agmen::frames)
+    agmen_set_warnings(marcos_peer)
+
     # Fuzzers (tests/fuzz). Las entradas que alguna vez rompieron el
     # decodificador (tests/fuzz/regresiones/) se vuelven a correr con cualquier
     # compilador; con AGMEN_FUZZ=ON (Clang) además salen los fuzzers de libFuzzer.
