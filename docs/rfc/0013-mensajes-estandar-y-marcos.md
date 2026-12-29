@@ -1223,7 +1223,7 @@ Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se 
 | Un instante es un entero (ns) o `agmen::LATEST`; uno con decimales no compila | En Python es un error al correr |
 | `frames.on<M>(topic, fn, {.target = …, .max_wait = 200ms, .queue = 8, .group = …})` | Las opciones van como en `node.subscribe` |
 | `lookup` no reserva memoria si puede contestar, salvo la primera vez de cada camino y de cada hilo. Si no puede, sí: arma el texto | Para usarla en un lazo de control |
-| Un tiempo de más de 146 años (±4·10¹⁸ ns) se recorta | Restar dos así se desborda en C++ |
+| Un tiempo de más de 126 años (±4·10¹⁸ ns) se recorta | Restar dos así se desborda en C++ |
 | No recalcula `FrameTree.version`: para saber si el árbol cambió, compara los marcos | Python usa SHA-256, y sería otra pieza solo para eso |
 | No tiene `Frames.from_recording` | Es para sacar datos de una grabación, y eso se hace en Python |
 | Los avisos dicen `@frames.on`, como en Python | Un solo texto por aviso |
