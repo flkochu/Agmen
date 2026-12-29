@@ -24,7 +24,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from .. import schema, wire
-from ..ws import WebSocket
+from ..ws import MAX_DATA, WebSocket
 from . import foxglove as fox
 from . import foxglove_big as big
 from . import foxglove_frames as ff
@@ -53,8 +53,6 @@ class FoxgloveClient:
             del self.by_channel[cid]
 
     def send(self, sid: int, t: int, data: bytes) -> None:
-        # Un mensaje que no cabe ni en la cola vacía no llegaría nunca: la cola crece hasta que quepa uno.
-        self.ws.max_queue_bytes = max(self.ws.max_queue_bytes, len(data) + 64)
         if self.ws.send_binary(_FOX_DATA.pack(1, sid, max(0, t)) + data):      # nunca espera: si no lee, se pierde
             self.sent += 1
 
@@ -479,6 +477,8 @@ class FoxgloveFeed:
         """Un mensaje grande. La conversión y las copias, que crecen con lo que mide, van sin el candado del puente."""
         notices: list = []
         out = self._convert(ch.topic, ch.layout, view, payload, t, lambda *n: notices.append(n))
+        notices += [(("grande", ch.topic), fox.too_big_notice(ch.topic, len(data), "a Foxglove"))
+                    for data in out if len(data) > MAX_DATA]
         with self.lock:
             self._why(ch)
             self._say_all(notices)

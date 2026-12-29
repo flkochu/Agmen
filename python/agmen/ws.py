@@ -9,6 +9,7 @@ nunca bloquea**. Cada conexión tiene su propio hilo de escritura y una cola
 acotada. Si el navegador no da abasto (un celular con mala señal), se
 descartan *datos* (se cuentan) en vez de frenar al puente o a los demás
 navegadores. Los mensajes de control (JSON) van primero y no se descartan.
+Uno grande (una imagen de 1080p, 6 MB) espera aparte: siempre cabe uno.
 """
 
 from __future__ import annotations
@@ -30,6 +31,10 @@ MAX_MESSAGE = 1 << 20          # lo más grande que aceptamos recibir (1 MiB)
 # Lo más grande que se necesita: un Foxglove que pide 2000 topics de una vez, 82 KB con los números más largos.
 MAX_CLIENT_MESSAGE = 128 << 10
 MAX_QUEUE_BYTES = 4 << 20      # datos pendientes por conexión antes de descartar
+# Un mensaje de más de la mitad de la cola espera aparte, y solo uno: si no, uno que mide más que la cola no llegaría
+# nunca. Con esto, lo que guarda una conexión que no lee tiene tope: la cola, uno grande en espera y el que va saliendo.
+MAX_DATA = (64 << 20) + 1024   # lo más grande que se manda: un mensaje de Agmen (64 MiB, RFC 0008) con su sobre
+_SHARE = 64 << 10              # desde aquí el payload no se copia al ponerlo en la cola
 MAX_CONTROL = 1000             # mensajes de control pendientes: más = cliente atorado, se cierra
 
 
@@ -55,9 +60,7 @@ def frame_size(n: int, mask: bool = False) -> int:
     return n + (2 if n < 126 else 4 if n < 1 << 16 else 10) + (4 if mask else 0)
 
 
-def encode_frame(opcode: int, payload: bytes, mask: bool = False) -> bytes:
-    """Un frame completo (FIN=1). Los clientes enmascaran; los servidores no."""
-    n = len(payload)
+def _frame_head(opcode: int, n: int, mask: bool = False) -> bytes:
     head = bytearray([0x80 | opcode])
     mbit = 0x80 if mask else 0
     if n < 126:
@@ -68,10 +71,16 @@ def encode_frame(opcode: int, payload: bytes, mask: bool = False) -> bytes:
     else:
         head.append(mbit | 127)
         head += struct.pack("!Q", n)
+    return bytes(head)
+
+
+def encode_frame(opcode: int, payload: bytes, mask: bool = False) -> bytes:
+    """Un frame completo (FIN=1). Los clientes enmascaran; los servidores no."""
+    head = _frame_head(opcode, len(payload), mask)
     if not mask:
-        return bytes(head) + payload
+        return head + payload
     key = os.urandom(4)
-    return bytes(head) + key + _xor(payload, key)
+    return head + key + _xor(payload, key)
 
 
 def _xor(data: bytes, key: bytes) -> bytes:
@@ -120,8 +129,8 @@ class WebSocket:
       Uno más grande que `max_message` cierra la conexión (código 1009) sin
       leerlo, y `too_big` dice cuánto medía.
     - `send_text()` / `send_binary()` nunca bloquean: encolan y el hilo de
-      escritura manda. `send_binary` devuelve False si la cola estaba llena y
-      el mensaje se descartó (ver `dropped`)."""
+      escritura manda. `send_binary` devuelve False si la cola estaba llena, o
+      el mensaje mide más de MAX_DATA, y se descartó (ver `dropped`)."""
 
     def __init__(self, sock: socket.socket, rfile, client: bool = False,
                  max_queue_bytes: int = MAX_QUEUE_BYTES, max_message: int = MAX_MESSAGE) -> None:
@@ -135,8 +144,9 @@ class WebSocket:
         self.closed = False
         self.protocol: str | None = None
         self._control: deque[bytes] = deque()
-        self._data: deque[bytes] = deque()
-        self._queued = 0
+        self._data: deque[tuple] = deque()       # (cuánto mide, las partes del frame)
+        self._queued = 0                         # bytes en espera, sin contar el grande
+        self._big = 0                            # lo que mide el grande que espera; 0 si no hay
         self._cv = threading.Condition()
         self._writer = threading.Thread(target=self._write_loop, daemon=True, name="ws-writer")
         self._writer.start()
@@ -151,7 +161,9 @@ class WebSocket:
     def send_binary(self, data: bytes, keep: bool = False) -> bool:
         """keep=True: va con los mensajes de control (nunca se descarta y sale
         antes que los datos). Para lo que el navegador NECESITA, como el
-        anuncio de un esquema: sin él no podría decodificar nada de ese topic."""
+        anuncio de un esquema: sin él no podría decodificar nada de ese topic.
+
+        Uno grande no se copia (con varios navegadores serían cientos de MB/s): quien lo manda ya no debe cambiarlo."""
         if keep:
             self._push_control(self._frame(OP_BINARY, data))
             return not self.closed
@@ -159,22 +171,33 @@ class WebSocket:
         # navegador que no lee serían ~27 MB/s de copias a la basura (cámara).
         size = frame_size(len(data), self.client)
         with self._cv:
-            if self.closed:
+            if not self._fits(size, len(data)):
                 return False
-            if self._queued + size > self.max_queue_bytes:
-                self.dropped += 1
-                return False
-        frame = self._frame(OP_BINARY, data)
+        if self.client or len(data) < _SHARE:
+            parts = (self._frame(OP_BINARY, data),)
+        else:
+            parts = (_frame_head(OP_BINARY, len(data)), data)
         with self._cv:
-            if self.closed:
+            if not self._fits(size, len(data)):          # otro hilo la llenó mientras
                 return False
-            if self._queued + len(frame) > self.max_queue_bytes:   # otro hilo la llenó mientras
-                self.dropped += 1
-                return False
-            self._data.append(frame)
-            self._queued += len(frame)
+            if self._is_big(size):
+                self._big = size
+            else:
+                self._queued += size
+            self._data.append((size, parts))
             self._cv.notify()
         return True
+
+    def _is_big(self, size: int) -> bool:
+        return size > self.max_queue_bytes // 2
+
+    def _fits(self, size: int, n: int) -> bool:
+        if self.closed:
+            return False
+        if n <= MAX_DATA and (not self._big if self._is_big(size) else self._queued + size <= self.max_queue_bytes):
+            return True
+        self.dropped += 1
+        return False
 
     def _push_control(self, frame: bytes) -> None:
         with self._cv:
@@ -190,7 +213,7 @@ class WebSocket:
 
     def queued_bytes(self) -> int:
         with self._cv:
-            return self._queued
+            return self._queued + self._big
 
     def _write_loop(self) -> None:
         while True:
@@ -198,19 +221,23 @@ class WebSocket:
                 while not self.closed and not self._control and not self._data:
                     self._cv.wait()
                 if self._control:
-                    frame = self._control.popleft()
+                    parts = (self._control.popleft(),)
                 elif self._data and not self.closed:
-                    frame = self._data.popleft()
-                    self._queued -= len(frame)
+                    size, parts = self._data.popleft()
+                    if self._is_big(size):
+                        self._big = 0
+                    else:
+                        self._queued -= size
                 else:
                     break
             try:
-                self.sock.sendall(frame)
+                for part in parts:
+                    self.sock.sendall(part)
             except OSError:
                 with self._cv:
                     self.closed = True
                 break
-            if frame[0] & 0x0F == OP_CLOSE:
+            if parts[0][0] & 0x0F == OP_CLOSE:
                 break
         self._shutdown_socket()
 
@@ -294,7 +321,7 @@ class WebSocket:
             if after_queue:
                 # El hilo de escritura manda lo de control pendiente (el close) y termina.
                 self._data.clear()
-                self._queued = 0
+                self._queued = self._big = 0
             self.closed = True
             self._cv.notify()
 
@@ -304,7 +331,7 @@ class WebSocket:
             if self.closed:
                 return
             self._data.clear()
-            self._queued = 0
+            self._queued = self._big = 0
             self._control.append(frame)
             self.closed = True
             self._cv.notify()

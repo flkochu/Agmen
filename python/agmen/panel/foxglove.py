@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 from .. import schema, wire
 from ..hub import FRAME_TREE_SCHEMA, POSE_SCHEMAS
+from ..ws import MAX_DATA
 from . import foxglove_big as big
 from . import foxglove_frames as ff
 from .summaries import BIG_SCHEMAS
@@ -323,6 +324,12 @@ def nan_notice(topic: str) -> str:
 
 def unreadable_notice(topic: str, e: Exception) -> str:
     return f"{ff.show(topic)} trae mensajes que no se pueden leer, y no se le mandan a Foxglove: {ff.clip(str(e), 300)}"
+
+
+def too_big_notice(topic: str, size: int, to: str) -> str:
+    return (f"un mensaje de {ff.show(topic)} mide {size / (1 << 20):.0f} MiB al mandarlo {to}, y el máximo es "
+            f"{MAX_DATA >> 20} MiB: los que miden más no se le mandan (entre los nodos no cambia nada). Publica menos datos "
+            f"por mensaje, o una imagen comprimida (ImagenComprimida)")
 
 
 def big_tf_notice(size: int) -> str:

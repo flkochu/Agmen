@@ -103,7 +103,6 @@ class FalsoWS:
 
     def __init__(self, acepta=True):
         self.acepta, self.textos, self.datos, self.dropped = acepta, [], [], 0
-        self.max_queue_bytes = 4 << 20
 
     def send_text(self, t):
         self.textos.append(json.loads(t))

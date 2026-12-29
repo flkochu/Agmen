@@ -187,13 +187,13 @@ class TestCosto(CasoGrande):
         self.mandar("/nube", nube())
         self.assertFalse(self.b.foxglove.busy)
 
-    def test_uno_mas_grande_que_la_cola_tambien_llega(self):
-        """Antes, una imagen de 1080p o una nube de más de 3 MB no llegaba nunca a Foxglove, y nadie lo decía."""
+    def test_uno_que_no_cabe_se_dice(self):
         f = self.pedir("/nube", msgs.PointCloud)
-        self.mandar("/nube", nube(data=bytes(12 * 400_000)))
-        esperar(lambda: f.ws.datos)
-        self.assertGreater(len(f.ws.datos[0][2]), 4 << 20)
-        self.assertGreater(f.ws.max_queue_bytes, len(f.ws.datos[0][2]))
+        with mock.patch.object(live, "MAX_DATA", 1 << 20):
+            for k in range(3):
+                self.mandar("/nube", nube(data=bytes(12 * 100_000)))
+                esperar(lambda: len(f.ws.datos) == k + 1)       # noqa: B023
+        self.assertEqual(len(self.avisos("un mensaje de '/nube' mide 2 MiB al mandarlo a Foxglove")), 1)
 
 
 class TestHiloGrandes(_Hilo):

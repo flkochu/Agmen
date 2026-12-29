@@ -120,6 +120,32 @@ class TestWebSocket(unittest.TestCase):
         self.assertFalse(server.closed)
         server.close(); server.wait_closed(); a.close(); b.close()
 
+    def test_siempre_cabe_uno_grande_y_la_memoria_tiene_tope(self):
+        """Una imagen de 1080p mide 6 MB y la cola 4: antes no salía nunca. A quien no lee se le guarda una sola."""
+        a, b = socket.socketpair()
+        self.addCleanup(b.close)
+        self.addCleanup(a.close)
+        server = ws.WebSocket(a, a.makefile("rb"))
+        self.addCleanup(server.close)
+        grandes = [bytes([k]) * 6_220_800 for k in range(5)]
+        chico = b"imu" * 100
+        self.assertTrue(server.send_binary(grandes[0]))
+        while server.queued_bytes():               # el hilo ya la tomó y está atorado mandándola
+            time.sleep(0.001)
+        self.assertEqual([server.send_binary(g) for g in grandes[1:]], [True, False, False, False])
+        while server.send_binary(chico):           # lo chico tiene su lugar aparte
+            pass
+        self.assertEqual(server.dropped, 4)
+        self.assertLess(server.queued_bytes(), len(grandes[0]) + ws.MAX_QUEUE_BYTES + 100)
+        self.assertGreater(server.queued_bytes(), len(grandes[0]) + ws.MAX_QUEUE_BYTES - 1000)
+        self.assertTrue(any(g is grandes[1] for _, partes in server._data for g in partes), "no se copió")
+        rfile = b.makefile("rb")
+        leer = lambda: ws.read_frame(rfile, require_mask=False, max_message=1 << 24)[2]       # noqa: E731
+        self.assertEqual([leer() == grandes[0], leer() == grandes[1], leer() == chico], [True] * 3)
+        self.assertTrue(server.send_binary(grandes[2]), "en cuanto lee, le cabe otra")
+        with mock.patch.object(ws, "MAX_DATA", 1000):
+            self.assertFalse(server.send_binary(b"x" * 1001))
+
 
 @dataclass
 class Articulaciones(wire.Message):
@@ -205,6 +231,40 @@ class TestPuente(PanelCase):
             self.assertEqual(Articulaciones.LAYOUT.unpack(payload)["modo"], 3)
         self.assertEqual(seqs, list(range(30)))
         del sent
+
+    def test_una_imagen_de_1080p_llega_aunque_otro_no_lea(self):
+        from agmen.msgs import Imagen
+
+        c, lento = self.connect(), self.connect()
+        c.max_message = 1 << 24
+        for x in (c, lento):
+            x.send_text('{"op": "subscribe", "topic": "/camara", "max_hz": 0}')
+        time.sleep(0.2)
+        pub, datos = self.pub(Imagen, "/camara"), []
+        es_imagen = lambda m: isinstance(m, bytes) and wire.parse(m)[0].encoding != wire.ENC_SCHEMA      # noqa: E731
+        for k in range(5):
+            datos.append(bytes([k]) * (1920 * 1080 * 3))
+            pub.publish(Imagen(k, "camara", 1920, 1080, "bgr8", 1920 * 3, datos[-1]))
+            llega = Imagen.decode_payload(wire.parse(self.recv_until(c, es_imagen))[1])
+            self.assertEqual((llega.timestamp, bytes(llega.data) == datos[-1]), (k, True))
+        self.assertGreater(self.panel.bridge.info()["dropped"], 0, "al que no lee se le guarda una")
+
+    def test_lo_que_no_cabe_se_dice_una_vez(self):
+        from agmen.msgs import Imagen
+        from agmen.panel import bridge
+
+        c = self.connect()
+        c.send_text('{"op": "subscribe", "topic": "/camara", "max_hz": 0}')
+        time.sleep(0.2)
+        pub = self.pub(Imagen, "/camara")
+        with mock.patch.object(ws, "MAX_DATA", 1 << 20), mock.patch.object(bridge, "MAX_DATA", 1 << 20):
+            for _ in range(3):
+                pub.publish(Imagen(1, "camara", 1, 1, "bgr8", 3, bytes(3 << 20)))
+                time.sleep(0.1)
+            m = json.loads(self.recv_until(c, lambda m: isinstance(m, str) and '"error"' in m))
+        self.assertIn("un mensaje de '/camara' mide 3 MiB al mandarlo al navegador, y el máximo es", m["msg"])
+        self.assertEqual(sum("mide 3 MiB" in x["text"] for x in self.panel.logs.since(0)[0]), 1)
+        self.assertEqual(self.panel.bridge.info()["dropped"], 3)
 
     def test_max_hz_submuestrea(self):
         c = self.connect()

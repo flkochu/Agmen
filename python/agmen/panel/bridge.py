@@ -36,9 +36,9 @@ from dataclasses import dataclass, field
 
 from .. import hubproto, schema, wire
 from .._version import __version__
-from ..ws import WebSocket
+from ..ws import MAX_DATA, WebSocket
 from .command import show_value
-from .foxglove import foxglove_name, foxglove_row, foxglove_schema  # noqa: F401 — se importan también de aquí
+from .foxglove import foxglove_name, foxglove_row, foxglove_schema, too_big_notice  # noqa: F401 — se importan también de aquí
 from .foxglove_live import FoxgloveClient, FoxgloveFeed
 from .summaries import MAX_HZ as SUMMARY_HZ
 from .summaries import Summaries, is_big
@@ -170,6 +170,7 @@ class Bridge:
         self.fox = self.foxglove.clients     # los Foxglove conectados (la misma lista)
         self.session = uuid.uuid4().hex[:12]
         self.total_dropped = 0
+        self.too_big: set[str] = set()       # topics de los que ya se dijo que no caben (100, como mucho)
         self.clock = time.monotonic          # el tiempo de los avisos de rechazos (las pruebas lo reemplazan)
 
     # ------------------------------------------------------------------
@@ -197,7 +198,7 @@ class Bridge:
 
     def on_data(self, data: bytes, env: wire.Envelope, payload: bytes, layout: schema.Layout | None) -> None:
         now = time.monotonic()
-        big, short = is_big(env.schema_id), []
+        big, short, notice = is_big(env.schema_id), [], ""
         with self.lock:
             for c in self.agmen:
                 max_hz = c.wants(env.topic_id)
@@ -219,9 +220,16 @@ class Bridge:
                     short.append(c.ws)
                 elif c.ws.send_binary(data):
                     c.sent += 1
+                elif len(data) > MAX_DATA and (ann := self.announcements.get(key)) and len(self.too_big) < 100 \
+                        and ann.topic not in self.too_big:
+                    self.too_big.add(ann.topic)
+                    notice = too_big_notice(ann.topic, len(data), "al navegador")
+                    c.ws.send_text(json.dumps({"op": "error", "msg": notice}))
             if short and layout is not None and (ann := self.announcements.get((env.topic_id, env.source_id))):
                 self.summaries.put_locked(ann.topic, layout, env, payload, short)
             self.foxglove.data_locked(env, payload, layout)
+        if notice:
+            self.panel.logs.add("agmen", f"panel: {notice}", "agmen")
 
     # ------------------------------------------------------------------
     # Conexiones
