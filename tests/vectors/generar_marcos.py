@@ -981,7 +981,35 @@ def espera():
     pasa(10.5, (4, "NOT_YET"), (5, "NOT_YET"))               # justo a los 0.2 s
     c.muestra("/odom", s(6.5), pose(3), now=s(10.505))
     llega(7, 1.1, 10.505, (6, "NO_DATA"), (7, ""))           # un hueco: no se espera
-    return llega(8, 0.5, 10.6, (8, "TOO_OLD"))
+    yield llega(8, 0.5, 10.6, (8, "TOO_OLD"))
+
+    c = Caso("esperar siempre: el max_wait más grande que hay", ROBOT)
+    c.paso(on={"source": "laser", "target": "odom", "max_wait": str(2**63 - 1), "queue": 3})
+    c.paso(message=1, at=str(s(1)), now=str(s(1_800_000_000)), out=[])
+    c.muestra("/odom", s(0.9), pose(0)).paso(pump=str(s(3_000_000_000)), out=[])     # 38 años después
+    yield c.muestra("/odom", s(1.0), pose(1)).paso(pump=str(s(3_000_000_000)), out=[{"id": 1, "reason": ""}])
+
+
+def otro_marco_del_mismo_topic():
+    """Lo que un topic mandó antes de que un marco saliera de él no es de ese marco."""
+    dos = {"frames": [marco("odom"), marco("base", "odom", topic="/odom"), marco("sombra", "base", topic="/odom")]}
+    c = Caso("dos marcos del mismo topic, y un árbol nuevo agrega otro", dos).escucha("sombra", "odom")
+    c.muestra("/odom", s(1), pose(1)).muestra("/odom", s(2), pose(2)).pide("sombra", "odom", s(1.5))
+    tres = {"frames": [*dos["frames"][:2], marco("sombra", "odom", topic="/odom"), marco("nuevo", "base", topic="/odom")]}
+    c.arbol(tres).pide("base", "odom", s(1.5))
+    c.pide("nuevo", "base", s(1.5), reason="NO_DATA").pide("sombra", "odom", s(2), reason="NO_DATA")
+    c.muestra("/odom", s(2), pose(3)).pide("nuevo", "odom", s(2)).pide("sombra", "odom", s(2))
+    c.pide("nuevo", "odom", s(1.5), reason="TOO_OLD").pide("base", "odom", s(1.5))
+    c.muestra("/odom", s(3), [math.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    c.muestra("/odom", s(3), pose(4)).pide("nuevo", "sombra", s(2.5))
+    return c.pide("sombra", "base", s(14), reason="NOT_YET")
+
+
+def tope_de_muestras():
+    c = Caso("el tiempo casi no avanza: se guardan las 20 000 últimas", ROBOT).escucha("base_link", "odom")
+    c.muestra("/odom", s(1), pose(1), every=1000, repeat=20_001)
+    c.pide("base_link", "odom", s(1), reason="TOO_OLD")
+    return c.pide("base_link", "odom", s(1) + 1000)
 
 
 def otro_arbol():
@@ -1206,7 +1234,9 @@ def uno_al_azar(k):
 
 
 def casos():
-    yield from (motivos(), no_sirve(), tilde(), sostener(), lento(), desorden(), otro_arbol(), grabacion(), usos(), espera())
+    yield from (motivos(), no_sirve(), tilde(), sostener(), lento(), desorden(), otro_arbol(), grabacion(), usos())
+    yield from espera()
+    yield from (otro_marco_del_mismo_topic(), tope_de_muestras())
     yield from reinicios()
     yield from dos_fuentes()
     yield from dos_horas()

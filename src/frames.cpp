@@ -78,7 +78,7 @@ constexpr std::int64_t kSteppedNs = 2 * kMs;         // lo mismo, con un simulad
 constexpr std::int64_t kWakeAgainNs = 50 * kMs;      // si un aviso al grupo se perdió, se repite
 constexpr int kBurst = 256;                          // paquetes de un topic que se leen por vuelta
 constexpr std::int64_t kStampNs = 1 * kMs;           // timestamp y t_data difieren más que esto: se avisa (§3.2)
-constexpr std::size_t kToldLiveMax = 256;            // claves que cambian sin fin no llenan la memoria
+constexpr std::int64_t kFarNs = 3600 * kSec;         // de aquí en adelante da lo mismo cuánto falte
 constexpr int kPortTries = 50;
 
 constexpr std::int64_t kTreePeriodNs = 500 * kMs;    // un /frames que cambia sin parar: 2 veces por segundo, como mucho
@@ -125,9 +125,7 @@ public:
         drain();
         const auto who = due();
         if (!who) return false;
-        const RawSample s = std::move(new_.at(*who));
-        new_.erase(*who);
-        std::erase(order_, *who);
+        const RawSample s = new_.take(*who);
         const bool changed = check(s);
         const std::int64_t now = steady_now_ns();
         std::erase_if(next_, [&](const auto& kv) { return kv.second <= now; });
@@ -164,33 +162,25 @@ private:
 
     void keep(RawSample s) {
         const std::uint64_t who = s.envelope.source_id;
-        const auto it = new_.find(who);
         if (source_ == who) {
             heard_ = steady_now_ns();
-            if (same_bytes(s.payload.view(), it != new_.end() ? it->second.payload.view() : payload_.view())) return;   // el de siempre
+            const RawSample* const before = new_.find(who);
+            if (same_bytes(s.payload.view(), before != nullptr ? before->payload.view() : payload_.view())) return;   // el de siempre
         }
-        if (it != new_.end()) {
-            it->second = std::move(s);
-            return;
-        }
-        if (new_.size() >= kSourcesMax) {
-            new_.erase(order_.front());
-            order_.erase(order_.begin());
-        }
-        order_.push_back(who);
-        new_.emplace(who, std::move(s));
+        new_.put(who, std::move(s), source_);
     }
 
     /// De quién toca revisar algo: primero quien se usa.
     [[nodiscard]] std::optional<std::uint64_t> due() const {
         const std::int64_t now = steady_now_ns();
-        const auto ok = [&](std::uint64_t who) {
+        std::optional<std::uint64_t> out;
+        for (const auto& [who, s] : new_.list()) {
             const auto it = next_.find(who);
-            return new_.contains(who) && (it == next_.end() || it->second <= now);
-        };
-        if (source_ && ok(*source_)) return source_;
-        const auto it = std::find_if(order_.begin(), order_.end(), ok);
-        return it == order_.end() ? std::nullopt : std::optional(*it);
+            if (it != next_.end() && it->second > now) continue;
+            if (source_ == who) return who;
+            if (!out) out = who;
+        }
+        return out;
     }
 
     bool check(const RawSample& s) {
@@ -235,8 +225,7 @@ private:
     std::int64_t heard_ = 0;
     Payload payload_;
     std::set<std::string> told_;
-    std::map<std::uint64_t, RawSample> new_;      // publicador → lo más nuevo, sin revisar
-    std::vector<std::uint64_t> order_;            // en qué orden llegó cada uno de esos
+    Newest<RawSample> new_{kSourcesMax};          // sin revisar
     std::map<std::uint64_t, std::int64_t> next_;  // publicador → cuándo se le puede revisar otro
 };
 
@@ -285,8 +274,7 @@ struct Live {
     void say_once(const std::string& key, const std::string& what) {
         {
             std::lock_guard lock(told_mu);
-            if (told.size() >= kToldLiveMax && !told.contains(key)) told.clear();
-            if (!told.insert(key).second) return;
+            if (!told.first(key)) return;
         }
         log::write("[" + who + "] " + what);
     }
@@ -340,11 +328,17 @@ struct Live {
         std::unique_lock lock(o.mu);
         if (closed) return;
         o.waiting->pump(clock::mono_ns, [&](const Waiting<OnMessage>::Held& held, const FrameResult& r) {
-            check_frame_id(o, held.item);
-            if (!r) return drop(o, r);
-            ++o.delivered;
-            lock.unlock();   // tu función puede pedir las cuentas, o consultar
-            held.item.deliver(r);
+            Notices notices;
+            check_frame_id(o, held.item, notices);
+            if (r) {
+                ++o.delivered;
+            } else {
+                drop(o, r, notices);
+            }
+            if (!r && notices.empty()) return;
+            lock.unlock();   // tu función, y quien recibe los avisos (log::set_sink), pueden pedir las cuentas o consultar
+            for (const auto& [key, what] : notices) say_once(key, what);
+            if (r) held.item.deliver(r);
             lock.lock();
         });
         if (!o.waiting->pending().empty()) poke();
@@ -369,18 +363,20 @@ struct Live {
                                            ": ponle frame = \"…\" a su [[topic]] en robot.toml");
     }
 
+    using Notices = std::vector<std::pair<std::string, std::string>>;   // (clave, texto): se dicen ya sin el candado de On
+
     /// Gana el frame_id del mensaje; si robot.toml dice otro, se cuenta y se avisa una vez.
-    void check_frame_id(On& o, const OnMessage& m) {
+    void check_frame_id(On& o, const OnMessage& m, Notices& notices) {
         const std::string declared = buffer.frame_of(o.topic);
         if (m.frame_id.empty() || declared.empty() || m.frame_id == declared) return;
         ++o.warnings["FRAME_ID"];
-        say_once(o.topic + "\nframe_id", "⚠ " + o.topic + ": el mensaje dice frame_id = '" + text::show(m.frame_id) +
+        notices.emplace_back(o.topic + "\nframe_id", "⚠ " + o.topic + ": el mensaje dice frame_id = '" + text::show(m.frame_id) +
                                              "' y robot.toml dice frame = '" + declared +
                                              "'. Uso el del mensaje: corrige uno de los dos. Se cuentan en "
                                              "frames.subscriptions()");
     }
 
-    void drop(On& o, const FrameResult& r) {
+    void drop(On& o, const FrameResult& r, Notices& notices) {
         ++o.dropped[std::string(r.reason)];
         std::string why = without_wait(r.text);
         while (!why.empty() && (why.back() == '.' || why.back() == ' ')) why.pop_back();
@@ -388,7 +384,7 @@ struct Live {
             why += ". Esperé " + text::general(static_cast<double>(o.waiting->max_wait()) / 1e9) + " s (max_wait)";
         }
         if (r.reason == "TOO_OLD" && o.delivered == 0) why += ". Al arrancar es normal perder los primeros";
-        say_once(o.topic + "\n" + o.target + "\n" + std::string(r.reason),
+        notices.emplace_back(o.topic + "\n" + o.target + "\n" + std::string(r.reason),
                  "⚠ @frames.on('" + o.topic + "', target='" + o.target + "') tiró un mensaje. " + std::string(r.reason) + ": " +
                      why + ". Los que sigan se cuentan sin repetirlo (frames.subscriptions())");
     }
@@ -406,6 +402,7 @@ struct Live {
 
     // --- En el hilo que recibe ---
     void run() {
+        receiver = std::this_thread::get_id();
         const std::int64_t started = steady_now_ns();
         std::int64_t housekeeping = 0;
         Handles ready;
@@ -587,7 +584,7 @@ struct Live {
                 if (o->waiting->pending().empty()) continue;
                 deadline = o->waiting->pending().front().deadline;
             }
-            const auto until = clock::wall_until(deadline);
+            const auto until = clock::wall_until(std::min(deadline, clock::mono_ns() + kFarNs));
             std::int64_t left = until != clock::kUnknown ? until.count() : clock::state().paused ? kPausedNs : kSteppedNs;
             if (o->waker->sent != 0) left = std::max(left, kWakeAgainNs);   // ya se le avisó y su grupo está ocupado
             out = std::min(out, std::max(left, kMs));
@@ -621,7 +618,7 @@ struct Live {
     }
 
     void close() {
-        if (closed.exchange(true)) return;
+        if (closed.exchange(true)) return join();
         for (const auto& o : all_ons()) {   // los que esperaban ya no se entregan
             std::lock_guard lock(o->mu);
             while (!o->waiting->pending().empty()) {
@@ -632,7 +629,15 @@ struct Live {
         }
         stop = true;
         poke();
-        if (thread.joinable()) thread.join();
+        join();
+    }
+
+    /// Espera a que termine su hilo. Desde él mismo (quien recibe un aviso puede cerrar) no: lo espera el destructor.
+    void join() {
+        if (receiver == std::this_thread::get_id()) return;
+        std::lock_guard lock(join_mu);
+        if (!thread.joinable()) return;
+        thread.join();
         for (const auto& [group, waker] : wakers) waker->publisher.reset();
     }
 
@@ -640,13 +645,15 @@ struct Live {
     const std::string who;
     std::atomic<bool> closed{false}, stop{false}, topics_changed{false};
     std::mutex told_mu;
-    std::set<std::string> told;
+    Told told{256};
     Buffer buffer;
     net::UdpSocket bell;                 // se manda a sí mismo: así despierta al hilo quien le habla
     const net::Address bell_address;
     mutable std::mutex ons_mu;
     std::vector<std::shared_ptr<On>> ons;
     std::map<std::string, std::shared_ptr<Waker>> wakers;   // solo en Frames::on y al cerrar
+    std::atomic<std::thread::id> receiver;   // el hilo que recibe
+    std::mutex join_mu;
     std::thread thread;
     // Solo del hilo de Frames:
     std::unique_ptr<TreeFeed> tree;

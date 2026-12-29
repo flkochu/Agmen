@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 
 #include "frames_text.hpp"
@@ -20,7 +21,6 @@ constexpr std::size_t kRateSamples = 50;              // con cuántas de las úl
 constexpr std::int64_t kStoppedNs = 1 * kSec;         // sin llegar más que esto (y que 5 periodos): se detuvo
 constexpr double kSlowHz = 5.0;                       // a este ritmo o menos, el texto sugiere hold_ms
 constexpr std::size_t kErrorsMax = 256;               // caminos que no existen: de cuántos se recuerda por qué
-constexpr std::size_t kToldMax = 1024;
 
 constexpr std::string_view kNoTree = "NO_TREE", kUnknownFrame = "UNKNOWN_FRAME", kNoPath = "NO_PATH", kNoData = "NO_DATA",
                            kOtherClock = "OTHER_CLOCK", kTooOld = "TOO_OLD", kNotYet = "NOT_YET";
@@ -153,8 +153,17 @@ bool Owner::heir(std::uint64_t who, std::size_t row, std::int64_t t, std::int64_
 
 // --- El historial -----------------------------------------------------------------------------------------------
 
+std::unique_ptr<History::Block> History::block() const {
+    std::unique_ptr<Block> b(new Block);   // sin ponerlo en ceros: solo se lee lo que se escribió
+    b->values.reset(new double[kBlock * width_]);
+    return b;
+}
+
 void History::clear() {
-    head_ = count_ = 0;
+    for (auto& b : blocks_) {
+        if (b) spare_ = std::move(b);
+    }
+    head_ = shift_, count_ = 0;
     breaks_.clear();
 }
 
@@ -166,34 +175,27 @@ void History::new_owner() {
     }
 }
 
-void History::grow() {
-    const std::size_t old = times_.size(), size = old == 0 ? 256 : 2 * old;
-    std::vector<std::int64_t> times(size);
-    std::vector<std::uint64_t> orders(size);
-    std::vector<double> values(size * width_);
-    for (std::size_t i = 0; i < count_; ++i) {
-        times[i] = time(i);
-        orders[i] = order(i);
-        std::copy_n(value(i), width_, values.data() + i * width_);
-    }
-    times_.swap(times);
-    orders_.swap(orders);
-    values_.swap(values);
-    head_ = 0;
-}
-
 void History::add(std::int64_t t, const double* v, std::uint64_t order) {
     if (count_ == 0 || t != time(count_ - 1)) {
-        if (count_ == times_.size()) grow();
+        if ((head_ % kBlock + count_) / kBlock >= blocks_.size()) {   // más bloques: se mueven los punteros, no las muestras
+            std::vector<std::unique_ptr<Block>> more(std::max<std::size_t>(4, 2 * blocks_.size()));
+            for (std::size_t i = 0; i < blocks_.size(); ++i) more[i] = std::move(blocks_[(head_ / kBlock + i) % blocks_.size()]);
+            blocks_.swap(more);
+            head_ %= kBlock;
+        }
+        if (auto& b = blocks_[where(count_)]; !b) b = spare_ ? std::move(spare_) : block();
         ++count_;
     }
-    const std::size_t i = at(count_ - 1);
-    times_[i] = t;
-    orders_[i] = order;
-    std::copy_n(v, width_, values_.data() + i * width_);
+    Block& b = *blocks_[where(count_ - 1)];
+    const std::size_t i = (head_ + count_ - 1) % kBlock;
+    b.times[i] = t;
+    b.orders[i] = order;
+    std::copy_n(v, width_, b.values.get() + i * width_);
     while (keep_ && count_ > 1 && (time(1) <= t - *keep_ || count_ > kMaxSamples)) {
-        head_ = at(1);
+        const std::size_t old = where(0);
+        head_ = (head_ + 1) % (blocks_.size() * kBlock);
         --count_;
+        if (head_ % kBlock == 0) spare_ = std::move(blocks_[old]);
     }
 }
 
@@ -228,10 +230,33 @@ bool History::breaks_between(std::int64_t before, std::int64_t after) const {
     return it != breaks_.end() && *it <= after;
 }
 
+bool Track::same(const Track& o) const {
+    return frame->kind == o.frame->kind && frame->name == o.frame->name && index == o.index && joints == o.joints &&
+           (frame->kind == msgs::FrameKind::TOPIC ? frame->parent == o.frame->parent : frame->joint == o.frame->joint);
+}
+
 std::string Feed::moves() const {
     std::string out;
-    for (std::size_t i = 0; i < std::min<std::size_t>(4, tracks.size()); ++i) out += (i == 0 ? "" : ", ") + tracks[i]->frame->name;
+    for (std::size_t i = 0; i < std::min<std::size_t>(4, tracks.size()); ++i) out += (i == 0 ? "" : ", ") + tracks[i].frame->name;
     return tracks.size() > 4 ? out + "…" : out;
+}
+
+void Feed::follow(Feed& was, std::uint64_t next) {
+    restarted = was.restarted;   // lo de los demás topics sigue siendo de antes de eso
+    if (was.count != count) return;
+    note = std::move(was.note), detail = std::move(was.detail), wrong = std::move(was.wrong), clock = was.clock;
+    last = was.last, owner = was.owner, began = was.began, ahead = std::move(was.ahead);
+    received = was.received, used = was.used, discarded = std::move(was.discarded);
+    std::size_t k = 0;
+    for (auto& s : sources) {   // los dos en orden de index
+        while (k < was.sources.size() && was.sources[k]->index < s->index) ++k;
+        if (k < was.sources.size() && was.sources[k]->index == s->index) s.swap(was.sources[k]);
+    }
+    for (auto& t : tracks) {
+        t.source = std::lower_bound(sources.begin(), sources.end(), t.index, [](const auto& s, std::size_t i) { return s->index < i; })->get();
+        const auto it = was.by_name.find(t.frame->name);
+        t.since = it != was.by_name.end() && t.same(*it->second) ? it->second->since : next;
+    }
 }
 
 // --- El árbol y lo que se escucha con él ------------------------------------------------------------------------
@@ -240,15 +265,37 @@ std::string Feed::moves() const {
 struct Buffer::Plan {
     std::shared_ptr<const Failure> error;
     std::vector<Step> up, down;
-    std::vector<Track*> tracks;        // los que se mueven, primero los de `up`
+    std::vector<const Track*> tracks;  // los que se mueven, primero los de `up`
     std::vector<Feed*> feeds;          // sus topics
+};
+
+/// Un camino que se está armando. `feeds`: los topics que pide y nadie escuchaba.
+struct Buffer::Draft {
+    std::optional<Failure> error;
+    std::vector<Step> up, down;
+    std::vector<std::string> topics;
+    std::vector<std::pair<std::string, std::string>> moved;   // los marcos que se mueven, y de qué topic sale cada uno
+    std::map<std::string, std::unique_ptr<Feed>, std::less<>> feeds;
 };
 
 /// Con un árbol nuevo se cambia entero: quien está haciendo su cuenta sigue con el suyo.
 struct Buffer::State {
     explicit State(msgs::FrameTree message) : tree(std::move(message)) {
         for (const auto& t : tree.message().topics) where[t.topic] = t.frame;
+        for (const msgs::Frame& f : tree.message().frames) {
+            if (&tree.find(f.name) != &f) continue;   // repetido en un árbol mal armado: vale el último
+            if (f.kind == msgs::FrameKind::TOPIC) {
+                movers[f.topic].push_back({&f, 0, 0});
+            } else if (const Tree::Joint* joint = f.kind == msgs::FrameKind::JOINT ? tree.joint(f.joint) : nullptr) {
+                movers[joint->group->state].push_back({&f, joint->index, joint->group->names.size()});
+            }
+        }
     }
+
+    struct Mover {
+        const msgs::Frame* frame;
+        std::size_t index, joints;
+    };
 
     /// Para buscar con std::string_view, sin armar textos.
     struct Less {
@@ -267,6 +314,7 @@ struct Buffer::State {
 
     const Tree tree;
     std::map<std::string, std::string, std::less<>> where;            // topic → en qué marco se mide
+    std::map<std::string, std::vector<Mover>, std::less<>> movers;    // topic → los marcos que mueve
     std::vector<std::unique_ptr<Feed>> feeds;                         // en el orden en que se pidieron
     std::map<std::string, Feed*, std::less<>> by_topic;
     std::map<std::pair<std::string, std::string>, Plan, Less> plans;  // (un std::map no mueve lo que guarda)
@@ -287,7 +335,7 @@ struct Snap {
     std::array<double, 7> before, after;
     double u;                          // dónde está entre los dos
     bool mix;                          // ¿se interpola?
-    std::size_t start;                 // la primera muestra que vale
+    std::size_t own, start;            // la primera muestra de este marco, y la primera que vale
 };
 
 /// Un camino y su instante; dos en una consulta de dos instantes.
@@ -323,7 +371,7 @@ struct Buffer::Why {
     void blame(Kind why, const Track& t) {
         kind = why;
         track = &t;
-        bad = t.bad;
+        if (t.source->bad_order >= t.since) bad = t.source->bad;
         blame(why, *t.feed);
     }
     void blame(Kind why, const Feed& f) {
@@ -382,126 +430,117 @@ std::string Buffer::frame_of(std::string_view topic) const {
     return it == state_->where.end() ? std::string() : it->second;
 }
 
-namespace {
-
-/// El camino, o por qué no lo hay. Tarda (busca nombres parecidos): va sin el candado.
-std::variant<Path, std::pair<std::string_view, std::string>> path_in(const Tree& tree, std::string_view source,
-                                                                     std::string_view target) {
+/// Tarda (busca nombres parecidos): va sin el candado.
+Buffer::Draft Buffer::draft(const State& state, const Pair& pair) {
+    Draft out;
     try {
-        return tree.path(source, target);
-    } catch (const FrameError& e) {
-        return std::pair{fixed_reason(e.reason), e.text};
-    }
-}
-
-}  // namespace
-
-void Buffer::set_tree(msgs::FrameTree message) {
-    auto next = std::make_shared<State>(std::move(message));
-    std::map<std::pair<std::string, std::string>, std::variant<Path, Failure>> paths;
-    std::set<std::pair<std::string, std::string>> pairs;
-    {
-        std::lock_guard lock(mu_);
-        pairs = pairs_;
-    }
-    for (const auto& pair : pairs) paths.emplace(pair, path_in(next->tree, pair.first, pair.second));
-    {
-        std::lock_guard lock(mu_);
-        for (const auto& pair : pairs_) {
-            const auto it = paths.find(pair);   // (uno que se pidió en este momento, no está)
-            make_plan(*next, state_.get(), pair, it != paths.end() ? it->second : path_in(next->tree, pair.first, pair.second));
-        }
-        state_.swap(next);
-    }
-    if (on_topics_) on_topics_();
-}
-
-void Buffer::make_plan(State& state, State* old, const std::pair<std::string, std::string>& pair,
-                       const std::variant<Path, Failure>& path) {
-    Plan plan;
-    const auto fail = [&](std::string_view reason, std::string what) {
-        plan.error = std::make_shared<const Failure>(reason, std::move(what));
-        if (++state.errors > kErrorsMax) {   // nombres sin fin no llenan la memoria
-            std::erase_if(state.plans, [](const auto& kv) { return kv.second.error != nullptr; });
-            state.errors = 1;
-        }
-        state.plans.insert_or_assign(pair, std::move(plan));
-    };
-    if (const Failure* error = std::get_if<Failure>(&path)) return fail(error->first, error->second);
-    const Path& p = std::get<Path>(path);
-    for (const auto* list : {&p.up, &p.down}) {   // lo fijo, revisado una vez: la cuenta ya no puede fallar
-        for (const msgs::Frame* f : *list) {
-            try {
-                (list == &p.up ? plan.up : plan.down).emplace_back(*f);
-            } catch (const BadSample& e) {
-                return fail(kNoPath, "el árbol de /frames está mal armado: la parte fija de '" + f->name + "' no sirve (" +
-                                         e.what() + "). Revisa a quien lo publica");
+        const Path p = state.tree.path(pair.first, pair.second);
+        for (const auto* list : {&p.up, &p.down}) {   // lo fijo, revisado una vez: la cuenta ya no puede fallar
+            for (const msgs::Frame* f : *list) {
+                try {
+                    (list == &p.up ? out.up : out.down).emplace_back(*f);
+                } catch (const BadSample& e) {
+                    out.error.emplace(kNoPath, "el árbol de /frames está mal armado: la parte fija de '" + f->name + "' no sirve (" +
+                                                   e.what() + "). Revisa a quien lo publica");
+                    return out;
+                }
             }
         }
+        out.topics = p.topics();
+        for (const auto& [frame, topic] : p.sources) out.moved.emplace_back(frame->name, topic);
+    } catch (const FrameError& e) {
+        out.error.emplace(fixed_reason(e.reason), e.text);
     }
-    for (const auto& topic : p.topics()) {
-        Feed* known = state.feed(topic);
-        plan.feeds.push_back(known != nullptr ? known : &feed_of(state, old, topic));
-    }
-    for (const auto& [frame, topic] : p.sources) {
-        const auto& tracks = state.feed(topic)->tracks;
-        const auto it = std::find_if(tracks.begin(), tracks.end(), [&, f = frame](const auto& t) { return t->frame == f; });
-        if (it == tracks.end()) {
-            return fail(kNoPath, "el árbol de /frames está mal armado: del mismo topic de donde sale '" + frame->name +
-                                     "' salen poses y articulaciones. Revisa a quien lo publica");
-        }
-        plan.tracks.push_back(it->get());
-    }
-    state.plans.insert_or_assign(pair, std::move(plan));
+    return out;
 }
 
 /// El topic con TODOS los marcos que mueve, no solo los del camino: el mensaje ya llega entero, y así otra consulta que
 /// use otra articulación encuentra su historial.
-Feed& Buffer::feed_of(State& state, State* old, const std::string& topic) {
+std::unique_ptr<Feed> Buffer::new_feed(const State& state, const std::string& topic) const {
+    const auto& movers = state.movers.find(topic)->second;
     auto feed = std::make_unique<Feed>();
-    Feed* was = old != nullptr ? old->feed(topic) : nullptr;
-    bool first = true;
-    for (const msgs::Frame& f : state.tree.message().frames) {
-        if (&state.tree.find(f.name) != &f) continue;   // repetido en un árbol mal armado: vale el último
-        std::size_t n = 0, index = 0;
-        decltype(Track::key) key;
-        if (f.kind == msgs::FrameKind::TOPIC && f.topic == topic) {
-            key = {1, f.name, f.parent, 0, 0};
-        } else if (const Tree::Joint* joint = f.kind == msgs::FrameKind::JOINT ? state.tree.joint(f.joint) : nullptr;
-                   joint != nullptr && joint->group->state == topic) {
-            n = joint->group->names.size(), index = joint->index;
-            key = {2, f.name + '\n' + f.joint, "", index, n};
-        } else {
-            continue;
-        }
-        if (first) {
-            feed->count = n;
-            first = false;
-            if (was != nullptr && was->count == n) {   // sus cuentas siguen
-                Feed& o = *was;
-                feed->note = o.note, feed->detail = o.detail, feed->wrong = o.wrong, feed->clock = o.clock;
-                feed->last = o.last, feed->owner = o.owner, feed->restarted = o.restarted, feed->began = o.began;
-                feed->ahead = o.ahead, feed->received = o.received, feed->used = o.used, feed->discarded = o.discarded;
-            } else if (was != nullptr) {
-                feed->restarted = was->restarted;   // lo de los demás topics sigue siendo de antes de eso
-                was = nullptr;
-            }
-        }
-        if (n != feed->count) continue;   // un topic con una pose y articulaciones a la vez: gana el primero
-        const std::int64_t hold = f.kind == msgs::FrameKind::TOPIC ? std::int64_t{f.hold_ms} * 1'000'000 : 0;
-        auto track = std::make_unique<Track>(
-            Track{&f, std::move(key), index, hold, feed.get(), History(n > 0 ? 1 : 7, keep_), {}});
-        if (was != nullptr) {
-            for (auto& t : was->tracks) {
-                if (t->key == track->key) track->history = std::move(t->history), track->bad = t->bad;
-            }
-        }
-        feed->tracks.push_back(std::move(track));
-    }
     feed->topic = topic;
-    state.feeds.push_back(std::move(feed));
-    state.by_topic[topic] = state.feeds.back().get();
-    return *state.feeds.back();
+    feed->count = movers.front().joints;   // un topic con una pose y articulaciones a la vez: gana el primero
+    std::vector<Source*> sources(std::max<std::size_t>(1, feed->count));
+    std::vector<bool> used(sources.size());
+    for (const auto& m : movers) {
+        if (m.joints == feed->count) used[m.index] = true;
+    }
+    for (std::size_t i = 0; i < used.size(); ++i) {
+        if (!used[i]) continue;
+        feed->sources.push_back(std::unique_ptr<Source>(new Source{i, History(feed->count > 0 ? 1 : 7, keep_, i), {}}));
+        sources[i] = feed->sources.back().get();
+    }
+    feed->tracks.reserve(movers.size());
+    for (const auto& m : movers) {
+        if (m.joints != feed->count) continue;
+        const std::int64_t hold = m.frame->kind == msgs::FrameKind::TOPIC ? std::int64_t{m.frame->hold_ms} * 1'000'000 : 0;
+        feed->tracks.push_back({m.frame, m.index, m.joints, hold, feed.get(), sources[m.index]});
+    }
+    for (const auto& t : feed->tracks) feed->by_name.emplace(t.frame->name, &t);
+    return feed;
+}
+
+void Buffer::link(State& state, const Pair& pair, Draft& draft) {
+    Plan plan;
+    for (const auto& topic : draft.topics) {
+        Feed* feed = state.feed(topic);
+        if (feed == nullptr) {
+            state.feeds.push_back(std::move(draft.feeds.find(topic)->second));
+            feed = state.feeds.back().get();
+            state.by_topic[topic] = feed;
+        }
+        plan.feeds.push_back(feed);
+    }
+    for (const auto& [frame, topic] : draft.moved) {
+        const auto& tracks = state.feed(topic)->by_name;
+        const auto it = tracks.find(frame);
+        if (it == tracks.end()) {
+            draft.error.emplace(kNoPath, "el árbol de /frames está mal armado: del mismo topic de donde sale '" + frame +
+                                             "' salen poses y articulaciones. Revisa a quien lo publica");
+            break;
+        }
+        plan.tracks.push_back(it->second);
+    }
+    if (draft.error) {
+        if (++state.errors > kErrorsMax) {   // nombres sin fin no llenan la memoria
+            std::erase_if(state.plans, [](const auto& kv) { return kv.second.error != nullptr; });
+            state.errors = 1;
+        }
+        plan = {};
+        plan.error = std::make_shared<const Failure>(std::move(*draft.error));
+    } else {
+        plan.up = std::move(draft.up), plan.down = std::move(draft.down);
+    }
+    state.plans.insert_or_assign(pair, std::move(plan));
+}
+
+void Buffer::set_tree(msgs::FrameTree message) {
+    auto next = std::make_shared<State>(std::move(message));
+    std::set<Pair> done;
+    for (bool ready = false; !ready;) {
+        std::set<Pair> pairs;
+        {
+            std::lock_guard lock(mu_);
+            pairs = pairs_;
+        }
+        for (const auto& pair : pairs) {
+            if (!done.insert(pair).second) continue;
+            Draft d = draft(*next, pair);
+            for (const auto& topic : d.topics) {
+                if (next->feed(topic) == nullptr) d.feeds.emplace(topic, new_feed(*next, topic));
+            }
+            link(*next, pair, d);
+        }
+        std::lock_guard lock(mu_);
+        ready = pairs_.size() <= done.size();   // si no, alguien pidió otro camino en medio (y ninguno se quita)
+        if (!ready) continue;
+        for (auto& feed : next->feeds) {
+            if (Feed* was = state_ ? state_->feed(feed->topic) : nullptr) feed->follow(*was, order_ + 1);
+        }
+        state_.swap(next);
+    }
+    if (on_topics_) on_topics_();
 }
 
 // --- Lo que llega -----------------------------------------------------------------------------------------------
@@ -523,7 +562,7 @@ std::vector<FrameTopicStats> Buffer::stats() const {
     if (!state_) return out;
     for (const auto& f : state_->feeds) {
         FrameTopicStats s{f->topic, {}, f->received, f->used, f->discarded};
-        for (const auto& t : f->tracks) s.frames.push_back(t->frame->name);
+        for (const auto& t : f->tracks) s.frames.push_back(t.frame->name);
         out.push_back(std::move(s));
     }
     return out;
@@ -546,6 +585,12 @@ void Buffer::set_note(std::string_view topic, std::string note, std::string deta
     if (Feed* f = find(topic)) f->note = std::move(note), f->detail = std::move(detail);
 }
 
+std::size_t Buffer::errors() const {
+    std::lock_guard lock(mu_);
+    if (!state_) return 0;
+    return static_cast<std::size_t>(std::count_if(state_->plans.begin(), state_->plans.end(), [](const auto& kv) { return kv.second.error != nullptr; }));
+}
+
 std::string Buffer::moves(std::string_view topic) const {
     std::lock_guard lock(mu_);
     const Feed* f = find(topic);
@@ -560,8 +605,7 @@ std::string Buffer::other_clock(const std::string& topic, int theirs, int ours, 
 template <class Text>
 bool Buffer::discard(Feed& feed, const char* why, Notices& notices, Text what, const char* then) {
     ++feed.discarded[why];
-    if (told_.size() >= kToldMax) told_.clear();
-    if (const std::string key = feed.topic + "\n" + why; told_.insert(key).second) {
+    if (const std::string key = feed.topic + "\n" + why; told_.first(key)) {
         notices.list.emplace_back(key, "⚠ " + what() + ": " + then + "." + str(kCounted));
     }
     return false;
@@ -573,7 +617,7 @@ bool Buffer::mine(Feed& feed, std::uint64_t source, std::int64_t now, std::int64
     const bool rival = owner.rival;
     const std::int64_t silent = std::abs(owner.silent(real));
     const auto say = [&](const char* what, std::string text) {
-        if (const std::string key = feed.topic + "\n" + what; told_.insert(key).second) {
+        if (const std::string key = feed.topic + "\n" + what; told_.first(key)) {
             notices.list.emplace_back(key, "⚠ " + std::move(text));
         }
     };
@@ -586,7 +630,7 @@ bool Buffer::mine(Feed& feed, std::uint64_t source, std::int64_t now, std::int64
             }
             return false;
         case Owner::Take::Changed:
-            for (auto& t : feed.tracks) t->history.new_owner();
+            for (auto& s : feed.sources) s->history.new_owner();
             if (keep_) {
                 feed.last.reset();
             } else if (feed.last) {
@@ -621,7 +665,7 @@ bool Buffer::take(std::string_view topic, std::int64_t t, int clock, std::uint64
         if (clock != clock_) {
             if (feed.owner.speaks(source, now, real)) {   // lo de otro nodo no cambia lo que se sabe del dueño
                 ++feed.discarded["OTHER_CLOCK"];
-                if (const std::string key = feed.topic + "\nintruso"; told_.insert(key).second) {
+                if (const std::string key = feed.topic + "\nintruso"; told_.first(key)) {
                     notices.list.emplace_back(key, "⚠ " + other_clock(feed.topic, clock, clock_, "de otro nodo, ") +
                                                        ": no uso esos datos, y lo del primero sigue valiendo." + str(kCounted));
                 }
@@ -655,8 +699,8 @@ bool Buffer::take(std::string_view topic, std::int64_t t, int clock, std::uint64
                            " antes que la última)";
                 });
             }
-            for (auto& track : feed.tracks) track->history.clear();
-            if (const std::string key = feed.topic + "\nreinicio"; told_.insert(key).second) {
+            for (auto& s : feed.sources) s->history.clear();
+            if (const std::string key = feed.topic + "\nreinicio"; told_.first(key)) {
                 notices.list.emplace_back(key, "⚠ " + feed.topic + " retrocedió " + seconds(late) +
                                                    ": se reinició quien lo publica. Vacié el historial de " + feed.moves() +
                                                    ", y con eso solo uso lo que los demás topics manden desde ahora");
@@ -675,12 +719,10 @@ bool Buffer::add(std::string_view topic, std::int64_t t, int clock, std::uint64_
         try {
             const auto [p, q] = rigid(translation, rotation);
             const std::array<double, 7> v{p[0], p[1], p[2], q[0], q[1], q[2], q[3]};
-            for (auto& track : feed.tracks) {
-                track->bad.clear();
-                track->history.add(when, v.data(), order_);
-            }
+            feed.sources[0]->bad.clear();
+            feed.sources[0]->history.add(when, v.data(), order_);
         } catch (const BadSample& e) {
-            for (auto& track : feed.tracks) track->bad = e.what();
+            feed.sources[0]->bad = e.what(), feed.sources[0]->bad_order = order_;
             return discard(feed, "BAD_SAMPLE", notices,
                            [&] { return feed.topic + " trae una pose que no sirve (" + e.what() + ")"; });
         }
@@ -693,16 +735,22 @@ bool Buffer::add(std::string_view topic, std::int64_t t, int clock, std::uint64_
                  std::int64_t now, std::int64_t real) {
     return take(topic, t, clock, source, true, now, real, [&](Feed& feed, std::int64_t when, Notices& notices) {
         std::vector<std::string> bad;
-        for (auto& track : feed.tracks) {
-            const double value = track->index < positions.size() ? positions[track->index]
-                                                                 : std::numeric_limits<double>::quiet_NaN();
-            if (std::isfinite(value)) {
-                track->bad.clear();
-                track->history.add(when, &value, order_);
+        const auto position = [&](std::size_t i) {
+            return i < positions.size() ? positions[i] : std::numeric_limits<double>::quiet_NaN();
+        };
+        for (auto& s : feed.sources) {
+            if (const double value = position(s->index); std::isfinite(value)) {
+                s->bad.clear();
+                s->history.add(when, &value, order_);
             } else {
-                track->bad = "la posición de '" + track->frame->joint + "' es " + text::number(value);
-                bad.push_back(text::show(track->frame->joint));
+                s->bad_order = order_;   // y lo demás, abajo
             }
+        }
+        for (const auto& track : feed.tracks) {
+            const double value = position(track.index);
+            if (std::isfinite(value)) continue;
+            track.source->bad = "la posición de '" + track.frame->joint + "' es " + text::number(value);
+            bad.push_back(text::show(track.frame->joint));
         }
         if (!bad.empty()) {
             discard(feed, "BAD_SAMPLE", notices,
@@ -738,7 +786,8 @@ void Buffer::unreadable(std::string_view topic, const std::string& problem) {
         Feed* feed = find(topic);
         if (feed == nullptr) return;
         ++feed->received;
-        for (auto& track : feed->tracks) track->bad = problem;
+        ++order_;
+        for (auto& s : feed->sources) s->bad = problem, s->bad_order = order_;
         discard(*feed, "BAD_SAMPLE", notices,
                 [&] { return feed->topic + " trae un mensaje que no se puede leer (" + problem + ")"; });
     }
@@ -784,14 +833,20 @@ bool Buffer::ask(std::span<Leg> legs, std::optional<std::int64_t> now, std::int6
             }
             if (missing == nullptr) return locate(legs, now, real, why);
         }
-        const std::pair pair{std::string(missing->source), std::string(missing->target)};
-        const auto path = path_in(state->tree, pair.first, pair.second);
+        const Pair pair{std::string(missing->source), std::string(missing->target)};
+        Draft d = draft(*state, pair);
+        std::vector<std::string> topics;   // los que nadie escuchaba
+        {
+            std::lock_guard lock(mu_);
+            std::copy_if(d.topics.begin(), d.topics.end(), std::back_inserter(topics),
+                         [&](const auto& topic) { return state->feed(topic) == nullptr; });
+        }
+        for (const auto& topic : topics) d.feeds.emplace(topic, new_feed(*state, topic));
         bool more = false;
         {
             std::lock_guard lock(mu_);
-            if (state_ != state) continue;   // llegó otro árbol en medio
-            const std::size_t known = state->feeds.size();
-            if (!state->plans.contains(pair)) make_plan(*state, nullptr, pair, path);
+            const std::size_t known = state->feeds.size();   // (si en medio llegó otro árbol, la vuelta que sigue lo arma en ese)
+            if (!state->plans.contains(pair)) link(*state, pair, d);
             if (!state->plans.find(pair)->second.error) pairs_.insert(pair);
             more = state->feeds.size() > known;
         }
@@ -827,12 +882,14 @@ bool Buffer::locate(std::span<Leg> legs, std::optional<std::int64_t> now, std::i
     for (Leg& leg : legs) {
         leg.first = all.size();
         for (const Track* track : leg.plan->tracks) {
-            const History& h = track->history;
+            const History& h = track->source->history;
             Snap& snap = all.emplace_back();
-            snap.start = h.size() > 0 && h.order(0) < restart ? h.since(restart) : 0;
+            const auto first = [&](std::uint64_t order) { return h.size() > 0 && h.order(0) < order ? h.since(order) : 0; };
+            snap.own = first(track->since);
+            snap.start = std::max(snap.own, first(restart));
             if (snap.start == h.size()) {
                 why.blame(Why::Kind::NoData, *track);
-                if (h.size() == 0) why.restarted = nullptr;
+                if (snap.own == h.size()) why.restarted = nullptr;
                 return false;
             }
         }
@@ -845,7 +902,7 @@ bool Buffer::locate_leg(Leg& leg, std::optional<std::int64_t> now, std::int64_t 
     const auto& tracks = leg.plan->tracks;
     if (tracks.empty()) return true;
     const std::span<Snap> own(snaps().data() + leg.first, tracks.size());
-    const auto newest = [&](std::size_t i) { return tracks[i]->history.time(tracks[i]->history.size() - 1); };
+    const auto newest = [&](std::size_t i) { return tracks[i]->source->history.time(tracks[i]->source->history.size() - 1); };
 
     std::int64_t at = sane(leg.at.ns()), latest = newest(0);
     for (std::size_t i = 1; i < tracks.size(); ++i) latest = std::max(latest, newest(i));
@@ -864,13 +921,13 @@ bool Buffer::locate_leg(Leg& leg, std::optional<std::int64_t> now, std::int64_t 
     }
     std::size_t late = 0;
     for (std::size_t i = 0; i < tracks.size(); ++i) {
-        const History& h = tracks[i]->history;
+        const History& h = tracks[i]->source->history;
         const std::int64_t last = newest(i);
         if (at < h.time(own[i].start) || (keep_ && at < last - *keep_)) {
             why.blame(Why::Kind::TooOld, *tracks[i]);
             why.at = at, why.first = h.time(own[i].start), why.last = last;
             why.slowest = slowest != nullptr ? slowest->feed : nullptr;
-            if (own[i].start == 0) why.restarted = nullptr;
+            if (own[i].start == own[i].own) why.restarted = nullptr;
             return false;
         }
         if (last + tracks[i]->hold < newest(late) + tracks[late]->hold) late = i;
@@ -878,7 +935,7 @@ bool Buffer::locate_leg(Leg& leg, std::optional<std::int64_t> now, std::int64_t 
     std::int64_t oldest = at;
     for (std::size_t i = 0; i < tracks.size(); ++i) {
         const Track& track = *tracks[i];
-        const History& h = track.history;
+        const History& h = track.source->history;
         const std::size_t k = h.after(at, own[i].start) - 1;
         const std::int64_t before = h.time(k);
         own[i].mix = false;
@@ -905,7 +962,7 @@ bool Buffer::locate_leg(Leg& leg, std::optional<std::int64_t> now, std::int64_t 
     const Track& slow = *tracks[late];
     if (at > newest(late) + slow.hold) {   // después de los huecos: esos no se arreglan esperando
         why.blame(Why::Kind::NotYet, slow);
-        const History& h = slow.history;
+        const History& h = slow.source->history;
         const std::size_t n = h.size(), first = std::max(own[late].start, n > kRateSamples ? n - kRateSamples : 0);
         why.at = at, why.last = newest(late);
         why.hz = n - 1 > first ? static_cast<double>(n - 1 - first) * 1e9 / static_cast<double>(why.last - h.time(first)) : 0.0;

@@ -47,8 +47,8 @@ from dataclasses import dataclass, field
 
 from . import _mcap, _tcp, clock, msgs, schema, wire
 from . import hubproto as hp
-from .frames_buffer import (LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, TOO_OLD, TREE_SILENCE_NS, UNKNOWN_FRAME,
-                            Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts, waits,
+from .frames_buffer import (FOREVER_NS, LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, TOO_OLD, TREE_SILENCE_NS,
+                            UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts, waits,
                             without_wait)
 from .frames_math import FrameError
 from .frames_tree import BadTree, checked_tree, tree_diff, tree_version
@@ -63,6 +63,7 @@ IDLE_S = 0.1                      # cada cuánto se revisa todo aunque no llegue
 PAUSED_S = 0.02                   # con mensajes guardados y el reloj en pausa, cada cuánto se vuelve a mirar
 STEPPED_S = 0.002                 # lo mismo, con un simulador que avanza paso a paso
 WAKE_AGAIN_S = 0.05               # si un aviso al grupo se perdió, se repite
+FAR_NS = 3600 * SEC               # de aquí en adelante da lo mismo cuánto falte
 BURST = 256                       # paquetes de un topic que se leen por vuelta
 STAMP_NS = 1_000_000              # timestamp y t_data difieren más que esto: se avisa (§3.2)
 
@@ -296,7 +297,7 @@ class Frames:
             raise ValueError(f"frames.on: queue es cuántos mensajes se guardan, 1 o más; llegó {queue!r}")
 
         def add(f):
-            waiting = Waiting(round(max_wait * SEC), operator.index(queue), lambda held: self._result(o, held))
+            waiting = Waiting(round(min(max_wait * SEC, FOREVER_NS)), operator.index(queue), lambda held: self._result(o, held))
             o = _On(msg_type, topic, target, (group or Group()).name, waiting, f)
             self._node.on(msg_type, topic, lambda s: self._receive(o, s), queue=waiting.queue, group=group)
             self._add_waker(group)
@@ -572,7 +573,7 @@ class Frames:
         wait = IDLE_S
         for o in list(self._ons):
             try:
-                left = clock.wall_until(o.waiting.pending[0].deadline)
+                left = clock.wall_until(min(o.waiting.pending[0].deadline, clock.mono_ns() + FAR_NS))
             except IndexError:
                 continue
             if left is None:

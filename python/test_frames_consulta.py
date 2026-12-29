@@ -997,6 +997,26 @@ class TestEsperar(EnVivo):
                                    r"base_link: pediste .*Esperé 0.15 s \(max_wait\)\. Los que sigan")
         self.assertNotIn("Usa @frames.on", dicho[0])
 
+    def test_esperar_siempre(self):
+        """Un max_wait enorme es "siempre": ni se desborda ni gasta la CPU preguntando."""
+        for enorme in (1e300, 2**63 / 1e9):
+            with self.subTest(max_wait=enorme):
+                node, frames, vistos = self.preparar(max_wait=enorme)
+                t = clock.now_ns()
+
+                def datos():
+                    self.listo(frames)
+                    self.mover(t)
+                    self.escanear(t + 10_000_000)
+                    self.assertTrue(esperar(lambda: frames.subscriptions()[0].waiting == 1))
+                    self.assertEqual(frames._patience(), fr.IDLE_S)
+                    self.mover(t + 20_000_000)
+                    self.assertTrue(esperar(lambda: vistos))
+
+                self.correr(node, datos)
+                self.assertEqual(frames.subscriptions()[0].dropped, {})
+                node.close()
+
     def test_se_llena(self):
         node, frames, vistos = self.preparar(max_wait=30.0)
 

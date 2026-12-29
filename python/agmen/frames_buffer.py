@@ -64,6 +64,7 @@ DOUBT_NS = 100_000_000            # callado menos que esto (o que 1.5 periodos),
 PERIODS = 8                       # con cuántos de los últimos se calcula ese periodo (su mediana)
 TREE_SILENCE_NS = 2_500_000_000   # lo mismo para /frames, que sale una vez por segundo
 SETTLE_NS = 5 * SEC               # tramos: cuánto tardan todos en volver a empezar después del primero
+FOREVER_NS = 5 * 10**18           # 158 años: esperar más es "siempre" (en C++, lo que cabe en 64 bits)
 RATE_SAMPLES = 50                 # con cuántas de las últimas se calcula a qué ritmo llega
 STOPPED_NS = 1 * SEC              # sin llegar más que esto (y que 5 periodos): se detuvo
 SLOW_HZ = 5.0                     # a este ritmo o menos, el texto sugiere hold_ms
@@ -915,7 +916,7 @@ class Waiting:
     """La lista de un @frames.on. `answer(held)` hace su consulta: un FrameResult."""
 
     def __init__(self, max_wait: int, queue: int, answer) -> None:
-        self.max_wait, self.queue, self.answer = max_wait, queue, answer
+        self.max_wait, self.queue, self.answer = min(max_wait, FOREVER_NS), queue, answer
         self.pending: deque[Held] = deque()
 
     def add(self, item, at: int, now: int) -> None:

@@ -294,15 +294,16 @@ void test_on() {
         got.push_back(s.message.data.at(0));
         where.push_back(r.apply(m::Vector3{}).x);
         CHECK(frames.subscriptions().at(0).delivered == got.size());   // las cuentas, desde la función
-        CHECK(static_cast<bool>(frames.lookup({.source = "laser", .target = "odom", .at = s.message.timestamp})));
+        const std::int64_t t = s.message.timestamp != 0 ? s.message.timestamp : s.envelope.t_data;
+        CHECK(static_cast<bool>(frames.lookup({.source = "laser", .target = "odom", .at = t})));
         main_thread.insert(std::this_thread::get_id());
-    }, {.target = "odom", .max_wait = 5s});
+    }, {.target = "odom", .max_wait = std::chrono::nanoseconds::max()});   // siempre
     frames.on<Simple>("/simple", [&](const agmen::Sample<Simple>& s, const FrameResult&) {
         simple.push_back(s.message.id);
         side_thread.insert(std::this_thread::get_id());
-    }, {.target = "odom", .group = side, .max_wait = 50ms, .queue = 2});
+    }, {.target = "odom", .max_wait = 50ms, .queue = 2, .group = side});
     frames.on<Foto>("/laser", [&](const auto&, const auto&) { side_thread.insert(std::this_thread::get_id()); },
-                    {.target = "odom", .group = side, .max_wait = 5s});
+                    {.target = "odom", .max_wait = 5s, .group = side});
 
     agmen::Publisher<m::FrameTree> tree("/frames");
     agmen::Publisher<m::Odometry> odom("/odom");
@@ -332,6 +333,8 @@ void test_on() {
         CHECK(frames.subscriptions().at(0).waiting == 1);
         (void)odom.publish(odometry(3.0), t0 + 4'000'000);
         CHECK(until([&] { return delivered(0) == 3 && delivered(2) == 3; }));
+        (void)laser.publish(foto(0, "", 4), t0 + 3'000'000);   // sin timestamp vale su t_data
+        CHECK(until([&] { return delivered(0) == 4 && delivered(2) == 4; }));
 
         // Sin pose a tiempo: se tira y se dice
         (void)plain.publish({1}, t0 + 1'000'000'000);
@@ -344,8 +347,8 @@ void test_on() {
     });
     node.spin_for(60s);
     script.join();
-    CHECK((got == std::vector<std::uint32_t>{1, 2, 3}));
-    CHECK(where.size() == 3 && std::abs(where[0] - 2.0) < 1e-6 && std::abs(where[1] - 2.5) < 1e-6 && std::abs(where[2] - 2.5) < 1e-6);
+    CHECK((got == std::vector<std::uint32_t>{1, 2, 3, 4}));
+    CHECK(where.size() == 4 && std::abs(where[3] - 3.0) < 1e-6 && std::abs(where[0] - 2.0) < 1e-6 && std::abs(where[1] - 2.5) < 1e-6 && std::abs(where[2] - 2.5) < 1e-6);
     CHECK(simple == std::vector<std::uint32_t>{2});
     CHECK(main_thread == std::set{std::this_thread::get_id()} && side_thread.size() == 1 && !main_thread.contains(*side_thread.begin()));
     const auto stats = frames.subscriptions();
@@ -355,6 +358,78 @@ void test_on() {
     CHECK(logs.count("[prueba] ⚠ /laser: su timestamp y su t_data difieren 48.0 ms.") == 1);
     CHECK(logs.count("[prueba] ⚠ @frames.on('/simple', target='odom') tiró un mensaje. NOT_YET: odom → base: ") == 1);
     CHECK(logs.count(". Esperé 0.05 s (max_wait). Los que sigan se cuentan sin repetirlo (frames.subscriptions())") == 1);
+}
+
+/// Quien recibe los avisos (log::set_sink) puede pedir las cuentas, consultar y cerrar: ningún aviso sale con un candado tomado.
+void test_who_reads_the_notices() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    std::atomic<int> dropped{0}, other{0}, closed{0};
+    agmen::log::set_sink([&](std::string_view line) {
+        const auto s = frames.subscriptions();
+        (void)frames.topics();
+        if (closed == 0) (void)frames.lookup({.source = "laser", .target = "odom", .at = LATEST});
+        if (line.find("tiró un mensaje. UNKNOWN_FRAME") != std::string_view::npos) dropped += static_cast<int>(s.at(0).dropped.at("UNKNOWN_FRAME"));
+        if (line.find("dice frame_id = 'base'") != std::string_view::npos) ++other;
+        if (line.find("no uso un /frames") != std::string_view::npos) {   // este llega en el hilo de Frames
+            closed = 1;
+            frames.close();
+            ++closed;
+        }
+    });
+    frames.on<Foto>("/laser", [](const auto&, const auto&) {}, {.target = "nadie"});
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<Foto> laser("/laser");
+    agmen::Publisher<Simple> bad("/frames");
+    std::thread script([&] {
+        CHECK(until([&] { return dropped > 0; }, [&] {
+            (void)tree.publish(robot());
+            (void)laser.publish(foto(1, "base", 1), 1);
+        }));
+        CHECK(until([&] { return closed == 2; }, [&] { (void)bad.publish({}); }));
+        node.stop();
+    });
+    node.spin_for(60s);
+    script.join();
+    CHECK(dropped == 1 && other == 1);
+    frames.close();
+    agmen::log::set_sink({});
+}
+
+/// En cuanto se puede entregar algo se despierta al grupo, aunque se le acabe de despertar por otro mensaje.
+void test_wakes_soon() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    std::atomic<int> got{0};
+    frames.on<m::Pose>("/laser", [&](const auto&, const auto&) { ++got; }, {.target = "odom", .max_wait = 30s});
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::Odometry> odom("/odom");
+    agmen::Publisher<m::Pose> laser("/laser");
+    std::thread script([&] {
+        CHECK(until([&] { return h.listened("/odom"); }, [&] { (void)tree.publish(robot()); }));
+        CHECK(until([&] { return laser.subscribers() == 1 && odom.subscribers() == 1; }, [&] {
+            laser.heartbeat();
+            odom.heartbeat();
+            std::this_thread::sleep_for(50ms);
+        }));
+        const std::int64_t t0 = agmen::clock::now_ns();
+        (void)odom.publish(odometry(0.0), t0);
+        auto best = std::chrono::steady_clock::duration::max();
+        for (int i = 1; i <= 20; ++i) {
+            (void)laser.publish(odometry(0.0).pose, t0 + i * 1'000'000);
+            CHECK(until([&] { return frames.subscriptions().at(0).waiting == 1; }));
+            const auto start = std::chrono::steady_clock::now();
+            (void)odom.publish(odometry(i), t0 + i * 1'000'000);
+            CHECK(until([&] { return got == i; }));
+            if (i > 1) best = std::min(best, std::chrono::steady_clock::now() - start);
+        }
+        CHECK(best < 25ms);   // el mejor de 19: si solo se repitiera el aviso, ninguno bajaría de unos 45
+        node.stop();
+    });
+    node.spin_for(60s);
+    script.join();
 }
 
 /// Un paquete de `topic` armado a mano: de otro reloj, o con varias filas.
@@ -399,6 +474,12 @@ void test_what_is_dropped() {
     h.send("/odom", packet<m::Odometry>("/odom", {odometry(1.0), odometry(2.0), odometry(3.0)}, t0, wire::Clock::Real));
     CHECK(until([&] { return static_cast<bool>(ask("base")); }));
     CHECK(ask("base").transform->translation.x == 3.0);
+    // Uno mal hecho se cuenta, se dice una vez y se sigue escuchando
+    wire::Bytes broken = packet<m::Odometry>("/odom", {odometry(4.0)}, t0 + 1, wire::Clock::Real);
+    broken.pop_back();
+    broken[56] = static_cast<std::uint8_t>(broken[56] - 1);   // payload_len
+    CHECK(until([&] { return frames.topics().at(0).discarded["BAD_SAMPLE"] >= 2; }, [&] { h.send("/odom", broken); }));
+    CHECK(logs.count("⚠ /odom trae un mensaje que no se puede leer (") == 1);
 
     std::thread script([&] {
         const auto send = [&](std::int64_t t, wire::Clock clock) {
@@ -453,6 +534,46 @@ void test_who_publishes_the_tree() {
     first.reset();
     CHECK(until(fixed, [&] { (void)second.publish(other); }));
     CHECK(until([&] { return !h.listened("/odom"); }));   // ya nada sale de ahí
+}
+
+/// Un /frames que cambia sin parar se revisa 2 veces por segundo, como mucho.
+void test_a_tree_that_never_stops_changing() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    std::set<double> seen;
+    double x = 0.0;
+    const auto next = [&] {
+        m::FrameTree t;
+        t.frames = {frame("odom"), frame("laser", "odom", {x += 1.0, 0.0, 0.0})};
+        (void)tree.publish(t);
+        const FrameResult r = frames.lookup({.source = "laser", .target = "odom", .at = LATEST});
+        if (r) seen.insert(r.transform->translation.x);
+    };
+    CHECK(until([&] { return seen.size() == 1; }, next));
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(until([&] { return seen.size() == 4; }, next));
+    CHECK(std::chrono::steady_clock::now() - start > 900ms);   // tres más, cada uno 500 ms después del otro
+}
+
+/// Mil marcos sobre un mismo topic comparten su historial, que crece sin copiarse.
+void test_one_history_per_topic() {
+    namespace fr = agmen::frames;
+    fr::Buffer b;
+    m::FrameTree t;
+    t.frames = {frame("odom")};
+    for (int i = 0; i < 1000; ++i) t.frames.push_back(by_topic("f" + std::to_string(i), "odom", "/odom"));
+    b.set_tree(t);
+    (void)b.lookup("f0", "odom", LATEST, 0, 0);
+    const std::size_t before = allocations_here();
+    for (std::int64_t i = 0; i < 10'000; ++i) {
+        CHECK(b.add("/odom", i * 1'000'000, 0, 1, {static_cast<double>(i), 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}, i, i));
+    }
+    CHECK(allocations_here() - before < 200);   // 40 bloques de 256
+    for (const std::int64_t i : {0, 255, 256, 5'000, 9'999}) {
+        CHECK(b.lookup("f999", "odom", i * 1'000'000, 0, 0).transform->translation.x == static_cast<double>(i));
+    }
 }
 
 /// Un brazo de 12 articulaciones sobre una base que se mueve: 13 marcos en un camino.
@@ -577,6 +698,10 @@ int main() {
     test_lookup();
     test_on();
     test_what_is_dropped();
+    test_who_reads_the_notices();
+    test_wakes_soon();
+    test_a_tree_that_never_stops_changing();
+    test_one_history_per_topic();
     test_who_publishes_the_tree();
     test_control_loop();
     test_threads();

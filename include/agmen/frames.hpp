@@ -14,8 +14,8 @@
 //   auto r = frames.lookup({.source = "laser", .target = "odom", .at = t});   // contesta ya; nunca espera
 //   if (!r) std::puts(r.text.c_str());                                        // por qué no, y qué hacer
 //
-//   frames.lookup({.source = "camara", .source_time = t1,                     // dos instantes
-//                  .target = "base_link", .target_time = t2, .fixed = "odom"});
+//   r = frames.lookup({.source = "camara", .source_time = t1,                 // dos instantes
+//                      .target = "base_link", .target_time = t2, .fixed = "odom"});
 //   node.spin();
 //
 // Contesta lo mismo que agmen.frames de Python, con los mismos motivos y los mismos textos:
@@ -31,9 +31,10 @@
 // - r.apply() es para puntos; r.apply_vector(), para velocidades y normales; r.apply_pose(), para una Pose.
 // - Lo que se tira se cuenta (frames.subscriptions(), frames.topics()) y se dice una vez por motivo.
 //
-// En un lazo de control: lookup() toma un candado corto (lo que tarda en copiar dos muestras por marco), y si
-// puede contestar no reserva memoria, salvo la primera vez de cada camino y de cada hilo. Si no puede, sí: arma
-// el texto.
+// En un lazo de control: lookup() toma un candado corto (lo que tarda en copiar dos muestras por marco, o quien
+// recibe en guardar una), y si puede contestar no reserva memoria, salvo la primera vez de cada camino y de cada
+// hilo: haz esa antes del lazo. Si no puede, sí: arma el texto. Cuando cambia el árbol, espera además a que se
+// ponga el nuevo: unas decenas de microsegundos con un robot normal, 1 o 2 ms con uno de 2000 topics.
 //
 // Decláralo después del nodo, así se destruye antes. Se puede consultar desde varios hilos.
 #pragma once
@@ -146,9 +147,9 @@ struct FrameQuery {
 /// Opciones de Frames::on.
 struct FrameOnOptions {
     std::string target{};                          ///< a qué marco llevarlo (obligatorio)
-    Group group{};                                 ///< en qué grupo del nodo corre tu función
     std::chrono::nanoseconds max_wait{200'000'000};   ///< cuánto espera cada mensaje (reloj de Agmen: en pausa no corre)
     std::size_t queue = 8;                         ///< cuántos se guardan
+    Group group{};                                 ///< en qué grupo del nodo corre tu función
 };
 
 /// Las cuentas de un Frames::on.

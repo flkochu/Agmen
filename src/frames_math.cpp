@@ -144,8 +144,9 @@ Rigid Step::moved_by(double position) const {
 
 std::vector<std::string> Path::topics() const {
     std::vector<std::string> out;
+    std::set<std::string_view> seen;
     for (const auto& [frame, topic] : sources) {
-        if (std::find(out.begin(), out.end(), topic) == out.end()) out.push_back(topic);
+        if (seen.insert(topic).second) out.push_back(topic);
     }
     return out;
 }

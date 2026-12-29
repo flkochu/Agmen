@@ -4,9 +4,10 @@
 //
 // Seguro entre hilos: un hilo mete muestras y cualquiera consulta. add y lookup toman el mismo candado, corto: solo lo
 // que tarda en decidir y copiar las muestras que rodean el instante, dos por marco del camino. La cuenta y los textos
-// van fuera de él, y los avisos también.
+// van fuera de él, y los avisos también; y armar un camino o un árbol nuevo.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -20,9 +21,8 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
+#include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "agmen/frames.hpp"
@@ -34,6 +34,7 @@ inline constexpr std::int64_t kSec = 1'000'000'000;
 inline constexpr std::int64_t kHistoryNs = 10 * kSec;        // cuánto se guarda de cada marco (como tf2)
 inline constexpr std::int64_t kRestartNs = 1 * kSec;         // retroceder más que esto es un reinicio (§3.9)
 inline constexpr std::int64_t kTreeSilenceNs = 2'500'000'000;   // cuánto puede callar quien publica /frames
+inline constexpr std::int64_t kForeverNs = 5'000'000'000'000'000'000;   // 158 años: con sane(), la suma cabe en 64 bits
 inline constexpr std::string_view kPublishTree = "arranca con agmen run, o corre agmen frame publish robot.toml";
 
 /// Los tiempos vienen de la red y del usuario: se acotan (de 1843 a 2096) para que ninguna resta se salga de 64 bits.
@@ -99,11 +100,65 @@ private:
     std::size_t next_ = 0, count_ = 0;
 };
 
-/// Las muestras de un marco, en orden de tiempo, en un anillo que crece al doble.
+/// Lo que ya se dijo, para decirlo una vez. Con `max` claves empieza de nuevo: unas que cambian sin fin no llenan la memoria.
+class Told {
+public:
+    explicit Told(std::size_t max) : max_(max) {}
+
+    /// true si toca decirlo.
+    bool first(const std::string& key) {
+        if (keys_.contains(key)) return false;
+        if (keys_.size() >= max_) keys_.clear();
+        keys_.insert(key);
+        return true;
+    }
+
+private:
+    std::size_t max_;
+    std::set<std::string> keys_;
+};
+
+/// Lo más nuevo de cada publicador, en el orden en que llegó el primero de cada uno. De `max` a lo más: el que sigue saca al
+/// más viejo, que nunca es el que se usa.
+template <class Item>
+class Newest {
+public:
+    explicit Newest(std::size_t max) : max_(max) {}
+
+    void put(std::uint64_t who, Item item, std::optional<std::uint64_t> used) {
+        if (Item* const old = find(who)) {
+            *old = std::move(item);
+            return;
+        }
+        if (list_.size() >= max_) {
+            list_.erase(std::find_if(list_.begin(), list_.end(), [&](const auto& x) { return x.first != used; }));
+        }
+        list_.emplace_back(who, std::move(item));
+    }
+    [[nodiscard]] Item* find(std::uint64_t who) {
+        const auto it = std::find_if(list_.begin(), list_.end(), [&](const auto& x) { return x.first == who; });
+        return it == list_.end() ? nullptr : &it->second;
+    }
+    [[nodiscard]] Item take(std::uint64_t who) {
+        Item out = std::move(*find(who));
+        std::erase_if(list_, [&](const auto& x) { return x.first == who; });
+        return out;
+    }
+    [[nodiscard]] const std::vector<std::pair<std::uint64_t, Item>>& list() const { return list_; }
+
+private:
+    std::size_t max_;
+    std::vector<std::pair<std::uint64_t, Item>> list_;
+};
+
+/// Las muestras de una pose, o de una articulación, en orden de tiempo. En bloques de tamaño fijo: crecer no copia lo que ya
+/// había, porque pasa con el candado tomado y quien consulta espera.
 class History {
 public:
-    /// `width`: 7 números si es una pose, 1 si es una articulación. `keep`: cuántos ns se guardan (vacío = todo).
-    History(std::size_t width, std::optional<std::int64_t> keep) : width_(width), keep_(keep) {}
+    /// `width`: 7 números si es una pose, 1 si es una articulación. `keep`: cuántos ns se guardan (vacío = todo). `shift`:
+    /// en qué lugar de su bloque empieza; con uno distinto por articulación, no piden memoria todas a la vez.
+    History(std::size_t width, std::optional<std::int64_t> keep, std::size_t shift = 0)
+        : width_(width), keep_(keep), shift_(shift % kBlock), head_(shift_), spare_(block()) {}
 
     void clear();
     /// Lo que siga es de otro: en vivo se vacía; en una grabación, queda una marca.
@@ -112,9 +167,9 @@ public:
     void add(std::int64_t t, const double* value, std::uint64_t order);
 
     [[nodiscard]] std::size_t size() const { return count_; }
-    [[nodiscard]] std::int64_t time(std::size_t i) const { return times_[at(i)]; }
-    [[nodiscard]] std::uint64_t order(std::size_t i) const { return orders_[at(i)]; }
-    [[nodiscard]] const double* value(std::size_t i) const { return values_.data() + at(i) * width_; }
+    [[nodiscard]] std::int64_t time(std::size_t i) const { return in(i).times[(head_ + i) % kBlock]; }
+    [[nodiscard]] std::uint64_t order(std::size_t i) const { return in(i).orders[(head_ + i) % kBlock]; }
+    [[nodiscard]] const double* value(std::size_t i) const { return in(i).values.get() + (head_ + i) % kBlock * width_; }
     [[nodiscard]] std::size_t width() const { return width_; }
     /// La primera, desde `from`, con time > t; y con order >= order.
     [[nodiscard]] std::size_t after(std::int64_t t, std::size_t from) const;
@@ -123,36 +178,57 @@ public:
     [[nodiscard]] bool breaks_between(std::int64_t before, std::int64_t after) const;
 
 private:
-    [[nodiscard]] std::size_t at(std::size_t i) const { return (head_ + i) & (times_.size() - 1); }
-    void grow();
+    static constexpr std::size_t kBlock = 256;
+    struct Block {
+        std::array<std::int64_t, kBlock> times;
+        std::array<std::uint64_t, kBlock> orders;
+        std::unique_ptr<double[]> values;
+    };
+
+    [[nodiscard]] std::unique_ptr<Block> block() const;
+    [[nodiscard]] std::size_t where(std::size_t i) const { return (head_ + i) / kBlock % blocks_.size(); }
+    [[nodiscard]] const Block& in(std::size_t i) const { return *blocks_[where(i)]; }
 
     std::size_t width_;
     std::optional<std::int64_t> keep_;
-    std::vector<std::int64_t> times_;     // su tamaño es una potencia de 2
-    std::vector<std::uint64_t> orders_;
-    std::vector<double> values_;
-    std::vector<std::int64_t> breaks_;    // la hora de la primera muestra de cada dueño nuevo
-    std::size_t head_ = 0, count_ = 0;
+    std::size_t shift_;
+    std::size_t head_, count_ = 0;                  // la primera: en qué lugar está
+    std::vector<std::unique_ptr<Block>> blocks_;    // en anillo; los que no se usan, vacíos
+    std::unique_ptr<Block> spare_;                  // el siguiente, ya listo
+    std::vector<std::int64_t> breaks_;              // la hora de la primera muestra de cada dueño nuevo
+};
+
+/// Lo que llega de una pose, o de una articulación. Lo comparten todos los marcos que salen de ahí: mil marcos sobre el mismo
+/// topic no guardan mil veces lo mismo.
+struct Source {
+    std::size_t index;            // su lugar en el JointState (0 si es una pose)
+    History history;
+    std::string bad;              // por qué no sirvió lo último que llegó ("" si sirvió)…
+    std::uint64_t bad_order = 0;  // …y en qué orden llegó eso
 };
 
 struct Feed;
 
-/// Un marco que se mueve: de qué topic sale, en qué lugar del mensaje va, y su historial.
+/// Un marco que se mueve: de qué topic sale, en qué lugar del mensaje va, y desde cuándo.
 struct Track {
     const msgs::Frame* frame;     // del árbol
-    std::tuple<int, std::string, std::string, std::size_t, std::size_t> key;   // si no cambia, el historial sirve
-    std::size_t index;            // JOINT: su lugar en el JointState
+    std::size_t index, joints;    // JOINT: su lugar en el JointState, y de cuántos es
     std::int64_t hold;            // hold_ms, en ns
     const Feed* feed;
-    History history;
-    std::string bad;              // por qué no sirvió lo último que llegó ("" si sirvió)
+    Source* source;
+    std::uint64_t since = 0;      // desde qué orden de llegada vale lo de `source`: antes, este marco era otro
+
+    /// ¿Es el mismo que en el árbol anterior? Entonces su historial sirve.
+    [[nodiscard]] bool same(const Track& o) const;
 };
 
-/// Un topic que se escucha, y sus cuentas. `topic`, `count` y los marcos de `tracks` no cambian; lo demás, con el candado.
+/// Un topic que se escucha, y sus cuentas. `topic`, `count`, `tracks` y `by_name` no cambian; lo demás, con el candado.
 struct Feed {
     std::string topic;
     std::size_t count = 0;        // cuántas articulaciones trae su JointState (0: es una pose)
-    std::vector<std::unique_ptr<Track>> tracks;
+    std::vector<Track> tracks;
+    std::unordered_map<std::string_view, const Track*> by_name;
+    std::vector<std::unique_ptr<Source>> sources;
     std::string note = "new";     // sin datos: "new", "nobody", "silent" (hay quien publica), "missing" (grabación), "error"
     std::string detail;           // con "error", qué pasó
     std::string wrong;            // el tipo que trae, si no es el que va
@@ -166,6 +242,8 @@ struct Feed {
     std::map<std::string, std::uint64_t> discarded;
 
     [[nodiscard]] std::string moves() const;
+    /// Sigue donde iba el del árbol anterior. `next`: el orden de lo que llegue desde ahora.
+    void follow(Feed& was, std::uint64_t next);
 };
 
 class Buffer {
@@ -198,6 +276,8 @@ public:
     [[nodiscard]] std::string note(std::string_view topic) const;
     void set_note(std::string_view topic, std::string note, std::string detail = {});
     [[nodiscard]] std::string moves(std::string_view topic) const;
+    /// De cuántos caminos que no existen se recuerda por qué (para las pruebas: hay un tope).
+    [[nodiscard]] std::size_t errors() const;
 
     /// Una muestra. `t`: su t_data; `now`: la hora de aquí a la que llegó; `real`: lo mismo en tiempo real, que no se
     /// detiene. true si entró.
@@ -222,6 +302,7 @@ public:
 
 private:
     struct Plan;
+    struct Draft;
     struct State;
     struct Leg;
     struct Why;
@@ -236,9 +317,13 @@ private:
     template <class Text>
     bool discard(Feed& feed, const char* why, Notices& notices, Text text, const char* then = "no uso esos datos");
 
-    void make_plan(State& state, State* old, const std::pair<std::string, std::string>& pair,
-                   const std::variant<Path, Failure>& path);
-    Feed& feed_of(State& state, State* old, const std::string& topic);
+    using Pair = std::pair<std::string, std::string>;   // source, target
+
+    // Sin el candado: el camino, y sus topics.
+    [[nodiscard]] static Draft draft(const State& state, const Pair& pair);
+    [[nodiscard]] std::unique_ptr<Feed> new_feed(const State& state, const std::string& topic) const;
+    /// Con el candado, si `state` ya se usa: el camino queda listo.
+    static void link(State& state, const Pair& pair, Draft& draft);
 
     /// Con el candado: ¿se puede contestar? Si no, por qué. Si falta un camino, lo arma (sin el candado) y vuelve.
     [[nodiscard]] bool ask(std::span<Leg> legs, std::optional<std::int64_t> now, std::int64_t real, Why& why);
@@ -261,9 +346,9 @@ private:
     int clock_ = 0;
     std::string tree_note_ = "new";
     std::shared_ptr<State> state_;
-    std::set<std::pair<std::string, std::string>> pairs_;   // los caminos que alguien consultó
+    std::set<Pair> pairs_;   // los caminos que alguien consultó
     std::uint64_t order_ = 0;                        // cuántas muestras han llegado, de todos los topics
-    std::set<std::string> told_;                     // los avisos ya dichos: no se vuelve a armar el texto
+    Told told_{1024};                                // no se vuelve a armar el texto de lo ya dicho
 };
 
 /// La lista de espera de un Frames::on. `answer(held)` hace su consulta.
@@ -277,8 +362,9 @@ public:
         std::string_view reason;
     };
 
+    /// `max_wait` se recorta a kForeverNs: nanoseconds::max() es "espera siempre", y la suma no se desborda.
     Waiting(std::int64_t max_wait, std::size_t queue, std::function<FrameResult(const Held&)> answer)
-        : max_wait_(max_wait), queue_(queue), answer_(std::move(answer)) {}
+        : max_wait_(std::min(max_wait, kForeverNs)), queue_(queue), answer_(std::move(answer)) {}
 
     void add(Item item, std::int64_t at, std::int64_t now) {
         pending_.push_back(Held{std::move(item), at, sane(now) + max_wait_, "NOT_YET"});

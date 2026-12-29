@@ -405,14 +405,81 @@ void test_trees(const json::Value& data) {
     CHECK(!fr::same_tree(one(1.0), other));
 
     // Bytes que no son un árbol
-    for (const agmen::wire::Bytes& junk : {agmen::wire::Bytes{}, agmen::wire::Bytes(64, 0xFF)}) {
+    for (const auto& [junk, why] : {std::pair{agmen::wire::Bytes{}, "arrow mal formado: el payload mide 0 bytes"},
+                                    std::pair{agmen::wire::Bytes(64, 0xFF), "arrow mal formado: metadatos de -1 bytes en un payload de 64"}}) {
         try {
             (void)fr::checked_tree(junk);
             fail("un /frames que no se puede leer", "se usa", "BadTree");
         } catch (const fr::BadTree& e) {
-            const std::string what = e.what();
-            CHECK(what.starts_with("no se puede leer: ") && what.ends_with(". ¿Lo publica otra versión de Agmen?"));
+            equal(std::string("un /frames que no se puede leer"), e.what(), std::string("no se puede leer: ") + why + ". ¿Lo publica otra versión de Agmen?");
         }
+    }
+}
+
+/// Los topes: lo que alguien manda sin fin no llena la memoria.
+void test_limits() {
+    fr::Told told(3);
+    CHECK(told.first("a") && !told.first("a") && told.first("b") && told.first("c") && !told.first("a"));
+    CHECK(told.first("d") && told.first("a") && !told.first("d"));   // se llenó y empezó de nuevo
+
+    fr::Newest<int> newest(3);
+    for (int i = 1; i <= 3; ++i) newest.put(static_cast<std::uint64_t>(i), i, 1);
+    newest.put(2, 20, 1);
+    newest.put(4, 4, 1);   // sale el 2, y no el 1: es el que se usa
+    using List = std::vector<std::pair<std::uint64_t, int>>;
+    CHECK((newest.list() == List{{1, 1}, {3, 3}, {4, 4}}));
+    CHECK(newest.take(3) == 3 && newest.find(3) == nullptr && *newest.find(4) == 4);
+
+    const auto fixed = [](const std::string& name, const std::string& parent, const std::string& topic = "") {
+        m::Frame f;
+        f.name = name, f.parent = parent, f.topic = topic;
+        if (!topic.empty()) f.kind = m::FrameKind::TOPIC;
+        return f;
+    };
+    std::vector<std::string> said;
+    fr::Buffer b(fr::kHistoryNs, [&](const std::string& key, const std::string&) { said.push_back(key); });
+    m::FrameTree t;
+    t.frames = {fixed("o", "")};
+    b.set_tree(t);
+    for (int i = 0; i < 1000; ++i) CHECK(b.lookup("x" + std::to_string(i), "o", 0, 0, 0).reason == "UNKNOWN_FRAME");
+    CHECK(b.errors() > 100 && b.errors() <= 256);
+
+    // Un aviso por topic: con el 1025 se empieza de nuevo
+    for (int i = 0; i < 1100; ++i) t.frames.push_back(fixed("f" + std::to_string(i), "o", "/t" + std::to_string(i)));
+    b.set_tree(t);
+    const auto bad = [&](int i) {
+        const std::string n = std::to_string(i);
+        (void)b.lookup("f" + n, "o", 0, 0, 0);
+        CHECK(!b.add("/t" + n, 1, 0, 1, m::Vector3{}, m::Quaternion{0.0, 0.0, 0.0, 0.0}, 1, 1));   // un cuaternión de ceros
+    };
+    for (int i = 0; i < 1024; ++i) bad(i);
+    bad(0);
+    CHECK(said.size() == 1024);
+    bad(1024), bad(0);
+    CHECK(said.size() == 1026);
+}
+
+/// Horas de los extremos de int64, que ningún reloj de verdad da: ninguna resta se desborda (en el CI, con UBSan).
+void test_far_times() {
+    constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min(), kMax = std::numeric_limits<std::int64_t>::max();
+    m::Frame o, a;
+    o.name = "o", a.name = "a", a.parent = "o", a.kind = m::FrameKind::TOPIC, a.topic = "/a";
+    a.hold_ms = std::numeric_limits<std::uint32_t>::max();
+    m::FrameTree t;
+    t.frames = {o, a};
+    for (const std::int64_t when : {kMin, kMax}) {
+        fr::Buffer b;
+        b.set_tree(t);
+        (void)b.lookup("a", "o", 0, 0, 0);
+        CHECK(b.add("/a", when, 0, 1, m::Vector3{1.0, 0.0, 0.0}, m::Quaternion{0.0, 0.0, 0.0, 1.0}, when, when));
+        const auto r = b.lookup("a", "o", agmen::LATEST, when, when);
+        CHECK(r && r.age == 0.0 && !r.held);
+        CHECK(static_cast<bool>(b.lookup("a", "o", when, when, when)));
+        const std::int64_t other = when == kMin ? kMax : kMin;
+        const auto far = b.lookup("a", "o", other, other, when);
+        equal("pedir el otro extremo", std::string(far.reason), when == kMin ? "NOT_YET" : "TOO_OLD");
+        const std::string asked = when == kMin ? "pediste t = 4000000000.000 s" : "pediste 8000000000.0 s antes de lo último de /a";
+        if (far.text.find(asked) == std::string::npos) fail("pedir el otro extremo", far.text, asked);
     }
 }
 
@@ -425,6 +492,8 @@ int main(int argc, char** argv) {   // test_frames [consulta.json arbol.json]: o
         test_cases(data);
         test_segments(data);
         test_trees(json::load(argc == 3 ? argv[2] : AGMEN_ARBOL_FILE));
+        test_limits();
+        test_far_times();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "  FALLA: %s\n", e.what());
         ++g_failures;
