@@ -897,7 +897,8 @@ class TestRobotToml(unittest.TestCase):
 
     def test_reservados(self):
         self.falla('\n[[topic]]\nname = "/frames"\ntype = "Imu"\n', "[[topic]] '/frames'", "de tipo FrameTree")
-        self.falla('\n[[topic]]\nname = "/tf"\ntype = "Pose"\n', "de tipo FrameTransforms")
+        self.falla('\n[[topic]]\nname = "/tf"\ntype = "Pose"\n', "de tipo FrameTransforms",
+                   "[[topic]] '/tf' dice type = \"Pose\", y ese es un topic de Agmen: ")
         self.falla('\n[[mux]]\nname = "m"\noutput = "/frames"\n[[mux.input]]\nname = "x"\ntopic = "/b"\npriority = 1\n',
                    "[[mux]] 'm'", "'/frames'")
         self.falla('\n[web.teleop]\ntarget = "/tf"\n', "'/tf'", "FrameTransforms")
@@ -1127,7 +1128,7 @@ class TestReproduccion(ConHub):
         self.assertIsNone(cli._frames_for(cargar(MINIMO), mock.Mock(say=dicho.append)))
         with tempfile.TemporaryDirectory() as d:            # y con --play, lo mismo
             player = play.Player(grabacion(os.path.join(d, "v.mcap"), topics=("/imu",)), paused=True, quiet=True)
-            tree, _ = cli._plan_play(cfg, mock.Mock(archivo="robot.toml", profile=None), player)
+            tree, _ = cli._plan_play(cfg, mock.Mock(archivo="robot.toml", profile=None, http=None, skip=[]), player)
             player.reader.close()
         self.assertEqual([g.name for g in tree.joints], ["brazo"])
 
@@ -1269,6 +1270,24 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         orden = shlex.split(self.falla().split("solo lo demás, con los marcos de robot.toml: ")[1])
         pedidos = [b for a, b in zip(orden, orden[1:], strict=False) if a == "--play-topic"]
         self.assertEqual(self.revisar(topics=pedidos)[0], [])
+
+    def test_el_comando_sugerido_conserva_tus_opciones(self):
+        """Sin el --skip, el nodo y la grabación publicarían lo mismo a la vez."""
+        import shlex
+
+        from agmen.cli import main
+
+        grabacion(self.path, self.con("rodilla", "cadera"))
+        toml = os.path.join(self.dir, "mi robot.toml")
+        Path(toml).write_text(MINIMO + '\n[[node]]\nname = "odometria"\ncmd = "./odo"\n' + TABLAS[2], encoding="utf-8")
+        for puestas in ([], ["--profile", "real", "--http", "127.0.0.1:0", "--skip", "motor", "--skip", "odometria",
+                             "--record", "--no-web", "--no-browser", "--red", "--no-net-check"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(main(["run", toml, *puestas, "--play", self.path, "--play-topic", "/imu",
+                                       "--play-topic", "/patas/cmd"]), 2)
+            orden = err.getvalue().split("con los marcos de robot.toml: ")[1].splitlines()[0]
+            self.assertEqual(shlex.split(orden), ["agmen", "run", toml, *puestas, "--play", self.path, "--play-topic", "/imu"])
 
     def test_solo_en_el_arbol(self):
         """La grabación no trae los topics de las articulaciones, pero sí /frames con otra lista (consejo, §5.2)."""

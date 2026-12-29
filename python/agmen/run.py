@@ -661,8 +661,10 @@ def _check_reserved(uses, note: str = "") -> None:
     for who, topic, type_name in uses:
         if topic in ("/frames", "/tf") and type_name and type_name != builtin_type(topic):
             what = "el árbol de marcos del robot" if topic == "/frames" else "los marcos que no se conocen de antemano"
-            raise ConfigError(f"{_clip(who, 120)} usa '{topic}' para {_clip(type_name)}{note}, y ese es un topic de Agmen: "
-                              f"{what}, de tipo {builtin_type(topic)}. Usa otro nombre de topic")
+            uses = (f"dice type = \"{_clip(type_name)}\"" if who.endswith(f"'{topic}'") else      # [[topic]] '/frames'
+                    f"usa '{topic}' para {_clip(type_name)}")
+            raise ConfigError(f"{_clip(who, 120)} {uses}{note}, y ese es un topic de Agmen: {what}, de tipo "
+                              f"{builtin_type(topic)}. Usa otro nombre de topic")
 
 
 def _check_joints_web(joints: list[JointsConfig], web: WebConfig, table: str = "web", note: str = "",

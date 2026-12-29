@@ -9,10 +9,13 @@ import contextlib
 import io
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -154,6 +157,64 @@ class TestErrorDelHub(unittest.TestCase):
                 s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 s.bind(("::ffff:127.0.0.1", 0))
                 self.assertIn(f"lo tiene el proceso {os.getpid()} (", self.falla(f"127.0.0.1:{s.getsockname()[1]}"))
+
+    @unittest.skipUnless(sys.platform == "linux", "solo Linux dice de quién es un puerto")
+    def test_no_copia_los_argumentos_de_otro_programa(self):
+        """Ahí puede ir una clave, y el error acaba en el log."""
+        p = puerto_libre()
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "servidor.py").write_text(
+                "import socket, sys\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                "s.bind(('127.0.0.1', int(sys.argv[1])))\nprint(flush=True)\nsys.stdin.read()\n", encoding="utf-8")
+            for como, nombre in (([os.path.join(d, "servidor.py")], "servidor.py"), (["-m", "servidor"], "-m servidor"),
+                                 (["-c", f"CLAVE = 'SECRETO'; exec(open({os.path.join(d, 'servidor.py')!r}).read())"], "-c")):
+                with self.subTest(nombre):
+                    q = subprocess.Popen([sys.executable, *como, str(p), "--token=SECRETO", "SECRETO"], cwd=d,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                    try:
+                        q.stdout.readline()
+                        texto = self.falla(f"127.0.0.1:{p}")
+                    finally:
+                        q.stdin.close()
+                        q.stdout.close()
+                        q.wait()
+                    self.assertRegex(texto, rf"lo tiene el proceso {q.pid} \(python[\d.]* {nombre}\)\. ")
+                    self.assertNotIn("SECRETO", texto)
+                    self.assertNotIn(d, texto)
+
+    @unittest.skipUnless(sys.platform == "linux", "solo Linux dice de quién es un puerto")
+    def test_un_agmen_hub_detenido(self):
+        """No contesta, pero se sabe que es un agmen hub."""
+        addr = f"127.0.0.1:{puerto_libre()}"
+        q = subprocess.Popen([sys.executable, "-m", "agmen", "hub", "--listen", addr], stdout=subprocess.DEVNULL,
+                             env={**os.environ, "PYTHONPATH": str(HERE)})
+        try:
+            fin = time.monotonic() + 20
+            while hub.ping(addr) is None:
+                self.assertLess(time.monotonic(), fin, "el hub no arrancó")
+                time.sleep(0.05)
+            q.send_signal(signal.SIGSTOP)
+            texto = self.falla(addr)
+        finally:
+            q.kill()
+            q.wait()
+        self.assertRegex(texto, rf"lo tiene el proceso {q.pid} \(python[\d.]* -m agmen hub\)\. Ciérralo")
+
+    def test_el_nombre_de_un_programa(self):
+        for linea, nombre in ((["/usr/bin/python3", "/home/ana/.local/bin/agmen", "hub", "--listen", "x"], "python3 agmen hub"),
+                              (["python3.12", "-um", "agmen", "run", "robot.toml"], "python3.12 -m agmen run"),
+                              (["python3", "-X", "dev", "-W", "ignore", "-Werror", "-magmen", "hub"], "python3 -m agmen hub"),
+                              (["python3", "--check-hash-based-pycs", "always", "a/b.py", "hub"], "python3 b.py"),
+                              (["python3", "-m", "agmen", "CLAVE"], "python3 -m agmen"),
+                              (["python3", "-m", "no es un módulo", "CLAVE"], "python3"),
+                              (["python3", "-c", "clave = 'CLAVE'"], "python3 -c"), (["python3", "-", "CLAVE"], "python3"),
+                              (["python3"], "python3"), (["python3", "-m"], "python3"),
+                              (["/opt/bin/agmen", "hub", "--token", "CLAVE"], "agmen hub"),
+                              (["/opt/bin/otro", "hub", "CLAVE"], "otro"),
+                              (["postgres: ana CLAVE http://ana:CLAVE@h/x"], "comm"), ([""], "comm"), ([], "comm")):
+            with self.subTest(linea):
+                self.assertEqual(hub._program([*linea, ""] if linea else [], "comm"), nombre)
+        self.assertEqual(hub._program([], ""), "sin nombre")
 
     def test_fuera_de_los_que_se_reparten(self):
         p = puerto_libre()
