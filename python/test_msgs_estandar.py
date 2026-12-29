@@ -380,8 +380,8 @@ class TestFrameTree(unittest.TestCase):
             self.assertEqual((s.messages, s.lost), (len(arboles), 0))
             with agmen.Recording(path) as r:
                 self.assertIs(r.topics["/frames"], msgs.FrameTree)
-                got = [x.message for x in r.messages("/frames")]
-                self.assertEqual(got, arboles)
+                grabados = list(r.messages("/frames"))
+                self.assertEqual([x.message for x in grabados], arboles)
                 fox = os.path.join(d, "fox.mcap")
                 self.assertEqual(r.to_foxglove(fox), len(arboles))
                 try:
@@ -393,8 +393,22 @@ class TestFrameTree(unittest.TestCase):
                     frames = pq.read_table(parquet, columns=["frames"]).column("frames").to_pylist()
                     self.assertEqual(frames, [v["frames"] for v, _ in self.valores.values()])
             with _mcap.Reader(fox) as r:
-                datos = [_estricto(bytes(m.data).decode("utf-8")) for m in r.messages()]
-            self.assertEqual(datos, [v for v, _ in self.valores.values()])
+                # El export agrega /tf, con los marcos del árbol (RFC 0013 §3.10); nada más.
+                self.assertEqual(sorted(c.topic for c in r.channels.values()), ["/frames", "/tf"])
+                datos = {t: [_estricto(bytes(m.data).decode("utf-8")) for m in r.messages([t])]
+                         for t in ("/frames", "/tf")}
+            self.assertEqual(datos["/frames"], [v for v, _ in self.valores.values()])
+            # Sin mensajes de los demás topics solo hay marcos fijos: los de cada árbol, en cuanto llega.
+            esperado = []
+            for (values, _), s in zip(self.valores.values(), grabados, strict=True):
+                t = s.envelope.t_data
+                fijos = [{"timestamp": {"sec": t // 10**9, "nsec": t % 10**9}, "parent_frame_id": f["parent"],
+                          "child_frame_id": f["name"], "translation": f["translation"], "rotation": f["rotation"]}
+                         for f in values["frames"] if f["parent"] and f["kind"] == msgs.FrameKind.FIXED]
+                if fijos:
+                    esperado.append({"transforms": fijos})
+            self.assertGreaterEqual(len(esperado), 2)
+            self.assertEqual(datos["/tf"], esperado)
 
 
 class TestCuaternion(unittest.TestCase):
