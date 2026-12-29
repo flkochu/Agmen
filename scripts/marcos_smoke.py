@@ -19,6 +19,7 @@ compilado prueba además el núcleo de C++).
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -32,7 +33,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 WORK = ROOT / "build" / "marcos_smoke"         # build/ no se sube al repositorio
-HUB = "127.0.0.1:7397"                          # puerto propio: no choca con los otros scripts de humo
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as _s:   # uno libre: no choca con otro agmen, ni consigo mismo
+    _s.bind(("127.0.0.1", 0))
+    HUB = f"127.0.0.1:{_s.getsockname()[1]}"
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
        "AGMEN_HUB": HUB}
 for _clave in ("AGMEN_CLOCK", "AGMEN_CLOCK_SOURCE", "AGMEN_NODE", "AGMEN_BACKEND"):
@@ -308,6 +311,9 @@ def main():
 
 def finish():
     ok = all(results)
+    presion = Path("/proc/pressure/memory")         # Linux: si la máquina entera se queda esperando memoria, todo espera
+    if not ok and presion.exists():
+        print("(la máquina, % del tiempo esperando memoria: " + presion.read_text().splitlines()[-1] + ")", flush=True)
     print(f"\n{'TODO BIEN' if ok else 'HAY FALLAS'}: {sum(results)}/{len(results)}", flush=True)
     return 0 if ok else 1
 
