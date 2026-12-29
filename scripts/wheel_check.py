@@ -66,8 +66,9 @@ def main() -> int:
 
     node = agmen.Node("wheel_check")
     seen: list[int] = []
-    node.on(Clock, "127.0.0.1:47931", lambda s: seen.append(s.message.t), queue=10)
-    tx = agmen.Publisher(Clock, "127.0.0.1:47931", topic="/prueba")
+    # (fijo, pero fuera de los que reparte el sistema: nadie lo toma por azar)
+    node.on(Clock, "127.0.0.1:17931", lambda s: seen.append(s.message.t), queue=10)
+    tx = agmen.Publisher(Clock, "127.0.0.1:17931", topic="/prueba")
     ticks = [0]
 
     @node.every(0.01)

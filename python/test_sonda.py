@@ -1201,6 +1201,27 @@ class TestVariosRobots(FalsoCase):
                         (a.ordenes, c.ordenes))
 
 
+    def test_cerrar_justo_cuando_llega_sesion_ok_tambien_se_despide(self):
+        """El intercalado que hacía fallar a la anterior de vez en cuando: el sesion_ok llega entre que close() ve la
+        espera sin terminar y que le pide parar. El lector terminaba bien, sin adios, y close() creía que ya lo había
+        mandado: la conexión quedaba abierta y los nodos del robot, corriendo."""
+        a = Falso(self)
+        link = self.link(a)
+        self.assertTrue(link.waiting)
+        esp = link._waiting
+        pide_parar = esp.halt.set
+
+        def tarde():
+            link.go_on()                             # el falso contesta sesion_ok en el acto
+            self.assertTrue(esp.done.wait(TOPE_S))
+            pide_parar()
+
+        with mock.patch.object(esp.halt, "set", tarde):
+            link.close()
+        self.assertIsNone(esp.error)
+        self.assertTrue(until(lambda: a.ordenes == ["sigue", "adios"]), a.ordenes)
+        self.assertEqual(esp.channel.sock.fileno(), -1)
+
     def test_dos_robots_en_paralelo(self):
         barrera = threading.Barrier(2)
         a, b = Falso(self, barrera=barrera), Falso(self, barrera=barrera)

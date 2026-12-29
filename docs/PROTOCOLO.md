@@ -290,6 +290,13 @@ agmen-hub/1 <operación> clave=valor clave=valor ...
 - El hub escucha en `127.0.0.1:7390` (o en `AGMEN_HUB`).
 - Cada endpoint late cada 1 s (`BEAT_S`). Sin latir 3 s (`EXPIRE_S`), el hub lo
   da por muerto.
+- El hub no espera esos 3 s si el puerto del muerto ya es de otro. Cuando llega un
+  `sub` de esta computadora cuyo `port` es el mismo puerto del que salió el
+  datagrama, quita a los demás Subscriber de esta computadora con esa misma
+  dirección (IP y puerto) y se lo dice a sus publicadores. Solo quita a los de otro
+  `pid` que también se registraron desde el puerto que dicen. Un `port` distinto del
+  de salida no quita a nadie ni se quita, y tampoco las entradas de otras
+  computadoras (`machine=`): caducan a los 3 s, como siempre. *(Regla por confirmar por Adán. No cambia ningún byte.)*
 - Un valor que no es UTF-8 después de leer sus `%XX` es un error. Por ejemplo, `%FF`
   (el byte 0xFF nunca va en UTF-8). Antes de 0.15.0, un datagrama así dejaba sordo al hub.
 
@@ -425,7 +432,7 @@ El hub arranca en **modo local**: como hoy, todo se queda en esta computadora.
 | nodo → hub | `stat` | `node pid kind name …` | Cuentas de un `agmen.Node` (RFC 0006), cada segundo |
 | herramienta → hub | `query` | — | Pide el estado completo: líneas `state`, `topic`, `ep` y `stat` |
 | herramienta → hub | `ping` | — | ¿Hay hub? Contesta `pong` |
-| hub → Publisher | `subs` | `id topic to=ip:puerto,… [tcp=…]` | A quién mandarle los datos. `to` son los puertos UDP y `tcp` los TCP. Se repite en cada latido |
+| hub → Publisher | `subs` | `id topic to=ip:puerto,… [tcp=…]` | A quién mandarle los datos. `to` son los puertos UDP y `tcp` los TCP; cada dirección va una sola vez, aunque haya dos Subscriber registrados con ella. Se repite en cada latido |
 | hub → Subscriber | `ok` | `id` | Latido recibido |
 | hub → nodo | `error` | `id msg` | Registro o línea no aceptados (nombre inválido, un topic con dos tipos, una línea que no se puede leer). Un fallo interno del hub no se contesta: va a su log |
 | hub → herramienta | `pong` | `version` | Respuesta a `ping` |

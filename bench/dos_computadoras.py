@@ -80,6 +80,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 
 import agmen  # noqa: E402
 from agmen import _backend, wire  # noqa: E402
@@ -459,15 +460,6 @@ def loopback_disponible(ip: str) -> str:
     return ""
 
 
-def puerto_libre(udp: bool = False) -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    try:
-        return s.getsockname()[1]
-    finally:
-        s.close()
-
-
 class Proc:
     """Un `agmen ...` en su propio grupo de procesos; su salida se lee mientras corre."""
 
@@ -550,7 +542,7 @@ def local(args) -> int:
         for v in ("AGMEN_HUB", "AGMEN_NET_IP", "AGMEN_SHM", "AGMEN_NODE"):
             base.pop(v, None)
         envs = {nombre: {**base, "AGMEN_NET_IP": ip, "AGMEN_SHM": "0",
-                         "AGMEN_HUB": f"127.0.0.1:{puerto_libre(True)}",
+                         "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}",
                          "AGMEN_CONFIG_DIR": str(tmp / f"cfg-{nombre}"), "HOME": str(tmp / f"home-{nombre}")}
                 for nombre, ip in (("laptop", ip_laptop), ("robot", ip_robot))}
         envs["laptop"]["AGMEN_REMOTE_HOSTS"] = ip_robot   # una 127.x como otra computadora (solo pruebas)

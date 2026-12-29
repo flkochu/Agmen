@@ -59,6 +59,9 @@ class _Base:
     def setUp(self):
         self.addr = f"127.0.0.1:{puerto_libre()}"
         self.hub = H.Hub(self.addr, [], log=lambda _t: None, grace_s=0.3)
+        self.sale_de = {}               # puerto del socket de control -> el puerto del que el hub cree que salió
+        atiende = self.hub.handle
+        self.hub.handle = lambda data, addr, now: atiende(data, (addr[0], self.sale_de.get(addr[1], addr[1])), now)
         if self.HUB_DE_ANTES:
             self.hub._retire_previous = lambda _f, _src: set()
         self.stop = threading.Event()
@@ -78,11 +81,15 @@ class _Base:
 
     def muerto(self, topic, tipo, sub):
         """Registra un Subscriber de `topic` en los puertos de `sub`, que no latirá más: lo que el hub guarda de un
-        proceso que terminó sin despedirse, cuando el sistema le da su puerto a `sub`."""
+        proceso que terminó sin despedirse, cuando el sistema le da su puerto a `sub`. Como el de verdad, se registró
+        desde su puerto; ahora lo tiene `sub`, así que se le dice al hub que el datagrama salió de ahí."""
+        self.control.bind(("127.0.0.1", 0))
+        self.sale_de[self.control.getsockname()[1]] = sub.port
         linea = hp.encode("sub", id=f"{wire.new_source_id():016x}", node="muerto", pid="1", topic=topic,
                           schema=f"{tipo.SCHEMA_ID:016x}", type=tipo.NAME, port=sub.port, tcp=sub.tcp_port or "")
         self.control.sendto(linea, ("127.0.0.1", int(self.addr.rsplit(":", 1)[1])))
-        self.assertTrue(hasta(lambda: any(e.node == "muerto" for e in list(self.hub.endpoints.values()))))
+        self.assertTrue(hasta(lambda: any(e.node == "muerto" and e.src == e.addr
+                                          for e in list(self.hub.endpoints.values()))))
 
 
 class _Casos(_Base):
@@ -270,8 +277,8 @@ class _ElHub(_Base):
         while (s := sub.receive(0.3)) is not None:
             llegaron.append(s.message.n)
         self.assertEqual(llegaron, list(range(1, 101)))
-        self.assertTrue(hasta(lambda: len(self.nodos()) == 1, lambda: sub.receive(0.05), tope=2.5), self.nodos())
-        self.assertNotEqual(self.nodos()[0][0], "muerto")
+        self.assertTrue(hasta(lambda: [n == "muerto" for n, _ in self.nodos()] == [False], lambda: sub.receive(0.05),
+                              tope=2.5), self.nodos())             # queda solo el vivo, y antes de EXPIRE_S
 
     def test_otro_topic_deja_de_llegar(self):
         with redirect_stderr(io.StringIO()):

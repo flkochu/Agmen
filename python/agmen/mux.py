@@ -177,10 +177,14 @@ class Mux:
         except (OSError, ValueError):
             self.close()
             raise
-        self.dest = None if self.pub else _addr(output)
-        self.out = wire.udp_socket()
-        if self.dest is not None:
-            self.out = _bind_sender(self.out, self.dest)
+        try:
+            self.dest = None if self.pub else _addr(output)
+            self.out = wire.udp_socket()
+            if self.dest is not None:
+                self.out = _bind_sender(self.out, self.dest)
+        except (OSError, ValueError):   # (sin puertos, por ejemplo): las entradas no se quedan abiertas
+            self.close()
+            raise
         self.source_id = wire.new_source_id()
         self.last_rx: dict[str, float] = {}
         self.type_id: int | None = None         # schema_id del primer anuncio aceptado (los datos no lo fijan)
