@@ -351,12 +351,14 @@ class Bridge:
                     return f"{e} (0 = sin límite)"
                 if not 0 <= max_hz <= MAX_HZ_LIMIT:
                     return f"max_hz fuera de rango (0 a {MAX_HZ_LIMIT:g})"
+                new = key not in c.subs          # cambiar max_hz o summary no es pedirlo otra vez
                 c.subs[key] = max_hz
                 (c.summary.add if m.get("summary") is True else c.summary.discard)(key)
                 for akey in list(self.announcements):
                     if key == "*" or akey[0] == key:
                         self._announce_to(c, akey)
-                        c.ws.retry(akey)
+                        if new:
+                            c.ws.retry(akey)
             return None
         if op == "teleop":
             if self.panel.teleop is None:
