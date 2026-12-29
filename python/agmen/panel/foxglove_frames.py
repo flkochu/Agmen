@@ -17,11 +17,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-from .. import frames_math as fm
-from ..frames_tree import BadTree, checked_tree
-from ..msgs import Frame, FrameTree
 from ..run import _clip
+
+if TYPE_CHECKING:            # (al correr se cargan al usarlos: sin marcos, el panel arranca sin ellos)
+    from .. import frames_math as fm
+    from ..msgs import Frame
 
 # Lo más grande que lee el panel, que además de Foxglove vigila la teleoperación. Un robot de 20 marcos son unos pocos KB.
 MAX_TREE_BYTES = 1 << 20
@@ -44,6 +46,8 @@ POSE_KINDS = ("Odometry", "Pose", "Transform")      # los tipos que pueden mover
 def pose_of(kind: str, row: dict) -> fm.Rigid:
     """La transformación que trae una fila de Odometry, Pose o Transform. fm.BadSample si no se puede usar: trae NaN o
     infinito, o su cuaternión no mide 1 (§3.7: lo que llega mal no entra)."""
+    from .. import frames_math as fm
+
     if kind == "Transform":
         t, q = row["translation"], row["rotation"]
     else:
@@ -113,6 +117,8 @@ class Tree:
     def joints_json(self, topic: str, position: list, t_ns: int) -> tuple[list[str], list[str]]:
         """Los marcos que mueve el estado de `topic`, con sus N posiciones. Devuelve sus transformaciones en JSON
         y las articulaciones sin posición (NaN o infinito): sus marcos no se mandan."""
+        from .. import frames_math as fm
+
         out, missing = [], []
         for f, index, names in self.joint_frames.get(topic, ()):
             try:
@@ -124,6 +130,10 @@ class Tree:
 
 def read_tree(payload: bytes) -> Tree:
     """El payload de un /frames → Tree. BadTree si no sirve nada; lo que no sirve queda fuera y se dice en `problems`."""
+    from .. import frames_math as fm
+    from ..frames_tree import BadTree, checked_tree
+    from ..msgs import FrameTree
+
     if len(payload) > MAX_TREE_BYTES:
         raise BadTree(f"mide {len(payload)} bytes (el máximo es {MAX_TREE_BYTES})")
     checked, problems = checked_tree(payload)

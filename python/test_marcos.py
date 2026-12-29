@@ -933,6 +933,15 @@ class TestSinMarcos(Caso):
                                  env={**os.environ, "PYTHONPATH": str(HERE)})
             self.assertEqual((out.returncode, out.stderr), (0, ""))
 
+    def test_el_panel_tampoco_los_carga(self):
+        """agmen run abre el panel siempre: sin marcos, ni los módulos de marcos ni los mensajes se cargan al arrancar."""
+        code = ("import sys, agmen.panel.server\n"
+                "print([m for m in ('frames_config', 'frames_math', 'frames_tree', 'frames_pub', 'model', 'msgs')\n"
+                "       if 'agmen.' + m in sys.modules])")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             env={**os.environ, "PYTHONPATH": str(HERE)})
+        self.assertEqual((out.stdout, out.stderr), ("[]\n", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

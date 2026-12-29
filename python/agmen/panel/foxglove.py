@@ -21,16 +21,17 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .. import frames_math as fm
-from .. import msgs, schema, wire
+from .. import schema, wire
+from ..hub import FRAME_TREE_SCHEMA, POSE_SCHEMAS, SOURCE_GONE_S
 from . import foxglove_frames as ff
 
 FRAMES_TOPIC, TF_TOPIC = "/frames", "/tf"
-FRAME_TREE = msgs.FrameTree.SCHEMA_ID
+# El panel carga este módulo siempre: agmen.msgs y los de marcos, solo al usarlos.
+FRAME_TREE = int(FRAME_TREE_SCHEMA, 16)
 JOINT_PERIOD_NS = 1_000_000_000 // 30      # los marcos de las articulaciones: 30 veces por segundo, como mucho
 FIXED_PERIOD_NS = 1_000_000_000            # los fijos: una vez por segundo
 MAX_NOTICES = 100                          # avisos distintos sobre los marcos, como mucho
-SOURCE_TIMEOUT_NS = 3_000_000_000          # /frames llega cada segundo: 3 s sin nada es que quien lo publicaba ya no está
+SOURCE_TIMEOUT_NS = int(SOURCE_GONE_S * 1e9)      # /frames llega cada segundo: sin nada, quien lo publicaba ya no está
 
 # ----------------------------------------------------------------------
 # Las imágenes: los mismos campos que en Foxglove (RFC 0008 D4), solo cambia el nombre
@@ -105,7 +106,7 @@ def _finite(d: dict) -> bool:
 # ----------------------------------------------------------------------
 # Qué es cada topic
 # ----------------------------------------------------------------------
-_SMALL = {msgs.Pose.SCHEMA_ID: "Pose", msgs.Odometry.SCHEMA_ID: "Odometry", msgs.Transform.SCHEMA_ID: "Transform"}
+_SMALL = {int(schema_id, 16): name for name, schema_id in POSE_SCHEMAS.items()}
 _JOINTS = re.compile(re.escape(schema.PREFIX)
                      + r"JointState\{f32\[(\d+)\] position;f32\[\1\] velocity;f32\[\1\] effort\}")
 
@@ -307,6 +308,8 @@ class OneSource:
 
 def topic_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, rows: list[dict], t: int, say) -> list[str]:
     """Lo que dice `topic` del marco que mueve, como foxglove.FrameTransform. `say(clave, texto)` avisa una vez."""
+    from ..frames_math import BadSample
+
     child = tree.moved[topic][0][1]
     kind = kind_of(layout)[0]
     if kind not in ff.POSE_KINDS:
@@ -316,7 +319,7 @@ def topic_transforms(topic: str, tree: ff.Tree, layout: schema.Layout, rows: lis
     for row in rows:
         try:
             pose = ff.pose_of(kind, row)
-        except fm.BadSample:
+        except BadSample:
             say(("tf-nan", topic), tf_notice(topic, child))
         else:
             out += [ff.transform_json(names, pose, t) for names in heads]
@@ -352,6 +355,8 @@ class Exporter:
 
     def __init__(self, writer, layouts: dict[str, schema.Layout],
                  recorded: dict[str, schema.Layout], trees, say) -> None:
+        from ..frames_tree import BadTree
+
         self.w, self.layouts = writer, layouts
         self.notices = Notices(say)
         self.say = self.notices.once
@@ -368,7 +373,7 @@ class Exporter:
                 last = payload
                 try:
                     tree = ff.read_tree(payload)
-                except ff.BadTree as e:
+                except BadTree as e:
                     self.notices.bad_tree(str(e), "sigo con el anterior" if tree else "Foxglove no recibe los marcos")
                 else:
                     self.notices.tree(tree)

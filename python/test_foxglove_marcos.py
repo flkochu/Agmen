@@ -27,7 +27,7 @@ from unittest import mock
 
 from agmen import _mcap, msgs, schema, wire
 from agmen import frames_math as fm
-from agmen.frames_tree import LIST_MAX, checked_tree
+from agmen.frames_tree import LIST_MAX, BadTree, checked_tree
 from agmen.panel import bridge as bridge_mod
 from agmen.panel import foxglove as fox
 from agmen.panel import foxglove_frames as ff
@@ -923,7 +923,7 @@ class TestHostil(Caso):
             with self.subTest(campo):
                 valores = msgs.FrameTree.LAYOUT.unpack(brazo().encode_payload())
                 valores["frames"][2][campo] = valor
-                with self.assertRaisesRegex(ff.BadTree, f"'{campo}' llegó con {valor}"):
+                with self.assertRaisesRegex(BadTree, f"'{campo}' llegó con {valor}"):
                     ff.read_tree(msgs.FrameTree.LAYOUT.pack(valores))
         self.arbol(brazo())
         f = self.foxglove("/tf")
@@ -1011,7 +1011,7 @@ class TestHostil(Caso):
             b = bytearray(bueno)
             for _ in range(rnd.randint(1, 6)):
                 b[rnd.randrange(len(b))] = rnd.randrange(256)
-            with contextlib.suppress(ff.BadTree):
+            with contextlib.suppress(BadTree):
                 t = ff.read_tree(bytes(b))
                 json_estricto(t.fixed_json(T0))
                 for topic in t.joint_frames:
