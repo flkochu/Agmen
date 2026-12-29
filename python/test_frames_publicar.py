@@ -957,24 +957,57 @@ class TestPlayOtrasArticulaciones(unittest.TestCase):
         texto = self.falla("'/patas/cmd', '/patas/estado': se grabó con otra lista", "en la grabación: rodilla, cadera\n",
                            "en robot.toml:   cadera, rodilla\n", "No arranco nada",
                            "la primera diferencia es la articulación 1: 'rodilla' en la grabación, 'cadera' en robot.toml",
-                           "el robot.toml del día en que se grabó (viene adjunto en la grabación",
+                           "corrige robot.toml, o usa el del día en que se grabó (viene adjunto en la grabación",
                            f"agmen run robot.toml --play {self.path} --play-topic /imu")
         self.assertFalse(texto.rstrip().endswith("/frames"))          # el comando sugerido va sin el árbol de ese día
 
     def test_solo_los_que_se_reproducen(self):
-        """Se compara con el /frames grabado aunque --play-topic no lo incluya; lo que no se reproduce no estorba."""
+        """Se compara con el /frames grabado aunque --play-topic no lo incluya; lo que no se reproduce no estorba, menos
+        si /frames sí se reproduce: su lista valdría para todos."""
         grabacion(self.path, self.con("rodilla", "cadera"))
         self.assertEqual(self.revisar(topics=["/imu"])[0], [])
-        self.assertEqual(self.revisar(topics=["/imu", "/frames"])[0], [])
+        self.falla("'/patas/estado', '/patas/cmd': el /frames de la grabación trae otra", topics=["/imu", "/frames"])
         self.assertNotIn("/patas/estado", self.falla("'/patas/cmd'", topics=["/patas/cmd"]))
 
     def test_el_comando_sugerido_sirve(self):
         import shlex
 
         grabacion(self.path, self.con("rodilla", "cadera"))
-        orden = shlex.split(self.falla().split("solo lo demás: ")[1])
+        orden = shlex.split(self.falla().split("solo lo demás, con los marcos de robot.toml: ")[1])
         pedidos = [b for a, b in zip(orden, orden[1:], strict=False) if a == "--play-topic"]
         self.assertEqual(self.revisar(topics=pedidos)[0], [])
+
+    def test_solo_en_el_arbol(self):
+        """La grabación no trae los topics de las articulaciones, pero sí /frames con otra lista (consejo, §5.2)."""
+        for nombres in (("rodilla", "cadera"), ("cadera",), ("cadera", "rodilla", "pie")):
+            with self.subTest(nombres=nombres):
+                grabacion(self.path, self.con(*nombres, grupo="otro_nombre"), topics=("/imu",))
+                texto = self.falla(
+                    "'/patas/estado', '/patas/cmd': el /frames de la grabación trae otra lista de articulaciones que "
+                    "robot.toml, y quien lo escuche usaría esa\n", f"en la grabación: {', '.join(nombres)}\n",
+                    "en robot.toml:   cadera, rodilla\n",
+                    f"con los marcos de robot.toml: agmen run robot.toml --play {self.path} --play-topic /imu\n"[:-1])
+                self.assertEqual(texto.count("cadera, rodilla\n"), 1, texto)
+                self.assertEqual(self.revisar(topics=["/imu"])[0], [], "la salida que da el error")
+        grabacion(self.path, self.con("cadera", "rodilla"), self.con("rodilla", "cadera"), topics=("/imu",))
+        self.falla("(y la lista cambia a media grabación)")
+        grabacion(self.path, self.con("rodilla", "cadera"), topics=("/patas/cmd", "/imu"))
+        self.assertNotIn("/patas/estado", self.falla("'/patas/cmd': se grabó con otra lista"))   # una vez basta
+        grabacion(self.path, self.con("rodilla", "cadera"), topics=())            # solo trae /frames: no queda qué reproducir
+        self.assertNotIn("--play-topic", self.falla("trae otra lista"))
+
+    def test_un_grupo_de_mas_o_de_menos_solo_avisa(self):
+        for tablas, grupo in ((TABLAS[2:4], []), (TABLAS[3:4], arbol().joints[:1]), (TABLAS[4:5], arbol().joints)):
+            t = arbol()
+            t.joints = grupo
+            grabacion(self.path, t, topics=("/imu",))
+            self.assertEqual(self.revisar(tablas)[0], [])
+            p = play.Player(self.path, None, paused=True, quiet=True)
+            self.addCleanup(p.reader.close)
+            tree, lines = frames_pub.plan(cargar(MINIMO + "".join(tablas), "replay"), p)
+            self.assertIsNone(tree)                                               # manda el de la grabación
+            self.assertIn("⚠ manda el /frames de la grabación, y es distinto", lines[0])
+            self.assertIn("[[joints]]", lines[0])
 
     def test_cambia_a_media_grabacion(self):
         """Basta un /frames distinto, sea el primero o el último."""
