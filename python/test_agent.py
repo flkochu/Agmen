@@ -1362,6 +1362,18 @@ class TestDiffNodos(unittest.TestCase):
         self.assertIn("el nodo solo_robot está en su robot.toml (con machine = \"robot\" en el perfil 'mesa') "
                       "y no en el tuyo", out)
 
+    def test_los_nombres_se_comparan_tal_cual_y_se_limpian_al_escribirlos(self):
+        largo, raro = "a" * 90, "mo\u200btor\x1b[2J"
+        nodos = {largo: self.BASE, raro: self.BASE}
+        self.assertEqual(diff_nodes("robot", "real", nodos, dict(nodos)), [])
+        self.assertEqual(diff_nodes("robot", "real", nodos, {largo: self.BASE, raro: self.mod(cmd="otro")}),
+                         ["el nodo mo\ufffdtor\ufffd[2J es distinto en su robot.toml (cmd)"])
+        en, corto = "(con machine = \"robot\" en el perfil 'real')", "a" * 80 + "…"
+        difieren = "(se distinguen en el carácter 91: U+0032 en el suyo y U+0031 en el tuyo)"
+        self.assertEqual(diff_nodes("robot", "real", {largo + "1": self.BASE}, {largo + "2": self.BASE}), [
+            f"el nodo {corto} no está en su robot.toml {en}, y en el suyo hay otro que se ve igual {difieren}",
+            f"el nodo {corto} está en su robot.toml {en} y no en el tuyo, y en el tuyo hay otro que se ve igual {difieren}"])
+
     def test_nodos_basura_del_cliente_no_revientan(self):
         # el valor de un nodo que no es un objeto: se toma como vacío, sin excepción
         out = diff_nodes("robot", "real", {"motor": "texto"}, {"motor": self.BASE})
@@ -4060,6 +4072,87 @@ class LinkCase(ServerCase):
         return self.espera(lambda: nodo.state == estado, timeout)
 
 
+LARGO, INVISIBLE = "motor_" + "x" * 94, "mo\u200btor"   # 100 caracteres, y uno que no se ve
+
+
+class TestNombresDeNodoLargosORaros(LinkCase):
+    """Un nodo (o un [[mux]] con machine) con un nombre de más de 64 caracteres, o con un carácter que no se ve: se
+    compara tal cual, y es el mismo en la sesión, los estados, los logs y las órdenes."""
+
+    def con_nombres(self, motor: str, imu: str, extra: str = "") -> Path:
+        return self.write_toml(extra, **{'name = "motor"': f'name = "{motor}"', 'name = "imu"': f'name = "{imu}"'})
+
+    def test_iguales_arranca_reinicia_y_se_detiene(self):
+        self.start_server(write=False)
+        mux = "m" * 90
+        self.con_nombres(LARGO, INVISIBLE, grupo_mux((("a", f"127.0.0.1:{free_udp_port()}", 1),), mux,
+                                                     f"127.0.0.1:{free_udp_port()}", 'machine = "robot"\n'))
+        cfg, link, launcher = self.montar()
+        link.attach(launcher.logs, launcher.printer)
+        link.open(KEY, agent.session_message(cfg, "robot", "real"))
+        for nombre in (LARGO, INVISIBLE, mux):
+            with self.subTest(nombre=nombre):
+                nodo = launcher.nodes[nombre]
+                nodo.start()
+                self.assertTrue(self.esperar_estado(nodo, "corriendo"), nodo.state)
+                pid = nodo.info()["pid"]
+                nodo.restart()
+                self.assertTrue(self.espera(lambda n=nodo, p=pid: n.state == "corriendo" and n.info()["pid"] != p, 30))
+                self.assertTrue(self.espera(lambda n=nombre: any(x["node"] == n and "iniciado" in x["text"]
+                                                                 for x in launcher.logs.since(0)[0]), 15), "sus logs")
+                nodo.stop()
+                self.assertTrue(self.esperar_estado(nodo, "detenido"), nodo.state)
+        self.assertFalse(self.vivo("motor") or self.vivo("imu"))
+        self.assertFalse([t for t, _ in self.said if "inesperado" in t], self.said)
+
+    def rechazo(self, laptop: tuple, robot: tuple) -> tuple[str, str]:
+        self.con_nombres(*laptop)
+        msg = self.mensaje()
+        self.con_nombres(*robot)
+        _, fin = self.sesion(msg=msg)
+        self.assertEqual(fin["op"], "sesion_error", fin)
+        self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+        self.sin_arrancar_nada()
+        self.assertFalse([c for c in fin["texto"] if not c.isprintable()], repr(fin["texto"]))
+        return fin["codigo"], fin["texto"]
+
+    def test_distintos_que_se_ven_iguales_lo_dicen(self):
+        self.start_server(write=False)
+        codigo, texto = self.rechazo((LARGO + "1", "imu"), (LARGO + "2", "imu"))
+        self.assertEqual(codigo, "distinto")
+        self.assertEqual(texto.count("hay otro que se ve igual (se distinguen en el carácter 101: U+0032 en el suyo y "
+                                     "U+0031 en el tuyo)"), 2, texto)
+        codigo, texto = self.rechazo(("mo\\u001b[2Jtor", "imu"), ("motor", "imu"))
+        self.assertEqual(codigo, "distinto")
+        self.assertIn("el nodo mo\ufffd[2Jtor no está en su robot.toml", texto)
+
+    def test_uno_que_no_se_puede_usar_se_dice(self):
+        self.start_server(write=False)
+        n = agent.NODE_NAME_MAX
+        for nombre, dice in (("z" * (n + 1), f"mide {n + 1} caracteres y el máximo es {n}"),
+                             ("z" * 40000, f"mide 40000 caracteres y el máximo es {n}"),
+                             ("mo\\u0000tor", "trae un carácter nulo (U+0000)")):
+            with self.subTest(dice=dice):
+                codigo, texto = self.rechazo((nombre, "imu"), (nombre, "imu")) if len(nombre) < 30000 else \
+                    self.con_sobra(nombre)
+                self.assertEqual(codigo, "protocolo", texto)
+                self.assertTrue(texto.startswith("robot: el nombre del nodo '"), texto)
+                self.assertIn(dice + ". Cambia su name en los dos robot.toml", texto)
+                self.assertLess(len(texto), 300)
+        self.con_nombres("z" * n, "imu")   # el máximo vale
+        _, fin = self.sesion(arrancar=False)
+        self.assertEqual((fin["op"], fin["nodos"]), ("sesion_ok", ["z" * n, "imu"]))
+
+    def con_sobra(self, nombre: str) -> tuple[str, str]:
+        """Una laptop que manda un nodo de más con ese nombre (sin no_arrancar: con los dos no cabría en la línea)."""
+        self.write_toml()
+        msg = self.mensaje()
+        msg["nodos"][nombre] = {}
+        _, fin = self.sesion(msg=msg)
+        self.assertTrue(self.espera(lambda: self.server.session is None, 30))
+        return fin["codigo"], fin["texto"]
+
+
 class TestEnlace(LinkCase):
     def test_abrir_arrancar_detener_reiniciar_y_terminar(self):
         self.start_server()
@@ -5126,6 +5219,31 @@ class TestNombresDePuntaAPunta(E2EBase):
         self.assertTrue(self.espera(lambda: any("reconectado tras" in l for l in lr), 60), self.texto(lr))
         self.assertNotIn("Traceback", self.texto(lr) + self.texto(la2))
         self.assertEqual(self.detener(pr), 0, self.texto(lr))
+
+
+class TestNombreLargoDePuntaAPunta(E2EBase):
+    """agmen run y agmen agent de verdad, con su hub: un nodo de 100 caracteres, uno con un carácter que no se ve y un
+    [[mux]] de 90 en el robot. Antes nunca arrancaba, aunque los dos robot.toml fueran el mismo."""
+
+    hub_real = True
+
+    def test_arranca_y_se_detiene(self):
+        mux = "m" * 90
+        base = self.write_toml(hub=True).read_text(encoding="utf-8")
+        self.toml.write_text(base.replace('name = "motor"', f'name = "{LARGO}"').replace('name = "imu"', f'name = "{INVISIBLE}"')
+                             + grupo_mux(name=mux, extra='machine = "robot"\n'), encoding="utf-8")
+        _, la, clave = self.agente()
+        pr, lr = self.correr(clave=clave)
+        self.assertTrue(self.espera(lambda: all(self.vivo(n) for n in ("motor", "imu", "ia")), 60), self.texto(lr))
+        for nombre in (LARGO, INVISIBLE, mux):   # el prefijo de cada línea, con el nombre entero
+            self.assertTrue(self.espera(lambda n=nombre: re.search(rf"^robot/{re.escape(n)} *│ ▶ iniciado",
+                                                                   self.texto(lr), re.M), 30), self.texto(lr))
+        self.assertTrue(self.espera(lambda: "entradas: teleop=/cmd/teleop" in self.texto(lr), 60), self.texto(lr))
+        self.assertEqual(self.detener(pr), 0, self.texto(lr))
+        self.assertTrue(self.ninguno_vivo(("motor", "imu", "ia")), self.pids_de_marcas())
+        for nombre in (LARGO, INVISIBLE, mux):
+            self.assertRegex(self.texto(lr), rf"(?m)^robot/{re.escape(nombre)} *│ ■ detenido")
+        self.assertNotIn("inesperado", self.texto(lr) + self.texto(la))
 
 
 class TestMuxDePuntaAPunta(E2EBase):

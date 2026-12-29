@@ -103,6 +103,7 @@ ERROR_TEXT_OLD = 2000           # … a una laptop anterior a 0.15.0, que corta 
 GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
 NAME_DIFFS_MAX = 6              # lo mismo, de los nombres de [[joints]]
 MUX_DIFFS_MAX = 6               # … y de los [[mux]]
+NODE_NAME_MAX = 1024            # caracteres del nombre de un nodo que manda la laptop
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -702,25 +703,26 @@ def written_nodes(config, machine: str) -> dict[str, dict]:
 
 def diff_nodes(machine: str, profile: str, theirs: dict, mine: dict, told=frozenset()) -> list[str]:
     """Qué difiere entre lo escrito en la laptop (`theirs`) y en esta computadora
-    (`mine`), en frases. Vacía si son iguales. `told`: los nodos de los que ya se dijo que
-    aquí están en un solo lado (un [[mux]] también es un nodo: moved_muxes)."""
+    (`mine`), en frases. Vacía si son iguales. Los nombres se comparan tal cual y se limpian
+    solo al escribirlos. `told`: los nodos de los que ya se dijo que aquí están en un solo
+    lado (un [[mux]] también es un nodo: moved_muxes)."""
     out = []
+    here = f"(con machine = \"{machine}\" en el perfil '{profile}')"
+    looks = [{_look(n): n for n in side} for side in (theirs, mine)]
     for name, t in theirs.items():
         if name not in mine:
-            if name in told:
-                continue
-            out.append(f"el nodo {name} no está en su robot.toml (con machine = \"{machine}\" en el perfil "
-                       f"'{profile}')")
+            if name not in told:
+                out.append(f"el nodo {_clean(name)} no está en su robot.toml {here}{_twin(name, looks[1], False)}")
             continue
         m = mine[name]
         t = t if isinstance(t, dict) else {}
         keys = [k for k in WRITTEN_KEYS if t.get(k, _ABSENT) != m.get(k, _ABSENT)]
         if keys:
-            out.append(f"el nodo {name} es distinto en su robot.toml ({', '.join(keys)})")
+            out.append(f"el nodo {_clean(name)} es distinto en su robot.toml ({', '.join(keys)})")
     for name in mine:
         if name not in theirs and name not in told:
-            out.append(f"el nodo {name} está en su robot.toml (con machine = \"{machine}\" en el perfil "
-                       f"'{profile}') y no en el tuyo")
+            out.append(f"el nodo {_clean(name)} está en su robot.toml {here} y no en el tuyo"
+                       + _twin(name, looks[0], True))
     return out
 
 
@@ -1051,8 +1053,8 @@ def parse_muxes(value) -> dict[str, MuxConfig]:
 
 def moved_muxes(theirs: dict[str, MuxConfig], mine: dict[str, MuxConfig]) -> set[str]:
     """Los [[mux]] que están en un solo lado o corren en otra computadora: diff_muxes ya lo dice, y diff_nodes no lo
-    repite (un [[mux]] con machine también viaja como nodo). Con los nombres como los compara plan()."""
-    return {_clean(n, 64) for n in (*theirs, *mine)
+    repite (un [[mux]] con machine también viaja como nodo)."""
+    return {n for n in (*theirs, *mine)
             if n not in theirs or n not in mine or theirs[n].machine != mine[n].machine}
 
 
@@ -1699,6 +1701,12 @@ class AgentServer:
                 or not isinstance(version, str) or not isinstance(theirs, dict) \
                 or not all(isinstance(v, dict) for v in theirs.values()):
             raise _Refused("protocolo", "la sesión no trae bien perfil, reloj, agmen, maquina y nodos")
+        for name in theirs:   # (se comparan tal cual: aquí solo se revisa que se puedan usar)
+            bad = (f"mide {len(name)} caracteres y el máximo es {NODE_NAME_MAX}" if len(name) > NODE_NAME_MAX else
+                   "trae un carácter nulo (U+0000)" if "\0" in name else "")
+            if bad:
+                raise _Refused("protocolo", f"{m}: el nombre del nodo '{_clean(name)}' {bad}. Cambia su name en los dos "
+                                            f"robot.toml")
         machine, profile, version = _clean(machine, 64), _clean(profile, 64), _clean(version, 40)
         their_names = their_gains = their_muxes = None   # sin el campo: una laptop anterior (RFC 0013 §5.1)
         their_required: set[str] = set()
@@ -1753,7 +1761,6 @@ class AgentServer:
             raise _Refused("perfil", f"{m}: en su {file}, el perfil '{profile}' dice local = true (todo corre en "
                                      f"la laptop): no hace falta el agente. Haz git pull en {m} o en tu laptop")
         mine_nodes = [n for n in cfg.nodes if n.machine == m]
-        theirs = {_clean(k, 64): v for k, v in theirs.items()}
         # Primero lo más peligroso (los nombres y quién manda) y lo que son pocas frases (las ganancias, el reloj): si no
         # cabe todo, lo que se queda fuera son nodos.
         diffs, joints_warning, both_names, moved = [], "", ({}, {}), set()
