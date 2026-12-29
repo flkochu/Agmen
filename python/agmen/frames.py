@@ -40,11 +40,12 @@ import weakref
 from collections import Counter, deque
 from dataclasses import dataclass, field
 
-from . import _tcp, clock, frames_tree, msgs, schema, wire
+from . import _tcp, clock, msgs, schema, wire
 from . import hubproto as hp
 from .frames_buffer import (LATEST, NO_DATA, NO_TREE, NOT_YET, OTHER_CLOCK, PUBLISH_TREE, SEC, TOO_OLD, UNKNOWN_FRAME,
                             Buffer, Feed, FrameResult, without_wait)
 from .frames_math import FrameError
+from .frames_tree import BadTree, checked_tree, tree_version
 from .node import Group
 from .pubsub import Publisher, RawSubscriber, Sample, _heredar
 
@@ -170,13 +171,9 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str]) -> None:
 def _set_tree(buffer: Buffer, received, say) -> bool:
     """El único lugar por donde entra un árbol, en vivo o de una grabación: `received` es un FrameTree que pudo mandar
     cualquiera. False si no sirve: sigue valiendo el anterior."""
-    check = getattr(frames_tree, "checked_tree", None)
-    if check is None:                                          # PENDIENTE: borrar esta rama al traer checked_tree. Mientras,
-        buffer.set_tree(received)                              # Buffer contesta NO_PATH donde el árbol esté mal armado
-        return True
     try:
-        checked = check(received)
-    except frames_tree.BadTree as e:
+        checked = checked_tree(received)
+    except BadTree as e:
         say(("árbol", str(e)), f"⚠ no uso el {TREE_TOPIC} que llegó: {e}")
         return False
     for problem in checked.problems:
@@ -373,7 +370,9 @@ class Frames:
         declared, own = self._buffer.frame_of(o.topic), getattr(held.sample.message, "frame_id", None)
         if isinstance(own, str) and own:
             if declared and own != declared:
-                self._say_once((o.topic, "frame_id"), f"⚠ {o.topic}: el mensaje dice frame_id = '{own}' y robot.toml dice "
+                from .frames_cmd import _shown
+
+                self._say_once((o.topic, "frame_id"), f"⚠ {o.topic}: el mensaje dice frame_id = '{_shown(own)}' y robot.toml dice "
                                                       f"frame = '{declared}'. Uso el del mensaje: corrige uno de los dos")
             return own
         if declared:
@@ -624,7 +623,7 @@ class _RecordedFrames(Frames):
     def _load_tree(self) -> None:
         from .frames_cmd import SOURCE_GONE_S
 
-        tree, version, versions, problem = None, None, set(), ""
+        trees, problem = {}, ""                                # version → (árbol, su reloj); el último en llegar, al final
         source, heard, last = None, 0, b""
         for m in self._messages(TREE_TOPIC):
             try:
@@ -641,21 +640,22 @@ class _RecordedFrames(Frames):
                 if payload == last:
                     continue
                 tree, last = msgs.FrameTree.decode_payload(payload), payload
+                version = tree_version(tree)
             except (wire.WireError, schema.SchemaError, ValueError) as e:
                 problem = f"no se puede leer ({e})"
                 continue
-            self._buffer.clock, version = env.clock, tree.version
-            versions.add(version)
-        if tree is None:
-            self._buffer.tree_note = (f"el /frames de la grabación {problem}" if problem else
-                                      f"la grabación no trae /frames. Grábalo también: {PUBLISH_TREE}, y no lo dejes fuera "
-                                      f"al grabar")
-            return
-        if len(versions) > 1:
-            self._say_once("árboles", f"⚠ la grabación trae {len(versions)} árboles distintos en /frames: uso el último para "
+            trees.pop(version, None)
+            trees[version] = tree, env.clock
+        if len(trees) > 1:
+            self._say_once("árboles", f"⚠ la grabación trae {len(trees)} árboles distintos en /frames: uso el último para "
                                       f"todas las consultas")
-        if not _set_tree(self._buffer, tree, self._say_once):
-            self._buffer.tree_note = "el /frames de la grabación no sirve"
+        for tree, self._buffer.clock in reversed(trees.values()):
+            if _set_tree(self._buffer, tree, self._say_once):
+                return
+            problem = "no sirve"
+        self._buffer.tree_note = (f"el /frames de la grabación {problem}" if problem else
+                                  f"la grabación no trae /frames. Grábalo también: {PUBLISH_TREE}, y no lo dejes fuera al "
+                                  f"grabar")
 
     def _messages(self, topic: str):
         return self._rec._r.messages([topic]) if topic in self._rec.topics else ()

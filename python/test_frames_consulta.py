@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import agmen  # noqa: E402
-from agmen import clock, frames as fr, frames_buffer as fb, frames_math as fm, frames_pub, msgs, wire  # noqa: E402
+from agmen import clock, frames as fr, frames_buffer as fb, frames_cmd as fc, frames_math as fm, frames_pub, msgs, pubsub, wire  # noqa: E402
 from agmen import hub as hubmod  # noqa: E402
 from agmen.clock import Clock  # noqa: E402
 from agmen.frames import LATEST, FrameError, Frames  # noqa: E402
@@ -614,19 +614,39 @@ class TestEnVivo(EnVivo):
         self.assertIn("/odom llega con reloj de simulación y este nodo usa el real", frames.lookup(**q).text)
         self.assertEqual(frames.topics()[0].discarded.keys(), {"WRONG_TYPE", "OTHER_CLOCK"})
 
-    def test_un_topic_que_no_es_un_topic(self):
-        """/frames lo pudo mandar cualquiera: "0.0.0.0:7999" abriría un puerto, y "*" escucharía todo."""
-        for malo in ("0.0.0.0:7999", "*", "127.0.0.1:0", "/con espacio", "sin_barra"):
+    def test_un_arbol_que_mando_cualquiera(self):
+        """"0.0.0.0:7999" abriría un puerto, y "*" escucharía todo: ese marco queda fuera, con lo que cuelga, y se dice."""
+        _, frames = self.nodo()
+        abiertos = []
+        espia = mock.patch.object(fr, "RawSubscriber", side_effect=lambda t: abiertos.append(t) or pubsub.RawSubscriber(t))
+        with espia, mock.patch.object(fc, "SOURCE_GONE_S", 0.3):
+            for i, malo in enumerate(("0.0.0.0:7999", "*", "127.0.0.1:0", "/con espacio", "sin_barra", "/frames")):
+                d = json.loads(json.dumps(ROBOT))
+                d["frames"][2]["topic"], d["version"] = malo, i + 2
+                p = frames_pub.FramesPublisher(arbol(d), say=lambda t: None).start()
+                self.assertTrue(esperar(lambda: self.err.getvalue().count("no uso el marco 'base_link'") == i + 1), malo)
+                self.assertRegex(self.err.getvalue(), "Tampoco lo que cuelga de él: laser, camara, brazo")
+                self.assertEqual(frames.lookup(source="base_link", target="odom", at=LATEST).reason, "UNKNOWN_FRAME")
+                self.assertIn("acabo de empezar" if i == 0 else "/localizacion",
+                              frames.lookup(source="odom", target="map", at=LATEST).text)       # lo demás sigue
+                p.close()
+                time.sleep(0.4)
+        self.assertEqual(set(abiertos), {"/localizacion"})
+        with mock.patch.object(frames._buffer, "set_tree", side_effect=AssertionError("no se aplica")):
+            grande = msgs.FrameTree(frames=[msgs.Frame(name=f"m{i}") for i in range(2001)])
+            self.assertFalse(fr._set_tree(frames._buffer, grande, frames._say_once))
+        self.assertIn("no uso el /frames que llegó: trae 2001 marcos y el máximo es 2000", self.err.getvalue())
+
+    def test_no_se_escucha_una_direccion(self):
+        """Aunque el árbol no se hubiera revisado."""
+        for malo in ("0.0.0.0:7999", "*", "127.0.0.1:0", "/con espacio"):
             d = json.loads(json.dumps(ROBOT))
             d["frames"][2]["topic"] = malo
             _, frames = self.nodo()
+            q = dict(source="base_link", target="odom", at=LATEST)
             with mock.patch.object(fr, "RawSubscriber", side_effect=AssertionError("no se escucha")):
-                fr._set_tree(frames._buffer, arbol(d), lambda *a: None)
-                r = frames.lookup(source="base_link", target="odom", at=LATEST)
-                if r.reason == "NO_DATA":
-                    self.assertTrue(esperar(lambda: "no puedo escuchar" in
-                                            frames.lookup(source="base_link", target="odom", at=LATEST).text))
-            self.assertFalse(frames.lookup(source="base_link", target="odom", at=LATEST))
+                frames._buffer.set_tree(arbol(d))
+                self.assertTrue(esperar(lambda: "no puedo escuchar" in frames.lookup(**q).text))
             frames.close()
 
     def test_un_arbol_nuevo_a_media_corrida(self):
@@ -1011,6 +1031,15 @@ class TestGrabacion(EnVivo):
         self.assertIn("la grabación trae 2 árboles distintos en /frames: uso el último", self.err.getvalue())
         g = self.abrir_grabacion([("/frames", 0, arbol(d), 0, f) for d, f in ((ROBOT, 1), (otro, 2), (ROBOT, 1), (otro, 2))])
         self.assertEqual(g.lookup(**q).transform.translation.x, 0.1)
+
+    def test_el_ultimo_arbol_no_sirve(self):
+        """Sigue valiendo el anterior."""
+        malo = msgs.FrameTree(version=9, frames=[msgs.Frame(name=f"m{i}") for i in range(2001)])
+        g = self.abrir_grabacion([("/frames", 0, arbol(ROBOT)), ("/frames", SEC, malo)])
+        self.assertTrue(g.lookup(source="laser", target="base_link", at=0))
+        self.assertIn("trae 2001 marcos", self.err.getvalue())
+        g = self.abrir_grabacion([("/frames", 0, malo)])
+        self.assertIn("el /frames de la grabación no sirve", g.lookup(source="laser", target="odom", at=0).text)
 
     def test_sin_arbol(self):
         g = self.abrir_grabacion([("/odom", 0, msgs.Odometry())])
