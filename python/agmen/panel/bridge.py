@@ -211,10 +211,16 @@ class Bridge:
     # ------------------------------------------------------------------
     def serve(self, ws: WebSocket, protocol: str | None, peer: str) -> None:
         """Atiende una conexión hasta que se cierra (corre en el hilo de esa petición HTTP)."""
-        if protocol == FOXGLOVE_PROTOCOL:
-            self._serve_foxglove(ws, peer)
-        else:
-            self._serve_agmen(ws, peer)
+        try:
+            if protocol == FOXGLOVE_PROTOCOL:
+                self._serve_foxglove(ws, peer)
+            else:
+                self._serve_agmen(ws, peer)
+        finally:
+            ws.wait_closed()               # al volver se cierra el socket: antes tiene que salir el motivo del cierre
+            if ws.too_big:
+                self.panel.logs.add("agmen", f"panel: cerré la conexión de {peer}: {ws.too_big} bytes (no se leyó)",
+                                    "agmen")
 
     def _serve_agmen(self, ws: WebSocket, peer: str) -> None:
         c = AgmenClient(ws, peer)

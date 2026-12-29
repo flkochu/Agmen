@@ -682,16 +682,62 @@ class TestJsonDelCliente(PanelCase):
         self.assertIn("JSON inválido cerca del carácter", err)
 
     def test_lo_del_cliente_no_se_devuelve_entero(self):
-        """Un op (o un mando, o un topic) de casi 1 MiB: el error lo cita acotado, no lo devuelve entero."""
+        """Un op (o un mando, o un topic) de casi el máximo: el error lo cita acotado, no lo devuelve entero."""
         c = self.connect()
-        grande = "x" * 1_000_000
+        grande = "x" * (ws.MAX_CLIENT_MESSAGE - 100)
         for m in ({"op": grande}, {"op": "command", "id": grande, "button": 0},
                   {"op": "subscribe", "topic": "/" + grande}, {"op": "clock", "action": grande},
-                  {"op": "record", "action": grande}, {"op": ["y"] * 200_000}):
+                  {"op": "record", "action": grande}, {"op": ["y"] * 25_000}):
             with self.subTest(m=str(m)[:30]):
                 c.send_text(json.dumps(m))
                 msg = self.recv_until(c, lambda t: isinstance(t, str) and json.loads(t)["op"] == "error")
                 self.assertLess(len(msg), 600, msg[:200])
+
+    def _cierre(self, c) -> tuple[int, str]:
+        """El código y el motivo con que el panel cierra la conexión."""
+        while True:
+            _, op, payload = ws.read_frame(c.rfile, require_mask=False)
+            if op == ws.OP_CLOSE:
+                return struct.unpack("!H", payload[:2])[0], payload[2:].decode()
+
+    def test_mensaje_demasiado_grande_cierra_con_su_motivo(self):
+        """Más de 128 KiB: la conexión se cierra con 1009 sin leer el JSON, el cliente sabe por qué y queda en los
+        logs. Igual en fragmentos, y con un tamaño que solo se declara."""
+        n = ws.MAX_CLIENT_MESSAGE
+        texto = b'{"op": "teleop", "left": 0.5, "right": 0.5' + b" " * n + b"}"
+        trozo = lambda fin, op, p: bytes([ws.encode_frame(op, p, mask=True)[0] & (0xFF if fin else 0x7F)]) \
+            + ws.encode_frame(op, p, mask=True)[1:]                    # noqa: E731
+        casos = [("entero", ws.encode_frame(ws.OP_TEXT, texto, mask=True), len(texto)),
+                 ("1 MiB", ws.encode_frame(ws.OP_TEXT, b"[" * (1 << 20), mask=True), 1 << 20),
+                 ("en dos", trozo(False, ws.OP_TEXT, texto[:n]) + trozo(True, ws.OP_CONT, texto[n:]), len(texto))]
+        for protocolo in ("agmen.ws.v1", "foxglove.websocket.v1"):
+            for nombre, crudo, mide in casos:
+                with self.subTest(protocolo=protocolo, nombre=nombre), \
+                        mock.patch("agmen.panel.bridge.client_json", side_effect=AssertionError("se leyó")):
+                    c = self.connect(protocol=protocolo)
+                    c.sock.sendall(crudo)
+                    self.assertEqual(self._cierre(c), (1009, f"mensaje de {mide} bytes: el máximo es {n}"))
+        c = self.connect()                                             # declara 2^62 y no manda nada más
+        c.sock.sendall(b"\x81\xff" + struct.pack("!Q", 1 << 62) + b"\0\0\0\0")
+        c.sock.shutdown(socket.SHUT_WR)
+        self.assertEqual(self._cierre(c)[0], 1009)
+        end = time.monotonic() + 5
+        avisos = []
+        while len(avisos) < 7 and time.monotonic() < end:
+            time.sleep(0.02)
+            avisos = [x["text"] for x in self.panel.logs.since(0)[0] if "cerré la conexión de" in x["text"]]
+        self.assertEqual(len(avisos), 7)
+        self.assertIn(f"mensaje de {len(texto)} bytes: el máximo es {n} bytes (no se leyó)", avisos[0])
+
+    def test_caben_2000_suscripciones_de_foxglove(self):
+        """El mensaje legítimo más grande: pedir 2000 topics de una vez, con los números más largos."""
+        c = self.connect(protocol="foxglove.websocket.v1")
+        c.send_text(json.dumps({"op": "subscribe", "subscriptions": [
+            {"id": 4294960000 + i, "channelId": 4294960000 + i} for i in range(2000)]}))
+        estado = lambda m: '"status"' in m                             # noqa: E731
+        self.assertIn("canales desconocidos", json.loads(self.recv_until(c, estado))["message"])
+        c.sock.sendall(ws.encode_frame(ws.OP_TEXT, b'{"op":"x"}'.ljust(ws.MAX_CLIENT_MESSAGE), mask=True))
+        self.assertIn("todavía no soporta", json.loads(self.recv_until(c, estado))["message"], "justo el máximo cabe")
 
     def test_binario_contesta_error(self):
         c = self.connect()
@@ -717,8 +763,8 @@ class TestManejoAtaques(MotorCase):
         ("clave repetida: bueno y luego NaN", '{"op":"teleop","left":0.1,"left":NaN,"right":0}'),
         ("clave repetida: NaN y luego bueno", '{"op":"teleop","left":NaN,"left":0.1,"right":0}'),
         ("NaN en un campo que sobra", '{"op":"teleop","left":0.1,"right":0.1,"extra":NaN}'),
-        ("lista anidada sin fin", '{"op":"teleop","left":' + "[" * 100_000 + "]" * 100_000 + ',"right":0}'),
-        ("objetos anidados sin fin", '{"op":"teleop","left":' + '{"a":' * 100_000 + "1" + "}" * 100_000 + ',"right":0}'),
+        ("lista anidada sin fin", '{"op":"teleop","left":' + "[" * 60_000 + "]" * 60_000 + ',"right":0}'),
+        ("objetos anidados sin fin", '{"op":"teleop","left":' + '{"a":' * 20_000 + "1" + "}" * 20_000 + ',"right":0}'),
         ("entero de 5000 dígitos", '{"op":"teleop","left":1' + "0" * 5000 + ',"right":0}'),
         ("la raíz es una lista", '[{"op":"teleop","left":0.1,"right":0.1}]'),
         ("vacío", ""),
@@ -1543,9 +1589,12 @@ class TestFoxglove(PanelCase):
         c = malos[0]
         c.recv()
         tf = next(x["id"] for x in json.loads(c.recv())["channels"] if x["topic"] == "/tf")
-        subs = [json.dumps({"op": "subscribe", "subscriptions": [{"id": i, "channelId": canal(i)} for i in range(25_000)]})
-                for canal in (lambda i: tf, lambda i: 10_000 + i)]
-        bajas = json.dumps({"op": "unsubscribe", "subscriptionIds": list(range(100_000))})
+        # Cada mensaje, casi del máximo: 24 500 ids hacia /tf en 7 mensajes, uno de canales inventados y las bajas.
+        subs = [json.dumps({"op": "subscribe", "subscriptions": [{"id": i, "channelId": canal(i)}
+                                                                 for i in range(k * 3500, (k + 1) * 3500)]})
+                for k, canal in [*((k, lambda i: tf) for k in range(7)), (7, lambda i: 10_000 + i)]]
+        bajas = json.dumps({"op": "unsubscribe", "subscriptionIds": list(range(100_000, 115_000))})
+        self.assertLess(max(map(len, (*subs, bajas))), ws.MAX_CLIENT_MESSAGE)
         parar = threading.Event()
 
         def atacar(c):

@@ -44,8 +44,8 @@ from .bridge import (FOXGLOVE_PROTOCOL, MAX_NAME, PROTOCOLS, Bridge, ClientError
                      client_number)
 from .command import show_value
 
-# Lo más grande que se lee de un POST: lo mismo que un mensaje del WebSocket (1 MiB). Los POST del panel son
-# comandos de unos cientos de bytes; más que esto no se lee (413), para que nadie haga reservar memoria al panel.
+# Lo más grande que se lee de un POST (1 MiB). Los POST del panel son comandos de unos cientos de bytes; más que esto
+# no se lee (413), para que nadie haga reservar memoria al panel.
 MAX_POST_BODY = wsmod.MAX_MESSAGE
 _DIGITS = re.compile(r"[0-9]+")
 
