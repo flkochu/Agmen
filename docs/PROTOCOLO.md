@@ -129,6 +129,12 @@ El receptor rechaza el paquete y explica por qué si:
 | 5 | `schema_id` ≠ el que espera el receptor (`TIPO INCOMPATIBLE`, con el esquema que llegó si ya se anunció) |
 | 6 | `compact`: el payload no mide lo que dice el esquema |
 
+Antes de las reglas 3 a 6 se mira el topic. Si el receptor escucha un topic y el
+paquete trae un `topic_id` que no es 0 ni el de ese topic, lo descarta, lo cuenta y
+lo avisa, sin tratarlo como un error: es de quien tenía antes ese puerto, o de
+alguien que publica directo a la dirección sin decir el topic. Quien escucha una
+dirección fija, o todos los topics, acepta cualquier `topic_id`.
+
 ## Memoria compartida (flags.SHM, desde Agmen 0.11)
 
 Diseño y razones en el [RFC 0009](rfc/0009-memoria-compartida.md). Solo para
