@@ -232,7 +232,11 @@ class Frames:
 
         `segment`: si en la grabación el tiempo vuelve a empezar (la simulación se reinició), un mismo instante pasa en
         varios tramos, y hay que decir cuál: 1 es el primero. Sin él es un ValueError que dice cuáles hay."""
-        return _RecordedFrames(rec, segment)
+        try:
+            return _RecordedFrames(rec, segment)
+        except BaseException as e:
+            _mcap._clear_own_frames(e.__traceback__)           # como rec.messages(): guardar el error no retiene el archivo
+            raise
 
     def _say_once(self, key, text: str) -> None:
         with self._told_lock:
@@ -639,7 +643,11 @@ class _RecordedFrames(Frames):
 
     def _answer(self, *args) -> FrameResult:
         with self._reading:
-            return super()._answer(*args)
+            try:
+                return super()._answer(*args)
+            except BaseException as e:
+                _mcap._clear_own_frames(e.__traceback__)
+                raise
 
     def _in_order(self, topics):
         """(topic, cuándo se grabó, paquete) en el orden en que llegaron. No por log_time, como rec.messages(): si la

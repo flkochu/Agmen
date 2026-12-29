@@ -572,24 +572,22 @@ class Chico(wire.Message):
 
 class EnVivo(Comparar):
     def setUp(self):
-        self.cerrar = []
-        self.addCleanup(lambda: [c() for c in reversed(self.cerrar)])
         self.hub = hubmod.Hub("127.0.0.1:0", log=lambda t: None)
         parar = threading.Event()
         hilo = threading.Thread(target=self.hub.serve, args=(parar,), daemon=True)
         hilo.start()
-        self.cerrar.append(lambda: (parar.set(), hilo.join(3)))
+        self.addCleanup(lambda: (parar.set(), hilo.join(3)))
         env = {k: v for k, v in os.environ.items() if k not in ("AGMEN_NODE", "AGMEN_CLOCK", "AGMEN_CLOCK_SOURCE")}
         entorno = mock.patch.dict(os.environ, env | {"AGMEN_HUB": f"127.0.0.1:{self.hub.sock.getsockname()[1]}"}, clear=True)
         entorno.start()
-        self.cerrar.append(entorno.stop)
+        self.addCleanup(entorno.stop)
         self.err = io.StringIO()
         err = contextlib.redirect_stderr(self.err)
         err.__enter__()
-        self.cerrar.append(lambda: err.__exit__(None, None, None))
+        self.addCleanup(lambda: err.__exit__(None, None, None))
 
     def abrir(self, x):
-        self.cerrar.append(x.close)
+        self.addCleanup(x.close)
         return x
 
     def publicar_arbol(self, d=ROBOT):
@@ -621,7 +619,7 @@ class EnVivo(Comparar):
 
     def reloj(self, modo="sim", **kw):
         clock.configure(modo, listen=False, **kw)
-        self.cerrar.append(lambda: clock.configure("real"))
+        self.addCleanup(lambda: clock.configure("real"))
 
     def escuchado(self) -> set:
         return {e.topic for e in list(self.hub.endpoints.values()) if e.kind == "sub"}
@@ -1277,16 +1275,28 @@ class TestEsperar(EnVivo):
         self.assertLess(reloj.skipped, 0.1 * ciclos[0], reloj)      # el margen es para un CI cargado
 
 
+def en_uso(path: str) -> bool:
+    """¿Este proceso tiene abierto o mapeado el archivo? (En Linux. En los demás, False: Windows lo dice al borrarlo.)"""
+    if not sys.platform.startswith("linux"):
+        return False
+    path = os.path.realpath(path)
+    with open("/proc/self/maps", encoding="utf-8", errors="replace") as f:
+        if path in f.read():
+            return True
+    return any(os.path.realpath(x.path) == path for x in os.scandir("/proc/self/fd"))
+
+
 class TestGrabacion(EnVivo):
-    def grabar(self, eventos, horas=None) -> str:
+    def grabar(self, eventos, horas=None, **writer) -> str:
         """Un .mcap con `eventos` [(topic, t, mensaje, reloj, fuente)], en ese orden. `horas`: el log_time de cada uno (si no,
         un segundo entre cada uno)."""
         from agmen import _mcap
 
         d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
         path = os.path.join(d.name, "r.mcap")
-        w, canales = _mcap.Writer(path, profile="agmen"), {}
+        self.addCleanup(d.cleanup)
+        self.addCleanup(lambda: self.assertFalse(en_uso(path), "Windows no deja borrar un archivo abierto"))
+        w, canales = _mcap.Writer(path, profile="agmen", **writer), {}
         for i, (topic, t, m, *resto) in enumerate(eventos):
             c = type(m)
             if topic not in canales:
@@ -1334,6 +1344,56 @@ class TestGrabacion(EnVivo):
         self.assertTrue(g.lookup(source="base_link", target="odom", at=0))
         with self.assertRaisesRegex(ValueError, "trae un solo tramo: 1"):
             self.abrir_grabacion(eventos[:10], segment=2)
+
+    def test_al_cerrar_se_suelta_el_archivo(self):
+        """Con los Frames, lo que contestaron o el error todavía guardados, close() suelta el archivo: en Windows, si no, no se
+        puede borrar ni mover."""
+        def corrida(n=20):
+            return [e for k in range(n) for e in (("/frames", k * SEC // 5, arbol(ROBOT), 1),
+                                                  ("/odom", k * SEC // 5, msgs.Odometry(pose=pose([k, 0, 0, 0, 0, 0, 1])), 1))]
+
+        def consulta(rec, segment=None):
+            g = Frames.from_recording(rec, segment)
+            return (g, g.topics(), g.lookup(source="laser", source_time=0, target="laser", target_time=SEC, fixed="odom"),
+                    [g.lookup(source="laser", target=t, at=at) for t in ("odom", "map", "nada") for at in (0, 99 * SEC, LATEST)])
+
+        def ctrl_c(rec):
+            def corta(*_):
+                raise KeyboardInterrupt
+
+            g = Frames.from_recording(rec)
+            with mock.patch.object(fb.Buffer, "add", corta):     # y no un Mock, que guarda lo que le pasan
+                g.lookup(source="laser", target="odom", at=0)
+
+        def danar(path):
+            with open(path, "r+b") as f:
+                f.seek(os.path.getsize(path) // 2)
+                b = f.read(1)
+                f.seek(-1, os.SEEK_CUR)
+                f.write(bytes([b[0] ^ 0xFF]))
+
+        malo = [("/frames", 0, arbol(ROBOT), 1), ("/odom", 0, msgs.Odometry(pose=pose([0] * 7)), 1)]
+        for nombre, eventos, usar, error in (
+                ("contesta", corrida(), consulta, None), ("un tramo de dos", corrida() * 2, lambda r: consulta(r, 2), None),
+                ("no se dijo el tramo", corrida() * 2, consulta, "trae 2 tramos"),
+                ("un dato que no sirve", malo, consulta, None), ("sin /frames", malo[1:], consulta, None),
+                ("dañada", corrida(), consulta, "está dañado"), ("Ctrl+C al consultar", corrida(), ctrl_c, "")):
+            with self.subTest(nombre):
+                path = self.grabar(eventos, chunk_size=2000)     # varios bloques: el dañado no es el primero
+                if nombre == "dañada":
+                    danar(path)
+                rec = self.abrir(agmen.Recording(path))
+                try:
+                    guardado, dice = usar(rec), None
+                except (ValueError, KeyboardInterrupt) as e:     # y no assertRaises, que le quita las variables al error
+                    guardado, dice = e, str(e)
+                if error is None:
+                    self.assertIsNone(dice)
+                else:
+                    self.assertIn(error, dice or "")
+                rec.close()
+                self.assertFalse(en_uso(path), guardado)
+                self.assertNotIn("sigue abierta", self.err.getvalue())
 
     def test_el_simulador_se_reinicia_mientras_se_graba(self):
         """El log_time se detuvo hasta que el simulador alcanzó la hora anterior (RFC 0006). Son dos tramos, no uno sin lo nuevo."""
