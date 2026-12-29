@@ -105,7 +105,8 @@ struct TopicOptions {
 class PublisherCore {
 public:
     /// `to` = topic ("/cmd") o dirección ("127.0.0.1:7500"); con dirección,
-    /// `topic` es la etiqueta que viaja en el sobre ("" = "/" + nombre del tipo).
+    /// `topic` es de qué topic se dice que es, en el sobre ("" = "/" + nombre del tipo): si
+    /// quien escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje.
     PublisherCore(const std::string& to, const TypeInfo& type, std::string topic = "",
                   const TopicOptions& options = {});
     PublisherCore(PublisherCore&&) noexcept;
@@ -234,7 +235,8 @@ public:
     /// hilo mientras uno espera en receive_raw()).
     [[nodiscard]] ListenAddress listen_address() const;
     /// Datos (datagramas o conexiones TCP) descartados por venir de una IP que no es de esta
-    /// computadora ni de [[machine]] (RFC 0011 §2), y mensajes de control que no vinieron del hub (§9.1).
+    /// computadora ni de [[machine]] (RFC 0011 §2), mensajes de control que no vinieron del hub (§9.1) y
+    /// mensajes de otro topic (de quien tenía antes este puerto).
     [[nodiscard]] std::uint64_t rejected() const;
     [[nodiscard]] const std::string& where() const;
     [[nodiscard]] const TypeInfo& type() const;
@@ -251,7 +253,8 @@ template <wire::Message M>
 class Publisher {
 public:
     /// `to` = topic ("/cmd") o dirección del receptor ("127.0.0.1:7500"). Con
-    /// dirección, `topic` es solo una etiqueta que viaja en el sobre.
+    /// dirección, `topic` es de qué topic se dice que es, en el sobre: si quien
+    /// escucha ahí lo hace por topic, debe ser el suyo, o descarta el mensaje.
     explicit Publisher(const std::string& to, std::string topic = "/" + std::string(M::kName))
         : core_(to, TypeInfo::of<M>(), std::move(topic)) {
         AGMEN_CHECK_SCHEMA(M);
@@ -374,8 +377,8 @@ public:
     [[nodiscard]] std::uint16_t tcp_port() const { return core_.tcp_port(); }
     /// La IP donde escucha: 127.0.0.1 por topic; en modo red, 0.0.0.0 o AGMEN_NET_IP (RFC 0011 §2).
     [[nodiscard]] std::string listen_ip() const { return core_.listen_ip(); }
-    /// Datos descartados por venir de una computadora que no es de [[machine]] (RFC 0011 §2), y mensajes
-    /// de control que no vinieron del hub (§9.1).
+    /// Datos descartados por venir de una computadora que no es de [[machine]] (RFC 0011 §2), mensajes
+    /// de control que no vinieron del hub (§9.1) y mensajes de otro topic (de quien tenía antes este puerto).
     [[nodiscard]] std::uint64_t rejected() const { return core_.rejected(); }
 
     /// Topic o dirección donde escucha.

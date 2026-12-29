@@ -29,7 +29,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -40,6 +39,7 @@ from pathlib import Path
 
 from agmen import _backend
 from agmen import hub as H
+from puertos_prueba import puerto_libre
 
 AQUI = Path(__file__).resolve().parent
 HAY_FORK = hasattr(os, "fork")
@@ -469,12 +469,6 @@ os._exit(0)
 
 AVISOS = ("regresó sin liberar el puerto", "esperó", "al salir no terminaron", "Segmentation", "Aborted",
           "terminate called", "Fatal Python error")
-
-
-def puerto_libre() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @unittest.skipUnless(HAY_FORK, "os.fork: solo POSIX")

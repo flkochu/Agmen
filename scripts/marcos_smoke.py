@@ -20,7 +20,6 @@ import os
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -32,11 +31,10 @@ for _stream in (sys.stdout, sys.stderr):
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 
 WORK = ROOT / "build" / "marcos_smoke"         # build/ no se sube al repositorio
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as _s:   # uno libre: no choca con otro agmen, ni consigo mismo
-    _s.bind(("127.0.0.1", 0))
-    HUB = f"127.0.0.1:{_s.getsockname()[1]}"
+HUB = f"127.0.0.1:{puerto_libre()}"            # no choca con otro agmen, ni consigo mismo
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
        "AGMEN_HUB": HUB}
 for _clave in ("AGMEN_CLOCK", "AGMEN_CLOCK_SOURCE", "AGMEN_NODE", "AGMEN_BACKEND"):

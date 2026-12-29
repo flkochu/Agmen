@@ -188,6 +188,8 @@ constexpr std::chrono::milliseconds kRemoteConnect{3000};
 constexpr std::chrono::milliseconds kNetOld{1000};
 /// IP distintas que se avisan como rechazadas (las demás solo se cuentan).
 constexpr std::size_t kMaxRejectedWarned = 256;
+/// Un nombre de topic ajeno más largo que esto no se escribe en el aviso: va su topic_id.
+constexpr std::size_t kMaxTopicShown = 200;
 
 /// AGMEN_NET_IP (variable para pruebas, RFC 0011 §2): la IP de "esta computadora" para tener dos en una
 /// (127.0.0.1 y 127.0.0.2). "" si no está. Inválida o que no es de esta computadora: error claro al abrir.
@@ -1639,6 +1641,8 @@ struct SubscriberCore::State {
     std::optional<std::chrono::steady_clock::time_point> old_until;   // hasta cuándo se lee (kNetOld tras confirmar)
     std::uint64_t moves = 0;                            // cuántas veces cambiaron los sockets
     std::atomic<std::uint64_t> rejected{0};
+    std::uint64_t own_topic = 0;       // el topic_id que deben traer sus paquetes; 0 = dirección fija: cualquiera
+    std::set<std::pair<std::string, std::uint64_t>> other_topics;   // (quién, topic_id) ya avisados
     std::set<std::string> rejected_ips;
     std::chrono::steady_clock::time_point last_ok{};   // el último `ok` del hub (modo red, RFC 0011 §9.2)
     bool expired = false;                              // ya volvió a solo lo local por falta de `ok` (avisado)
@@ -1666,6 +1670,7 @@ struct SubscriberCore::State {
         if (hub::is_topic(w)) {
             check_topic_or_throw(w);
             topic = w;
+            own_topic = wire::topic_id(w);
             const auto id = hub::hex16(wire::random_source_id());
             std::vector<std::pair<std::string, std::string>> beat{{"id", id},
                                                                     {"node", hub::node_name()},
@@ -1818,6 +1823,7 @@ struct SubscriberCore::State {
         for (int attempt = 1;; ++attempt) {
             auto tcp_first = std::make_unique<Listener>(host_of(w) + ":0", shm::enabled());
             try {
+                if (tcp_first->listener.local_port() == hub::hub_port()) throw net::NetError(0, "es el del hub");
                 socket = net::UdpSocket::bind(host_of(w) + ":" + std::to_string(tcp_first->listener.local_port()));
                 return tcp_first;
             } catch (const net::NetError& e) {
@@ -1872,12 +1878,60 @@ struct SubscriberCore::State {
         }
     }
 
+    /// El aviso de un mensaje de otro topic (el mismo texto que other_topic_text de Python).
+    std::string other_topic_text(wire::ByteView data, std::uint64_t theirs, const std::string& from) const {
+        std::string what = "topic_id " + hub::hex16(theirs);
+        if (data[6] == static_cast<std::uint8_t>(wire::Encoding::Announcement)) {
+            try {   // un anuncio trae el nombre; cada publicador empieza con uno
+                const auto [env, payload] = wire::Envelope::read_from(data);
+                const auto name = wire::read_announcement(env, payload).topic;
+                hub::check_topic(name);
+                if (name.size() <= kMaxTopicShown) what = "'" + name + "'";
+            } catch (const std::exception&) {   // mal hecho: se queda el número
+            }
+        }
+        return "[agmen] '" + topic + "': llegó un mensaje de otro topic, " + what + ", de " + from +
+               ": lo descarté. Si acabas de reiniciar un nodo es normal: este puerto era de otro Subscriber, y se "
+               "quita solo en unos 3 s. Si publicas directo a esta dirección, di de qué topic es: en Python, "
+               "Publisher(Tipo, direccion, topic=\"" + topic + "\"); en C++, Publisher<Tipo>(direccion, \"" +
+               topic + "\")";
+    }
+
+    /// ¿Es de otro topic? Entonces se descarta y se cuenta (en rejected()). Pasa cuando este Subscriber
+    /// estrena un puerto que era de otro que murió sin despedirse: hasta que el hub lo quita (EXPIRE_S de
+    /// hubproto.py), los publicadores del otro topic siguen mandando aquí. Sin mirar esto, un
+    /// mensaje de otro tipo tumba al nodo y uno del mismo tipo se entrega como si fuera de este topic.
+    /// topic_id 0 (sin topic) no dice de quién es: se acepta. Lo mismo que _other_topic de Python.
+    bool from_other_topic(wire::ByteView data, const std::string& from, const std::shared_ptr<Peer>& peer) {
+        if (own_topic == 0 || data.size() < wire::kEnvelopeLen || data[3] != wire::kVersion ||
+            !std::equal(wire::kMagic.begin(), wire::kMagic.end(), data.begin())) {
+            return false;   // dirección fija, o no es un sobre v1: lo de siempre
+        }
+        const auto theirs = wire::get_le<std::uint64_t>(data, 16);
+        if (theirs == own_topic || theirs == 0) return false;
+        if (peer && (data[7] & wire::kFlagShm) != 0) {
+            if (!peer->hello || data[6] == static_cast<std::uint8_t>(wire::Encoding::None)) {
+                return false;   // la prueba de memoria compartida se contesta igual
+            }
+            // El bloque estaba apartado para nosotros: se devuelve sin abrirlo.
+            const auto d = shm::Descriptor::read(wire::Envelope::read_from(data, true).second);
+            peer->say(shm::Record{shm::Op::Release, d.slot, d.generation});
+        }
+        rejected.fetch_add(1);
+        // Una vez por quien manda y topic; con un tope, como en reject().
+        if (other_topics.size() < kMaxRejectedWarned && other_topics.emplace(from, theirs).second) {
+            log::write(other_topic_text(data, theirs, from));
+        }
+        return true;
+    }
+
     /// Un paquete de datos (de UDP o de TCP) → la muestra, o nullopt si era un
-    /// anuncio. Lanza WireError si no es válido o es de otro tipo. `peer` es la
+    /// anuncio o de otro topic. Lanza WireError si no es válido o es de otro tipo. `peer` es la
     /// conexión TCP de donde vino (nullptr = UDP).
     std::optional<RawSample> handle_packet(wire::ByteView data, std::string from,
                                            const std::shared_ptr<Peer>& peer = nullptr) {
         last_from = from;
+        if (from_other_topic(data, from, peer)) return std::nullopt;
         const auto [env, payload] = wire::Envelope::read_from(data, peer != nullptr && peer->hello);
         if (env.encoding == wire::Encoding::Announcement) {
             auto ann = wire::read_announcement(env, payload);

@@ -299,16 +299,6 @@ def pid_vivo(pid) -> bool:
     return LINUX and isinstance(pid, int) and Path(f"/proc/{pid}").exists()
 
 
-def free_port(udp=False) -> int:
-    import socket
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    try:
-        return s.getsockname()[1]
-    finally:
-        s.close()
-
-
 ANTES_PY = """\
 import json, os, sys
 try:
@@ -491,11 +481,14 @@ def main():
                 raise Falta(f"las dos computadoras no se ven por el veth: {ping.stdout.strip()} {ping.stderr.strip()}")
         else:
             ip_laptop, ip_robot = "127.0.0.2", "127.0.0.3"
-            puerto = free_port()
+            sys.path.insert(0, str(ROOT / "python"))   # aquí: en el modo aislado esto corre como root
+            from puertos_prueba import puerto_libre
+
+            puerto = puerto_libre()
             envs = {"laptop": {**base_env, "AGMEN_NET_IP": ip_laptop, "AGMEN_SHM": "0",
-                               "AGMEN_HUB": f"127.0.0.1:{free_port(True)}"},
+                               "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"},
                     "robot": {**base_env, "AGMEN_NET_IP": ip_robot, "AGMEN_SHM": "0",
-                              "AGMEN_HUB": f"127.0.0.1:{free_port(True)}"}}
+                              "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}}
             pref = {"laptop": [], "robot": []}
         for nombre in envs:
             envs[nombre]["AGMEN_CONFIG_DIR"] = str(tmp / f"cfg-{nombre}")
