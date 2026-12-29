@@ -17,7 +17,7 @@ import time
 from . import hub as hubmod
 from . import hubproto as hp
 from . import _mcap, schema, wire
-from .frames_tree import frame_tree, tree_diff
+from .frames_tree import BadTree, checked_tree, frame_tree, tree_diff
 from .msgs import FrameTree
 from .pubsub import Publisher, hub_address
 
@@ -113,7 +113,8 @@ class FramesPublisher:
 # --- agmen run --play -------------------------------------------------------------------------------------------
 
 def recorded_trees(player) -> tuple[list[FrameTree], str]:
-    """Los árboles distintos que trae la grabación en /frames, y por qué no sirven los demás ("" si todo está bien)."""
+    """Los árboles distintos que trae la grabación en /frames, revisados (frames_tree.checked_tree), y qué no sirve ("" si
+    todo está bien)."""
     ids, problem = set(), ""
     for c in player.reader.channels.values():
         if c.topic != TOPIC:
@@ -127,7 +128,8 @@ def recorded_trees(player) -> tuple[list[FrameTree], str]:
         except (schema.SchemaError, UnicodeDecodeError):
             pass
         problem = "no es el FrameTree de esta versión de Agmen"
-    seen: dict[bytes, FrameTree] = {}
+    read: set[bytes] = set()
+    trees: dict[int, FrameTree] = {}         # por version
     try:
         for m in _mcap.indexed_messages(player.reader, TOPIC) if ids else ():
             if m.channel.id not in ids:
@@ -135,13 +137,18 @@ def recorded_trees(player) -> tuple[list[FrameTree], str]:
             data = bytes(m.data)
             try:
                 payload = bytes(wire.parse(data)[1])
-                if payload not in seen:
-                    seen[payload] = FrameTree.decode_payload(payload)
-            except (wire.WireError, schema.SchemaError, ValueError) as e:
-                problem = f"trae un mensaje dañado ({e})"
+                if payload in read:
+                    continue
+                read.add(payload)
+                tree, bad = checked_tree(payload)
+                trees.setdefault(tree.version, tree)
+                if bad:
+                    problem = f"trae cosas que no sirven ({'; '.join(bad[:3])}{'; …' if len(bad) > 3 else ''})"
+            except (wire.WireError, BadTree) as e:
+                problem = f"trae un mensaje que no sirve ({e})"
     except (_mcap.McapError, OSError) as e:
         problem = f"no se puede leer completo ({e})"
-    return list(seen.values()), problem or ("" if seen else "no trae ningún mensaje")
+    return list(trees.values()), problem or ("" if trees else "no trae ningún mensaje")
 
 
 def _list(differences: list[str]) -> str:
@@ -151,8 +158,18 @@ def _list(differences: list[str]) -> str:
 
 def plan(config, player=None, trees=None) -> tuple[FrameTree | None, list[str]]:
     """El árbol que publica agmen run (o None) y lo que hay que decir. `player`: el de --play. `trees`: lo que dio
-    recorded_trees(player), si ya se leyó."""
-    tree = frame_tree(config)
+    recorded_trees(player), si ya se leyó. Si ningún /frames de la grabación sirve, player deja de reproducirlo: nunca
+    hay dos que publiquen /frames."""
+    tree, lines = _plan(config, frame_tree(config), player, trees)
+    if tree is not None:
+        try:
+            checked_tree(tree)
+        except BadTree as e:
+            return None, [*lines, f"⚠ no publico los marcos en /frames: el árbol de robot.toml {e}"]
+    return tree, lines
+
+
+def _plan(config, tree, player, trees) -> tuple[FrameTree | None, list[str]]:
     if not config.hub:
         return None, (["⚠ sin hub ([hub] enabled = false) no hay topics: los marcos de robot.toml no se publican en "
                        "/frames y nadie los puede consultar. Quita esa línea para tenerlos"] if config.frames else [])
@@ -163,6 +180,7 @@ def plan(config, player=None, trees=None) -> tuple[FrameTree | None, list[str]]:
     replayed = TOPIC in player.topics
     recorded, problem = trees if trees is not None else recorded_trees(player)
     if not recorded:
+        player.skip(TOPIC)
         what = "publico el árbol de robot.toml" if tree is not None else "robot.toml no declara marcos ni articulaciones"
         return tree, [f"⚠ el /frames de la grabación no sirve: {problem}. {what[0].upper()}{what[1:]}"] \
             if replayed or tree is not None else []

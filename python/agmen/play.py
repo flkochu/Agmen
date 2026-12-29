@@ -208,6 +208,10 @@ class Player:
         """¿La grabación trae este topic? (Aunque no se vaya a reproducir.)"""
         return any(c.topic == topic for c in self.reader.channels.values())
 
+    def skip(self, topic: str) -> None:
+        """No reproduce este topic (antes de start())."""
+        self.topics = [t for t in self.topics if t != topic]
+
     # --- controles (como el reloj de simulación; el panel los usa) ---
     def pause(self) -> None:
         self.clock.pause()
