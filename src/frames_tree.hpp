@@ -1,5 +1,5 @@
 // frames_tree.hpp — un /frames que llegó, revisado (interno). Es checked_tree de python/agmen/frames_tree.py, con las
-// mismas reglas y los mismos textos (scripts/marcos_interop.py los compara).
+// mismas reglas y los mismos textos (tests/vectors/marcos_arbol.json).
 #pragma once
 
 #include <stdexcept>
@@ -10,7 +10,8 @@
 
 namespace agmen::frames {
 
-/// Un /frames que no se puede usar entero: no se puede leer, o es demasiado grande. Sigue valiendo el anterior.
+/// Un /frames que no se puede usar entero: no se puede leer (o es de otra versión de Agmen: trae un kind o un
+/// joint_type que no existe), o es demasiado grande. Sigue valiendo el anterior.
 class BadTree : public std::invalid_argument {
 public:
     using std::invalid_argument::invalid_argument;

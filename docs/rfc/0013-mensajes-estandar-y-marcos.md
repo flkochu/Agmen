@@ -1214,7 +1214,8 @@ si lo viejo sigue siendo cierto. Es mejor no contestar.
   votó, y Adán puede revertirlo. Es un árbol de otra versión de Agmen: usar solo los marcos que sí
   se entienden daría media imagen, que engaña más que ninguna.
 - **Límite de los nombres que no se ven.** Qué carácter "no se ve" depende de la versión de Unicode
-  de cada quien (la de Python, la del navegador): uno recién agregado puede valer en uno y no en otro.
+  de cada quien (la de Python, la del navegador, la de las tablas
+  de C++): uno recién agregado puede valer en uno y no en otro.
 
 **En C++ (`<agmen/frames.hpp>`).** Contesta lo mismo que Python, con los mismos motivos y textos.
 Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se votó:
