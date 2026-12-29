@@ -1337,14 +1337,16 @@ def reloj_de_otra():
     # Bien otra vez es por debajo de 8 ms. Sin medida no se dice nada, y sigue contando como mal
     c.relojes(s(2), _10_0_0_2=("robot", 8 * ms, err)).pide("laser", "odom", s(1)).avisa(medido("/odom", "robot", "8.0 ms adelantado"))
     c.relojes(s(2), _10_0_0_2=("robot", None, 0)).pide("laser", "odom", s(1)).relojes(s(2)).pide("laser", "odom", s(1))
-    c.relojes(s(2), _10_0_0_2=("robot", 100 * ms, 10 * ms + 1)).pide("laser", "odom", s(1))      # la red está lenta: no se sabe
     c.relojes(s(2), _10_0_0_2=("robot", -9 * ms, 10 * ms)).pide("laser", "odom", s(1))
-    c.avisa(medido("/odom", "robot", "9.0 ms atrasado", "10.0 ms")).paso(said=[primero, "⚠ " + brazo])
-    c.relojes(s(2), _10_0_0_2=("robot", 8 * ms - 1, err)).pide("laser", "odom", s(1))
-    c.relojes(s(2), _10_0_0_2=("robot", 9 * ms, err)).pide("laser", "odom", s(1))
-    c.relojes(s(2), _10_0_0_2=("robot", 2 * 3600 * SEC, err)).pide("laser", "odom", s(1))
+    nueve = medido("/odom", "robot", "9.0 ms atrasado", "10.0 ms")
+    c.avisa(nueve).paso(said=[primero, "⚠ " + brazo])
+    c.relojes(s(32), _10_0_0_2=("robot", -9 * ms, 10 * ms)).paso(said=[primero, "⚠ " + brazo, "⚠ " + nueve])
+    c.relojes(s(33), _10_0_0_2=("robot", 8 * ms - 1, err)).pide("laser", "odom", s(1))
+    c.relojes(s(33), _10_0_0_2=("robot", 9 * ms, err)).pide("laser", "odom", s(1))
+    c.relojes(s(62) - 1, _10_0_0_2=("robot", 2 * 3600 * SEC, err)).pide("laser", "odom", s(1))
     horas = medido("/odom", "robot", "2.0 h adelantado")
-    c.avisa(horas).paso(said=[primero, "⚠ " + brazo, "⚠ " + horas])
+    c.avisa(horas).paso(said=[primero, "⚠ " + brazo, "⚠ " + nueve])
+    c.relojes(s(62), _10_0_0_2=("robot", 2 * 3600 * SEC, err)).paso(said=[primero, "⚠ " + brazo, "⚠ " + nueve, "⚠ " + horas])
     # Con un árbol nuevo, lo que ya se sabía sigue
     c.arbol({**ROBOT, "frames": ROBOT["frames"] + [marco("caja", "laser", [0.0, 0.1, 0.0])]})
     c.pide("caja", "odom", s(1)).avisa(horas)
@@ -1380,10 +1382,9 @@ def llega_antes():
     c.relojes(s(11.3)).pide("laser", "odom", wall + 15 * ms).avisa(antes("/odom", "15.6 ms") + alla("10.0.0.2"))
     c.relojes(s(11.3) + 1).pide("laser", "odom", wall + 15 * ms)
     otra = antes("/odom", "500.0 ms") + alla("10.0.0.2")
-    c.muestra("/odom", wall + 13 * SEC, pose(3), now=s(11.4), host="10.0.0.2", wall=wall + 12500 * ms)
+    c.muestra("/odom", wall + 13 * SEC, pose(3), now=s(31.01), host="10.0.0.2", wall=wall + 12500 * ms)
     c.pide("laser", "odom", wall + 13 * SEC).avisa(otra)     # si vuelve a pasar, se dice otra vez
-    return c.paso(said=["⚠ " + antes("/odom", "10.0 ms") + alla("10.0.0.2"), "⚠ " + medido("/odom", "robot", "2.00 s adelantado"),
-                        "⚠ " + otra])
+    return c.paso(said=["⚠ " + antes("/odom", "10.0 ms") + alla("10.0.0.2"), "⚠ " + otra])
 
 
 def el_reloj_o_el_nodo():
@@ -1409,7 +1410,7 @@ def el_reloj_o_el_nodo():
         mide(c, 3000, cuando).avisa(antes50 + alla("robot"))
     c.relojes(3000 * ms, _10_0_0_2=("robot", 0, 11 * ms, 2000 * ms)).pide("laser", "odom", "LATEST", 3000 * ms).avisa(antes50 + alla("robot"))
     c.paso(said=["⚠ " + antes50 + alla("10.0.0.2")])
-    mide(c, 3000, 1500).avisa(antes50 + su_nodo("robot")).paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + antes50 + su_nodo("robot")])
+    mide(c, 3000, 1500).avisa(antes50 + su_nodo("robot"))
     # Ya se sabe: sigue valiendo para esta racha, aunque la medida siguiente sea de otro rato. Sin medida, no se afirma
     mide(c, 9000, 8900).avisa(antes50 + su_nodo("robot"))
     c.relojes(9000 * ms).pide("laser", "odom", "LATEST", 9000 * ms).avisa(antes50 + alla("10.0.0.2"))
@@ -1426,15 +1427,23 @@ def el_reloj_o_el_nodo():
     llegan(c, 10400, 1, 10).pide("laser", "odom", "LATEST", 10400 * ms).avisa(antes("/odom", "71.0 ms") + su_nodo("robot"))
     llegan(c, 10500, 6, 30).pide("laser", "odom", "LATEST", 11000 * ms).avisa(antes("/odom", "30.0 ms") + alla("robot"))
     mide(c, 11000, 9800).avisa(antes("/odom", "30.0 ms") + alla("robot"))
-    c.paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + antes50 + su_nodo("robot")])       # de cada causa, un aviso
+    # De cada causa, un aviso; y de cada computadora, a lo más uno cada 30 s: el que no toca todavía sale después
+    treinta = antes("/odom", "30.0 ms") + su_nodo("robot")
+    mide(llegan(c, 30500, 5, 30), 30999, 30200).avisa(treinta).paso(said=["⚠ " + antes50 + alla("10.0.0.2")])
+    mide(c, 31000, 30200).avisa(treinta).paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + treinta])
+    # El nodo ahora se pasa por más del doble: es lo mismo que ya se dijo
+    mide(llegan(c, 62000, 21, 70), 64000, 63000).avisa(antes("/odom", "70.0 ms") + su_nodo("robot"))
+    c.paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + treinta])
 
     c = llegan(caso("el reloj de la otra computadora salta mientras se mira"), 0, 30, 0)
     mide(c, 2900, 2000)
     mide(llegan(c, 3000, 40, 50), 6900, 2000).avisa(antes50 + alla("robot"))
     c.paso(said=["⚠ " + antes50 + alla("robot")])
     salto = medido("/odom", "robot", "50.0 ms adelantado")
-    mide(c, 7000, 6000, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("robot"), "⚠ " + salto])
-    mide(c, 7000, 6500, 60).avisa(medido("/odom", "robot", "60.0 ms adelantado"))
+    mide(c, 7000, 6000, 50).avisa(salto)
+    mide(c, 32999, 32000, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("robot")])
+    mide(c, 33000, 32000, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("robot"), "⚠ " + salto])
+    mide(c, 70000, 69000, 60).avisa(medido("/odom", "robot", "60.0 ms adelantado"))
     c.paso(said=["⚠ " + antes50 + alla("robot"), "⚠ " + salto])
 
     # Se midió antes de la primera muestra: ya se sabe la causa, y dejar de saberla no es otro aviso
@@ -1448,9 +1457,53 @@ def el_reloj_o_el_nodo():
     mide(c, 7000, 6500).avisa(antes50 + alla("robot"))       # lo que llegó antes sigue en el historial
     mide(c, 13000, 12000).avisa(antes50 + alla("robot"))
     c.relojes(13000 * ms + 1, _10_0_0_2=("robot", 0, err, 12000 * ms)).pide("laser", "odom", "LATEST", 13000 * ms)
-    c.paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + salto])
+    c.paso(said=["⚠ " + antes50 + alla("10.0.0.2")])
     # Y si vuelve a pasar, se dice otra vez
-    mide(c, 14000, 13500, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + salto, "⚠ " + salto])
+    mide(c, 30000, 29000, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + salto])
+    mide(c, 31000, 30000)
+    mide(c, 59999, 59000, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + salto])
+    mide(c, 60000, 59000, 50).avisa(salto).paso(said=["⚠ " + antes50 + alla("10.0.0.2"), "⚠ " + salto, "⚠ " + salto])
+
+    # Vuelve con otra diferencia: al revés, más del doble o menos de la mitad. Si no, es lo mismo
+    c, dichos = llegan(caso("el reloj de la otra computadora vuelve con otra diferencia"), 0, 1, 0), []
+    for i, (cuanto, dice, nuevo) in enumerate((
+            (-30, "30.0 ms atrasado", True), (None, "", False), (-31, "31.0 ms atrasado", False), (40, "40.0 ms adelantado", True),
+            (80, "80.0 ms adelantado", False), (81, "81.0 ms adelantado", True), (41, "41.0 ms adelantado", False),
+            (40, "40.0 ms adelantado", True), (20, "20.0 ms adelantado", False), (-20, "20.0 ms atrasado", True), (0, "", False),
+            (-20, "20.0 ms atrasado", True))):
+        real = (1 + 30 * i) * SEC
+        c.relojes(real, _10_0_0_2=("robot", cuanto and cuanto * ms, err)).pide("laser", "odom", "LATEST", s(1))
+        if dice:
+            c.avisa(medido("/odom", "robot", dice))
+        dichos += ["⚠ " + medido("/odom", "robot", dice)] * nuevo
+        c.paso(said=list(dichos))
+
+    # Con la red lenta: sirve si de todos modos pasa de 10 ms; si no, vale lo último que se supo, hasta 60 s y mientras se mida
+    c = llegan(caso("la red lenta: no siempre alcanza para saber"), 0, 1, 0)
+
+    def lenta(real, cuanto, mas_menos, dice="", dice_err="", nombre="robot"):
+        c.relojes(real, _10_0_0_2=(nombre, cuanto, mas_menos)).pide("laser", "odom", "LATEST", s(1))
+        if dice:
+            c.avisa(medido("/odom", nombre, dice, dice_err))
+    lenta(s(1), 30 * ms, 20 * ms)                            # 10 ms justos: no se sabe
+    lenta(s(2), -30 * ms - 1, 20 * ms, "30.0 ms atrasado", "20.0 ms")
+    c.paso(said=["⚠ " + medido("/odom", "robot", "30.0 ms atrasado", "20.0 ms")])
+    lenta(s(3), -5 * ms, 11 * ms, "30.0 ms atrasado", "20.0 ms")
+    lenta(s(62), 0, 10 * ms + 1, "30.0 ms atrasado", "20.0 ms", nombre="go2")
+    lenta(s(62) + 1, -5 * ms, 11 * ms)
+    lenta(s(63), -70 * ms, 40 * ms, "70.0 ms atrasado", "40.0 ms")      # más del doble, pero puede ser el ± de las medidas
+    lenta(s(64), None, 0)
+    lenta(s(65), -5 * ms, 11 * ms)                           # se dejó de medir: lo de antes ya no vale
+    lenta(s(66), -91 * ms, 40 * ms, "91.0 ms atrasado", "40.0 ms")      # esto ya no
+    lenta(s(67), 0, 7 * ms)
+    lenta(s(68), -5 * ms, 11 * ms)                           # lo último que se supo es que va bien
+    c.paso(said=["⚠ " + medido("/odom", "robot", *x) for x in (("30.0 ms atrasado", "20.0 ms"), ("91.0 ms atrasado", "40.0 ms"))])
+
+    # …y lo último que se supo también sirve para decir que es el nodo
+    c = llegan(caso("la red lenta, y es el nodo"), 1000, 21, 50)
+    mide(c, 3000, 2000).avisa(antes50 + su_nodo("robot"))
+    c.relojes(4000 * ms, _10_0_0_2=("robot", 0, 30 * ms, 3500 * ms)).pide("laser", "odom", "LATEST", 4000 * ms)
+    c.avisa(antes50 + su_nodo("robot"))
     return casos
 
 
@@ -1463,7 +1516,7 @@ def dos_topics_de_la_misma():
     c.muestra("/odom", s(1) + 10_500_000, pose(0), now=s(1), host="10.0.0.2", wall=s(1))
     antes_de = antes("/odom", "10.5 ms") + alla("10.0.0.2")
     c.pide("laser", "odom", s(1)).avisa(antes_de).relojes(s(1), _10_0_0_2=("robot", -5 * ms, 600_000)).pide("laser", "odom", s(1))
-    c.relojes(s(12)).pide("laser", "odom", s(1)).relojes(s(12), _10_0_0_2=("robot", 30 * ms, 600_000)).pide("laser", "odom", s(1))
+    c.relojes(s(12)).pide("laser", "odom", s(1)).relojes(s(31), _10_0_0_2=("robot", 30 * ms, 600_000)).pide("laser", "odom", s(1))
     c.avisa(medido("/odom", "robot", "30.0 ms adelantado"))
     return c.paso(said=["⚠ " + antes_de, "⚠ " + medido("/localizacion", "robot", "30.0 ms adelantado")])
 

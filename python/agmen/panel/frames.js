@@ -51,6 +51,7 @@
   const SILENCE_NS = SEC, SILENCE_MAX_NS = 3n * SEC, DOUBT_NS = 100n * MS, SETTLE_NS = 5n * SEC;
   const SOURCE_GONE_NS = 3n * SEC;        // /frames sale cada segundo: con cuánto silencio se pierde a su dueño (hub.py)
   const SURE_NS = 500n * MS;
+  const CLOCK_MEMORY_NS = 60n * SEC, CLOCK_NOTICE_NS = 30n * SEC;    // cuánto vale la última medida que alcanzó; cada cuánto se avisa
   const CLOCK_BAD_NS = 10n * MS, CLOCK_GOOD_NS = 8n * MS;                // como en relojes.py: mal al pasar de 10 ms, y bien por debajo de 8
   const PERIODS = 8, RATE_SAMPLES = 50, SLOW_HZ = 5;
   const MAX_BYTES = 512 * 1024 * 1024;    // solo aquí: lo más que guarda una grabación entera (keep: null)
@@ -930,6 +931,10 @@
   /** Las muestras que llegan antes de su t_data: por cuánto (by) y cuándo (at) la última; y de la racha, sin una sola que
    *  llegue bien, cuándo empezó (since), por cuánto la que más (most), y si los relojes se midieron en medio, y coincidían
    *  (sure). */
+  /** ¿Ya es otra diferencia, y no la que se dijo? Al revés, más del doble o menos de la mitad; y no por el ± de las medidas. */
+  const another = ([was, was_err], skew, err) => abs(skew - was) > err + was_err
+    && (skew * was < 0n || abs(skew) > 2n * abs(was) || 2n * abs(skew) < abs(was));
+
   const NOT_EARLY = Object.freeze({ by: 0n, at: 0n, since: 0n, most: 0n, sure: false });
 
   /** Un topic que se escucha, y sus cuentas. */
@@ -979,7 +984,9 @@
       this._order = 0;                    // cuántas muestras han llegado, de todos los topics
       this._clocks = new Map();           // IP → el reloj de esa computadora (set_clocks)
       this._skewed = new Set();           // las IP con el reloj mal, según esa medida
-      this._warned = new Map();           // de las IP que siguen mal, qué causas ya se dijeron
+      this._known = new Map();            // IP → su última medida que alcanzó para saber, y hasta cuándo se repitió: [r, real]
+      this._warned = new Map();           // de las IP que siguen mal, qué causas ya se dijeron, y con cuánto ±
+      this._said = new Map();             // IP → cuándo se dijo algo de ella
       this._warnings = 0;                 // cuántos de esos avisos van
       this._room = (more) => this._check_room(more);
     }
@@ -1127,7 +1134,7 @@
         if (more) feed.early = { by: early, at: real, since: real, most: early, sure: false };    // otra racha: algo cambió
         else if (now_early) feed.early = { ...was, by: early, at: real, most: max(was.most, early) };
         feed.streak = now_early;
-        if (moved || more || (now_early && !feed.skew[1])) this._judge(feed);
+        if (moved || more || (now_early && !feed.skew[1])) this._judge(feed, real);
       }
       if (this.keep !== null) {
         if (back) feed.restarted = this._order;
@@ -1239,20 +1246,29 @@
         own.set(host, { name: String(name), ahead: nsOrNull(ahead, "set_clocks: ahead"), err: ns(err, "set_clocks: err"),
           at: nsOrNull(at, "set_clocks: at") });
       this._clocks = own;
+      const known = new Map();
+      for (const [host, r] of own) {
+        const was = this._known.get(host);
+        if (r.ahead === null) continue;
+        if (r.err <= CLOCK_BAD_NS || abs(r.ahead) - r.err > CLOCK_BAD_NS) known.set(host, [r, real]);
+        else if (was && real - was[1] <= CLOCK_MEMORY_NS) known.set(host, [{ ...was[0], name: r.name }, was[1]]);
+      }
+      this._known = known;
       const feeds = this.feeds().sort((a, b) => (a.topic < b.topic ? -1 : 1));       // el aviso nombra el primero de sus topics
       this._skewed = new Set(feeds.map((f) => f.host).filter((host) => this._is_skewed(host)));
       for (const feed of feeds) {
         if (feed.early.by && real - feed.early.at > HISTORY_NS) feed.early = NOT_EARLY;    // ya no queda en el historial
-        this._judge(feed);
+        this._judge(feed, real);
       }
       for (const host of this._warned.keys())    // si se arregla y vuelve a pasar, se repite
         if (!this._skewed.has(host) && !feeds.some((f) => f.host === host && f.early.by)) this._warned.delete(host);
+      for (const [host, at] of this._said) if (real - at >= CLOCK_NOTICE_NS) this._said.delete(host);
     }
 
-    /** Su reloj, si la medida alcanza para afirmar algo. */
+    /** La última medida de su reloj que alcanzó para saber si va mal, mientras se siga midiendo. */
     _measured(host) {
-      const r = this._clocks.get(host);
-      return r && r.ahead !== null && r.err <= CLOCK_BAD_NS ? r : null;
+      const known = this._known.get(host);
+      return known ? known[0] : null;
     }
 
     _is_skewed(host) {
@@ -1261,8 +1277,8 @@
     }
 
     /** ¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora y por
-     *  causa. */
-    _judge(feed) {
+     *  causa; o más, si la diferencia ya es otra. */
+    _judge(feed, real) {
       const { topic, host } = feed, r = this._measured(host), early = feed.early.by;
       const wrong = `las poses que salen de ${topic} no son del instante que dicen`;
       const check = "evisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)";
@@ -1287,10 +1303,12 @@
       }
       feed.skew = [skew, text];
       if (!text) return;
-      if (!this._warned.has(host)) this._warned.set(host, new Set());
-      const told = this._warned.get(host);
-      if (told.has(cause) || (!cause && told.size)) return;                    // que ya no se sepa la causa no es una noticia
-      told.add(cause);
+      if (!this._warned.has(host)) this._warned.set(host, new Map());
+      const told = this._warned.get(host), err = r ? r.err : 0n;
+      const news = told.has(cause) ? cause === "reloj" && another(told.get(cause), skew, err)
+        : cause !== "" || !told.size;                        // que ya no se sepa la causa no es una noticia
+      if (!news || (this._said.has(host) && real - this._said.get(host) < CLOCK_NOTICE_NS)) return;    // (o se dirá en otro set_clocks)
+      told.set(cause, [skew, err]); this._said.set(host, real);
       this._say(`relojes ${host} ${++this._warnings}`, `⚠ ${text}`);
     }
 

@@ -28,6 +28,8 @@ constexpr std::string_view kNoTree = "NO_TREE", kUnknownFrame = "UNKNOWN_FRAME",
 constexpr int kRealClock = 0;
 constexpr std::int64_t kClockBadNs = 10'000'000;     // como en relojes.py: el reloj de otra computadora va mal al pasar de 10 ms…
 constexpr std::int64_t kClockGoodNs = 8'000'000;     // …y bien otra vez por debajo de 8
+constexpr std::int64_t kClockMemoryNs = 60 * kSec;    // cuánto vale la última medida que alcanzó para saber, si las que siguen no
+constexpr std::int64_t kClockNoticeNs = 30 * kSec;    // de los relojes de una computadora, a lo más un aviso cada tanto
 constexpr std::int64_t kSureNs = 500'000'000;        // con cuánto margen se compara cuándo se midió con cuándo llegó una muestra
 constexpr std::string_view kCounted = " Los que sigan se cuentan sin repetirlo (frames.topics())";
 constexpr std::string_view kWait = ". Usa @frames.on, que espera lo justo";
@@ -705,7 +707,7 @@ bool Buffer::take(std::string_view topic, std::int64_t t, int clock, std::uint64
             if (other) feed.early = {early, real, real, early, false};   // otra racha: de pronto llega todavía antes
             if (now_early) feed.early.by = early, feed.early.at = real, feed.early.most = std::max(feed.early.most, early);
             feed.streak = now_early;
-            if (moved || other || (now_early && !feed.warning)) judge(feed, notices);
+            if (moved || other || (now_early && !feed.warning)) judge(feed, real, notices);
         }
         if (keep_) {
             if (back) {
@@ -797,10 +799,17 @@ bool Buffer::from_elsewhere() const {
     return state_ && std::any_of(state_->feeds.begin(), state_->feeds.end(), [](const auto& f) { return !is_here(f->host); });
 }
 
-/// Su reloj, si la medida alcanza para afirmar algo.
+/// La última medida de su reloj que alcanzó para saber si va mal, mientras se siga midiendo.
 const MachineClock* Buffer::measured(const std::string& host) const {
-    const auto it = clocks_.find(host);
-    return it != clocks_.end() && it->second.ahead && it->second.err <= kClockBadNs ? &it->second : nullptr;
+    const auto it = known_.find(host);
+    return it != known_.end() ? &it->second.clock : nullptr;
+}
+
+/// ¿Ya es otra diferencia, y no la que se dijo? Al revés, más del doble o menos de la mitad; y no por el ± de las medidas.
+bool another(const std::array<std::int64_t, 2>& told, std::int64_t skew, std::int64_t err) {
+    const auto [was, was_err] = told;
+    const std::int64_t a = magnitude(skew), b = magnitude(was);
+    return magnitude(skew - was) > err + was_err && ((skew < 0) != (was < 0) || a > 2 * b || 2 * a < b);
 }
 
 void Buffer::set_clocks(std::map<std::string, MachineClock, std::less<>> clocks, std::int64_t real) {
@@ -809,6 +818,16 @@ void Buffer::set_clocks(std::map<std::string, MachineClock, std::less<>> clocks,
     {
         std::lock_guard lock(mu_);
         clocks_ = std::move(clocks);
+        std::map<std::string, Known, std::less<>> known;
+        for (const auto& [host, r] : clocks_) {
+            if (!r.ahead) continue;
+            if (r.err <= kClockBadNs || magnitude(*r.ahead) - r.err > kClockBadNs) {
+                known[host] = {r, real};
+            } else if (const auto was = known_.find(host); was != known_.end() && real - was->second.at <= kClockMemoryNs) {
+                (known[host] = std::move(was->second)).clock.name = r.name;
+            }
+        }
+        known_ = std::move(known);
         if (!state_) return;
         std::set<std::string, std::less<>> skewed;
         for (const auto& f : state_->feeds) {   // sin medida, como estaba
@@ -820,16 +839,18 @@ void Buffer::set_clocks(std::map<std::string, MachineClock, std::less<>> clocks,
         std::set<std::string, std::less<>> wrong = skewed_;
         for (const auto& [topic, f] : state_->by_topic) {   // en orden: de los topics de una computadora, el aviso nombra el primero
             if (real - f->early.at > kHistoryNs) f->early = {};   // ya no queda en el historial
-            judge(*f, notices);
+            judge(*f, real, notices);
             if (f->early.by != 0) wrong.insert(f->host);
         }
         std::erase_if(warned_, [&](const auto& kv) { return !wrong.contains(kv.first); });   // si vuelve a pasar, se repite
+        std::erase_if(said_, [&](const auto& kv) { return real - kv.second >= kClockNoticeNs; });
     }
     notices.send(say_);
 }
 
-/// ¿Es de fiar la hora de este topic? Deja en el Feed lo que dirán las consultas, y avisa una vez por computadora y por causa.
-void Buffer::judge(Feed& feed, Notices& notices) {
+/// ¿Es de fiar la hora de este topic? Deja en el Feed lo que dirán las consultas, y avisa una vez por computadora y por causa; o
+/// más, si la diferencia ya es otra.
+void Buffer::judge(Feed& feed, std::int64_t real, Notices& notices) {
     const MachineClock* const r = measured(feed.host);
     const bool skewed = r != nullptr && skewed_.contains(feed.host);
     if (clock_ != kRealClock ||         // en simulación y en reproducción la hora es una para todos
@@ -844,8 +865,18 @@ void Buffer::judge(Feed& feed, Notices& notices) {
         feed.early.sure = true;
     }
     const std::string_view cause = skewed ? "reloj" : (r != nullptr && feed.early.sure) || is_here(feed.host) ? "nodo" : "";
+    auto& told = warned_[feed.host];
+    const auto was = told.find(cause);
+    // Que ya no se sepa la causa no es una noticia; y si no toca todavía, se dirá en otro set_clocks.
+    const auto last = said_.find(feed.host);
+    const bool news = (was != told.end() ? skewed && another(was->second, skew, err) : !cause.empty() || told.empty()) &&
+                      (last == said_.end() || real - last->second >= kClockNoticeNs);
+    if (news) told[cause] = {skew, r != nullptr ? r->err : 0}, said_[feed.host] = real;
+    const auto say = [&](const std::string& text) {
+        if (news) notices.list.emplace_back("relojes\n" + feed.host + "\n" + std::to_string(++warnings_), "⚠ " + text);
+    };
     // Quien consulta espera al candado: el texto no se vuelve a armar si dice lo mismo.
-    if (feed.warning && feed.skew == skew && feed.skew_err == err && feed.skew_who == who && feed.skew_cause == cause) return;
+    if (feed.warning && feed.skew == skew && feed.skew_err == err && feed.skew_who == who && feed.skew_cause == cause) return say(*feed.warning);
     feed.skew = skew, feed.skew_err = err, feed.skew_who = who, feed.skew_cause = cause;
     const std::string wrong = "las poses que salen de " + feed.topic + " no son del instante que dicen";
     const std::string check = "evisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)";
@@ -866,10 +897,7 @@ void Buffer::judge(Feed& feed, Notices& notices) {
                     ": su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. Primero r" + check;
         }
     }
-    auto& told = warned_[feed.host];
-    if ((!cause.empty() || told.empty()) && told.insert(cause).second) {   // que ya no se sepa la causa no es una noticia
-        notices.list.emplace_back("relojes\n" + feed.host + "\n" + std::to_string(++warnings_), "⚠ " + what);
-    }
+    say(what);
     feed.warning = std::make_shared<const std::string>(std::move(what));
 }
 

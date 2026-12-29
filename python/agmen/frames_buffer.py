@@ -31,7 +31,8 @@ Reglas del historial, por topic (todo con el t_data de los mensajes, en ns):
   midió agmen run (set_clocks), según de qué computadora llegó lo del dueño (`host`); o porque una muestra llega antes de su
   t_data, y nada se mide antes de que pase. De eso puede tener la culpa el reloj o el nodo: se dice que es el nodo solo si los
   relojes se midieron mientras llegaban así, y coincidían. Una medida de antes o de después no lo prueba: el reloj cambió en
-  medio. Solo con el reloj real: en simulación y en reproducción la hora es una para todos.
+  medio. Con la red lenta el ± de una medida puede no alcanzar para saber: vale la última que sí alcanzó, hasta
+  `CLOCK_MEMORY_NS`. Solo con el reloj real: en simulación y en reproducción la hora es una para todos.
 - Con una grabación (`keep` = None) no se tira lo anterior cuando cambia el dueño: queda una marca que no se interpola.
 
 Un hilo mete muestras (add, set_tree) y cualquiera consulta. Consultar no toma ningún candado, salvo la primera vez que se
@@ -72,6 +73,8 @@ PERIODS = 8                       # con cuántos de los últimos se calcula ese 
 TREE_SILENCE_NS = 2_500_000_000   # lo mismo para /frames, que sale una vez por segundo
 SETTLE_NS = 5 * SEC               # tramos: cuánto tardan todos en volver a empezar después del primero
 FOREVER_NS = 5 * 10**18           # 158 años: esperar más es "siempre" (en C++, lo que cabe en 64 bits)
+CLOCK_MEMORY_NS = 60 * SEC        # cuánto vale la última medida de un reloj que alcanzó para saber, si las de después no alcanzan
+CLOCK_NOTICE_NS = 30 * SEC        # de los relojes de una computadora, a lo más un aviso cada tanto
 SURE_NS = 500_000_000             # con cuánto margen se compara cuándo se midió un reloj con cuándo llegó una muestra
 RATE_SAMPLES = 50                 # con cuántas de las últimas se calcula a qué ritmo llega
 STOPPED_NS = 1 * SEC              # sin llegar más que esto (y que 5 periodos): se detuvo
@@ -386,6 +389,12 @@ class Track:
         return self.frame.hold_ms * 1_000_000 if self.frame.kind == fm.TOPIC else 0
 
 
+def _another(told: tuple[int, int], skew: int, err: int) -> bool:
+    """¿Ya es otra diferencia, y no la que se dijo? Al revés, más del doble o menos de la mitad; y no por el ± de las medidas."""
+    was, was_err = told
+    return abs(skew - was) > err + was_err and (skew * was < 0 or abs(skew) > 2 * abs(was) or 2 * abs(skew) < abs(was))
+
+
 class Early(NamedTuple):
     """Las muestras que llegan antes de su t_data: por cuánto y cuándo (tiempo real) la última; y de la racha, sin una sola
     que llegue bien, cuándo empezó, por cuánto la que más, y si los relojes se midieron en medio, y coincidían."""
@@ -483,7 +492,9 @@ class Buffer:
         self._order = 0                                  # cuántas muestras han llegado, de todos los topics
         self._clocks: dict[str, Reloj] = {}              # IP → el reloj de esa computadora (set_clocks)
         self._skewed: set[str] = set()                   # las IP con el reloj mal, según esa medida
-        self._warned: dict[str, set[str]] = {}           # de las IP que siguen mal, qué causas ya se dijeron
+        self._known: dict[str, tuple[Reloj, int]] = {}   # IP → su última medida que alcanzó para saber, y hasta cuándo se repitió
+        self._warned: dict[str, dict[str, tuple[int, int]]] = {}     # de las IP que siguen mal: causa → la diferencia que se dijo, y su ±
+        self._said: dict[str, int] = {}                  # IP → cuándo se dijo algo de ella
         self._warnings = 0                               # cuántos de esos avisos van
 
     # --- el árbol ---
@@ -640,7 +651,7 @@ class Buffer:
                     Early(early, real, was.since, max(was.most, early), was.sure)
             feed.streak = early > RELOJ_UMBRAL_NS
             if moved or again or feed.streak and not feed.skew[1]:
-                self._judge(feed)
+                self._judge(feed, real)
         if self.keep is not None:                        # antes que la muestra: quien consulta ve las dos cosas, o solo esta
             if back:
                 feed.restarted = self._order
@@ -742,28 +753,37 @@ class Buffer:
         """Lo que se sabe del reloj de cada computadora, por su IP. Se llama cada rato, aunque no haya nada nuevo: también
         caduca lo que se vio en las muestras. `real`: como en add."""
         self._clocks = clocks
+        known = {}
+        for host, r in clocks.items():
+            if r.dif_ns is None:
+                continue
+            if r.err_ns <= RELOJ_UMBRAL_NS or abs(r.dif_ns) - r.err_ns > RELOJ_UMBRAL_NS:
+                known[host] = r, real
+            elif host in self._known and real - self._known[host][1] <= CLOCK_MEMORY_NS:
+                known[host] = self._known[host][0]._replace(nombre=r.nombre), self._known[host][1]
+        self._known = known
         feeds = sorted(self.feeds(), key=lambda f: f.topic)      # de los topics de una computadora, el aviso nombra el primero
         self._skewed = {host for host in {f.host for f in feeds} if self._is_skewed(host)}
         for feed in feeds:
             if feed.early.by and real - feed.early.at > HISTORY_NS:
                 feed.early = Early()                     # ya no queda en el historial
-            self._judge(feed)
+            self._judge(feed, real)
         wrong = self._skewed | {f.host for f in feeds if f.early.by}
         self._warned = {host: told for host, told in self._warned.items() if host in wrong}      # si vuelve a pasar, se repite
+        self._said = {host: at for host, at in self._said.items() if real - at < CLOCK_NOTICE_NS}
 
     def _measured(self, host: str) -> Reloj | None:
-        """Su reloj, si la medida alcanza para afirmar algo."""
-        r = self._clocks.get(host)
-        return r if r is not None and r.dif_ns is not None and r.err_ns <= RELOJ_UMBRAL_NS else None
+        """La última medida de su reloj que alcanzó para saber si va mal, mientras se siga midiendo."""
+        return self._known.get(host, (None,))[0]
 
     def _is_skewed(self, host: str) -> bool:
         """Con los dos umbrales de agmen run: mal al pasar de 10 ms, y bien otra vez por debajo de 8. Sin medida, como estaba."""
         r, was = self._measured(host), host in self._skewed
         return was if r is None else abs(r.dif_ns) > (RELOJ_BIEN_NS - 1 if was else RELOJ_UMBRAL_NS)
 
-    def _judge(self, feed: Feed) -> None:
+    def _judge(self, feed: Feed, real: int) -> None:
         """¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora y
-        por causa."""
+        por causa; o más, si la diferencia ya es otra."""
         r, host, early = self._measured(feed.host), feed.host, feed.early.by
         wrong = f"las poses que salen de {feed.topic} no son del instante que dicen"
         skew, text, cause = 0, "", ""                    # cause: "reloj", "nodo", o "" si no se sabe cuál de los dos
@@ -794,9 +814,13 @@ class Buffer:
         feed.skew = skew, text
         if not text:
             return
-        told = self._warned.setdefault(host, set())
-        if cause not in told and (cause or not told):    # que ya no se sepa la causa no es una noticia
-            told.add(cause)
+        told, err = self._warned.setdefault(host, {}), r.err_ns if r is not None else 0
+        if cause in told:
+            news = cause == "reloj" and _another(told[cause], skew, err)
+        else:
+            news = cause != "" or not told               # que ya no se sepa la causa no es una noticia
+        if news and real - self._said.get(host, real - CLOCK_NOTICE_NS) >= CLOCK_NOTICE_NS:      # (o se dirá en otro set_clocks)
+            told[cause], self._said[host] = (skew, err), real
             self._warnings += 1
             self._say(("relojes", host, self._warnings), f"⚠ {text}")
 

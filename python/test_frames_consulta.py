@@ -1058,15 +1058,16 @@ class TestRelojDeOtraComputadora(EnVivo):
         causas = [("sí coincide" in x, "Viene de " in x) for x in vistos if x]
         self.assertGreater(causas.count((False, True)), 20, self.err.getvalue())
         self.assertEqual((causas[-1], len(set(causas))), ((True, False), 2), self.err.getvalue())
-        self.assertEqual(self.err.getvalue().count("⚠ /odom llega"), 2, self.err.getvalue())
+        self.assertEqual(self.err.getvalue().count("⚠ /odom llega"), 1, self.err.getvalue())    # el otro toca a los 30 s
 
 
 class TestLosTiemposDeVerdad(Comparar):
     """Medidor, hub, DelHub y Buffer de verdad, con el reloj de la prueba: un ping y un `red` cada 2 s, una pregunta al hub cada 4,
     la red de 0.6 a 6 ms, y las muestras a 10 Hz. Así la medida elegida llega con cualquier edad, de 0 a 10 s."""
 
-    def corre(self, reloj_de, nodo_de=lambda s: 0, dura=300, semilla=1, mide=lambda s: True):
+    def corre(self, reloj_de, nodo_de=lambda s: 0, dura=300, semilla=1, mide=lambda s: True, tarda=(0.3, 3)):
         """`reloj_de(s)`, `nodo_de(s)`: a los `s` segundos, cuánto va adelantado el reloj del robot, y cuánto le suma su nodo (ms).
+        `tarda`: lo que tarda un mensaje, entre estos dos (ms).
         → ([(s, clock_warning)], lo que salió en la consola)"""
         ahora, azar = 1000.0, random.Random(semilla)
         reloj = mock.Mock(wraps=time, monotonic=lambda: ahora)
@@ -1090,7 +1091,7 @@ class TestLosTiemposDeVerdad(Comparar):
             s = paso / 10
             ahora, pared = 1000.0 + s, 1_790_000_000 * SEC + paso * SEC // 10
             if paso % 20 == 0 and mide(s):
-                ida, vuelta = (round(azar.uniform(0.3e6, 3e6)) for _ in range(2))
+                ida, vuelta = (round(azar.uniform(tarda[0] * 1e6, tarda[1] * 1e6)) for _ in range(2))
                 hora[0] = pared
                 medidor.ping(None, float(paso))
                 hora[0] = pared + ida + vuelta
@@ -1141,6 +1142,25 @@ class TestLosTiemposDeVerdad(Comparar):
                 self.assertTrue(40.5 < cuando[0] < 57, cuando[0])      # 10 s de la ventana, 2 del `red` y 4 de la pregunta
                 self.assertEqual([s for s, x in vistos if cuando[0] <= s < 80 and "su reloj sí coincide" not in x], [])
                 self.assertEqual([("o su nodo" in x, "sí coincide" in x) for x in dicho], [(True, False), (False, True)])
+
+    def test_la_red_lenta(self):
+        """Un robot por WiFi: casi ninguna medida baja de ±10 ms. Ni se calla con el reloj mal, ni inventa con el reloj bien."""
+        for red in ((2, 30), (5, 40)):
+            for ms, avisos in ((-30, 1), (30, 2), (0, 0)):
+                for semilla in range(4):
+                    with self.subTest(red=red, ms=ms, semilla=semilla):
+                        vistos, dicho = self.corre(lambda s, ms=ms: ms, semilla=semilla, tarda=red)
+                        self.assertEqual([s for s, x in vistos if s > 20 and ("y su reloj va" in x) != (ms != 0)], [])
+                        self.assertEqual({x for _, x in vistos if x and ms == 0}, set())
+                        self.assertEqual(len(dicho), avisos, dicho)
+
+    def test_avisos_con_medida(self):
+        """El reloj en el puro límite, y un nodo que falla a ratos: a lo más un aviso cada 30 s."""
+        for reloj, nodo in ((lambda s: -10, lambda s: 0), (lambda s: 0, lambda s: 50 if s % 25 < 5 else 0),
+                            (lambda s: -30 if s % 60 < 30 else 40, lambda s: 0)):
+            for semilla in range(3):
+                _, dicho = self.corre(reloj, nodo, semilla=semilla)
+                self.assertTrue(1 <= len(dicho) <= 10, (len(dicho), dicho))
 
     def test_ya_no_se_mide(self):
         """agmen run deja de medir a los 100 s: se dice hasta que se sabe, y no más."""

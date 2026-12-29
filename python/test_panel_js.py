@@ -749,7 +749,8 @@ class TestFramesJs(unittest.TestCase):
                 if rng.random() < 0.05:          # …y los relojes de las otras computadoras
                     pasos.append({"real": str(real), "clocks": {ip: [
                         f"c{ip[-1]}", None if rng.random() < 0.2 else str(rng.choice(cerca[:5] + cerca) * rng.choice((-1, 1))),
-                        str(rng.choice((0, 600_000, 10_000_000, 10_000_001))), *[str(real - rng.randrange(8 * sec))] * (rng.random() < 0.7)]
+                        str(rng.choice((0, 600_000, 10_000_000, 10_000_001, 40_000_000))),
+                        *[str(real - rng.randrange(8 * sec))] * (rng.random() < 0.7)]
                         for ip in casas[1:] if rng.random() < 0.8}})
             if rng.random() < 0.01:
                 pasos.append({"wrong_type": "Imu", "topic": k, "source": rng.choice((duenio[k], 99)), "now": str(t[k]), "real": str(real)})

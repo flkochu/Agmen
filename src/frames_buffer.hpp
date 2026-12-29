@@ -353,7 +353,7 @@ private:
               std::int64_t real, const Arrival& from, Put put);
     // Los relojes, con el candado.
     [[nodiscard]] const MachineClock* measured(const std::string& host) const;
-    void judge(Feed& feed, Notices& notices);
+    void judge(Feed& feed, std::int64_t real, Notices& notices);
     [[nodiscard]] Feed* find(std::string_view topic) const;
     bool mine(Feed& feed, std::uint64_t source, std::int64_t now, std::int64_t real, bool back, Notices& notices);
     template <class Text>
@@ -392,7 +392,11 @@ private:
     std::uint64_t order_ = 0;                        // cuántas muestras han llegado, de todos los topics
     std::map<std::string, MachineClock, std::less<>> clocks_;   // IP → el reloj de esa computadora
     std::set<std::string, std::less<>> skewed_;      // las IP con el reloj mal, según esa medida
-    std::map<std::string, std::set<std::string_view>, std::less<>> warned_;   // de las IP que siguen mal, qué causas ya se dijeron
+    struct Known { MachineClock clock; std::int64_t at = 0; };
+    std::map<std::string, Known, std::less<>> known_;   // IP → su última medida que alcanzó para saber, y hasta cuándo se repitió
+    /// De las IP que siguen mal, qué causas ya se dijeron, y con cuánto ±.
+    std::map<std::string, std::map<std::string_view, std::array<std::int64_t, 2>>, std::less<>> warned_;
+    std::map<std::string, std::int64_t, std::less<>> said_;   // IP → cuándo se dijo algo de ella
     std::uint64_t warnings_ = 0;                     // cuántos de esos avisos van
     Told told_{1024};                                // no se vuelve a armar el texto de lo ya dicho
 };
