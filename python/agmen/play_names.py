@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from . import hubproto as hp
-from ._shell import shell_command
+from ._shell import option, shell_command
 
 NAMES_MAX = 64          # nombres de cada lista que se muestran, como mucho
 TOPICS_MAX = 12         # --play-topic que se escriben en el comando sugerido, como mucho
@@ -130,7 +130,7 @@ def _error(problems, only_tree, player, archivo: str, options: Sequence[str]) ->
     todo = [f"  - corrige robot.toml, o usa el del día en que se grabó{how}"]
     if rest and len(rest) <= TOPICS_MAX:
         todo.append("  - o reproduce solo lo demás, con los marcos de robot.toml: "
-                    + shell_command("agmen", "run", archivo, *options, "--play", player.path,
+                    + shell_command("agmen", "run", archivo, *options, *option("--play", player.path),
                                     *(x for t in rest for x in ("--play-topic", t))))
     elif rest:
         todo.append(f"  - o reproduce solo lo demás: un --play-topic por cada topic que quieras, sin {', '.join(sorted(bad))} "

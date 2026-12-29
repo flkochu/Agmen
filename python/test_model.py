@@ -20,6 +20,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from agmen import frames_config
+from agmen._shell import shell_command
 from agmen.model import ModelError, _quiet, load_model
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -409,7 +411,10 @@ class TestURDF(Base):
                    "'jj'", "¿Quisiste decir 'j'?", linea=4)
 
     def test_xacro(self):
-        e = self.falla(BRAZO_URDF, "xacro robot.urdf.xacro -o robot.urdf", "pip install xacro", nombre="robot.urdf.xacro")
+        e = self.falla(BRAZO_URDF, "pip install xacro", nombre="robot.urdf.xacro")
+        entra, sale = (frames_config.short_path(os.path.join(os.path.dirname(e.file), x)) for x in ("robot.urdf.xacro",
+                                                                                                    "robot.urdf"))
+        self.assertIn(f"Conviértelo con: {shell_command('xacro', entra, '-o', sale)}   (viene", str(e))    # con su carpeta
         self.assertEqual(e.line, 0)
         self.falla('<robot xmlns:xacro="http://www.ros.org/wiki/xacro">\n<xacro:macro name="pata"/></robot>', "es un xacro",
                    "Conviértelo con: xacro", linea=2)

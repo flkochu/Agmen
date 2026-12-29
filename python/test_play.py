@@ -27,6 +27,7 @@ from unittest import mock
 import agmen
 from agmen import _mcap, _shm, _tcp, clock, play, wire
 from agmen import hub as hubmod
+from agmen._shell import shell_command
 from agmen.cli import _profile_line
 from agmen.run import load_config
 from puertos_prueba import puerto_libre
@@ -1287,7 +1288,7 @@ class TestPlaySueltoContraRequireNames(unittest.TestCase):
         self.assertTrue(dijo, f"agmen play calló el rechazo del hub (rc={p.returncode}):\n{salida}")
         self.assertEqual(p.returncode, 1, salida)
         self.assertEqual(salida.count("el hub rechazó publicar en '/patas/cmd'"), 1, salida)
-        self.assertIn("reproduce con agmen run robot.toml --play patas.mcap", salida)
+        self.assertIn(f"reproduce con {shell_command('agmen', 'run', 'robot.toml', '--play', self.path)}: declara", salida)
         self.assertIn("⏹ 0 mensajes en", salida)
         self.assertIn("(40 rechazados por el hub en /patas/cmd)", salida)
         self.assertIn("no se reprodujo nada de /patas/cmd", salida)
@@ -1855,9 +1856,9 @@ class TestPlayRechazoPorTipo(unittest.TestCase):
         linea = self.linea(texto)
         self.assertIn("'/patas/cmd' ya es de tipo ImuSample", linea)
         self.assertIn("Un topic, un tipo", linea)                # el qué hacer del hub, entero
+        otra = shell_command("agmen", "run", "robot.toml", "--play", self.path)       # con su carpeta, como se escribió
         self.assertIn("No reproduzco '/patas/cmd' mientras el hub lo rechace. Si el rechazo es por la lista de "
-                      "nombres de un [[joints]], reproduce con agmen run robot.toml --play patas.mcap: declara la "
-                      "lista de robot.toml", linea)
+                      f"nombres de un [[joints]], reproduce con {otra}: declara la lista de robot.toml", linea)
         self.assertNotIn("Si es el topic de un [[joints]]", linea)
         self.assertNotIn("Declaré", linea)
         self.assertEqual((s.messages, s.rejected), (0, {"/patas/cmd": 40}))
