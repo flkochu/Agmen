@@ -48,8 +48,8 @@ from dataclasses import dataclass, field
 from . import _mcap, _tcp, clock, msgs, schema, wire
 from . import hubproto as hp
 from .frames_buffer import (FOREVER_NS, LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, TOO_OLD, TREE_SILENCE_NS,
-                            UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts, waits,
-                            without_wait)
+                            UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts,
+                            waits, without_wait)
 from .frames_math import FrameError
 from .frames_tree import BadTree, checked_tree, tree_diff, tree_version
 from .node import Group
