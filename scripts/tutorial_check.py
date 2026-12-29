@@ -209,7 +209,6 @@ def run_dataset() -> bool:
 CAP19 = ROOT / "docs" / "tutorial" / "19-articulaciones.md"
 CAP20 = ROOT / "docs" / "tutorial" / "20-marcos.md"
 CAP22 = ROOT / "docs" / "tutorial" / "22-consultar-marcos.md"
-CAP19_REL = CAP19.relative_to(ROOT).as_posix()
 _MARCA = re.compile(r"^(\s*)<!-- tutorial_check: (\S+) -->\s*$")
 
 
@@ -1123,20 +1122,69 @@ class Cap22(Capitulo):
             texto = re.sub(patron, cambio, texto)
         return "\n".join(re.sub(r"\s+│ ", " │ ", t.rstrip()) for t in texto.strip().splitlines())
 
+    @staticmethod
+    def raros(texto: str) -> list[str]:
+        """Los números que tapa() quita y no pueden ser. Las mismas reglas para el bloque del capítulo y lo que salió."""
+        malos: list[str] = []
+
+        def debe(ok: bool, que: str) -> None:
+            if not ok:
+                malos.append(que)
+
+        def numeros(patron: str) -> list[tuple[float, ...]]:
+            return [tuple(float(x) for x in m.groups()) for m in re.finditer(patron, texto, re.M)]
+
+        def suma(motivos: str) -> int:
+            return sum(int(n) for n in re.findall(r"': (\d+)", motivos))
+
+        for (x,) in numeros(r"con LATEST: x = (\d+\.\d{3}) m"):
+            debe(10.0 < x <= 10.05, f"LATEST da {x}, y se pasa por lo que avanza el robot: entre 10.000 y 10.050")
+        lejos = [x for (x,) in numeros(r"robot de ahora: x = (\d+\.\d{3}) m")]
+        debe(all(0 < x < 10 for x in lejos) and all(0.05 <= a - b <= 0.2 for a, b in zip(lejos, lejos[1:])),
+             f"la caja está a {lejos} del robot, y debe bajar unos 0.1 m en cada línea, desde menos de 10")
+        for (x,) in numeros(r"¿dónde está el robot\?\n  sí: x = (\d+\.\d{3}) m"):
+            debe(0 < x < 5, f"el robot lleva segundos avanzando a 0.1 m/s, y está en x = {x}")
+        for pedido, ultimo in numeros(r"NOT_YET: .*pediste t = (\d+\.\d+) s .* es de (\d+\.\d+) s"):
+            debe(0 < pedido - ultimo < 1, f"NOT_YET pide {pedido} y lo último es de {ultimo}: debe ser un poco antes")
+        for pedido, primero in numeros(r"TOO_OLD: pediste t = (\d+\.\d+) s .* es de (\d+\.\d+) s"):
+            debe(0 < primero - pedido < 10, f"TOO_OLD pide {pedido} y lo primero es de {primero}: debe ser un poco después")
+        for (hz,) in numeros(r"llega a ([\d.]+) Hz"):
+            debe(10 <= hz <= 30, f"/odom llega a 20 Hz, y dice {hz}")
+        for (s,) in numeros(r"calló ([\d.]+) s"):
+            debe(3 < s < 15, f"/odom calló unos 5 s, y dice {s}")
+        for (n,) in numeros(r"corrió (\d+) veces"):
+            debe(150 <= n <= 205, f"el control corre 50 veces por segundo, 4 s, y dice {n:.0f}")
+        for n, motivos in re.findall(r"(?m)^(\d+) mensajes con pose\. Sin pose: (\{.*\})", texto):
+            debe(50 <= int(n) <= 1000 and suma(motivos) <= 40, f"{n} mensajes con pose y {suma(motivos)} sin ella, en unos 10 s")
+        imu = re.findall(r"entregados (\d+) de (\d+) · tirados (\{.*\})", texto)
+        for n, de, motivos in imu:          # (los que faltan están en la cola: caben 8, y alguno que va llegando)
+            debe(int(n) > 0 and 0 <= int(de) - int(n) - suma(motivos) <= 12, f"entregados {n} de {de}, y tirados {motivos}")
+        debe(all(150 <= int(b[1]) - int(a[1]) <= 250 for a, b in zip(imu, imu[1:])), "la IMU manda unos 200 cada 2 s")
+        debe(len({motivos for _, _, motivos in imu[1:]}) <= 1, "lo que se tira es del arranque: ya no debe subir")
+        return malos
+
+    def rangos(self, nombre: str, salida: str) -> str:
+        """Lo raro del bloque del capítulo y de lo que salió, para decirlo ("" si nada)."""
+        b = self.bloque(nombre)
+        return "\n".join([*(f"  {self.rel}:{b.linea} el bloque '{nombre}': {m}" for m in self.raros(b.texto)),
+                          *(f"  en la salida real: {m}" for m in self.raros(salida))])
+
     def igual(self, que: str, nombre: str, salida: str) -> None:
         """La salida entera es el bloque, línea por línea."""
-        self.reporta(que, self.tapa(self.bloque(nombre).texto) == self.tapa(salida),
-                     f"  {self.rel}:{self.b[nombre].linea} el bloque '{nombre}' no es lo que salió", salida)
+        igual, raro = self.tapa(self.bloque(nombre).texto) == self.tapa(salida), self.rangos(nombre, salida)
+        self.reporta(que, igual and not raro,
+                     raro if igual else f"  {self.rel}:{self.b[nombre].linea} el bloque '{nombre}' no es lo que salió", salida)
 
-    def mismas(self, que: str, nombre: str, patron: str, salida: str, minimo: int = 1) -> list[str]:
+    def mismas(self, que: str, nombre: str, patron: str, salida: str, minimo: int = 1) -> None:
         """Las líneas de la salida con ese patrón (las que se repiten mientras corre) son, todas, las del bloque. En el
         bloque no puede haber otras, salvo las de agmen (que revisa compara)."""
         bloque = [t for t in self.bloque(nombre).lineas if t.strip() and not t.startswith("agmen ")]
         reales = [t for t in salida.splitlines() if re.search(patron, t)]
         ok = bool(bloque) and len(reales) >= minimo and {self.tapa(t) for t in bloque} == {self.tapa(t) for t in reales}
-        self.reporta(que, ok, f"  {self.rel}:{self.b[nombre].linea} el bloque '{nombre}': sus líneas con «{patron}» no son las "
-                              f"que salieron ({len(reales)}, y debían ser {minimo} o más)", salida)
-        return reales
+        raro = self.rangos(nombre, "\n".join(reales))
+        self.reporta(que, ok and not raro,
+                     raro if ok else f"  {self.rel}:{self.b[nombre].linea} el bloque '{nombre}': sus líneas con «{patron}» no son "
+                                     f"las que salieron ({len(reales)}, y debían ser {minimo} o más)", salida)
 
     def python(self, que: str, comando: str, env: dict, tope: float = 40) -> str:
         """`python ARCHIVO ARGS` del capítulo: su stdout. (Los avisos van en stderr: salen si algo falla.)"""
@@ -1183,12 +1231,6 @@ class Cap22(Capitulo):
         self.reporta("un marco con hold_ms (sección 9)", nuevo != toml and r is not None and r.returncode == 0
                      and "/correccion" in salida, "  agmen frame list no lo aceptó, o no lo muestra", salida)
 
-    def cajas(self, que: str, lineas: list[str]) -> None:
-        """Los números tapados de donde_caja: LATEST se pasa por lo que avanzó el robot, y este se acerca."""
-        n = [[float(x) for x in re.findall(r"x = (\d+\.\d{3}) m", t)] for t in lineas]
-        self.reporta(que, all(10.0 < x[1] <= 10.05 for x in n) and all(b[2] < a[2] < 10 for a, b in zip(n, n[1:])),
-                     "  LATEST debía salir entre 10.000 y 10.050, y la distancia al robot bajar en cada línea", "\n".join(lineas))
-
     def sin_simulacion(self) -> None:
         """Secciones 1 a 4: el robot corriendo, y en la otra terminal convertir.py y caja_lenta.py."""
         vistos: dict[str, str] = {}
@@ -1204,8 +1246,8 @@ class Cap22(Capitulo):
         b = self.bloque("ver-run")
         fijas = Bloque(b.nombre, b.linea, ["" if t.startswith("donde_caja") else t for t in b.lineas])
         self.compara("agmen run (sección 1)", fijas, salida)
-        self.cajas("... LATEST se equivoca y el robot se acerca (sección 1)",
-                   self.mismas("... la caja, siempre en x = 10.000 m de odom (sección 1)", "ver-run", "^donde_caja.* x = ", salida, 3))
+        self.mismas("... la caja, siempre en x = 10.000 m de odom, y el robot se acerca (sección 1)", "ver-run",
+                    "^donde_caja.* x = ", salida, 3)
         self.igual("convertir.py (sección 3)", "ver-convertir", vistos.get("convertir", ""))
         lenta, sin_grupo = vistos.get("lenta", ""), vistos.get("sin_grupo", "")
         self.mismas("caja_lenta.py (sección 4)", "ver-caja_lenta", ".", lenta, 4)
@@ -1216,9 +1258,7 @@ class Cap22(Capitulo):
     def simulacion(self) -> None:
         """Sección 4: la IMU con @frames.on."""
         salida = self.corre_robot(self.COMANDOS[3], lambda s: s.count("aceleración en odom") >= 3, 60)
-        lineas = self.mismas("imu_en_odom.py con --sim (sección 4)", "ver-imu", "aceleración en odom", salida, 3)
-        tirados = {t.split("tirados")[1] for t in lineas[1:]}
-        self.reporta("... lo que tiró es del arranque: ya no sube (sección 4)", len(tirados) == 1, "", "\n".join(lineas))
+        self.mismas("imu_en_odom.py con --sim: lo que tira es del arranque (sección 4)", "ver-imu", "aceleración en odom", salida, 3)
         self.mismas("... y avisa una vez (sección 4)", "ver-imu-aviso", r"^imu_en_odom.*TOO_OLD: ", salida)
 
     def compila(self) -> Path | None:
@@ -1299,10 +1339,13 @@ class Cap22(Capitulo):
         salida = self.corre_robot(self.COMANDOS[5], lambda s: "│ avanzo" in s, 40, otra_terminal)
         self.igual("preguntas.py con el robot corriendo (sección 5)", "ver-preguntas", vistos.get("preguntas", ""))
         desde = salida.find("agmen ", max(0, salida.find("panel web: stop") - 20))
-        despues = self.tapa(salida[desde:].split("deteniendo todos los nodos")[0])
+        crudo = salida[desde:].split("deteniendo todos los nodos")[0]
+        despues = self.tapa(crudo)
         b = self.bloque("ver-seguir")
         self.compara("■ y ▶ a odometria: el robot se detiene y vuelve a avanzar (sección 6)",
                      Bloque(b.nombre, b.linea, [self.tapa(t) for t in b.lineas]), despues)
+        raro = self.rangos("ver-seguir", crudo)
+        self.reporta("... unos 5 s después (sección 6)", not raro, raro, crudo)
         suyas = [[t for t in x.splitlines() if t.startswith("seguir │") and "■" not in t]
                  for x in (self.tapa(b.texto), despues)]
         self.reporta("... y seguir.py no dice nada más (sección 6)", suyas[0] == suyas[1], "", despues)

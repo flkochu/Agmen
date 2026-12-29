@@ -93,7 +93,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   cuenta (`frames.subscriptions()`) y se avisa una vez por motivo.
 - **`Frames.from_recording(rec)`**: las mismas consultas sobre una grabación, con todo su
   historial. Si el tiempo vuelve a empezar dentro de la grabación, pide decir qué tramo
-  (`segment=`).
+  (`segment=`). Si a la grabación le falta el final, avisa hasta qué hora se lee bien y contesta
+  solo con eso. Si la parte que necesita está dañada, no contesta con el resto: es un error que
+  dice hasta dónde se lee bien.
 - **Lo mismo en C++**: `<agmen/frames.hpp>`, con la biblioteca de CMake `agmen::frames`. Es
   aparte: solo la lleva el nodo que la pide. No trae `from_recording`.
 - **Lo mismo en JavaScript**: `frames.js`, que el panel sirve en `/frames.js`. El panel todavía
