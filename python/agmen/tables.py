@@ -621,9 +621,11 @@ class Bridge:
         return peer
 
     def start(self) -> None:
+        from ._tcp import bind_libre
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock.bind((hp.LOCALHOST, 0))   # `red`, `machine` y `addr` solo valen desde 127.0.0.1
+            sock = bind_libre(sock, hp.LOCALHOST)   # `red`, `machine` y `addr` solo valen desde 127.0.0.1
             sock.setblocking(False)
         except OSError:
             sock.close()

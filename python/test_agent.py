@@ -25,7 +25,6 @@ import hmac
 import io
 import json
 import os
-import random
 import re
 import secrets
 import shutil
@@ -52,6 +51,7 @@ from agmen.agent import (AgentError, AgentKeyError, Channel, ChannelClosed, Chan
 from agmen.joints import GAINS_MAX, parse_gains
 from agmen.machines import Place
 from agmen.run import ConfigError, load_config
+from puertos_prueba import puerto_libre
 
 
 
@@ -97,46 +97,12 @@ def ref_line(s: bytes, direction: str, n: int, body: str) -> bytes:
     return f"{n} {body} {ref_mac(s, f'{direction}|{n}|{body}').hex()}\n".encode("utf-8")
 
 
-_PUERTOS_DADOS: set[tuple[int, int]] = set()
-
-
-def _puerto_libre(tipo: int) -> int:
-    """Un puerto libre FUERA del rango efímero del sistema operativo.
-
-    Con bind(0) el sistema da un puerto efímero y, al soltarlo, cualquier conexión saliente (de esta prueba, de
-    un hilo que quedó de otra o de un subproceso) puede tomarlo como puerto de origen antes de que el agente haga
-    su bind: en el CI salió "Address already in use" en un `agmen agent` recién lanzado. Las conexiones salientes
-    nunca usan puertos por debajo del rango efímero (Linux 32768+, Windows y macOS 49152+), así que se elige uno
-    de ahí, se comprueba que se puede abrir y no se reparte dos veces en el mismo proceso."""
-    bajo = 32768
-    try:
-        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
-            bajo = int(f.read().split()[0])
-    except (OSError, ValueError, IndexError):
-        if os.name == "nt" or sys.platform == "darwin":
-            bajo = 49152
-    for _ in range(200):
-        puerto = random.randrange(12000, max(12001, bajo - 1))
-        if (tipo, puerto) in _PUERTOS_DADOS:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, tipo) as s:
-                s.bind(("127.0.0.1", puerto))
-        except OSError:
-            continue
-        _PUERTOS_DADOS.add((tipo, puerto))
-        return puerto
-    with socket.socket(socket.AF_INET, tipo) as s:       # sin hueco abajo: lo de siempre
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def free_tcp_port() -> int:
-    return _puerto_libre(socket.SOCK_STREAM)
+    return puerto_libre()
 
 
 def free_udp_port() -> int:
-    return _puerto_libre(socket.SOCK_DGRAM)
+    return puerto_libre()
 
 
 def source_ip_available(ip: str) -> bool:

@@ -1,0 +1,192 @@
+"""Ningún socket de Agmen se queda con el puerto del hub.
+
+Un socket que no pide puerto recibe uno de los que reparte el sistema. Si el del hub (AGMEN_HUB) es de esos y el hub
+todavía no abre, un nodo que arranca antes se lo quitaba: el hub ya no abría y el robot se quedaba sin topics (pasó en el
+CI con test_play: lo tomó el Subscriber del lector). El de fábrica, 7390, no es de esos en Linux, Windows ni macOS.
+"""
+
+import contextlib
+import io
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agmen import _backend, _tcp, hub, pubsub, wire
+from agmen import hubproto as hp
+from agmen.msgs import Imagen
+from agmen.mux import Mux, MuxInput
+from puertos_prueba import puerto_libre
+
+HERE = Path(__file__).resolve().parent
+
+
+class _Cae(socket.socket):
+    """Un socket al que el sistema le da el puerto del hub, si se puede, cuando no pide ninguno."""
+
+    def bind(self, addr):
+        if addr[1] == 0:
+            try:
+                super().bind((addr[0], _tcp.hub_port()))
+                return
+            except OSError:
+                pass                      # otro ya lo tiene: el sistema da otro
+        super().bind(addr)
+
+
+class TestPuro(unittest.TestCase):
+    def setUp(self):
+        self.puerto = puerto_libre()
+        for p in (mock.patch.dict(os.environ, {"AGMEN_HUB": f"127.0.0.1:{self.puerto}"}),
+                  mock.patch.object(wire, "udp_socket", lambda: _Cae(socket.AF_INET, socket.SOCK_DGRAM))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def libre(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", self.puerto))
+
+    def test_ninguno_lo_toma(self):
+        Imu = wire.ImuSample
+        casos = {
+            "Subscriber": lambda: pubsub._PureSubscriber(Imu, "/a"),
+            "Subscriber de un tipo grande": lambda: pubsub._PureSubscriber(Imagen, "/a"),
+            "Subscriber en una dirección :0": lambda: pubsub._PureSubscriber(Imu, "127.0.0.1:0"),
+            "Subscriber grande en una dirección :0": lambda: pubsub._PureSubscriber(Imagen, "127.0.0.1:0"),
+            "Publisher": lambda: pubsub._PurePublisher(Imu, "/a"),
+            "Publisher a una dirección": lambda: pubsub._PurePublisher(Imu, "127.0.0.1:9"),
+            "RawPublisher": lambda: pubsub.RawPublisher("/a"),
+            "RawSubscriber": lambda: pubsub.RawSubscriber("/a"),
+            "Mux a una dirección": lambda: Mux([MuxInput("x", "127.0.0.1:0", 1)], "127.0.0.1:9", hold_ms=300,
+                                               log=lambda _t: None),
+        }
+        for nombre, abre in casos.items():
+            with self.subTest(nombre), contextlib.redirect_stderr(io.StringIO()):
+                o = abre()
+                try:
+                    if nombre == "Publisher a una dirección":
+                        o.publish(Imu([0, 0, 0], [0, 0, 0]))
+                    self.libre()
+                finally:
+                    o.close()
+
+    def test_el_puerto_de_fabrica_no_se_reparte(self):
+        """Linux reparte de fábrica desde el 32768; Windows y macOS, desde el 49152."""
+        self.assertLess(int(hp.DEFAULT_HUB.rsplit(":", 1)[1]), 32768)
+
+    def test_direccion_que_no_se_entiende(self):
+        for v in ("127.0.0.1", "", "127.0.0.1:x"):
+            with self.subTest(v), mock.patch.dict(os.environ, {"AGMEN_HUB": v}):
+                self.assertEqual(_tcp.hub_port(), 0)
+
+
+class TestErrorDelHub(unittest.TestCase):
+    """El error de un hub que no abre dice quién tiene el puerto y qué hacer."""
+
+    def falla(self, addr: str) -> str:
+        with self.assertRaises(OSError) as e:
+            hub.Hub(addr, [], log=lambda _t: None)
+        return str(e.exception)
+
+    def test_lo_tiene_otro_programa(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))      # uno de los que reparte el sistema
+            texto = self.falla(f"127.0.0.1:{s.getsockname()[1]}")
+        self.assertIn("No es un agmen hub", texto)
+        self.assertIn("los que el sistema reparte a cualquier programa", texto)
+        self.assertIn(hp.DEFAULT_HUB, texto)
+        if sys.platform == "linux":
+            self.assertIn(f"lo tiene el proceso {os.getpid()} (", texto)
+
+    def test_fuera_de_los_que_se_reparten(self):
+        p = puerto_libre()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", p))
+            texto = self.falla(f"127.0.0.1:{p}")
+        self.assertIn("No es un agmen hub", texto)
+        self.assertNotIn("reparte", texto)
+
+    def test_ya_hay_un_hub(self):
+        import threading
+
+        h = hub.Hub(f"127.0.0.1:{puerto_libre()}", [], log=lambda _t: None)
+        stop = threading.Event()
+        t = threading.Thread(target=h.serve, args=(stop,), daemon=True)
+        t.start()
+        try:
+            self.assertIn("Ahí ya corre un agmen hub", self.falla(h.listen))
+        finally:
+            stop.set()
+            t.join(3)
+
+
+GUION = r"""
+import contextlib, io, os, socket, sys
+import agmen
+from agmen.msgs import Imagen
+from agmen.wire import ImuSample
+tomados = 0
+for i in range(30):
+    p = 40000 + i * 7 % 24
+    os.environ["AGMEN_HUB"] = f"127.0.0.1:{p}"
+    with contextlib.redirect_stderr(io.StringIO()):
+        abiertos = [agmen.Subscriber(ImuSample, "/a"), agmen.Publisher(ImuSample, "/a"), agmen.Subscriber(Imagen, "/b"),
+                    agmen.Publisher(Imagen, "/b"), agmen.Publisher(ImuSample, "127.0.0.1:9")]
+        abiertos[-1].publish(ImuSample([0, 0, 0], [0, 0, 0]))
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            tomados += 1
+        s.close()
+        for o in abiertos:
+            o.close()
+print("TOMADOS", tomados, flush=True)
+"""
+
+
+def _red_aparte():
+    """Lo que hay que poner delante de un comando para que corra en una red propia, o None."""
+    if sys.platform != "linux" or shutil.which("unshare") is None:
+        return None
+    formas = [["unshare", "-rn"], ["unshare", "-n"]]
+    if os.environ.get("CI") and shutil.which("sudo"):      # en el CI, como scripts/maquinas_smoke.py
+        formas.append(["sudo", "-n", "unshare", "-n"])
+    for f in formas:
+        r = subprocess.run([*f, "sh", "-c", "echo '40000 40023' > /proc/sys/net/ipv4/ip_local_port_range"],
+                           capture_output=True)
+        if r.returncode == 0:
+            return f
+    return None
+
+
+class TestConElSistemaDeVerdad(unittest.TestCase):
+    """Una red aparte en la que el sistema solo reparte 24 puertos, y el del hub es uno de ellos."""
+
+    def corre(self, backend: str) -> None:
+        antes = _red_aparte()
+        if antes is None:
+            self.skipTest("hace falta una red aparte (Linux con permiso para `unshare -n`)")
+        r = subprocess.run(
+            [*antes, "env", f"AGMEN_BACKEND={backend}", f"PYTHONPATH={HERE}", "PYTHONDONTWRITEBYTECODE=1", "sh", "-c",
+             'python="$1"; echo "40000 40023" > /proc/sys/net/ipv4/ip_local_port_range && '
+             '"$python" -c "import socket, fcntl, struct\n'
+             's = socket.socket(); r = struct.pack(\'16sh\', b\'lo\', 0x49)\n'
+             'fcntl.ioctl(s, 0x8914, r)" && exec "$python" -c "$2"', "sh", sys.executable, GUION],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.stdout.strip(), "TOMADOS 0", r.stderr[-2000:])
+
+    def test_puro(self):
+        self.corre("pure")
+
+    @unittest.skipUnless(_backend.NATIVE, "sin núcleo de C++ (AGMEN_BACKEND=pure o sin compilar)")
+    def test_nativo(self):
+        self.corre("native")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -21,6 +20,8 @@ for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 EXE = ".exe" if sys.platform == "win32" else ""
 BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build" / "bin"
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8"}
@@ -29,7 +30,7 @@ ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "ut
 def run_case(name, sender_cmd, expected, motor_args=()):
     """El motor C++ escucha 4 s; el emisor le manda `expected` comandos. Los dos por correr(): si alguno se cuelga,
     se dice y se mata su árbol, sin traceback."""
-    env = {**ENV, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}   # (si algo buscara un hub: el suyo)
+    env = {**ENV, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}   # (si algo buscara un hub: el suyo)
     motor: dict = {}
     tope = 30
     hilo = threading.Thread(target=lambda: motor.update(r=correr([str(BIN / f"tutorial_motor{EXE}"), "4",
@@ -350,12 +351,6 @@ def impreso_igual(real: str, comentario: str) -> bool:
     return bool(resto) and _VALOR.match(resto) is None
 
 
-def puerto_libre(tipo: int) -> int:
-    with socket.socket(socket.AF_INET, tipo) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def matar_arbol(proc: subprocess.Popen, salida: str = "") -> None:
     """Mata a `proc` y a sus hijos y nietos: su grupo de procesos (lo arrancó correr() en uno propio) y, como en
     Capitulo.agmen_run, los pid que salieron como "▶ iniciado (pid N)" (los nodos de un agmen run)."""
@@ -471,17 +466,17 @@ class Capitulo:
         panel: se le agrega al ARCHIVO de la carpeta, y en la salida se traduce de vuelta al del
         capítulo). `mientras(env)` corre con el robot vivo. Nunca deja procesos: si agmen run no se
         detiene, se matan él y sus nodos."""
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         toml = carpeta / archivo
         texto = toml.read_text(encoding="utf-8")
         if re.search(r"^\s*\[web\]", texto, re.M):
             self.reporta("el robot.toml del capítulo ya trae [web]: tutorial_check no sabe darle al panel un "
                          "[web] listen libre (ajusta Capitulo.agmen_run)", False, salida=texto)
             return ""
-        self.listen = f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"
+        self.listen = f"127.0.0.1:{puerto_libre()}"
         # (en la carpeta queda el archivo del capítulo: agmen run lo lee al arrancar, y luego se deja como estaba)
         toml.write_text(f'{texto.rstrip()}\n\n[web]\nlisten = "{self.listen}"\n', encoding="utf-8")
-        http = f"127.0.0.1:{puerto_libre(socket.SOCK_STREAM)}"
+        http = f"127.0.0.1:{puerto_libre()}"
         try:
             return self.agmen_vivo(["run", archivo, *args, "--no-browser", "--http", http], carpeta, env, listo, tope,
                                    mientras)
@@ -492,7 +487,8 @@ class Capitulo:
         """`agmen ARGS`, un comando que no termina solo: hasta `listo(salida)` (o el tope), y se detiene como Ctrl+C."""
         grupo = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
         proc = subprocess.Popen([sys.executable, "-m", "agmen", *args], cwd=carpeta, env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **grupo)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", **grupo)
         lineas: list[str] = []
 
         # Se lee mientras corre: si nadie lee, la tubería se llena y agmen run se traba.
@@ -621,7 +617,7 @@ class Cap19(Capitulo):
         (d / "robot_error.toml").write_text(
             robot.replace(lista, "[" + ", ".join(f'"{n}"' for n in repetida) + "]", 1), encoding="utf-8")
         # Con su propio hub en un puerto libre, como los demás: si por error arrancara, no toca el de nadie.
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         r, parcial = correr([sys.executable, "-m", "agmen", "run", "patas/robot_error.toml", "--no-web"], 60,
                             cwd=d.parent, env=env)
         if r is None:
@@ -638,7 +634,7 @@ class Cap19(Capitulo):
         """Corre un fragmento. None si se colgó (más de 60 s): ya se reportó FALLA y no quedó ningún proceso."""
         archivo = self.work / "fragmento.py"
         archivo.write_text(codigo, encoding="utf-8")
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         r, parcial = correr([sys.executable, str(archivo)], 60, cwd=self.work, env=env)
         if r is None:
             self.reporta(f"{que}: el fragmento se colgó (más de 60 s); lo maté a él y a sus hijos", False,
@@ -848,7 +844,7 @@ class Cap20(Capitulo):
             self.pregunta(env, vistos, "salida-echo-count", ["echo", "robot", "odom", "--count", "3"], 1)
 
         (self.work / self.ROBOT).write_text(self.robot, encoding="utf-8")
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         esperado = self.b["salida-publish"]
         salida = self.agmen_vivo(["frame", "publish", self.ROBOT], self.work, env, lambda s: not faltan(esperado, s), 20,
                                  sin_odom)
@@ -889,7 +885,7 @@ class Cap20(Capitulo):
         orden = "examples/tutorial/robot_orden.toml"
         (self.work / orden).write_text(self.con("nodo-odometria").replace('["rueda_izq", "rueda_der"]',
                                                                           '["rueda_der", "rueda_izq"]'), encoding="utf-8")
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         r, parcial = correr([sys.executable, "-m", "agmen", "run", orden, "--play", mcap, "--no-web"], 60, cwd=self.work,
                             env=env)
         self.compara("reproducir con las ruedas en otro orden: no arranca (sección 11)", self.b["salida-orden"],
@@ -937,7 +933,7 @@ def run_marcos() -> bool:
 
 
 def _cap3():
-    destino = f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"
+    destino = f"127.0.0.1:{puerto_libre()}"
     return ([sys.executable, str(ROOT / "examples" / "tutorial" / "cerebro.py"), "40", "--destino", destino], 40,
             ("--escuchar", destino))
 

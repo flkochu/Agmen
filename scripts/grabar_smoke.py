@@ -19,7 +19,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -33,21 +32,15 @@ for _stream in (sys.stdout, sys.stderr):
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 from agmen import _mcap, wire  # noqa: E402
 
 WORK = ROOT / "build" / "grabar_smoke"         # build/ no se sube al repositorio
 
 
-def libre(tipo) -> str:
-    """Una dirección local que nadie usa: así no choca con otro agmen ni con otra corrida de este script."""
-    with socket.socket(socket.AF_INET, tipo) as s:
-        s.bind(("127.0.0.1", 0))
-        return f"127.0.0.1:{s.getsockname()[1]}"
-
-
-URL = "http://" + libre(socket.SOCK_STREAM)
+URL = f"http://127.0.0.1:{puerto_libre()}"
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
-       "AGMEN_HUB": libre(socket.SOCK_DGRAM)}
+       "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
 results = []
 
 ROBOT = """\
@@ -153,7 +146,7 @@ def eco_line(out: str):
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
-    (WORK / "robot.toml").write_text(ROBOT.format(listen=libre(socket.SOCK_DGRAM)), encoding="utf-8")
+    (WORK / "robot.toml").write_text(ROBOT.format(listen=f"127.0.0.1:{puerto_libre()}"), encoding="utf-8")
     (WORK / "eco.py").write_text(ECO, encoding="utf-8")
     outs = []
 
