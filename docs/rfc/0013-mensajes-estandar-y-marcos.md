@@ -1025,6 +1025,23 @@ por no arrancar, y uno por no arrancar pero con una opción para seguir.
   todavía no se publica; no cambia cómo viajan, porque `:` ya iba sin `%XX`. Después de la
   0.15.0, un hub anterior los rechazaría.
 
+**Corregir desde `robot.toml` lo que trae el modelo (el mismo consejo, después de que una
+revisión halló marcos falsos sin aviso).**
+
+- **Una cámara del modelo sale con x al frente** (3 votos de 3), como las de `robot.toml`; su
+  `<nombre>_optical`, con z al frente, queda donde estaba. MuJoCo la mira hacia -z, así que
+  recalibrarla o colgarle otro óptico dejaba un marco mirando al piso. `camara` ya no lleva los
+  ejes de `cam_xmat`; `camara_optical` es `cam_xmat · diag(1, -1, -1)`.
+- **La raíz de un URDF con `parent` y sin `topic` queda fija, con un aviso** (3 de 3) que da
+  las dos salidas: agregar `topic`, o escribir `xyz = [0, 0, 0]` si está atornillada.
+- **Un `[[frame]]` con `joint` toma del modelo el `joint_type` que no escriba** (3 de 3), y el
+  `axis` si reemplaza al mismo marco que esa articulación mueve (2 de 3; el tercero lo pedía
+  siempre escrito). Con otro nombre se pide `axis`, porque se mide en los ejes del marco. Si
+  los escribe y contradicen al modelo es un error, salvo `override = true`, que avisa.
+- **Una articulación de `[[joints]]` que el modelo tiene y ya no mueve ningún marco es un
+  aviso** (2 de 3; el tercero pedía error sin `override`): dice cuál, qué `[[frame]]` la dejó
+  fuera y que ese marco no se entera si se mueve.
+
 **Foxglove (§3.10): detalles que votó el mismo consejo, 3 votos de 3 en todos.**
 
 - Los avisos salen una vez, en los logs del panel y en la lista de problemas de Foxglove;
