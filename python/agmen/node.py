@@ -333,10 +333,16 @@ class _PureNode:
         funciones lanza una excepción, el nodo se detiene y spin() la relanza.
 
         Un segundo Ctrl+C solo mata al nodo si llega al menos 1 s después del primero
-        (igual con SIGTERM y Ctrl+Break): así tu orden de detener los motores, que suele ir
-        después de spin(), siempre alcanza a salir. Por eso, si a spin() lo terminó una señal,
-        durante ese segundo su manejador sigue siendo el de Agmen; la primera que llegue
-        después repone el que había y se la entrega. Si pones el tuyo, se respeta."""
+        (igual con SIGTERM y Ctrl+Break; antes de ese segundo tampoco lo mata otra señal de
+        esas): así tu orden de detener los motores, que suele ir después de spin(), siempre
+        alcanza a salir. Por eso, si a spin() lo terminó una señal, durante ese segundo los
+        manejadores siguen siendo los de Agmen; después vuelven los que había. Si pones el
+        tuyo, se respeta.
+
+        En Python puro (sin el núcleo de C++), Ctrl+C no puede con un nodo que ya estaba
+        trabado dentro de una extensión de C cuando llegó el primero, ni con una extensión
+        que no suelta el GIL. Para esos, kill -9; o instala el núcleo nativo, que sí puede
+        (agmen version dice cuál usas)."""
         self._run(None)
 
     def spin_for(self, seconds: float) -> None:
@@ -685,10 +691,16 @@ class _NativeNode:
         funciones lanza una excepción, el nodo se detiene y spin() la relanza.
 
         Un segundo Ctrl+C solo mata al nodo si llega al menos 1 s después del primero
-        (igual con SIGTERM y Ctrl+Break): así tu orden de detener los motores, que suele ir
-        después de spin(), siempre alcanza a salir. Por eso, si a spin() lo terminó una señal,
-        durante ese segundo su manejador sigue siendo el de Agmen; la primera que llegue
-        después repone el que había y se la entrega. Si pones el tuyo, se respeta."""
+        (igual con SIGTERM y Ctrl+Break; antes de ese segundo tampoco lo mata otra señal de
+        esas): así tu orden de detener los motores, que suele ir después de spin(), siempre
+        alcanza a salir. Por eso, si a spin() lo terminó una señal, durante ese segundo los
+        manejadores siguen siendo los de Agmen; después vuelven los que había. Si pones el
+        tuyo, se respeta.
+
+        En Python puro (sin el núcleo de C++), Ctrl+C no puede con un nodo que ya estaba
+        trabado dentro de una extensión de C cuando llegó el primero, ni con una extensión
+        que no suelta el GIL. Para esos, kill -9; o instala el núcleo nativo, que sí puede
+        (agmen version dice cuál usas)."""
         self._run(None)
 
     def spin_for(self, seconds: float) -> None:

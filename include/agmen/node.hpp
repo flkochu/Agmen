@@ -269,12 +269,13 @@ public:
     /// vuelve a lanzar.
     ///
     /// Un segundo Ctrl+C solo mata al proceso si llega al menos 1 s después del
-    /// primero (igual con SIGTERM y Ctrl+Break): así tu orden de detener los
-    /// motores, que suele ir después de spin(), siempre alcanza a salir. Por eso,
-    /// si a spin() lo terminó una señal, durante ese segundo su manejador sigue
-    /// siendo el de Agmen; la primera que llegue después repone el que había y se
-    /// la entrega. No usa hilos ni al Node (puedes destruirlo). Si pones tu propio
-    /// manejador, se respeta. Terminado de otra forma, spin() deja todo repuesto.
+    /// primero (igual con SIGTERM y Ctrl+Break; antes de ese segundo tampoco lo
+    /// mata otra señal de esas): así tu orden de detener los motores, que suele
+    /// ir después de spin(), siempre alcanza a salir. Por eso, si a spin() lo
+    /// terminó una señal, los manejadores siguen siendo los de Agmen; la primera
+    /// que llegue pasado el segundo repone el que había y se la entrega. No usa
+    /// hilos ni al Node (puedes destruirlo). Si pones tu propio manejador, se
+    /// respeta. Terminado de otra forma, spin() deja todo repuesto.
     void spin();
 
     /// Como spin(), pero solo durante `duration` (pruebas, demos).

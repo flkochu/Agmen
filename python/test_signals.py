@@ -94,6 +94,7 @@ class Hijos:
 
     def __init__(self) -> None:
         self._mios: list[subprocess.Popen] = []
+        self.diario: list[str] = []     # a qué hora salió cada señal, para cuando una prueba falla
 
     def agrega(self, p: subprocess.Popen) -> subprocess.Popen:
         self._mios.append(p)
@@ -117,6 +118,7 @@ class Hijos:
         por_que = self.por_que_no(p)
         if por_que:
             raise AssertionError(f"no mandé {senal!r} al pid {p.pid}: {por_que}")
+        self.diario.append(f"[diario] {time.monotonic():.3f} la prueba manda {senal!r} al pid {p.pid}")
         _enviar(p, senal)
 
     def mata(self, p) -> None:
@@ -332,7 +334,7 @@ class TestSinCandados(Base):
 # Un nodo que cierra de varias formas (sys.argv[1]). Dice "listo" ya girando, "orden" al empezar a detener y "detenido"
 # al terminar.
 SEGUNDA = """
-import ctypes, faulthandler, os, signal, subprocess, sys, threading, time
+import _thread, ctypes, faulthandler, os, signal, subprocess, sys, threading, time
 faulthandler.dump_traceback_later(50, exit=True)
 import agmen
 from agmen import clock
@@ -341,6 +343,47 @@ SENAL = signal.SIGBREAK if os.name == "nt" else signal.SIGINT
 
 def di(que):
     print(que, flush=True)
+
+# El diario: qué acción tiene el sistema para la señal y cuándo la atiende Python. Solo se ve si la prueba falla.
+def anota(que):
+    os.write(2, f"[diario] {time.monotonic():.3f} {que}\\n".encode())
+
+def accion():
+    if os.name == "nt":
+        antes = _crt.signal(int(SENAL), 2)          # SIG_GET: solo pregunta
+        return {None: "la de siempre", 1: "ignorar"}.get(antes, "un manejador")
+    try:
+        with open("/proc/self/status") as f:
+            de = {k: int(v, 16) >> (SENAL - 1) & 1 for k, v in (l.split(":") for l in f if l.startswith("SigI")
+                                                               or l.startswith("SigC"))}
+    except OSError:
+        return "no se puede saber"
+    return "ignorar" if de["SigIgn"] else "un manejador" if de["SigCgt"] else "la de siempre"
+
+def vigila():
+    antes = None
+    while True:
+        ahora = accion()
+        if ahora != antes:
+            anota(f"en el sistema, la acción de {SENAL!r} es: {ahora}")
+            antes = ahora
+        time.sleep(0.02)
+
+if os.name == "nt":
+    _crt = ctypes.CDLL("ucrtbase")
+    _crt.signal.argtypes, _crt.signal.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_void_p
+_thread.start_new_thread(vigila, ())
+from agmen import _signals
+_atiende = _signals.SpinSignals._on_signal
+def _on_signal(self, s, f):
+    anota(f"Python atiende {s}: girando={self._spinning} cumplido={self._expired} getsignal={signal.getsignal(s)!r}")
+    _atiende(self, s, f)
+_signals.SpinSignals._on_signal = _on_signal
+
+def descansa(s):                   # en pausas cortas: en Windows, time.sleep() no despierta con Ctrl+Break
+    fin = time.monotonic() + s
+    while time.monotonic() < fin:
+        time.sleep(0.01)
 
 def en_c(biblioteca):              # una llamada de C que no vuelve, aunque lleguen señales
     if os.name == "nt":
@@ -397,7 +440,82 @@ CASOS_SEGUNDA = {
         """,
     # Retiene el GIL cuando ya pasó 1 s de la primera señal: para entonces el sistema ya tiene la acción por defecto.
     "tarde": """
-        gira(nodo, lambda: (time.sleep(3), trabado()))
+        gira(nodo, lambda: (descansa(3), trabado()))
+        """,
+    # Se traba en C después de atender la primera señal.
+    "pronto": """
+        gira(nodo, lambda: (descansa(0.5), trabado()))
+        """,
+    # Una función del nodo usa asyncio con señales: cambia set_wakeup_fd y lo deja en -1.
+    "asyncio": """
+        import asyncio
+        async def algo():
+            if hasattr(signal, "SIGUSR1"):
+                asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, lambda: None)
+        nodo.every(0.005, lambda: (asyncio.run(algo()), di("listo"), descansa(0.5), trabado()))
+        nodo.spin()
+        """,
+    # Pasado el segundo, la tabla de Python dice lo mismo que antes de spin(), y asyncio.run() atiende Ctrl+C.
+    "tabla": """
+        import asyncio
+        gira(nodo)
+        time.sleep(1.1)
+        fin = time.monotonic() + 20
+        while signal.getsignal(signal.SIGINT) is not signal.default_int_handler and time.monotonic() < fin:
+            time.sleep(0.01)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, signal.getsignal(signal.SIGINT)
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        assert threading.active_count() == 1, threading.enumerate()
+        cancelada = []
+        async def espera():
+            try:
+                di("orden")
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelada.append(1)
+                raise
+        try:
+            asyncio.run(espera())
+        except KeyboardInterrupt:
+            pass
+        assert cancelada
+        di("detenido")
+        """,
+    # Otro spin() antes de que se cumpla el segundo del primero: tiene su propio segundo.
+    "dos_pegados": """
+        gira(nodo)
+        time.sleep(0.7)
+        gira(agmen.Node("otra"))
+        di("orden")
+        time.sleep(1.5)
+        di("detenido")
+        """,
+    # La orden de detener pasa 1.5 s en una llamada de C que no despierta con señales (en Windows, cualquier pausa con
+    # Ctrl+Break): Python atiende la segunda ya cumplido el segundo, pero llegó antes.
+    "orden_en_c": """
+        gira(nodo)
+        di("orden")
+        if os.name == "nt":
+            ctypes.WinDLL("kernel32").Sleep(1500)
+        else:
+            c, candado = ctypes.CDLL(None), ctypes.create_string_buffer(256)
+            c.pthread_mutex_lock(candado)
+            t = time.time() + 1.5
+            c.pthread_mutex_timedlock(candado, (ctypes.c_long * 2)(int(t), int(t % 1 * 1e9)))
+        di("detenido")
+        """,
+    # Un spin() dentro de otro. En Python puro cada señal cierra uno: la segunda es para el de afuera.
+    "anidado": """
+        otro, veces = agmen.Node("adentro"), []
+        otro.every(0.005, lambda: veces or (veces.append(1), di("listo")))
+        def paso():
+            if not veces:
+                otro.spin()
+                di("orden")
+        nodo.every(0.005, paso)
+        nodo.spin()
+        time.sleep(1.5)
+        di("detenido")
         """,
     "despues": """
         gira(nodo)
@@ -517,9 +635,17 @@ class SegundaSenal:
             salida, error = p.communicate(timeout=40)
         except subprocess.TimeoutExpired:
             self.hijos.manda(p, Hijos.MATAR)
-            self.fail(f"no terminó:\n{p.communicate()}")
-        self.assertEqual((p.returncode, "detenido" in salida, "NO:" in salida), (codigo, detenido, False), salida + error)
+            salida, error = p.communicate()
+            self.fail(f"no terminó:\n{self.diario(salida, error)}")
+        self.assertEqual((p.returncode, "detenido" in salida, "NO:" in salida), (codigo, detenido, False),
+                         f"con código {p.returncode} a las {time.monotonic():.3f}\n{self.diario(salida, error)}")
         return error
+
+    def diario(self, salida: str, error: str) -> str:
+        """Lo que mandó la prueba y lo que vio el nodo, en orden (el reloj monotónico es el mismo en los dos)."""
+        lineas = error.splitlines()
+        return "\n".join([salida, *(li for li in lineas if not li.startswith("[diario]")),
+                          *sorted(self.hijos.diario + [li for li in lineas if li.startswith("[diario]")])])
 
     def dos_seguidas(self, caso: str, espera: float) -> None:
         for _ in range(20):
@@ -536,21 +662,22 @@ class SegundaSenal:
             self.hijos.mata(p)
         self.fail("la máquina está demasiado cargada para mandar las señales a tiempo")
 
-    def trabado(self, caso: str) -> str:
+    def trabado(self, caso: str, senal=None) -> str:
         """No muere antes de 1 s; después, con UNA señal."""
+        senal = senal or self.SENAL
         p = self.lanza(caso)
         self.dice(p, "listo")
         time.sleep(0.05)
-        self.hijos.manda(p, self.SENAL)
+        self.hijos.manda(p, senal)
         if "despues" in caso:
             self.dice(p, "orden")
         else:
             time.sleep(0.05)
-            self.hijos.manda(p, self.SENAL)
+            self.hijos.manda(p, senal)
         time.sleep(1.1)
         self.assertIsNone(p.poll(), "murió antes de tiempo")
-        self.hijos.manda(p, self.SENAL)
-        return self.termina(p, self.MUERTO, False)
+        self.hijos.manda(p, senal)
+        return self.termina(p, self.MUERTO if senal == self.SENAL else -senal, False)
 
     def test_dos_antes_de_un_segundo_cierran_en_orden(self):
         for caso in ("rapido", "finally", "dentro"):
@@ -558,15 +685,46 @@ class SegundaSenal:
                 with self.subTest(caso=caso, espera=espera):
                     self.dos_seguidas(caso, espera)
 
+    def test_tres_antes_de_un_segundo(self):
+        for caso in ("rapido", "dentro"):
+            with self.subTest(caso=caso):
+                p = self.lanza(caso)
+                self.dice(p, "listo")
+                for _ in range(3):
+                    self.hijos.manda(p, self.SENAL)
+                    time.sleep(0.1)
+                self.termina(p, 0, True)
+
+    def test_la_segunda_se_cuenta_cuando_llega_y_no_cuando_se_atiende(self):
+        # Con SIGINT, en Python puro, KeyboardInterrupt sí corta la orden (ver los límites en SpinSignals).
+        una = signal.SIGTERM if os.name == "posix" else self.SENAL
+        p = self.lanza("orden_en_c")
+        self.dice(p, "listo")
+        self.hijos.manda(p, una)
+        self.dice(p, "orden")
+        time.sleep(0.5)
+        self.hijos.manda(p, una)
+        self.termina(p, 0, True)
+
     def test_reloj_de_simulacion_en_pausa(self):
         """El segundo se mide con el reloj monotónico, no con el de Agmen."""
         self.dos_seguidas("pausa", 0.05)
         self.trabado("pausa_despues")
 
     def test_trabado_muere_con_una_sola(self):
-        for caso in ("trabado", "trabado_c"):
+        for caso in ("trabado", "pronto_c"):
             with self.subTest(caso=caso):
                 self.trabado(caso)
+
+    def test_trabado_en_c_desde_antes_de_la_primera(self):
+        if self.NUCLEO == "pure":
+            self.skipTest("en Python puro el manejador no corre si el nodo ya estaba trabado en C (ver SpinSignals)")
+        self.trabado("trabado_c")
+
+    def test_trabado_tras_usar_asyncio(self):
+        if self.NUCLEO == "native":
+            self.skipTest("en el nativo, asyncio.run() en una función del nodo quita el SIGINT de Agmen (pendiente)")
+        self.trabado("asyncio_c")
 
     def test_trabado_en_c_sin_soltar_el_gil(self):
         if self.NUCLEO == "pure":
@@ -589,25 +747,121 @@ class SegundaSenal:
                 if os.name != "nt":      # Ctrl+Break no lanza KeyboardInterrupt
                     self.assertIn("KeyboardInterrupt", error)
 
+    def test_dos_spin_pegados(self):
+        p = self.lanza("dos_pegados")
+        for que in ("listo", "listo", "orden"):
+            self.dice(p, que)
+            if que == "orden":
+                time.sleep(0.5)     # ya pasó 1 s de la primera, pero no de la que cerró este spin()
+            self.hijos.manda(p, self.SENAL)
+        self.termina(p, 0, True)
+
+    @unittest.skipUnless(os.name == "posix", "SIGINT a otro proceso: solo POSIX")
+    def test_un_spin_dentro_de_otro(self):
+        p = self.lanza("anidado")
+        self.dice(p, "listo")
+        self.hijos.manda(p, signal.SIGINT)
+        self.dice(p, "orden")
+        self.hijos.manda(p, signal.SIGINT)
+        self.termina(p, 0, True)
+
+    def test_trabado_en_c_en_la_orden_de_detener(self):
+        """Tras cerrar por SIGTERM (Ctrl+Break en Windows), que no lanza nada en Python: mata el sistema."""
+        self.trabado("despues_c", None if os.name == "nt" else signal.SIGTERM)
+
     @unittest.skipUnless(os.name == "posix", "SIGTERM a otro proceso: solo POSIX (en Windows lo mata sin avisar)")
-    def test_sigterm_tras_ctrl_c_no_es_mas_debil(self):
-        with self.subTest("a media orden de detener: mata, como siempre"):
-            p = self.lanza("rapido")
+    def test_dos_senales_distintas(self):
+        INT, TERM = signal.SIGINT, signal.SIGTERM
+        for una, otra in ((INT, TERM), (TERM, INT)):
+            with self.subTest("antes de 1 s, a media orden de detener: no la cortan", una=una.name):
+                p = self.lanza("rapido")
+                self.dice(p, "listo")
+                self.hijos.manda(p, una)
+                self.dice(p, "orden")
+                time.sleep(0.2)
+                self.hijos.manda(p, otra)
+                self.termina(p, 0, True)
+        with self.subTest("después de 1 s, a media orden: mata"):
+            p = self.lanza("despues")
             self.dice(p, "listo")
-            self.hijos.manda(p, signal.SIGINT)
+            self.hijos.manda(p, INT)
             self.dice(p, "orden")
-            self.hijos.manda(p, signal.SIGTERM)
-            self.termina(p, -signal.SIGTERM, False)
-        with self.subTest("trabado en spin(): la primera pide cerrar y la segunda mata"):
-            p = self.lanza("trabado_c")
-            self.dice(p, "listo")
-            self.hijos.manda(p, signal.SIGINT)
             time.sleep(1.2)
-            self.hijos.manda(p, signal.SIGTERM)
+            self.hijos.manda(p, TERM)
+            self.termina(p, -TERM, False)
+        with self.subTest("después de 1 s, trabado en spin(): la primera pide cerrar y la segunda mata"):
+            p = self.lanza("trabado")
+            self.dice(p, "listo")
+            time.sleep(0.05)
+            self.hijos.manda(p, INT)
+            time.sleep(1.2)
+            self.hijos.manda(p, TERM)
             time.sleep(0.3)
             self.assertIsNone(p.poll())
-            self.hijos.manda(p, signal.SIGTERM)
-            self.termina(p, -signal.SIGTERM, False)
+            self.hijos.manda(p, TERM)
+            self.termina(p, -TERM, False)
+
+    @unittest.skipUnless(os.name == "posix", "SIGINT a otro proceso: solo POSIX")
+    def test_la_tabla_de_python_queda_como_estaba(self):
+        p = self.lanza("tabla")
+        self.dice(p, "listo")
+        self.hijos.manda(p, signal.SIGINT)
+        self.dice(p, "orden")
+        time.sleep(0.3)
+        self.hijos.manda(p, signal.SIGINT)
+        self.termina(p, 0, True)
+
+    def agmen_run(self, nodo: str, senal) -> str:
+        """Corre `nodo` con agmen run, le manda `senal` a agmen run cuando el nodo dice "listo", y regresa la salida."""
+        (self.dir / "nodo.py").write_text(textwrap.dedent(nodo), encoding="utf-8")
+        (self.dir / "robot.toml").write_text(
+            '[robot]\nname = "r"\n\n[[node]]\nname = "a"\ncmd = "python nodo.py"\n\n'
+            '[hub]\nenabled = false\n\n[web]\nenabled = false\n', encoding="utf-8")
+        como = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                else {"start_new_session": True})
+        p = self.hijos.agrega(subprocess.Popen(
+            [sys.executable, "-m", "agmen", "run", "robot.toml"], cwd=self.dir, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", **como,
+            env=entorno(AGMEN_HUB="127.0.0.1:9", AGMEN_BACKEND=self.NUCLEO)))
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(self.hijos.mata, p)
+        salida = ""
+        while "listo\n" not in salida:
+            linea = p.stdout.readline()
+            self.assertTrue(linea, salida)
+            salida += linea
+        self.hijos.manda(p, senal)
+        salida += p.communicate(timeout=40)[0]
+        self.assertEqual(p.returncode, 0, salida)
+        return salida
+
+    def test_agmen_run_espera_a_un_nodo_lento(self):
+        """agmen run manda SIGINT, a los 3 s SIGTERM y a los 5 s SIGKILL: un nodo que tarda 4.3 s alcanza a cerrar."""
+        if os.name == "nt":
+            self.skipTest("en Windows, a los 3 s agmen run termina el proceso: no hay SIGTERM")
+        salida = self.agmen_run("""
+            import time, agmen
+            nodo = agmen.Node("lento")
+            nodo.every(0.01, lambda: (print("listo", flush=True), time.sleep(4.3)))
+            nodo.spin()
+            print("motores en cero", flush=True)
+        """, signal.SIGINT)
+        self.assertIn("motores en cero", salida)
+
+    @unittest.skipUnless(os.name == "posix", "systemd: solo Linux")
+    def test_systemd_manda_sigterm_a_todos(self):
+        """KillMode normal: SIGTERM a agmen run y también al nodo, que además recibe el SIGINT de agmen run. (El nodo se
+        manda el suyo: estas pruebas no le mandan señales a un nieto.)"""
+        salida = self.agmen_run("""
+            import signal, time, agmen
+            nodo = agmen.Node("servicio")
+            nodo.every(0.3, lambda: signal.raise_signal(signal.SIGTERM))
+            nodo.spin()
+            print("listo", flush=True)
+            time.sleep(1.5)
+            print("motores en cero", flush=True)
+        """, signal.SIGTERM)
+        self.assertIn("motores en cero", salida)
 
     @unittest.skipUnless(shutil.which("timeout") and os.name == "posix", "no hay `timeout`")
     def test_timeout_s_int(self):
@@ -646,6 +900,59 @@ class SegundaSenal:
         self.termina(p, 0, True)
         p = self.lanza("hijo_girando")
         self.termina(p, 0, True)
+
+    def test_el_plazo_se_cumple_justo_al_terminar_spin(self):
+        """spin() y el hilo del plazo tocan los mismos manejadores: caiga como caiga, al final está todo como antes, en
+        la tabla de Python y en el sistema."""
+        if self.NUCLEO == "native":
+            self.skipTest("el nativo no usa un hilo para el plazo")
+        self.bien(self.corre(textwrap.dedent("""
+            import random, signal, time, agmen
+            from agmen import _signals
+            _signals.GRACE_S = 0.03
+            mias = []
+            signal.signal(signal.SIGTERM, lambda s, f: mias.append(s))
+            nodo, fin = agmen.Node("prueba"), [0.0]
+            def paso():
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(fin[0])
+            nodo.every(0.001, paso)
+            for i in range(150):
+                fin[0] = random.uniform(0.027, 0.033)
+                nodo.spin()
+                limite = time.monotonic() + 10      # si spin() terminó antes que el plazo, falta que se cumpla
+                while signal.getsignal(signal.SIGINT) is not signal.default_int_handler and time.monotonic() < limite:
+                    time.sleep(0.001)
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, i
+                signal.raise_signal(signal.SIGTERM)
+                assert len(mias) == i + 1, i
+                try:
+                    signal.raise_signal(signal.SIGINT)
+                    raise SystemExit("no llegó KeyboardInterrupt")
+                except KeyboardInterrupt:
+                    pass
+        """), AGMEN_HUB="127.0.0.1:9", AGMEN_BACKEND="pure"))
+
+    def test_un_manejador_puesto_justo_al_cumplirse_el_plazo_no_se_pisa(self):
+        if self.NUCLEO == "native":
+            self.skipTest("el nativo no usa un hilo para el plazo")
+        self.bien(self.corre(textwrap.dedent("""
+            import signal
+            from types import SimpleNamespace
+            from agmen import _signals
+            mias, s = [], _signals.SpinSignals(_signals.StopEvent())
+            s.install()
+            real = _signals._c.signal
+            def signal_c(sig, accion):              # entre mirar cuál está y cambiarlo, el programa pone el suyo
+                if not mias:
+                    mias.append(0)
+                    signal.signal(sig, lambda n, f: mias.append(n))
+                return real(sig, accion)
+            _signals._c = SimpleNamespace(signal=signal_c)
+            s._default(signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
+            assert mias == [0, signal.SIGTERM], mias
+        """), AGMEN_BACKEND="pure"))
 
     def test_sin_senales_todo_queda_repuesto(self):
         """Ni manejadores, ni hilos, ni set_wakeup_fd: después de cada spin_for(), y desde otro hilo."""

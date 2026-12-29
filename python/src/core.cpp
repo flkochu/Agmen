@@ -111,8 +111,8 @@ PyObject* g_hub_rejected = nullptr;   // wire.HubRejected (una WireError): el hu
 //     mutex de C++ (Fanout::mu_, src/pubsub.cpp: el aviso se emite con mu_
 //     tomado): un pub.close() posterior desde otro atexit esperaría sin límite.
 //   - Un hilo detenido dentro de una función de un Node deja puesto su
-//     SignalScope (src/node.cpp): si además la salida se cuelga, Ctrl+C o kill
-//     no la terminan.
+//     SignalScope (src/node.cpp): si además la salida se cuelga, el primer Ctrl+C
+//     (o kill) no la termina; repetido 1 s después del primero, sí.
 //   - Con un spin() girando, el primer Ctrl+C lo atiende el manejador de agmen
 //     y Python no lo ve: el cierre no se acorta (espera su límite y sale).
 //

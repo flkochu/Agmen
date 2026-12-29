@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "agmen/clock.hpp"
 #include "agmen/node.hpp"
@@ -123,12 +124,12 @@ int caso(const std::string& c) {
         di("detenido");
         return 0;
     }
-    if (c == "dentro" || c == "trabado") {   // las señales llegan con una función del nodo corriendo
+    if (c == "dentro" || c == "trabado" || c == "lento") {   // las señales llegan con una función del nodo corriendo
         agmen::Node node("senales");
         node.every(5ms, [&] {
             di("listo");
             if (c == "trabado") trabado();
-            duerme(1500ms);
+            duerme(c == "lento" ? 4300ms : 1500ms);
         });
         node.spin();
         di("orden");
@@ -405,13 +406,33 @@ void en_posix() {
     trabado_muere("despues", SIGINT);
     trabado_muere("pausa_despues", SIGINT);
 
-    {   // SIGTERM a media orden de detener, tras un Ctrl+C: mata, como siempre
-        Hijo h(g_yo, "rapido");
+    for (const auto& [una, otra] : {std::pair{SIGINT, SIGTERM}, std::pair{SIGTERM, SIGINT}}) {
+        {   // dos distintas antes de 1 s (systemd y agmen run): tampoco cortan la orden de detener
+            Hijo h(g_yo, "rapido");
+            CHECK(h.dice("listo"));
+            h.manda(una);
+            CHECK(h.dice("orden"));
+            std::this_thread::sleep_for(200ms);
+            h.manda(otra);
+            resultado("dos señales distintas a 0.2 s", h.termina(), 0, h, true);
+        }
+        {   // pasado 1 s, a media orden, una distinta mata, como siempre
+            Hijo h(g_yo, "despues");
+            CHECK(h.dice("listo"));
+            h.manda(una);
+            CHECK(h.dice("orden"));
+            std::this_thread::sleep_for(1100ms);
+            h.manda(otra);
+            resultado("una distinta a 1.1 s, a media orden", h.termina(), -otra, h, false);
+        }
+    }
+    {   // lo que hace agmen run: SIGINT, y SIGTERM a los 3 s. Un nodo que tarda 4.3 s alcanza a cerrar.
+        Hijo h(g_yo, "lento");
         CHECK(h.dice("listo"));
         h.manda(SIGINT);
-        CHECK(h.dice("orden"));
+        std::this_thread::sleep_for(3s);
         h.manda(SIGTERM);
-        resultado("SIGTERM a media orden de detener", h.termina(), -SIGTERM, h, false);
+        resultado("SIGTERM 3 s después, con un nodo lento", h.termina(), 0, h, true);
     }
     {   // y con el nodo trabado dentro de spin(): la primera pide cerrar; ya pasado 1 s del Ctrl+C, la segunda mata
         Hijo h(g_yo, "trabado");

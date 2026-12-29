@@ -158,15 +158,17 @@ std::string format_ms(std::int64_t ns) {
 }
 
 // ---- señales: Ctrl+C, agmen run (SIGINT / CTRL_BREAK), kill (SIGTERM) ----
-// La primera señal pide cerrar. La misma otra vez, antes de kGraceNs desde la primera, se ignora: dos Ctrl+C
-// casi juntos (o `timeout -s INT`, que manda uno al proceso y otro a su grupo) no deben saltarse la orden de
-// detener los motores. Desde kGraceNs después, una sola mata al proceso, aunque el nodo esté trabado: lo decide
-// el propio manejador, que no necesita que ningún hilo del nodo avance.
+// La primera señal pide cerrar. Cualquier otra antes de kGraceNs desde la primera, la misma o distinta, se
+// ignora: dos Ctrl+C casi juntos (o `timeout -s INT`, que manda uno al proceso y otro a su grupo; o systemd, que
+// manda SIGTERM a todos mientras agmen run manda SIGINT) no deben saltarse la orden de detener los motores. Desde
+// kGraceNs después, la misma señal mata al proceso con una sola, aunque el nodo esté trabado: lo decide el propio
+// manejador, que no necesita que ningún hilo del nodo avance. La primera de otra distinta, con spin() girando,
+// solo pide cerrar: agmen run manda SIGTERM a los 3 s de SIGINT, y un nodo lento todavía puede cerrar bien.
 //
 // Esa orden suele ir después de spin(), y spin() vuelve en milisegundos. Por eso, si lo terminó una señal hace
-// menos de kGraceNs, el manejador de esa señal se queda puesto: ignora las repetidas hasta que se cumple el
-// plazo, y la primera de después repone el manejador anterior y se la entrega. Sin hilos ni temporizadores, y
-// solo con estas variables globales: sirve aunque el Node ya se haya destruido. Lo demás queda repuesto al volver.
+// menos de kGraceNs, los manejadores se quedan puestos: ignoran todas hasta que se cumple el plazo, y la primera
+// de después repone el manejador anterior y se la entrega. Sin hilos ni temporizadores, y solo con estas
+// variables globales: sirve aunque el Node ya se haya destruido. Si no, todo queda repuesto al volver.
 //
 // Espejo de python/agmen/_signals.py (SpinSignals).
 constexpr std::int64_t kGraceNs = kSec;
@@ -192,6 +194,12 @@ std::size_t signal_index(int sig) {
 
 extern "C" void on_signal(int sig);
 
+// Los spin() que empiezan y terminan, de uno en uno. En POSIX el manejador nunca lo toma.
+std::mutex& scope_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 // Lo que cambia entre sistemas. De lo que llama el manejador, todo es seguro en señales.
 #ifdef _WIN32
 
@@ -209,10 +217,11 @@ void install(std::size_t i) {
 
 void keep(std::size_t) {}   // ya está puesto
 
-// Repone el anterior. Si el programa ya puso otro, se respeta (y regresa false).
+// Repone el anterior. Si el programa ya puso otro, se respeta (y regresa false). SIG_DFL cuenta como nuestro: lo
+// pone el sistema al entrar una señal, antes de llamar a on_signal, que puede no haber corrido todavía.
 bool restore(std::size_t i) {
     const Disposition cur = std::signal(kSignals[i], g_old[i]);
-    if (cur == on_signal || cur == SIG_ERR) return true;
+    if (cur == on_signal || cur == SIG_DFL || cur == SIG_ERR) return true;
     std::signal(kSignals[i], cur);
     return false;
 }
@@ -223,6 +232,21 @@ void default_action(int sig) {
     if (sig != SIGTERM) ExitProcess(STATUS_CONTROL_C_EXIT);
     std::signal(sig, SIG_DFL);
     std::raise(sig);
+}
+
+// Al entrar al manejador, que corre en otro hilo (o en el de raise(), que nunca tiene el candado). El sistema ya
+// repuso SIG_DFL: hay que volver a poner el nuestro, salvo que nos haya llamado un manejador del programa.
+void reinstall(std::size_t i, std::int64_t now) {
+    const std::lock_guard lock(scope_mutex());
+    // La señal entró con spin() girando, pero spin() terminó (por stop(), p. ej.) antes de llegar aquí, y ya repuso
+    // el anterior. Cuenta como la primera: si no, el nuestro se quedaría puesto ignorando todas las que sigan.
+    const bool late = g_spins.load() == 0 && g_first_ns.load() == 0;
+    const Disposition cur = std::signal(kSignals[i], on_signal);
+    if (cur != SIG_DFL && cur != on_signal && cur != SIG_ERR && !(late && cur == g_old[i])) {
+        std::signal(kSignals[i], cur);
+    } else if (late) {
+        g_first_ns.store(now);
+    }
 }
 
 void hand_over(std::size_t i) {
@@ -297,15 +321,12 @@ void hand_over(std::size_t i) {
 #endif
 
 extern "C" void on_signal(int sig) {
-#ifdef _WIN32
-    // El sistema repuso SIG_DFL antes de llamar aquí (en otro hilo): lo primero es volver a poner el nuestro,
-    // salvo que nos haya llamado un manejador del programa que ya se puso a sí mismo.
-    const Disposition cur = std::signal(sig, on_signal);
-    if (cur != SIG_DFL && cur != on_signal && cur != SIG_ERR) std::signal(sig, cur);
-#endif
     const int saved_errno = errno;
     const std::size_t i = signal_index(sig);
     const std::int64_t now = signal_now_ns();
+#ifdef _WIN32
+    reinstall(i, now);
+#endif
     if (g_spins.load() == 0) {
         // spin() ya terminó. Un hijo de fork() no es el nodo: para él no hay plazo.
         const std::int64_t first = g_first_ns.load();
@@ -329,7 +350,7 @@ extern "C" void on_signal(int sig) {
 // primero que empieza pone los manejadores y el último que termina los repone.
 struct SignalScope {
     SignalScope() {
-        const std::lock_guard lock(mutex());
+        const std::lock_guard lock(scope_mutex());
 #ifndef _WIN32
         if (forked()) {   // en un hijo de fork(), los spin() del padre no corren
             g_spins.store(0);
@@ -347,7 +368,7 @@ struct SignalScope {
         }
     }
     ~SignalScope() {
-        const std::lock_guard lock(mutex());
+        const std::lock_guard lock(scope_mutex());
         if (g_spins.load() > 1) {
             g_spins.fetch_sub(1);
             return;
@@ -355,20 +376,14 @@ struct SignalScope {
         const std::int64_t first = g_first_ns.load();
         const bool grace = first != 0 && signal_now_ns() - first < kGraceNs;
         for (std::size_t i = 0; i < kSignals.size(); ++i) {
-            // Solo se queda el de la señal que ya llegó: otra distinta (SIGTERM tras Ctrl+C) hace lo de siempre.
-            if (grace && g_seen[i].load()) keep(i);
+            // Todos, no solo el de la señal que llegó: systemd manda SIGTERM a todos, y agmen run, SIGINT.
+            if (grace) keep(i);
             else restore(i);
         }
         g_spins.store(0);
     }
     SignalScope(const SignalScope&) = delete;
     SignalScope& operator=(const SignalScope&) = delete;
-
-private:
-    static std::mutex& mutex() {
-        static std::mutex m;
-        return m;
-    }
 };
 
 }  // namespace
