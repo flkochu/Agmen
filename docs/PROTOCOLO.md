@@ -837,7 +837,7 @@ JSON sea un objeto con `"op"`. Si algo falla, cierra la conexión.
     perfil activo no van. Ver [Los `[[mux]]` en `muxes`](#los-mux-en-muxes-desde-0150).
   - `nodos`: objeto de nombre → lo escrito de ese nodo, con las claves `cmd`,
     `env`, `cwd`, `restart`, `autostart` y `profile`. Una clave que no está
-    escrita no aparece. Un nombre tiene como mucho 1 024 caracteres y no lleva U+0000; si no,
+    escrita no aparece. Un nombre no está vacío, tiene como mucho 1 024 caracteres y no lleva U+0000; si no,
     el agente rechaza la sesión con `protocolo` (ver [Límites](#límites)). Un `[[mux]]` con
     `machine` también viaja aquí, como nodo.
   - `no_arrancar`: lista de nombres de `nodos` que el agente **no** arranca solo.
@@ -942,8 +942,8 @@ defecto):
   - `protocolo`: campos inválidos (también `ganancias`, `nombres` o `nombres_exigidos` mal
     escritos, o uno de los dos últimos sin el otro; y `muxes` con una clave que el agente no
     conoce, o con un valor que no vale), lo primero no fue `sesion`, `no_arrancar` nombra
-    nodos que no son del agente, o un nombre de `nodos` mide más de 1 024 caracteres o trae
-    U+0000. El texto dice cuál es y el nombre de la computadora.
+    nodos que no son del agente, o un nombre de `nodos` está vacío, mide más de 1 024
+    caracteres o trae U+0000. El texto dice cuál es y el nombre de la computadora.
   - `interno`: falló algo inesperado en el agente.
 - `estado`: `nodo`, `estado` (`corriendo`, `detenido`, `falló`, `reiniciando` o
   `terminó`), `pid` y `codigo`. Solo llega después de `sesion_ok`, en cada cambio.
@@ -1379,7 +1379,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 | Órdenes pendientes por sesión | 64 |
 | Línea firmada | 64 KiB |
 | Línea de log | 8 KiB |
-| Nombre de un nodo en `nodos` de `sesion` | 1 024 caracteres, sin U+0000 (`NODE_NAME_MAX`). Si no, `sesion_error` `protocolo`. Se compara tal cual: no se corta ni se limpia |
+| Nombre de un nodo en `nodos` de `sesion` | De 1 a 1 024 caracteres (`NODE_NAME_MAX`), no solo espacios y sin U+0000. Si no, `sesion_error` `protocolo`. Se compara tal cual: no se corta ni se limpia |
 | Texto de un `sesion_error` | 8 000 bytes (`ERROR_TEXT_MAX`). El de `distinto`, a una laptop que no manda `nombres` ni `ganancias` (anterior a 0.15.0): 2 000, porque esa laptop corta ahí |
 | Cola de salida del agente, para los `log` | 5 000 mensajes o 4 MiB. Lo que no cabe se descarta y su `n` sigue subiendo |
 | Respuestas (`pong`, `error`) sin leer por la laptop | 1 000. Si pasan 6 s sin que las lea, el agente cierra la sesión |
@@ -1426,7 +1426,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
   detendría a un nodo de la laptop que publica sin `names`.
 - Si algo difiere, `sesion_error` `distinto`: `agmen run` no arranca ningún nodo, en ninguna
   computadora.
-- `reanudar` no lleva `nombres` ni `ganancias`: la sesión es la misma. Si al volver la laptop
+- `reanudar` no lleva `nombres`, `ganancias` ni `muxes`: la sesión es la misma. Si al volver la laptop
   tiene que abrir una sesión nueva, sí se comparan otra vez.
 
 **Límites.**
@@ -1439,7 +1439,7 @@ topics no cambian por esto: la firma de `agmen-agent/1` protege la conexión de 
 
 **Compatibilidad.** Estos campos son opcionales en los dos sentidos: con una versión
 anterior la sesión abre como antes, y el lado nuevo avisa una vez, si su robot.toml declara
-algún `[[joints]]`, qué no se comparó y en qué computadora hay que actualizar Agmen. Es un
+algún `[[joints]]` o `[[mux]]`, qué no se comparó y en qué computadora hay que actualizar Agmen. Es un
 solo aviso para los tres (nombres, ganancias y `[[mux]]`, ver [más abajo](#los-mux-en-muxes-desde-0150)),
 y dice solo lo que hay en el robot.toml de ese lado.
 
