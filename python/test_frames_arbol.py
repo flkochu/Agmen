@@ -32,7 +32,7 @@ class TestVectoresDelArbol(unittest.TestCase):
         self.assertGreater(len(self.casos), 50)
 
     def test_lo_que_dice_el_archivo(self):
-        """Lo mismo, leyendo solo el archivo: el mensaje, y también sus bytes."""
+        """Lo mismo, leyendo solo el archivo: los bytes, y también el mensaje ya leído."""
         numeros = self.g.numeros
         self.g.numeros = lambda v: numeros([{"inf": self.g.INF, "-inf": -self.g.INF}.get(x, x) for x in v])
         self.addCleanup(setattr, self.g, "numeros", numeros)
@@ -41,13 +41,12 @@ class TestVectoresDelArbol(unittest.TestCase):
                 quiere = {k: v for k, v in caso.items() if k not in ("nombre", "tree", "veces")}
                 self.assertEqual(self.g.respuesta(caso["tree"], caso.get("veces")), quiere)
                 m = self.g.mensaje(caso["tree"], caso.get("veces"))
+                if quiere.get("error", "").startswith("no se puede leer"):
+                    continue                                 # (ese mensaje no lo da ningún lector)
                 try:
-                    bueno, problemas = frames_tree.checked_tree(bytes(m.encode_payload()))
+                    bueno, problemas = frames_tree.checked_tree(m)
                 except frames_tree.BadTree as e:
-                    if "error" in quiere:
-                        self.assertEqual(str(e), quiere["error"])
-                    else:                                    # un kind que no existe: Python ni lo lee
-                        self.assertIn("en esta versión de Agmen", " ".join(quiere["problems"]))
+                    self.assertEqual(str(e), quiere["error"])
                     continue
                 self.assertEqual(problemas, quiere["problems"])
                 self.assertEqual([f.name for f in bueno.frames], quiere["frames"])

@@ -8,7 +8,7 @@
 //
 //   const F = AgmenFrames, b = new F.Buffer(), quien = new F.Owner();
 //   // Cada /frames que llega (`fila`: el mensaje, como lo decodifica agmen.js; `env`: su sobre):
-//   if (quien.takes(env.sourceId, now, real, false, F.SOURCE_GONE_NS) !== false) { b.clock = env.clock; b.set_tree(fila); }
+//   if (quien.takes(env.sourceId, real, real, false, F.SOURCE_GONE_NS) !== false) { b.clock = env.clock; b.set_tree(fila); }
 //
 //   let r = b.lookup({ source: "laser", target: "odom", at: F.LATEST });
 //   // La primera vez es NO_DATA. Desde aquí b.topics() dice qué hay que escuchar: ["/odom"]
@@ -28,7 +28,8 @@
 // - El reloj: b.clock es 0 (real), 1 (de simulación) o 2 (de reproducción), y al empezar 0. Un dato con otro reloj no se usa
 //   (OTHER_CLOCK), así que va el del sobre de /frames.
 // - Quién publica /frames, si son dos: Owner se queda con el primero mientras siga hablando. Pasarle a set_tree los dos lo
-//   cambia todo una y otra vez. (Los datos traen su dueño: de esos se encarga add.)
+//   cambia todo una y otra vez. Va `real` en los dos lugares: la hora de Agmen se detiene al reiniciar el simulador, y con
+//   ella el que ya no está parecería seguir hablando. (Los datos traen su dueño: de esos se encarga add.)
 // - Decir por qué no hay árbol o datos, si lo sabe: b.tree_note = "nobody" y b.feed(topic).note = "nobody", "silent"…
 //
 // El panel no lo carga al abrir: lo carga quien lo necesite. Sin dependencias. Funciona en el navegador (global
@@ -74,7 +75,7 @@
   }
   /** Una pose, una articulación o un marco con números que no valen. */
   class BadSample extends Error {}
-  /** Un /frames del que no se puede usar nada: pasa de LIST_MAX. */
+  /** Un /frames del que no se usa nada: es de otra versión de Agmen, o pasa de LIST_MAX. */
   class BadTree extends Error {}
 
   const waits = (e) => WAITING.includes(e.reason) && !e._gap;
@@ -306,7 +307,8 @@
   }
 
   // ---------------- un /frames que llegó (frames_tree.py) ----------------
-  /** TypeError si no es un FrameTree, y BadTree si es demasiado grande. Lo que dicen sus números y sus textos no se ve aquí. */
+  /** TypeError si no es un FrameTree. BadTree si trae un kind o un joint_type que no existe (Python no lo puede leer: es de
+   *  otra versión de Agmen, y medio árbol engaña más que ninguno) o si es demasiado grande. Lo demás lo ve only_good. */
   function check_shape(who, message) {
     const bad = (text) => { throw new TypeError(`${who}: va un FrameTree (el mensaje de /frames, como lo decodifica agmen.js) y ${text}`); };
     const object = (x) => x !== null && typeof x === "object";
@@ -314,6 +316,11 @@
     if (Array.isArray(message)) bad("llegó una lista: si son las filas de decodeRows, pásale la primera");
     if (!object(message)) bad(`llegó ${message === null ? "null" : typeof message}`);
     for (const key of ["frames", "joints", "topics"]) if (!Array.isArray(message[key])) bad(`${key} no es una lista`);
+    for (const f of message.frames)
+      for (const [key, name, values] of [["kind", "FrameKind", ["FIXED", "TOPIC", "JOINT"]], ["joint_type", "JointType", ["REVOLUTE", "PRISMATIC"]]])
+        if (object(f) && Number.isInteger(f[key]) && !(f[key] in values))
+          throw new BadTree(`no se puede leer: '${key}' llegó con ${f[key]}, que no es un ${name} (${values.join(", ")}). ¿Lo publica otra versión de `
+            + "Agmen?");
     for (const [key, what] of [["frames", "marcos"], ["joints", "grupos de articulaciones"], ["topics", "topics"]])
       if (message[key].length > LIST_MAX) throw new BadTree(`trae ${message[key].length} ${what} y el máximo es ${LIST_MAX}`);
     const each = (key, texts, more) => message[key].forEach((x, i) => {
@@ -470,7 +477,6 @@
       const problem = name_problem(f.name);
       if (problem) return problem;
       if (names.get(f.name) > 1) return `está ${names.get(f.name)} veces`;
-      if (![FIXED, TOPIC, JOINT].includes(f.kind)) return `kind = ${f.kind} no existe en esta versión de Agmen`;
       let fixed;
       try {
         fixed = rigid(xyz(f.translation), xyzw(f.rotation));
@@ -487,7 +493,6 @@
           ? `su topic, '${clip(f.topic)}', es de las articulaciones de '${clip(carried.get(f.topic))}'` : null);
       }
       if (f.kind === JOINT) {
-        if (f.joint_type > PRISMATIC) return `joint_type = ${f.joint_type} no existe en esta versión de Agmen`;
         const bad = joint_problem(f.joint);
         if (bad) return `el nombre de su articulación ${bad}`;
         if (owners.get(f.joint) > 1) return `su articulación, '${f.joint}', está en ${owners.get(f.joint)} [[joints]]`;
@@ -788,7 +793,7 @@
     }
 
     /** ¿Se usa lo que llegó de `source` (env.sourceId)? true, o false si el dueño es otro. null: se usa, y el dueño acaba de
-     *  cambiar. `now` y `real`: como en Buffer.add. `silence`: cuánto puede callar su dueño antes de perderlo; null = según
+     *  cambiar. `now` y `real`: como en Buffer.add (para /frames, `real` en los dos). `silence`: cuánto puede callar su dueño antes de perderlo; null = según
      *  cada cuánto manda, entre 1 y 3 s. `back` y `gone` son de Buffer y split_restarts. */
     takes(source, now, real, back = false, silence = null, gone = false) {
       source = sourceId(source); now = ns(now, "now"); real = ns(real, "real");

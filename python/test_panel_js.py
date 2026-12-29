@@ -919,7 +919,7 @@ process.stdout.write(JSON.stringify(casos.map((c) => {
     def test_arboles_al_azar_igual_que_python(self):
         from test_frames_arbol import generador
 
-        g, rng, casos, malos = generador(), random.Random(18), [], 0
+        g, rng, casos, malos, tirados = generador(), random.Random(18), [], 0, 0
         raros = ["", " ", "a b", "á", "a\u0301", "\u00e1", "x/y", "/", "it's", '"', "\\", "\x00", "\x7f", "\ufeff", "\x85", "\u2028", "__proto__",
                  "ﬁ", "🤖" * 201, "z" * 200, "z" * 201, "\n" * 70 + "'", "\ue000", "-a", "a:b", "valueOf", "\ud7ff", "\U0001f1f2\U0001f1fd", "a" * 64, "a" * 65]
         letras = "ab/:-_. '\"\\,=áñ\u0301\u200b\n\x01\U0001f916\U000e0001\u212b"
@@ -936,7 +936,7 @@ process.stdout.write(JSON.stringify(casos.map((c) => {
             def numero(x=0.0):
                 return x if rng.random() < 0.97 else rng.choice((math.nan, math.inf, -math.inf, 1e-320, 1e308, -0.0, 0.1, 1 / 3))
             def marco(i):
-                kind = rng.choice((0, 0, 1, 2) * 9 + (7,))
+                kind = rng.choice((0, 0, 1, 2) * 50 + (7,))
                 f = {"name": nombre() if i and rng.random() < 0.1 else f"m{i}", "kind": kind,
                      "parent": "" if not i else nombre(0.03) if rng.random() < 0.15 else f"m{rng.randrange(i)}",
                      "topic": topic() if kind == 1 or rng.random() < 0.1 else ""}
@@ -948,7 +948,7 @@ process.stdout.write(JSON.stringify(casos.map((c) => {
                                                 [0.0, 0.0, 0.0, rng.uniform(0.9985, 1.0015)]))
                 if kind == 2:
                     f.update(joint=rng.choice((nombre(0.1), "j0", "j1", "j2")), axis=[numero(), numero(1.0), numero()],
-                             joint_type=rng.choice((0, 1) * 9 + (2,)))
+                             joint_type=rng.choice((0, 1) * 50 + (2,)))
                 return f
             tree = {"frames": [marco(i) for i in range(rng.randint(1, 14))],
                     "joints": [{"name": rng.choice(("g1", "g2", "g3", "g4", nombre(0.1))), "state": topic(), "command": rng.choice(("", topic())),
@@ -956,10 +956,12 @@ process.stdout.write(JSON.stringify(casos.map((c) => {
                                 "kp": [rng.choice((1.0,) * 9 + (math.nan, math.inf)) for _ in range(rng.choice((0, 1, 2)))]} for _ in range(rng.randint(0, 4))],
                     "topics": [{"topic": topic(), "frame": nombre()} for _ in range(rng.randint(0, 5))]}
             quiere = g.respuesta(tree)
-            malos += bool(quiere["problems"])
+            malos += bool(quiere.get("problems"))
+            tirados += "error" in quiere
             casos.append({"nombre": f"al azar {n}", "tree": json.loads(g.en_json(tree)), **quiere})
         self.assertGreater(malos, 1000)
-        self.assertGreater(len({len(c["frames"]) for c in casos}), 8)
+        self.assertGreater(tirados, 50)
+        self.assertGreater(len({len(c.get("frames", ())) for c in casos}), 8)
         self.arboles(casos)
 
     def test_el_mismo_arbol_no_cuesta(self):
@@ -979,6 +981,10 @@ b.set_tree(robot()); step();
 out.same = b.path("a", "r") === path;
 b.set_tree(robot({ hold_ms: 5 })); step();
 out.other = [b.path("a", "r") === path, b.topics(), ask("a").ok, ask("j").ok];
+const lugar = (frame) => { const t = robot({ hold_ms: 5 }); t.topics.push({ topic: "/laser", frame }); return t; }, history = b.feed("/a").tracks[0].history;
+b.set_tree(lugar("a")); out.where = [b.frame_of("/laser")];                // solo cambia el marco de un topic
+b.set_tree(lugar("j")); out.where.push(b.frame_of("/laser"), b.frame_of("/imu"));
+b.set_tree(robot({ hold_ms: 5 })); out.where.push(b.frame_of("/laser"), b.feed("/a").tracks[0].history === history && ask("a").ok);
 b.set_tree(robot({}, { names: ["i", "j", "k"] }));                    // otro mensaje: lo de antes no se sabe leer con el nuevo
 out.names = [ask("a").ok, ask("j").reason, b.feed("/j").count];
 b.set_tree(robot({}, { names: ["j", "i"] }));
@@ -998,6 +1004,7 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(out["calls"], [1, 2, 2, 3, 3, 3, 4])                       # (solo cuando hay topics nuevos, o cambió el árbol)
         self.assertTrue(out["same"])
         self.assertEqual(out["other"], [False, ["/a", "/j"], True, True])
+        self.assertEqual(out["where"], ["a", "j", None, None, True])
         self.assertEqual((out["names"], out["moved"]), ([True, "NO_DATA", 3], "NO_DATA"))
         self.assertEqual(out["big"], [False, False, True, 2, "⚠ no uso el /frames que llegó: trae 2001 marcos y el máximo es 2000"])
         self.assertEqual((out["topics"], out["topics2"]), (999, 999))
@@ -1051,13 +1058,13 @@ process.stdout.write(JSON.stringify({ errors: cases.map((x) => fails(() => b.set
 
     def test_el_ejemplo_de_arriba(self):
         """El código del encabezado, tal cual, con dos publicadores de /frames: se usa el del primero, con su reloj, hasta que
-        calla 3 s."""
+        calla 3 s de verdad. La hora de Agmen está detenida, como al reiniciar el simulador."""
         js = FRAMES_JS.read_text(encoding="utf-8")
         crea = re.search(r"^//   (const F = AgmenFrames, .*)$", js, re.M).group(1)
         usa = re.search(r"^//   (if \(quien\.takes.*)$", js, re.M).group(1)
         out = json.loads(self.node(f"globalThis.AgmenFrames = require(process.argv[2]);\n{FRAMES_TREE.split(chr(10), 2)[2]}{crea}\n" + r"""
 const S = 1000000000n, seen = [];
-const llega = (t, name, sourceId, clock) => { const now = t * S / 10n, real = now, env = { sourceId, clock }, fila = tree({ frames: [{ name, kind: 0 }] });
+const llega = (t, name, sourceId, clock) => { const now = 100n * S, real = t * S / 10n, env = { sourceId, clock }, fila = tree({ frames: [{ name, kind: 0 }] });
   """ + usa + r"""
   seen.push([b.lookup({ source: name, target: name, at: 0n }).ok, b.clock]); };
 llega(0n, "a", 7n, 1); llega(5n, "b", 8n, 0); llega(10n, "a", 7, 1);           // (7 y 7n son el mismo)
@@ -1321,6 +1328,35 @@ process.stdout.write(JSON.stringify(each[each.length >> 1]));
     def test_el_panel_no_lo_carga_al_abrir(self):
         self.assertNotIn("frames.js", INDEX.read_text(encoding="utf-8"))
         self.assertNotRegex(FRAMES_JS.read_text(encoding="utf-8"), r"\brequire\(|\bimport\b|Date\.now|performance\.")
+
+    def test_un_u_feff_al_principio_no_se_borra(self):
+        """TextDecoder lo quita si no se le dice que no: el marco "U+FEFF y base" se volvía 'base'."""
+        from agmen import _mcap
+
+        arbol = msgs.FrameTree(frames=[msgs.Frame(name="r"), msgs.Frame(name="\ufeffbase", parent="r"), msgs.Frame(name="base", parent="r")])
+        with tempfile.TemporaryDirectory() as d:
+            w = _mcap.Writer(str(Path(d) / "b.mcap"))
+            c = w.add_channel("/\ufeff", "agmen", w.add_schema("\ufeffTipo", "agmen", wire.ImuSample.SCHEMA_TEXT.encode()))
+            w.add_message(c, 1, 1, 0, wire.encode(wire.ImuSample((1, 2, 3), (4, 5, 6)), 0, topic="/imu"))
+            w.close()
+            dato = (Path(d) / "b.mcap").read_bytes()
+        script = r"""
+const F = require(process.argv[2]), A = require(process.argv[3]), M = require(process.argv[3].replace("agmen.js", "mcap.js"));
+const d = JSON.parse(require("fs").readFileSync(0, "utf8")), hex = (s) => new Uint8Array(Buffer.from(s, "hex"));
+const m = new A.Layout(d.arbol[0]).decodeRows(hex(d.arbol[1]))[0], r = F.checked_tree(m);
+(async () => {
+  const reader = await M.open(M.bytesSource(hex(d.mcap)));
+  process.stdout.write(JSON.stringify({ names: m.frames.map((f) => f.name), quedan: r.tree.frames.map((f) => f.name), problems: r.problems,
+    schemas: [...reader.schemas.values()].map((s) => s.name) }));
+})();
+"""
+        out = json.loads(self.node(script, json.dumps({"arbol": [arbol.SCHEMA_TEXT, bytes(arbol.encode_payload()).hex()], "mcap": dato.hex()})))
+        self.assertEqual(out["names"], ["r", "\ufeffbase", "base"])
+        self.assertEqual((out["quedan"], out["problems"]), (["r", "base"], frames_tree.checked_tree(bytes(arbol.encode_payload())).problems))
+        self.assertEqual(out["schemas"], ["\ufeffTipo"])
+        for path in (*PANEL.glob("*.js"), INDEX):            # y que no vuelva a entrar por otro lado
+            for uso in re.findall(r"new TextDecoder\(.*", path.read_text(encoding="utf-8")):
+                self.assertIn("ignoreBOM: true", uso, path.name)
 
     def test_el_panel_lo_sirve(self):
         """Como agmen.js y mcap.js: sin la clave del panel, que es solo código."""

@@ -5,7 +5,9 @@
 
 Un /frames lo pudo publicar cualquiera, así que las tres bibliotecas de marcos (Python, C++ y JavaScript) lo revisan antes de
 usarlo, con las mismas reglas (RFC 0013 §5.2) y los mismos textos. Los árboles están escritos aquí a mano; las respuestas salen
-de `agmen.frames_tree.checked_tree`, que tiene sus propias pruebas (python/test_frames_publicar.py).
+de `agmen.frames_tree.checked_tree`, que tiene sus propias pruebas (python/test_frames_publicar.py), con los bytes del mensaje,
+como llega de la red. Un `kind` o un `joint_type` que no existe tira el árbol entero (§5.4), también donde quien lee los bytes
+no lo revisa.
 
 El formato: {"casos": [caso, ...]}, y cada caso lleva:
 
@@ -107,7 +109,7 @@ def casos():
     yield con("caen muchos hijos: se nombran seis", fijo("a", "zz"), *(fijo(f"h{i}", "a") for i in range(4)),
               *(fijo(f"n{i}", "h1") for i in range(5)), fijo("bien"))
     yield con("un malo que cuelga de otro malo se dice aparte, con lo suyo", fijo("a", "zz"), fijo("b", "a"),
-              fijo("c", "b", kind=9), fijo("d", "c"), fijo("e", "a"))
+              fijo("c", "b", rotation=[0.0, 0.0, 0.0, 0.0]), fijo("d", "c"), fijo("e", "a"))
     yield con("un hermano malo no se lleva a los demás", fijo("a", x=1.0), fijo("b", "b", 9.0))
     yield con("muchos en un ciclo", *(fijo(f"m{i}", f"m{(i + 1) % 9}") for i in range(9)))
     yield con("más de doce problemas: los demás se cuentan", *(fijo(f"m{i}", f"no{i}") for i in range(20)))
@@ -128,8 +130,12 @@ def casos():
     yield con("un eje que no sirve", *(por_joint(f"a{i}", "j", axis=e) for i, e in enumerate((
         [0.0, 0.0, 0.0], [NAN, 0.0, 1.0], [0.0, -INF, 0.5], [-0.0, 0.0, 0.0], [1e-300, 0.0, INF]))), por_joint("b", "j", axis=[0.0, 3.0, 4.0]),
               por_joint("c", "j", axis=[1e-300, 0.0, 0.0]), joints=[grupo()])
-    yield con("kind o joint_type que no existen", fijo("a", kind=3), fijo("b", kind=255), por_joint("c", "j", joint_type=2),
-              fijo("d", joint_type=7), por_topic("e", "/x", joint_type=7), joints=[grupo()])
+    # De otra versión de Agmen: no se usa nada, ni los marcos que sí se entienden
+    yield con("un kind que no existe", fijo("a"), fijo("b", kind=3), fijo("c"))
+    yield con("un joint_type que no existe", fijo("a"), por_joint("b", "j", joint_type=2), joints=[grupo()])
+    yield con("un joint_type que no existe, en un marco fijo", fijo("a", joint_type=255))
+    yield con("los dos, en marcos distintos: se dice el primero", fijo("a", joint_type=7), fijo("b", kind=9))
+    yield con("los dos en el mismo marco: se dice kind", fijo("a", kind=255, joint_type=7), fijo("b", kind=9))
     yield con("lo que no le toca a ese kind no se revisa", fijo("a", topic="0.0.0.0:1", joint="a b"),
               fijo("b", axis=[NAN, 0.0, 0.0]), por_topic("c", "/x", axis=[INF, 0.0, 0.0], joint=""), por_joint("d", "j", topic="odom"),
               joints=[grupo()])
@@ -189,6 +195,7 @@ def casos():
     # el tamaño
     yield "2000 marcos: se revisan", {"frames": [fijo("a")]}, {"frames": LIST_MAX}
     yield "2001 marcos", {"frames": [fijo("a")]}, {"frames": LIST_MAX + 1}
+    yield "2001 marcos de otra versión: se dice eso", {"frames": [fijo("a", kind=9)]}, {"frames": LIST_MAX + 1}
     yield "2001 grupos", {"frames": [RAIZ], "joints": [grupo()]}, {"joints": LIST_MAX + 1}
     yield "2000 grupos y 2001 topics", {"frames": [RAIZ], "joints": [grupo()], "topics": [{"topic": "/a", "frame": "r"}]}, {
         "joints": LIST_MAX, "topics": LIST_MAX + 1}
@@ -216,7 +223,7 @@ def numeros(valores) -> list[float]:
 
 def respuesta(tree: dict, veces: dict | None = None) -> dict:
     try:
-        bueno, problemas = checked_tree(mensaje(tree, veces))
+        bueno, problemas = checked_tree(bytes(mensaje(tree, veces).encode_payload()))
     except BadTree as e:
         return {"error": str(e)}
     return {"frames": [f.name for f in bueno.frames], "joints": [[g.name, len(g.kp), len(g.kd)] for g in bueno.joints],
