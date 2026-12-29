@@ -111,6 +111,10 @@ public:
         }
     }
     int asked() const { return asked_; }
+    void set_clocks(std::string clocks) {
+        std::lock_guard lock(mu_);
+        clocks_ = std::move(clocks);
+    }
 
     /// Manda un paquete tal cual a quien escuche `topic`.
     void send(const std::string& topic, const wire::Bytes& packet) {
@@ -136,6 +140,7 @@ private:
                     subs_.insert_or_assign(l.get("id"), l);
                     reply = peers_.empty() ? hub::line("ok", {{"id", l.get("id")}}) : hub::line("ok", {{"id", l.get("id")}, {"peers", peers_}});
                 } else if (l.op == "query") {
+                    std::lock_guard lock(mu_);
                     ++asked_;
                     reply = hub::line("state", {{"version", "0"}}) + "\n" + clocks_;
                 } else if (l.op == "pub") {
@@ -159,7 +164,9 @@ private:
         }
     }
 
-    const std::string peers_, clocks_, here_;
+    const std::string peers_;
+    std::string clocks_;
+    const std::string here_;
     agmen::net::UdpSocket sock_, stranger_;   // `stranger_`: otro programa de esta computadora, que no es el hub
     std::atomic<bool> stop_{false};
     std::atomic<int> asked_{0};
@@ -734,7 +741,7 @@ void test_a_clock_that_is_not_known() {
     }
     const std::string robot_is = "agmen-hub/1 maq name=robot ip=127.0.0.2 ";
     set_env("AGMEN_NET_IP", "127.0.0.3");
-    for (const std::string& clocks : {robot_is + "reloj=30000000 err=600000 edad=10.5",   // una medición vieja
+    for (const std::string& clocks : {robot_is + "sin=vieja edad=10.5",   // sin otra de antes
                                       robot_is + "reloj=30000000 err=-600000 edad=0.4", robot_is + "sin=anterior",
                                       many + robot_is + "reloj=30000000 err=600000 edad=0.4"}) {   // ya son 256
         Logs logs;
@@ -755,6 +762,70 @@ void test_a_clock_that_is_not_known() {
         for (int i = 0; i < 60; ++i, std::this_thread::sleep_for(5ms)) move();
         CHECK(r && r.clock_warning.empty());
         CHECK(logs.count("adelantado") == 0);
+    }
+    set_env("AGMEN_NET_IP", "");
+}
+
+/// La medición llega con cualquier edad: vale mientras el hub siga teniendo una. Y de quién es la culpa, dentro de frames.on.
+void test_when_a_clock_is_known() {
+    set_env("AGMEN_NET_IP", "127.0.0.3");
+    const std::string robot_is = "agmen-hub/1 maq name=robot ip=127.0.0.2 ";
+    for (const std::int64_t node_adds : {std::int64_t{0}, std::int64_t{50'000'000}}) {
+        Logs logs;
+        FakeHub h("127.0.0.2", robot_is + (node_adds == 0 ? "reloj=-30000000 err=600000 edad=9.9" : "reloj=0 err=600000 edad=9.9"));
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        agmen::Publisher<Foto> laser("/laser");
+        auto robot_side = agmen::net::UdpSocket::bind("127.0.0.2:0");
+        std::mutex mu;
+        std::vector<std::string> seen;   // el aviso de cada mensaje
+        frames.on<Foto>("/laser", [&](const auto&, const FrameResult& r) {
+            std::lock_guard lock(mu);
+            seen.emplace_back(r.clock_warning);
+        }, {.target = "odom"});
+        const auto last = [&] {
+            std::lock_guard lock(mu);
+            return seen.empty() ? std::string() : seen.back();
+        };
+        const auto move = [&] {
+            (void)tree.publish(robot());
+            const std::int64_t t = agmen::clock::now_ns(), said = t + node_adds;
+            h.send_from(robot_side, "/odom",
+                        wire::encode(odometry(1.0), {.topic_id = wire::topic_id("/odom"), .source_id = 7, .t_data = said, .t_pub = t}));
+            (void)laser.publish(Foto{}, t);
+            (void)node.spin_for(5ms);
+        };
+        if (node_adds == 0) {
+            CHECK(until([&] { return last().find("30.0 ms atrasado") != std::string::npos; }, move));
+            const auto from = [&] {
+                std::lock_guard lock(mu);
+                return seen.size();
+            }();
+            h.set_clocks("agmen-hub/1 maq name=go2 ip=127.0.0.2 sin=vieja edad=12.9");
+            CHECK(until([&] { return h.asked() == 2; }, move));
+            for (int i = 0; i < 50; ++i) move();
+            CHECK(last().find("/odom viene de go2, y su reloj va 30.0 ms atrasado") == 0);
+            {
+                std::lock_guard lock(mu);
+                CHECK(seen.size() > from + 100);
+                CHECK(std::none_of(seen.begin() + static_cast<std::ptrdiff_t>(from), seen.end(), [](const auto& x) { return x.empty(); }));
+            }
+            h.set_clocks(robot_is + "sin=vieja edad=13.1");
+            CHECK(until([&] { return last().empty(); }, move));
+            CHECK(h.asked() == 3 && logs.count("⚠ /odom viene de robot") == 1);
+        } else {
+            const auto the_node = [&] { return last().find("su reloj sí coincide con el de aquí") != std::string::npos; };
+            CHECK(until([&] { return h.asked() == 2; }, move));
+            for (int i = 0; i < 200; ++i) move();   // se midió antes de que empezara a llegar así: no prueba nada
+            CHECK(!the_node());
+            h.set_clocks(robot_is + "reloj=0 err=600000 edad=1.0");
+            CHECK(until(the_node, move));
+            CHECK(h.asked() == 3);
+            std::lock_guard lock(mu);
+            CHECK(std::count_if(seen.begin(), seen.end(), [](const auto& x) { return x.find("Viene de robot: su reloj va") != x.npos; }) > 50);
+            CHECK(logs.count("⚠ /odom llega 50.0 ms") + logs.count("⚠ /odom llega 49.") == 2);
+        }
     }
     set_env("AGMEN_NET_IP", "");
 }
@@ -899,6 +970,7 @@ int main(int argc, char** argv) {
     test_who_publishes_the_tree();
     test_the_clock_of_another_computer();
     test_a_clock_that_is_not_known();
+    test_when_a_clock_is_known();
     test_a_time_in_the_future();
     test_control_loop();
     test_threads();

@@ -569,7 +569,8 @@ function run(c) {
       return last;
     }
     if (p.clocks)
-      return b.set_clocks(new Map(Object.entries(p.clocks).map(([ip, [name, ahead, err]]) => [ip, { name, ahead: big(ahead), err: big(err) }])),
+      return b.set_clocks(new Map(Object.entries(p.clocks).map(([ip, [name, ahead, err, at]]) => [ip, {
+        name, ahead: big(ahead), err: big(err), at: big(at) }])),
         BigInt(p.real)), null;
     if (p.on) {
       const { source, target, max_wait, queue } = p.on;
@@ -721,6 +722,7 @@ class TestFramesJs(unittest.TestCase):
         con_relojes, casas = rng.random() < 0.5, ("127.0.0.1", "10.0.0.2", "10.0.0.3")
         casa = {k: rng.choice(casas) for k in t}
         cerca = (0, 7_999_999, 8_000_000, 9_000_000, 10_000_000, 10_000_001, 14_000_000, 2_250_000_000, 7200 * sec, rng.randrange(sec))
+        antes = {k: rng.choice(cerca) for k in t}            # cuánto antes de su hora llega cada topic; casi siempre, lo mismo
         pasos += [pregunta() for _ in range(12)]
         for vuelta in range(400):
             k = rng.choice(list(t))
@@ -740,10 +742,15 @@ class TestFramesJs(unittest.TestCase):
                                                 - (3 * sec if otro and rng.random() < 0.5 else 0)),
                           "clock": 1 if rng.random() < 0.02 else 0, "source": 99 if otro else duenio[k], "now": str(t[k]), "real": str(real), **valor})
             if con_relojes:
-                pasos[-1] |= {"host": casa[k] if rng.random() < 0.98 else rng.choice(casas), "wall": str(t[k] - rng.choice(cerca))}
+                if rng.random() < 0.1:
+                    antes[k] = rng.choice(cerca)
+                pasos[-1] |= {"host": casa[k] if rng.random() < 0.98 else rng.choice(casas),
+                              "wall": str(t[k] - antes[k] - rng.choice((0, 0, 3_000_000, 11_000_000)))}
                 if rng.random() < 0.05:          # …y los relojes de las otras computadoras
-                    pasos.append({"real": str(real), "clocks": {ip: [f"c{ip[-1]}", None if rng.random() < 0.2 else str(rng.choice(cerca) * rng.choice(
-                        (-1, 1))), str(rng.choice((0, 600_000, 10_000_000, 10_000_001)))] for ip in casas[1:] if rng.random() < 0.8}})
+                    pasos.append({"real": str(real), "clocks": {ip: [
+                        f"c{ip[-1]}", None if rng.random() < 0.2 else str(rng.choice(cerca[:5] + cerca) * rng.choice((-1, 1))),
+                        str(rng.choice((0, 600_000, 10_000_000, 10_000_001))), *[str(real - rng.randrange(8 * sec))] * (rng.random() < 0.7)]
+                        for ip in casas[1:] if rng.random() < 0.8}})
             if rng.random() < 0.01:
                 pasos.append({"wrong_type": "Imu", "topic": k, "source": rng.choice((duenio[k], 99)), "now": str(t[k]), "real": str(real)})
             if rng.random() < 0.004:             # otro árbol, a veces casi igual: se conserva lo que no cambió
@@ -774,7 +781,8 @@ class TestFramesJs(unittest.TestCase):
                 out.append(f is not None and b.add(p["sample"], int(p["t"]), p["clock"], p["source"], m, int(p["now"]), int(p["real"]),
                                                        p.get("host", ""), int(p["wall"]) if "wall" in p else None))
             elif "clocks" in p:
-                out.append(b.set_clocks({ip: relojes.Reloj(n, None if d is None else int(d), int(e)) for ip, (n, d, e) in p["clocks"].items()},
+                out.append(b.set_clocks({ip: relojes.Reloj(n, None if d is None else int(d), *map(int, mas))
+                                         for ip, (n, d, *mas) in p["clocks"].items()},
                                         int(p["real"])))
             elif "said" in p:
                 out.append(list(dicho.values()))

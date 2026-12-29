@@ -76,7 +76,8 @@ constexpr std::int64_t kMs = 1'000'000;
 constexpr std::int64_t kSilentNs = 1500 * kMs;       // sin nada de un topic (o de /frames) más que esto: nadie lo publica
 constexpr std::int64_t kIdleNs = 100 * kMs;          // cada cuánto se revisa todo aunque no llegue nada
 constexpr std::int64_t kAskNs = 4000 * kMs;          // cada cuánto se le pregunta al hub por los relojes (como en relojes.py)
-constexpr std::int64_t kClockLifeNs = 10'000 * kMs;  // una medición más vieja ya no cuenta
+constexpr std::int64_t kClockLifeNs = 10'000 * kMs;  // si el hub calla más que esto, ya no se sabe
+constexpr std::int64_t kBetweenNs = 3'000 * kMs;     // lo que puede envejecer una medición en el hub (RELOJ_ENTRE_RED_S)
 constexpr std::int64_t kErrMaxNs = 2'000 * kMs;      // un ± mayor no es creíble
 constexpr std::size_t kMachinesMax = 256;            // computadoras que se recuerdan
 constexpr std::int64_t kPausedNs = 20 * kMs;         // con mensajes guardados y el reloj en pausa, cada cuánto se mira
@@ -237,7 +238,8 @@ private:
 
 /// La diferencia de reloj de cada computadora, por su IP, preguntada al hub sin esperar nunca: DelHub en relojes.py, con las
 /// mismas reglas. De la respuesta solo cuentan las líneas `maq`, enteras en cualquiera de sus partes: no hace falta juntarlas,
-/// y una respuesta que se pierde se vuelve a pedir.
+/// y una respuesta que se pierde se vuelve a pedir. Una medición no caduca aquí por su edad: vale mientras el hub conteste y
+/// siga teniendo una (allá se explica).
 class HubClocks {
 public:
     HubClocks()
@@ -268,22 +270,18 @@ public:
         }
     }
 
-    /// Por IP. Una medición de hace más de kClockLifeNs ya no cuenta.
+    /// Por IP, de lo que el hub dijo en los últimos kClockLifeNs.
     [[nodiscard]] std::map<std::string, MachineClock, std::less<>> clocks(std::int64_t now) {
         std::erase_if(seen_, [&](const auto& kv) { return now - kv.second.at > kClockLifeNs; });
         std::map<std::string, MachineClock, std::less<>> out;
-        for (const auto& [ip, s] : seen_) {
-            out[ip] = s.clock;
-            if (now - s.at + s.age > kClockLifeNs) out[ip].ahead.reset();
-        }
+        for (const auto& [ip, s] : seen_) out[ip] = s.clock;
         return out;
     }
 
 private:
     struct Seen {
         MachineClock clock;
-        std::int64_t age = 0;    // la que ya traía la medición (ns)
-        std::int64_t at = 0;     // cuándo se leyó
+        std::int64_t at = 0;     // cuándo lo dijo el hub
     };
 
     /// Un hub en 0.0.0.0 contesta desde 127.0.0.1.
@@ -303,15 +301,21 @@ private:
             if (lines.empty()) return;
             const std::string name = lines[0].get("name"), ip = lines[0].get("ip");
             if (name.empty() || ip.empty() || (!seen_.contains(ip) && seen_.size() >= kMachinesMax)) return;
-            Seen s{{name, std::nullopt, 0}, 0, now};
+            Seen s{{name, std::nullopt, 0, std::nullopt}, now};
             const auto ahead = integer(lines[0].get("reloj")), err = integer(lines[0].get("err"));
-            if (ahead && *ahead != std::numeric_limits<std::int64_t>::min() && err && *err >= 0 && *err <= kErrMaxNs) {
-                s.clock.ahead = sane(*ahead), s.clock.err = *err;
-            }
             const std::string age = lines[0].get("edad");   // "0.4"; sin strtod, que depende del idioma del programa
             const auto dot = std::min(age.find('.'), age.size());
             const auto whole = integer(age.substr(0, dot)), tenths = integer(age.substr(std::min(dot + 1, age.size()), 1));
-            if (whole && *whole >= 0 && *whole <= kSec) s.age = *whole * kSec + tenths.value_or(0) * (kSec / 10);
+            std::optional<std::int64_t> old;   // hace cuánto se midió (ns)
+            if (whole && *whole >= 0 && *whole <= kSec) old = *whole * kSec + tenths.value_or(0) * (kSec / 10);
+            const auto before = seen_.find(ip);
+            if (ahead && *ahead != std::numeric_limits<std::int64_t>::min() && err && *err >= 0 && *err <= kErrMaxNs) {
+                s.clock.ahead = sane(*ahead), s.clock.err = *err;
+                if (old) s.clock.at = now - *old;
+            } else if (before != seen_.end() && lines[0].get("sin") == "vieja" && old && *old <= kClockLifeNs + kBetweenNs) {
+                s.clock = before->second.clock;   // la que se eligió cumplió 10 s antes de que llegara la siguiente
+                s.clock.name = name;
+            }
             seen_[ip] = std::move(s);
         } catch (const std::invalid_argument&) {   // una línea mal escrita: no se sabe
         }

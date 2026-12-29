@@ -58,6 +58,7 @@ struct MachineClock {
     std::string name;
     std::optional<std::int64_t> ahead;
     std::int64_t err = 0;
+    std::optional<std::int64_t> at = {};   // cuándo se midió (tiempo real, como `real` en add); vacía: no se sabe
 };
 
 /// De dónde llegó una muestra: su IP ("" = no se sabe), y la hora de esta computadora al llegar, para comparar con su t_data
@@ -262,10 +263,16 @@ struct Feed {
     std::uint64_t received = 0, used = 0;
     std::map<std::string, std::uint64_t> discarded;
     std::string host;             // de qué IP llega lo del dueño ("" = no se sabe)
-    std::int64_t early = 0, early_at = 0;            // la última muestra que llegó antes de su t_data: por cuánto, y cuándo
+    /// Las muestras que llegan antes de su t_data: por cuánto y cuándo (tiempo real) la última; y de la racha, sin una sola que
+    /// llegue bien, cuándo empezó, por cuánto la que más, y si los relojes se midieron en medio, y coincidían.
+    struct Early {
+        std::int64_t by = 0, at = 0, since = 0, most = 0;
+        bool sure = false;
+    } early;
+    bool streak = false;          // ¿la última llegó antes de su t_data?
     std::int64_t skew = 0, skew_err = 0;             // cuánto difiere el reloj de donde viene, y ±…
     std::string skew_who;         // …y de quién es ("" = no se sabe, o es de aquí)
-    bool skew_measured = false;   // ¿lo dice la medida?
+    std::string_view skew_cause;  // "reloj", "nodo", o "" si no se sabe cuál de los dos
     std::shared_ptr<const std::string> warning;      // …y lo que dirán las consultas (vacío = nada)
 
     [[nodiscard]] std::string moves() const;
@@ -385,7 +392,7 @@ private:
     std::uint64_t order_ = 0;                        // cuántas muestras han llegado, de todos los topics
     std::map<std::string, MachineClock, std::less<>> clocks_;   // IP → el reloj de esa computadora
     std::set<std::string, std::less<>> skewed_;      // las IP con el reloj mal, según esa medida
-    std::set<std::string, std::less<>> warned_;      // las IP de las que ya se avisó, y siguen mal
+    std::map<std::string, std::set<std::string_view>, std::less<>> warned_;   // de las IP que siguen mal, qué causas ya se dijeron
     std::uint64_t warnings_ = 0;                     // cuántos de esos avisos van
     Told told_{1024};                                // no se vuelve a armar el texto de lo ya dicho
 };

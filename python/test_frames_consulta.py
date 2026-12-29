@@ -20,6 +20,7 @@ import math
 import os
 import random
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -150,7 +151,7 @@ class TestVectores(Comparar):
                           pose(valor) if "pose" in p else estado(valor), now + mas, int(p.get("real", now)) + mas,
                           p.get("host", ""), int(p["wall"]) + mas if "wall" in p else None)
             elif "clocks" in p:
-                b.set_clocks({ip: Reloj(n, None if d is None else int(d), int(e)) for ip, (n, d, e) in p["clocks"].items()},
+                b.set_clocks({ip: Reloj(n, None if d is None else int(d), *map(int, mas)) for ip, (n, d, *mas) in p["clocks"].items()},
                              int(p["real"]))
             elif "on" in p:
                 on = p["on"]
@@ -999,7 +1000,7 @@ class TestRelojDeOtraComputadora(EnVivo):
                 otro.sendto(hp.encode("maq", name=f"m{i}", ip=f"10.0.{i // 256}.{i % 256}", reloj=i, err=3, edad="0.1"), de)
                 hub.leer(1.0)
             self.assertTrue(esperar(lambda: hub.leer(1.0) or len(hub.relojes(1.0)) == 256))
-            self.assertEqual(hub.relojes(1.0)["10.0.0.255"], Reloj("m255", 255, 3))
+            self.assertEqual(hub.relojes(1.0)["10.0.0.255"], Reloj("m255", 255, 3, 900_000_000))
 
     def test_un_hub_que_ya_no_esta(self):
         """Preguntarle no detiene a nadie, y lo que dijo caduca."""
@@ -1019,10 +1020,133 @@ class TestRelojDeOtraComputadora(EnVivo):
         hub.preguntar()                                      # nadie en ese puerto: el sistema lo dice en la siguiente lectura
         time.sleep(0.05)
         hub.leer(106.0)
-        self.assertEqual(hub.relojes(106.0), {"10.0.0.2": Reloj("robot", 5, 3), "10.0.0.3": Reloj("otra"), "10.0.0.5": Reloj("mala")})
-        self.assertEqual(hub.relojes(106.1)["10.0.0.2"], Reloj("robot"))
+        self.assertEqual(hub.relojes(110.0), {"10.0.0.2": Reloj("robot", 5, 3, 96 * SEC), "10.0.0.3": Reloj("otra"),
+                                              "10.0.0.5": Reloj("mala")})
         self.assertEqual(hub.relojes(110.1), {})
         hub.cerrar()
+
+    def test_cuando_deja_de_valer(self):
+        """Lo que caduca es que agmen run ya no mida, no la edad de la medición que eligió."""
+        antes = Reloj("robot", 5, 3, 91 * SEC), 100.0
+
+        def dice(antes=antes, **campos):
+            return relojes.DelHub._reloj("go2", relojes.leer_maq({k: str(v) for k, v in campos.items()}), antes, 104.0)
+        self.assertEqual(dice(reloj=7, err=3, edad="9.9"), Reloj("go2", 7, 3, 94_100_000_000))
+        self.assertEqual(dice(reloj=7, err=3), Reloj("go2", 7, 3))                 # no dijo cuándo: no se inventa
+        self.assertEqual(dice(sin="vieja", edad="13.0"), Reloj("go2", 5, 3, 91 * SEC))
+        for campos in ({"edad": "13.1"}, {}, {"edad": "11.0", "antes": None}):
+            self.assertEqual(dice(sin="vieja", **campos), Reloj("go2"), campos)
+        self.assertEqual(dice(sin="sin_conexion", edad="4.0"), Reloj("go2"))
+
+    def test_dentro_de_on(self):
+        """Los tiempos de verdad: se pregunta cada 4 s. El robot pone mal el t_data, y eso se afirma en cuanto se midió."""
+        self.enterContext(mock.patch.object(relojes, "RELOJ_PREGUNTA_S", 4.0))
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        vistos, laser = [], self.abrir(agmen.Publisher(LaserScan, "/laser"))
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append(r.clock_warning), target="odom")
+
+        def datos():
+            fin = time.monotonic() + 12
+            while time.monotonic() < fin and not (vistos and "sí coincide" in vistos[-1]):
+                self.red(relojes="robot:0:600000:1000")
+                self.mover(50_000_000)
+                t = clock.now_ns()
+                laser.publish(LaserScan(timestamp=t), t_data=t)
+                time.sleep(0.02)
+        self.correr(node, datos)
+        causas = [("sí coincide" in x, "Viene de " in x) for x in vistos if x]
+        self.assertGreater(causas.count((False, True)), 20, self.err.getvalue())
+        self.assertEqual((causas[-1], len(set(causas))), ((True, False), 2), self.err.getvalue())
+        self.assertEqual(self.err.getvalue().count("⚠ /odom llega"), 2, self.err.getvalue())
+
+
+class TestLosTiemposDeVerdad(Comparar):
+    """Medidor, hub, DelHub y Buffer de verdad, con el reloj de la prueba: un ping y un `red` cada 2 s, una pregunta al hub cada 4,
+    la red de 0.6 a 6 ms, y las muestras a 10 Hz. Así la medida elegida llega con cualquier edad, de 0 a 10 s."""
+
+    def corre(self, reloj_de, nodo_de=lambda s: 0, dura=300, semilla=1, mide=lambda s: True):
+        """`reloj_de(s)`, `nodo_de(s)`: a los `s` segundos, cuánto va adelantado el reloj del robot, y cuánto le suma su nodo (ms).
+        → ([(s, clock_warning)], lo que salió en la consola)"""
+        ahora, azar = 1000.0, random.Random(semilla)
+        reloj = mock.Mock(wraps=time, monotonic=lambda: ahora)
+        self.enterContext(mock.patch.object(hubmod, "time", reloj))
+        hora = [0]
+        medidor = relojes.Medidor(hora=lambda: hora[0], mono=lambda: ahora, res=0)
+        hub = hubmod.Hub("127.0.0.1:0", log=lambda t: None)
+        self.addCleanup(hub.sock.close)
+        aqui = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(aqui.close)
+        aqui.bind(("127.0.0.1", 0))
+        aqui.settimeout(5)
+        pregunta = relojes.DelHub(aqui.getsockname())
+        self.addCleanup(pregunta.cerrar)
+        dicho, vistos = [], []
+        b = fb.Buffer(say=lambda clave, texto: dicho.append(texto))
+        b.set_tree(arbol(ROBOT))
+        b.lookup("laser", "odom", 0)
+        fase = azar.randrange(20)
+        for paso in range(dura * 10):
+            s = paso / 10
+            ahora, pared = 1000.0 + s, 1_790_000_000 * SEC + paso * SEC // 10
+            if paso % 20 == 0 and mide(s):
+                ida, vuelta = (round(azar.uniform(0.3e6, 3e6)) for _ in range(2))
+                hora[0] = pared
+                medidor.ping(None, float(paso))
+                hora[0] = pared + ida + vuelta
+                rx = pared + ida + reloj_de(s) * 1_000_000
+                medidor.pong(None, {"t": float(paso), "reloj": {"rx": rx, "tx": rx}})
+            if paso % 20 == fase:
+                red = hp.encode("red", peers="robot@10.0.0.2", modo="real", relojes=relojes.formato_red([("robot", medidor.estado())]))
+                hub.handle(red, ("127.0.0.1", 9), ahora)
+            if paso % round(relojes.RELOJ_PREGUNTA_S * 10) == 0:
+                pregunta.preguntar()
+                aqui.sendto(hub.state_text().encode(), aqui.recvfrom(100)[1])
+                self.assertTrue(select.select([pregunta], [], [], 5)[0])
+            pregunta.leer(ahora)
+            real = round(ahora * SEC)
+            t = pared + (reloj_de(s) + nodo_de(s)) * 1_000_000
+            b.add("/odom", t, wire.CLOCK_REAL, 1, pose([1.0, 0, 0, 0, 0, 0, 1]), real, real, "10.0.0.2", pared)
+            b.set_clocks(pregunta.relojes(ahora), real)
+            vistos.append((s, b.lookup("laser", "odom", LATEST).clock_warning))
+        return vistos, dicho
+
+    def test_no_aparece_y_desaparece(self):
+        for ms in (-30, 30, -11):
+            for semilla in range(4):
+                with self.subTest(ms=ms, semilla=semilla):
+                    vistos, dicho = self.corre(lambda s, ms=ms: ms, semilla=semilla)
+                    self.assertEqual([s for s, aviso in vistos if s > 8 and not aviso], [])
+                    self.assertEqual({x for _, x in vistos if "sí coincide" in x}, set())
+                    self.assertLessEqual(len(dicho), 1 if ms < 0 else 2, dicho)
+                    self.assertIn("y su reloj va", dicho[-1])
+
+    def test_el_reloj_salta(self):
+        for ms in (50, 15):
+            for semilla in range(4):
+                with self.subTest(ms=ms, semilla=semilla):
+                    vistos, dicho = self.corre(lambda s, ms=ms: ms if 40 <= s < 80 else 0, dura=120, semilla=semilla)
+                    self.assertEqual([x for _, x in vistos if "sí coincide" in x], [])
+                    self.assertEqual([s for s, x in vistos if (41 <= s < 80) and not x], [])
+                    self.assertEqual([s for s, x in vistos if (s < 40 or s > 80 + 20) and x], [])
+                    self.assertIn("su reloj va adelantado, el de aquí va atrasado, o su nodo", dicho[0])
+                    self.assertEqual((len(dicho), "y su reloj va" in dicho[1]), (2, True), dicho)
+
+    def test_es_el_nodo(self):
+        for semilla in range(4):
+            with self.subTest(semilla=semilla):
+                vistos, dicho = self.corre(lambda s: 0, lambda s: 50 if 40 <= s < 80 else 0, dura=120, semilla=semilla)
+                self.assertEqual([s for s, x in vistos if 40 <= s < 80 and not x], [])
+                cuando = [s for s, x in vistos if "su reloj sí coincide" in x]
+                self.assertTrue(40.5 < cuando[0] < 57, cuando[0])      # 10 s de la ventana, 2 del `red` y 4 de la pregunta
+                self.assertEqual([s for s, x in vistos if cuando[0] <= s < 80 and "su reloj sí coincide" not in x], [])
+                self.assertEqual([("o su nodo" in x, "sí coincide" in x) for x in dicho], [(True, False), (False, True)])
+
+    def test_ya_no_se_mide(self):
+        """agmen run deja de medir a los 100 s: se dice hasta que se sabe, y no más."""
+        vistos, _ = self.corre(lambda s: -30, dura=140, mide=lambda s: s <= 100)
+        ultimo = max(s for s, x in vistos if x)
+        self.assertTrue(110 <= ultimo <= 118, ultimo)
 
 
 class TestHoraEnElFuturo(EnVivo):

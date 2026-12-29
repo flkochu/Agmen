@@ -50,6 +50,7 @@
   const MAX_SAMPLES = 20000;
   const SILENCE_NS = SEC, SILENCE_MAX_NS = 3n * SEC, DOUBT_NS = 100n * MS, SETTLE_NS = 5n * SEC;
   const SOURCE_GONE_NS = 3n * SEC;        // /frames sale cada segundo: con cuánto silencio se pierde a su dueño (hub.py)
+  const SURE_NS = 500n * MS;
   const CLOCK_BAD_NS = 10n * MS, CLOCK_GOOD_NS = 8n * MS;                // como en relojes.py: mal al pasar de 10 ms, y bien por debajo de 8
   const PERIODS = 8, RATE_SAMPLES = 50, SLOW_HZ = 5;
   const MAX_BYTES = 512 * 1024 * 1024;    // solo aquí: lo más que guarda una grabación entera (keep: null)
@@ -926,6 +927,11 @@
     }
   }
 
+  /** Las muestras que llegan antes de su t_data: por cuánto (by) y cuándo (at) la última; y de la racha, sin una sola que
+   *  llegue bien, cuándo empezó (since), por cuánto la que más (most), y si los relojes se midieron en medio, y coincidían
+   *  (sure). */
+  const NOT_EARLY = Object.freeze({ by: 0n, at: 0n, since: 0n, most: 0n, sure: false });
+
   /** Un topic que se escucha, y sus cuentas. */
   class Feed {
     constructor(topic, count) {
@@ -936,7 +942,7 @@
       this.owner = new Owner();
       this.restarted = 0; this.began = 0; this.ahead = new Set();
       this.host = "";                                        // de qué IP llega lo del dueño ("" = no se sabe)
-      this.early = [0n, 0n];                                 // la última muestra que llegó antes de su t_data: por cuánto, y cuándo
+      this.early = NOT_EARLY; this.streak = false;           // ¿la última llegó antes de su t_data?
       this.skew = [0n, ""];                                  // cuánto difiere el reloj de donde viene, y qué decir ("" = nada)
       this.received = 0; this.used = 0; this.discarded = {};
     }
@@ -973,7 +979,7 @@
       this._order = 0;                    // cuántas muestras han llegado, de todos los topics
       this._clocks = new Map();           // IP → el reloj de esa computadora (set_clocks)
       this._skewed = new Set();           // las IP con el reloj mal, según esa medida
-      this._warned = new Set();           // las IP de las que ya se avisó, y siguen mal
+      this._warned = new Map();           // de las IP que siguen mal, qué causas ya se dijeron
       this._warnings = 0;                 // cuántos de esos avisos van
       this._room = (more) => this._check_room(more);
     }
@@ -1114,9 +1120,14 @@
       back = back || (again && feed.last === null);
       feed.clock = null; feed.wrong = "";
       const early = wall !== null && clock === 0 ? t - wall : 0n;
-      if (early > CLOCK_BAD_NS || host !== feed.host) {
-        feed.early = early > CLOCK_BAD_NS ? [early, real] : [0n, 0n];
-        if (host !== feed.host || !feed.skew[1]) { feed.host = host; this._judge(feed); }
+      if (early > CLOCK_BAD_NS || feed.streak || host !== feed.host) {
+        const moved = host !== feed.host, now_early = early > CLOCK_BAD_NS;
+        if (moved) { feed.host = host; feed.early = NOT_EARLY; }
+        const was = feed.early, more = now_early && (!feed.streak || early > was.most + CLOCK_BAD_NS);
+        if (more) feed.early = { by: early, at: real, since: real, most: early, sure: false };    // otra racha: algo cambió
+        else if (now_early) feed.early = { ...was, by: early, at: real, most: max(was.most, early) };
+        feed.streak = now_early;
+        if (moved || more || (now_early && !feed.skew[1])) this._judge(feed);
       }
       if (this.keep !== null) {
         if (back) feed.restarted = this._order;
@@ -1216,24 +1227,26 @@
     }
 
     // --- los relojes de otras computadoras ---
-    /** Lo que se sabe del reloj de cada computadora: un Map de su IP a { name, ahead, err }, en ns (ahead: cuánto va adelantado
-     *  respecto al de aquí, null si no se sabe; err: ± cuánto). Se llama cada rato, aunque no haya nada nuevo: también caduca lo
+    /** Lo que se sabe del reloj de cada computadora: un Map de su IP a { name, ahead, err, at }, en ns (ahead: cuánto va
+     *  adelantado respecto al de aquí, null si no se sabe; err: ± cuánto; at: cuándo se midió, como `real`, y sin él no se
+     *  afirma que el reloj esté bien). Se llama cada rato, aunque no haya nada nuevo: también caduca lo
      *  que se vio en las muestras. `real`: como en add. */
     set_clocks(clocks, real) {
-      if (!(clocks instanceof Map)) throw new TypeError(`set_clocks va con un Map de IP a { name, ahead, err }; llegó ${tell(clocks)}`);
+      if (!(clocks instanceof Map)) throw new TypeError(`set_clocks va con un Map de IP a { name, ahead, err, at }; llegó ${tell(clocks)}`);
       real = ns(real, "set_clocks: real");
       const own = new Map();
-      for (const [host, { name, ahead = null, err = 0n }] of clocks)
-        own.set(host, { name: String(name), ahead: nsOrNull(ahead, "set_clocks: ahead"), err: ns(err, "set_clocks: err") });
+      for (const [host, { name, ahead = null, err = 0n, at = null }] of clocks)
+        own.set(host, { name: String(name), ahead: nsOrNull(ahead, "set_clocks: ahead"), err: ns(err, "set_clocks: err"),
+          at: nsOrNull(at, "set_clocks: at") });
       this._clocks = own;
       const feeds = this.feeds().sort((a, b) => (a.topic < b.topic ? -1 : 1));       // el aviso nombra el primero de sus topics
       this._skewed = new Set(feeds.map((f) => f.host).filter((host) => this._is_skewed(host)));
       for (const feed of feeds) {
-        if (feed.early[0] && real - feed.early[1] > HISTORY_NS) feed.early = [0n, 0n];     // ya no queda en el historial
+        if (feed.early.by && real - feed.early.at > HISTORY_NS) feed.early = NOT_EARLY;    // ya no queda en el historial
         this._judge(feed);
       }
-      for (const host of this._warned)    // si se arregla y vuelve a pasar, se repite
-        if (!this._skewed.has(host) && !feeds.some((f) => f.host === host && f.early[0])) this._warned.delete(host);
+      for (const host of this._warned.keys())    // si se arregla y vuelve a pasar, se repite
+        if (!this._skewed.has(host) && !feeds.some((f) => f.host === host && f.early.by)) this._warned.delete(host);
     }
 
     /** Su reloj, si la medida alcanza para afirmar algo. */
@@ -1247,29 +1260,37 @@
       return r ? abs(r.ahead) > (was ? CLOCK_GOOD_NS - 1n : CLOCK_BAD_NS) : was;
     }
 
-    /** ¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora. */
+    /** ¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora y por
+     *  causa. */
     _judge(feed) {
-      const { topic, host } = feed, r = this._measured(host), early = feed.early[0];
+      const { topic, host } = feed, r = this._measured(host), early = feed.early.by;
       const wrong = `las poses que salen de ${topic} no son del instante que dicen`;
       const check = "evisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)";
-      let skew = 0n, text = "";
+      let skew = 0n, text = "", cause = "";                  // cause: "reloj", "nodo", o "" si no se sabe cuál de los dos
       if (this.clock !== 0) ;             // en simulación y en reproducción la hora es una para todos
       else if (r && this._skewed.has(host)) {
-        skew = r.ahead;
+        skew = r.ahead; cause = "reloj";
         text = `${topic} viene de ${r.name}, y su reloj va ${duration(skew)} ${skew > 0n ? "adelantado" : "atrasado"} respecto al de esta `
           + `computadora (±${duration(r.err)}): ${wrong}. No se sabe cuál de los dos relojes está mal: r${check}`;
       } else if (early > CLOCK_BAD_NS + (r ? max(r.ahead, 0n) + r.err : 0n)) {
         skew = early;
+        if (r && r.at !== null && feed.early.since + SURE_NS <= r.at && r.at <= feed.early.at - SURE_NS)
+          feed.early = { ...feed.early, sure: true };
+        const sure = r && feed.early.sure;
+        if (sure || THIS_HOST.includes(host)) cause = "nodo";
         const known = this._clocks.get(host), then = "revisa su t_data, que es la hora de Agmen a la que se midió";
         text = `${topic} llega ${duration(early)} antes de la hora que trae, y nada se mide antes de que pase: ${wrong}. `
-          + (r ? `Lo publica un nodo de ${r.name}, y su reloj sí coincide con el de aquí: ${then}`
+          + (sure ? `Lo publica un nodo de ${r.name}, y su reloj sí coincide con el de aquí: ${then}`
             : THIS_HOST.includes(host) ? `Lo publica un nodo de esta computadora: ${then}`
               : `Viene de ${known ? known.name : host}: su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. `
                 + `Primero r${check}`);
       }
       feed.skew = [skew, text];
-      if (!text || this._warned.has(host)) return;
-      this._warned.add(host);
+      if (!text) return;
+      if (!this._warned.has(host)) this._warned.set(host, new Set());
+      const told = this._warned.get(host);
+      if (told.has(cause) || (!cause && told.size)) return;                    // que ya no se sepa la causa no es una noticia
+      told.add(cause);
       this._say(`relojes ${host} ${++this._warnings}`, `⚠ ${text}`);
     }
 

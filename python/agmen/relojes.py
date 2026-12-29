@@ -41,6 +41,7 @@ RELOJ_UMBRAL_NS = 10_000_000         # |diferencia| > 10 ms: aviso (sesión real
 RELOJ_BIEN_NS = 8_000_000            # … y vuelve a "bien" por debajo de 8 ms
 RELOJ_RECORDATORIO_S = 600.0         # mientras siga mal, un recordatorio cada 10 min
 RELOJ_PREGUNTA_S = 4.0               # cada cuánto pregunta al hub quien vigila la diferencia (agmen.frames)
+RELOJ_ENTRE_RED_S = 3.0              # lo que puede envejecer una medición en el hub de un `red` al otro (2 s, y un margen)
 RELOJ_IDA_VUELTA_MAX_NS = 2_000_000_000   # una medición con más ida y vuelta (o negativa) se descarta
 MARCA_MAX = 2 ** 63                  # una marca es un entero de 0 a 2**63 − 1 (ns desde 1970)
 _PENDIENTES_MAX = 16                 # pings sin pong que se recuerdan (los demás ya no cuentan)
@@ -502,16 +503,23 @@ def maquinas_del_hub(msgs) -> dict[str, Estado]:
 
 
 class Reloj(NamedTuple):
-    """El reloj de otra computadora: cómo se llama, y su diferencia con el de aquí (None: sin medir)."""
+    """El reloj de otra computadora: cómo se llama, y su diferencia con el de aquí (None: sin medir). `cuando` se midió:
+    time.monotonic_ns() de aquí (None: no se sabe)."""
     nombre: str
     dif_ns: int | None = None
     err_ns: int = 0
+    cuando: int | None = None
 
 
 class DelHub:
     """La diferencia de reloj de cada computadora, por su IP, para quien no puede esperar al hub (agmen.frames; en C++, lo
     mismo en src/frames.cpp). `preguntar` y `leer` no esperan nunca. De la respuesta solo cuentan las líneas `maq`, enteras en
-    cualquiera de sus partes, así que no hace falta juntarlas; una respuesta que se pierde se vuelve a pedir."""
+    cualquiera de sus partes, así que no hace falta juntarlas; una respuesta que se pierde se vuelve a pedir.
+
+    Una medición no caduca aquí por su edad: agmen run elige la mejor de sus últimos 10 s, y puede llegar con casi todos
+    encima aunque siga midiendo cada 2 s. Vale mientras el hub conteste (RELOJ_VIGENTE_S sin él) y siga teniendo una. El
+    hub dice «vieja» por dos cosas: ya no hay mediciones, o la que eligió cumplió 10 s antes de que llegara la siguiente. La
+    segunda dura lo que RELOJ_ENTRE_RED_S, y mientras tanto sigue la anterior."""
 
     MAX = 256                        # computadoras que se recuerdan
 
@@ -519,7 +527,7 @@ class DelHub:
         self._s = _tcp.bind_libre(_tcp.propio(wire.udp_socket()), "127.0.0.1" if hub[0] == "127.0.0.1" else "0.0.0.0")
         self._s.setblocking(False)
         self._s.connect(hub)                     # así solo llega lo del hub
-        self._vistas: dict[str, tuple[str, Estado, float]] = {}
+        self._vistas: dict[str, tuple[Reloj, float]] = {}       # IP → su reloj, y cuándo lo dijo el hub
 
     def preguntar(self) -> None:
         with contextlib.suppress(OSError):       # no hay hub ahora: la siguiente vez
@@ -542,13 +550,21 @@ class DelHub:
                 with contextlib.suppress(ProtocolError):
                     f = parse(linea)[0][1]
                     if f.get("name") and f.get("ip") and (f["ip"] in self._vistas or len(self._vistas) < self.MAX):
-                        self._vistas[f["ip"]] = f["name"], leer_maq(f), ahora
+                        self._vistas[f["ip"]] = self._reloj(f["name"], leer_maq(f), self._vistas.get(f["ip"]), ahora), ahora
+
+    @staticmethod
+    def _reloj(nombre: str, e: Estado, antes: tuple[Reloj, float] | None, ahora: float) -> Reloj:
+        if e.medido:
+            return Reloj(nombre, e.dif_ns, e.err_ns, None if e.edad_s is None else round((ahora - e.edad_s) * 1e9))
+        if antes is not None and e.motivo == "vieja" and e.edad_s is not None and \
+                e.edad_s <= RELOJ_VIGENTE_S + RELOJ_ENTRE_RED_S:
+            return antes[0]._replace(nombre=nombre)
+        return Reloj(nombre)
 
     def relojes(self, ahora: float) -> dict[str, Reloj]:
-        """{ip: Reloj}. Una medición de hace más de RELOJ_VIGENTE_S ya no cuenta."""
-        self._vistas = {ip: v for ip, v in self._vistas.items() if ahora - v[2] <= RELOJ_VIGENTE_S}
-        return {ip: Reloj(nombre, e.dif_ns, e.err_ns) if e.medido and (e.edad_s or 0.0) + ahora - visto <= RELOJ_VIGENTE_S
-                else Reloj(nombre) for ip, (nombre, e, visto) in self._vistas.items()}
+        """{ip: Reloj}, de lo que el hub dijo en los últimos RELOJ_VIGENTE_S."""
+        self._vistas = {ip: v for ip, v in self._vistas.items() if ahora - v[1] <= RELOJ_VIGENTE_S}
+        return {ip: reloj for ip, (reloj, _) in self._vistas.items()}
 
     def cerrar(self) -> None:
         self._s.close()

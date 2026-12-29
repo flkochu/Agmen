@@ -250,7 +250,10 @@ void run(const json::Value& c, double tolerance, std::set<std::string>& reasons)
             }
         } else if (p.has("clocks")) {
             std::map<std::string, fr::MachineClock, std::less<>> clocks;
-            for (const auto& [ip, v] : p["clocks"].fields) clocks[ip] = {v.items[0].text, maybe_ns(&v.items[1]), ns(v.items[2])};
+            for (const auto& [ip, v] : p["clocks"].fields) {
+                clocks[ip] = {v.items[0].text, maybe_ns(&v.items[1]), ns(v.items[2]),
+                              v.items.size() > 3 ? maybe_ns(&v.items[3]) : std::nullopt};
+            }
             b.set_clocks(std::move(clocks), ns(p["real"]));
         } else if (p.has("on")) {
             const json::Value& on = p["on"];
