@@ -1540,16 +1540,154 @@ class TestComandos(ConHub):
             return real(**kw)
         with mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3), mock.patch.object(frames_pub, "publishers", tarda):
             self.assertIn("no llegó nada. Si es una reproducción en pausa", self.correr("list")[2])
-        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3), mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.0), \
+        with mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3), mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.5), \
                 mock.patch.object(frames_pub, "publishers", side_effect=ConnectionError("no contesta")):
             err = self.correr("list")[2]
-            self.assertIn("no contesta: no sé si alguien lo publica", err)
+            self.assertIn("no contesta en 0.5 s: no sé si alguien publica /frames", err)
             self.assertNotIn("nadie publica", err)
             self.publicar()
             with mock.patch.object(frames_cmd, "TREE_WAIT_S", 3.0):
                 code, out, _ = self.correr("list")
             self.assertEqual(code, 0)
             self.assertIn("/frames de no sé quién (el hub no contesta)", out)
+
+    def test_un_hub_lento(self):
+        """Contesta en 1.3 s, a todo: hay hub, y hay quien publica."""
+        real = self.hub._handle_one
+
+        def lento(op, *args):
+            if op in ("ping", "query"):
+                time.sleep(1.3)
+            return real(op, *args)
+        self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        with mock.patch.object(self.hub, "_handle_one", lento), mock.patch.object(frames_cmd, "TREE_WAIT_S", 0.3):
+            self.assertIn("no llegó nada. Si es una reproducción en pausa", self.correr("list")[2])
+            self.publicar()
+            with mock.patch.object(frames_cmd, "TREE_WAIT_S", 5.0):
+                code, out, err = self.correr("list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("└─ base_link", out)
+
+    def test_un_hub_que_no_contesta(self):
+        """El puerto está abierto y nadie contesta (kill -STOP): no se sabe si alguien publica, y no se inventa."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as mudo:
+            mudo.bind(("127.0.0.1", 0))
+            donde = f"127.0.0.1:{mudo.getsockname()[1]}"
+            with mock.patch.dict(os.environ, {"AGMEN_HUB": donde}), mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.5):
+                for args in (["list"], ["echo", "a", "b"]):
+                    code, out, err = self.correr(*args)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertTrue(err.startswith(f"NO_TREE: el agmen hub de {donde} no contesta en 0.5 s: no sé si "), err)
+                    self.assertNotIn("nadie publica", err)
+                    self.assertNotIn("no hay un agmen hub", err)
+        self.assertEqual(frames_cmd.HUB_WAIT_S, 3.0)
+
+    def test_no_gira_si_el_error_es_inmediato(self):
+        """En Windows, preguntar a un puerto cerrado falla en el acto."""
+        veces = []
+
+        def falla(**kw):
+            veces.append(1)
+            raise ConnectionError
+        with mock.patch.object(frames_cmd, "HUB_WAIT_S", 0.5), mock.patch.object(frames_pub, "publishers", falla):
+            self.assertIsNone(frames_cmd._sources())
+        self.assertIn(len(veces), range(2, 8))
+
+    def test_cambia_el_camino(self):
+        """El título del camino nuevo sale antes de su primera pose, aunque el árbol acabe de cambiar."""
+        T, dicho, stop = msgs.FrameTree, [], threading.Event()
+        caminos = [T(frames=[F(name="r"), por_topic("a", f"/p{i}")]) for i in (1, 2)]
+        for i in (1, 2):
+            self.emitir(f"/p{i}", msgs.Pose, msgs.Pose(position=V(i, 0, 0)))
+        pub, actual = agmen.Publisher(T, "/frames"), [caminos[0]]
+
+        def manda():
+            while not stop.wait(0.03):
+                pub.publish(actual[0])
+            pub.close()
+        manda = threading.Thread(target=manda, daemon=True)
+        manda.start()
+        eco = frames_cmd.FrameEcho("a", "r", 0, dicho.append, dicho.append)
+        hilo = threading.Thread(target=eco.run, args=(stop,), daemon=True)
+        hilo.start()
+
+        def pose(i):
+            return f"xyz (   {i}.0000,"
+        try:
+            for i in (1, 2, 1, 2):                                # el segundo cambio, menos de 5 s después del primero
+                actual[0], desde = caminos[i - 1], len(dicho)
+                self.assertTrue(esperar(lambda i=i, desde=desde: any(pose(i) in x for x in dicho[desde:]), 4), dicho[-5:])
+            quieto = [x for x in dicho if x.startswith("# a visto desde r")]
+            self.assertEqual(len(quieto), 4, quieto)
+            # y si no para: uno por segundo, como mucho
+            desde, t0 = len(dicho), time.monotonic()
+            with mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05):
+                while time.monotonic() - t0 < 3:
+                    actual[0] = caminos[int((time.monotonic() - t0) / 0.15) % 2]
+                    time.sleep(0.02)
+        finally:
+            stop.set()
+            hilo.join(5)
+            manda.join(5)
+            eco.close()
+        self.assertLessEqual(sum(x.startswith("# a visto desde r") for x in dicho[desde:]), 4)
+        titulo = None
+        for x in dicho:                                           # ninguna pose sale con el título de otro camino
+            if x.startswith("# a visto desde r"):
+                titulo = 1 if "/p1" in x else 2
+            elif x.startswith("xyz"):
+                self.assertIn(pose(titulo), x)
+
+    def test_sin_salida(self):
+        """agmen frame … >&-: Python arranca con sys.stdout = None."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "robot.toml")
+            Path(path).write_text(MINIMO + "".join(TABLAS), encoding="utf-8")
+            for cual, codigo, args in (("stdout", 0, ["list", path]), ("stderr", 0, ["list", path]),
+                                       ("stdout", 1, ["echo", "a", "b"]), ("stderr", 1, ["echo", "a", "b"])):
+                with self.subTest(cual=cual, args=args):
+                    p = subprocess.run([sys.executable, "-c", f"import sys; sys.{cual} = None\nfrom agmen.cli import main\n"
+                                                              f"sys.exit(main(['frame', *sys.argv[1:]]))", *args],
+                                       env={**os.environ, "PYTHONPATH": str(HERE), "PYTHONUTF8": "1",
+                                            "AGMEN_HUB": "127.0.0.1:9"},
+                                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(p.returncode, codigo, p.stderr)
+                    self.assertNotIn("Traceback", p.stderr)
+                    if cual == "stderr":
+                        self.assertNotIn("NO_TREE", p.stdout)      # un error no se cuela en la salida
+
+    def test_cuando_se_acepta_a_otro_publicador(self):
+        """3 s sin nada del primero (RFC 0013 §5.2), en agmen frame y en el panel."""
+        from agmen.panel import foxglove
+
+        self.assertEqual((hub.SOURCE_GONE_S, foxglove.SOURCE_TIMEOUT_NS), (3.0, 3_000_000_000))
+        feed = self.abrir(frames_cmd.TreeFeed(self.logs.append))
+        otro = arbol()
+        otro.frames.pop()
+
+        def llega(tree, source):
+            feed._next.clear()
+            datos = [(wire.encode(tree, 0, 1, topic="/frames", source_id=source), "x"), None]
+            with mock.patch.object(feed.rx, "receive_raw", lambda t: datos.pop(0)):
+                return feed.poll()
+        self.assertTrue(llega(arbol(), 1))
+        feed._heard -= 2.5
+        self.assertFalse(llega(otro, 2))
+        self.assertIn("hay dos publicadores", self.logs[-1])
+        feed._heard -= 0.6
+        self.assertTrue(llega(otro, 2))
+        self.assertEqual((feed._source, len(feed.tree.frames)), (2, len(otro.frames)))
+
+    def test_muchos_publicadores(self):
+        """Se guarda algo de SOURCES_MAX como mucho, y nunca se tira lo de quien se usa."""
+        feed = self.abrir(frames_cmd.TreeFeed(self.logs.append))
+        feed._source, feed._heard = 1, time.monotonic()
+        datos = [(wire.encode(arbol(), 0, 1, topic="/frames", source_id=i), "x") for i in range(1, 60)] + [None]
+        with mock.patch.object(feed.rx, "receive_raw", lambda t: datos.pop(0)), \
+                mock.patch.object(frames_cmd, "DRAIN_S", 30.0):
+            feed._drain(0)
+        self.assertEqual(len(feed._new), frames_cmd.SOURCES_MAX)
+        self.assertEqual((1 in feed._new, 59 in feed._new), (True, True))
 
     def inundar(self, *trees, cada=0.01):
         self.emitir("/frames", msgs.FrameTree, *trees, cada=cada)

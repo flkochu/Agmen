@@ -655,6 +655,8 @@ message FrameTree {
   biblioteca lo nota cuando dos `source_id` **se alternan** en el mismo topic,
   y lo avisa. (Un solo cambio de `source_id` es un nodo que se reinició: no se
   avisa.)
+- **Topes**: un árbol tiene 2000 marcos como mucho (§5.2), y el nombre de un marco, 200
+  caracteres (en `robot.toml`, en el modelo y en un `/frames` que llega).
 - **Lo que llega mal no entra**: una transformación con `NaN` o con un
   cuaternión cuya longitud se aparta de 1 en más de una milésima se rechaza,
   se cuenta y se avisa una vez.

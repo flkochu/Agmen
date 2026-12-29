@@ -15,6 +15,7 @@ import errno
 import math
 import os
 import select
+import socket
 import sys
 import threading
 import time
@@ -28,7 +29,8 @@ DRAIN_S = 0.1              # cuánto se lee de una vez lo que haya llegado por /
 SOURCES_MAX = 16           # de cuántos publicadores de /frames se guarda algo por revisar
 NOTICES_MAX = 40           # avisos distintos sobre /frames, como mucho
 CHANGE_SAY_S, CHANGE_SAY_MAX_S = 5.0, 60.0         # si el árbol sigue cambiando, echo lo resume cada tanto
-HUB_WAIT_S = 3.0           # cuánto se insiste con un hub que no contesta quién publica
+PATH_SAY_S = 1.0           # y si cambia el camino que muestra, lo dice como mucho una vez en este tiempo
+HUB_WAIT_S = 3.0           # cuánto se insiste con un hub que no contesta
 NO_DATA_S = 1.5            # cuánto se espera el primer dato de un topic antes de decir que no llega
 REPEAT_S = 1.0             # si no llega nada nuevo, echo repite la línea cada tanto, para que se vea crecer la edad
 INDENT_MAX = 40            # niveles que se dibujan con sangría; los más hondos quedan en esa
@@ -51,8 +53,11 @@ class _Closed(Exception):
 
 
 def _print(text: str, file=None) -> None:
+    file = file or sys.stdout
+    if file is None:                          # agmen frame … >&-: no hay salida
+        return
     try:
-        print(text, file=file or sys.stdout, flush=True)
+        print(text, file=file, flush=True)
     except OSError as e:
         if e.errno not in (errno.EPIPE, errno.EINVAL):      # EINVAL: lo mismo, en Windows
             raise
@@ -60,14 +65,16 @@ def _print(text: str, file=None) -> None:
 
 
 def _warn(text: str) -> None:
-    _print(text, sys.stderr)
+    if sys.stderr is not None:
+        _print(text, sys.stderr)
 
 
 def _mute() -> None:
     """Si nadie lee ya la salida, lo que quedó pendiente se tira: Python no se queja al cerrar."""
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.flush()
+            if stream is not None:
+                stream.flush()
         except OSError:
             try:
                 null = os.open(os.devnull, os.O_WRONLY)
@@ -86,15 +93,32 @@ NO_TREE = "NO_TREE: nadie publica /frames: arranca con agmen run, o corre agmen 
 
 
 def _no_hub() -> str | None:
-    """Sin hub no hay /frames: se dice enseguida, sin esperar. None si el hub contesta."""
-    from .hub import query
+    """Sin hub no hay /frames: se dice enseguida, sin esperar. None si el hub contesta. Que no conteste no es que no haya:
+    solo se dice que no hay si la computadora rechaza el mensaje, porque nadie escucha en ese puerto."""
     from .pubsub import hub_address
 
-    try:
-        query(hub_address(), say=None)
-    except ConnectionError:
-        return f"{NO_TREE} (no hay un agmen hub en {hub_address()})"
-    return None
+    address = hub_address()
+    host, port = address.rsplit(":", 1)
+    ping, end = hp.encode("ping"), time.monotonic() + HUB_WAIT_S
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as asks, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect((host, int(port)))         # solo un socket conectado se entera del rechazo
+            while (left := end - time.monotonic()) > 0:
+                probe.send(b"")                      # (vacío: el hub no lo contesta)
+                asks.sendto(ping, (host, int(port)))   # el que oye: un hub con varias IP puede contestar desde otra
+                for s in select.select([asks, probe], [], [], min(1.5, left))[0]:
+                    s.recv(65536)
+                    return None
+        except ConnectionError:
+            return f"{NO_TREE} (no hay un agmen hub en {address})"
+        except OSError as e:
+            return f"NO_TREE: no puedo hablar con el agmen hub de {address}: {e}"
+    return f"NO_TREE: {_silent(address)}"
+
+
+def _silent(address: str) -> str:
+    return (f"el agmen hub de {address} no contesta en {HUB_WAIT_S:g} s: no sé si alguien publica /frames. Mira si sigue "
+            f"corriendo, o si esa computadora está muy cargada")
 
 
 # --- /frames ----------------------------------------------------------------------------------------------------
@@ -106,12 +130,14 @@ def _sources() -> list[dict] | None:
 
     end = time.monotonic() + HUB_WAIT_S
     while True:
-        last = time.monotonic() >= end
+        left = end - time.monotonic()
+        last = left <= 0
         try:
-            known = publishers(timeout=1.0, alive=math.inf)
+            known = publishers(timeout=max(0.1, left), alive=math.inf)
         except (ConnectionError, OSError, hp.ProtocolError):
             if last:
                 return None
+            time.sleep(0.1)                   # el error puede ser inmediato (en Windows, si nadie escucha ahí)
             continue
         alive = [e for e in known if float(e.get("age", 0)) <= ALIVE_S]
         if last or len(alive) == len(known):
@@ -184,7 +210,7 @@ class TreeFeed:
                 return
             self.changes += 1
         if source not in self._new and len(self._new) >= SOURCES_MAX:
-            del self._new[next(iter(self._new))]
+            del self._new[next(s for s in self._new if s != self._source)]
         self._new[source] = env, payload, origin
 
     def _due(self):
@@ -255,8 +281,7 @@ class TreeFeed:
             return "NO_TREE: lo que llega por /frames no sirve (arriba dice por qué). Revisa a quien lo publica"
         others = _sources()
         if others is None:
-            return (f"NO_TREE: en {TREE_WAIT_S:g} s no llegó nada por /frames, y el agmen hub de {hub_address()} no "
-                    f"contesta: no sé si alguien lo publica. Mira si sigue corriendo, o si la computadora está muy cargada")
+            return f"NO_TREE: en {TREE_WAIT_S:g} s no llegó nada por /frames, y {_silent(hub_address())}"
         if others:
             return (f"NO_TREE: {who(others[0])} publica /frames, pero en {TREE_WAIT_S:g} s no llegó nada. Si es una "
                     f"reproducción en pausa, reanúdala")
@@ -510,10 +535,12 @@ class FrameEcho:
             pubs = {f["topic"] for op, f in hubmod.query(hub_address(), timeout=0.5, say=None)
                     if op == "ep" and f.get("kind") == "pub"}
         except (ConnectionError, OSError, hp.ProtocolError):
-            pubs = set()
+            pubs = None                       # no contestó: no es lo mismo que nadie
         for topic in late:
             who = ", ".join(_shown(f.name) for f in self._moved_by(topic))
-            self._once((topic, "nada"), f"NO_DATA: hay quien publique {topic}, de donde sale {who}, pero no ha llegado nada"
+            self._once((topic, "nada"), f"NO_DATA: no ha llegado nada de {topic}, de donde sale {who}, y el agmen hub no "
+                       f"contesta quién lo publica" if pubs is None else
+                       f"NO_DATA: hay quien publique {topic}, de donde sale {who}, pero no ha llegado nada"
                        if topic in pubs else f"NO_DATA: nadie publica {topic}, de donde sale {who}")
 
     def _age(self) -> str:
@@ -559,21 +586,27 @@ class FrameEcho:
         except FrameError as e:
             return _error(str(e))
 
+    def _path_changed(self) -> bool:
+        """¿El camino ya no es el del último título? Mientras no se diga, sus poses no se muestran."""
+        return self._titled != (self.path.names, self.path.topics)
+
     def _tree_changed(self) -> None:
-        """Dice que cambió el árbol: enseguida si estaba quieto; si no para de cambiar, un resumen de vez en cuando."""
-        now, n = time.monotonic(), self.feed.changes
+        """Dice que cambió el árbol: enseguida si estaba quieto; si no para de cambiar, un resumen de vez en cuando. Si
+        cambió el camino que se muestra, sin esperar tanto, y con el título nuevo."""
+        now, n, moved = time.monotonic(), self.feed.changes, self._path_changed()
         ago = now - self._said
-        if not self._changed or ago < self._calm:
+        if not self._changed or ago < (PATH_SAY_S if moved else self._calm):
             return
         if n <= 1 or ago > 2 * self._calm:                  # llevaba un rato quieto
             self._calm = CHANGE_SAY_S
             self.say("# cambió el árbol de /frames")
         else:
-            self._calm = min(2 * self._calm, CHANGE_SAY_MAX_S)
+            if ago >= self._calm:
+                self._calm = min(2 * self._calm, CHANGE_SAY_MAX_S)
             self.say(f"# el árbol de /frames cambió {n} veces en {ago:.0f} s. Mira quién lo publica con agmen topic info "
                      f"/frames")
         self._changed, self.feed.changes, self._said = False, 0, now
-        if self._titled != (self.path.names, self.path.topics):
+        if moved:
             self._title()
 
     def _title(self) -> None:
@@ -604,10 +637,11 @@ class FrameEcho:
             now = time.monotonic()
             missing = [t for t in self.path.topics if t not in self.last]
             no_clock = clock.mode() != clock.REAL and not clock.state().received and now < clock_by
+            hold = no_clock or self._path_changed()          # primero el título, y después sus poses
             due = shown + (self.period if fresh else REPEAT_S)
             if missing:
                 self._missing()
-            elif now >= due and not no_clock:
+            elif now >= due and not hold:
                 self.show()
                 fresh, shown = False, now
                 due = now + self.period
@@ -620,7 +654,7 @@ class FrameEcho:
                     continue
                 except (OSError, ValueError):
                     due = now + 0.1
-            stop.wait(0.02 if no_clock else min(0.1, max(0.0, due - now)))
+            stop.wait(0.02 if hold else min(0.1, max(0.0, due - now)))
         return 0
 
 

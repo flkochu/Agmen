@@ -1528,6 +1528,9 @@ con cada `rpy_deg` hecho cuaternión. El archivo del modelo no viaja. Es un obje
   ganancias de un grupo con `command`: ya van en `nombres` y `ganancias`.
 - `topics` (objeto): de topic a su `frame` (texto).
 
+En robot.toml, en el modelo y en `/frames`, un árbol tiene 2000 marcos como mucho, y el nombre de un
+marco, 200 caracteres.
+
 Un campo de `frames` o de `joints` con su valor por defecto **no se manda**, y quien lo recibe lo
 completa: textos vacíos, 0, listas de ceros, `rotation` = `[0, 0, 0, 1]`, y `kp` y `kd` = `[]`. Un
 marco raíz es `{}`. Una clave que el agente no conoce, un tipo que no es, o un número que no es
