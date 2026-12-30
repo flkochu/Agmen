@@ -162,6 +162,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **Para matar un nodo trabado, el segundo Ctrl+C tiene que llegar al menos 1 segundo después
+  del primero.** Antes lo mataba en cualquier momento. Vale igual con SIGTERM y con Ctrl+Break, en
+  Python y C++. Si pones tu propio manejador de señales, se respeta. Sigue habiendo un caso que
+  Ctrl+C no cierra: en Python puro (sin el núcleo de C++), un nodo trabado dentro de una
+  biblioteca. `agmen run` lo mata solo, a los 5 segundos; a mano, con `kill -9` o el Administrador
+  de tareas.
 - **Ahora son error, en `robot.toml`, valores que antes cargaban**: `before = ""` (ahora
   `before` es una lista de comandos), `[web] http = 8080` (un número; `http` es un texto con
   su puerto, también con `enabled = false`), y `name = 1.5` en una entrada de `[[mux.input]]`
@@ -220,6 +226,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **Dos Ctrl+C seguidos ya no dejan los motores andando.** El segundo mataba al nodo antes de que
+  saliera la orden de detener que va después de `spin()`. Ahora, durante 1 segundo desde el
+  primero, ninguna otra señal de cierre la corta, aunque sea distinta (por ejemplo, Ctrl+C y luego
+  SIGTERM). En Python y C++. Con su sección en el capítulo 12 del tutorial.
+- **Un Ctrl+C mientras carga un nodo de Python ya no se pierde.** A veces Python lo ignoraba (salía
+  `Exception ignored in…`) y el nodo seguía corriendo. Ahora se vuelve a entregar, y el nodo cierra.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía
