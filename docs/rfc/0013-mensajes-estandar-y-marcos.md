@@ -395,6 +395,7 @@ enum NumericType : u8 {          # foxglove.NumericType
     INT32 = 6
     FLOAT32 = 7
     FLOAT64 = 8
+    FLOAT16 = 9                  # §5.3
 }
 
 struct PackedElementField {         # foxglove.PackedElementField
@@ -1080,8 +1081,94 @@ revisión halló marcos falsos sin aviso).**
   al exportar. Se avisa si se alternan, no cuando `agmen run` se reinicia.
 - Las articulaciones salen 30 veces por segundo en total, no por grupo. El tiempo de los
   marcos fijos es el del último `/frames`.
-- Hasta el bloque 5, un topic `/tf` propio no se ofrece aparte ni se mezcla, y el aviso lo
-  dice. `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
+- Un topic `/tf` de otro tipo no se ofrece aparte ni se mezcla, y el aviso lo dice (el de tipo
+  `FrameTransforms` sí va en ese canal, desde el bloque 5). `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
+
+### 5.3 Lo que quedó por decidir en el bloque 5
+
+Las votó un consejo de tres agentes la noche del 2026-12-29, por delegación de Adán, que
+puede revertirlas. Las dos primeras, y D-a, D-b y D-c, 3 votos de 3.
+
+- **`NumericType` lleva `FLOAT16 = 9`.** Foxglove lo agregó en su SDK 0.32.0 y §3.5 promete
+  sus mismos campos. Agregarlo después de publicar sería peor: el `schema_id` no cambia y un
+  nodo anterior rechazaría la nube completa. NumPy lo lee sin copiar; C++20 no trae un
+  decimal de 16 bits, así que ahí cada quien lo convierte. **Un puente con ROS 2 traduce por
+  nombre, nunca por número**: en su `PointField`, el 9 es `INT64`.
+- **En C++, un `tensor` sin llenar nace con sus dimensiones en cero, como en Python**: lo
+  escribe `agmen gen`. Antes nacía sin forma, y publicar un `JointTrajectory` con solo
+  `positions` lanzaba una excepción. No cambia los bytes ni el `schema_id`. Se descartó que
+  el núcleo aceptara un tensor sin forma: escondería uno que perdió sus datos por error. Hay
+  que volver a generar los `.hpp` que usen `tensor`.
+- **Las ayudas de Python** (`as_array()`, `from_array()`): un láser da solo sus distancias, y
+  los ángulos aparte; una `Grid` de un campo da números, y de varios, campos con nombre; una
+  nube pide al menos dos de x, y, z; un arreglo big-endian se convierte al armar. El láser se
+  copia al leer, salvo con `msgs.types(numpy=True)`.
+- **`LaserScan.points()`** (Python) da los puntos del láser, `(N, 3)` en `f64` y en el marco
+  `frame_id`, con su `pose` ya aplicada: es lo que recibe `r.apply(puntos)` de §3.8. Trae solo
+  los rayos con distancia; con `keep_invalid=True`, los demás quedan en `nan` y el punto k es
+  el del rayo k. Funciona sin NumPy (da una lista) y no cambia el mensaje. La agregó el
+  orquestador a pedido del consejo del bloque 4, porque nadie decía de dónde salían.
+- **`nan`** pasa en puntos, celdas y distancias, porque es normal en un sensor; en el tamaño
+  de una celda o en los ángulos de un láser es un error.
+- **`JointTrajectory` trae `check()`**, igual en C++ y en Python: rechaza formas que no
+  cuadran, tiempos negativos o desordenados, posiciones `nan` o infinitas, y `joints`
+  vacío: sin el grupo, nadie sabe qué motor mueve cada columna. No se llama al decodificar,
+  para que `agmen topic echo` y las grabaciones puedan mostrar un mensaje malo: **quien mueve
+  el robot tiene que llamarlo**.
+- **Los huecos entre campos salen siempre en cero** (D-a) al armar una nube o un mapa desde un
+  arreglo con campos con nombre, aunque el arreglo sea contiguo. NumPy no los limpia al
+  filtrar ni quita de ahí los campos que no se escogieron: se publicaría memoria vieja del
+  proceso. Con huecos se copia; sin huecos, no.
+- **Un arreglo con máscara (`np.ma`) es un error** (D-b), aunque no tape nada: la máscara no
+  viaja y se publicaría justo lo descartado. El error dice con qué llenar: `nan` en distancias
+  y puntos, -1 en mapas, nunca 0. Vale también si el arreglo se pone directo en un campo de un
+  mensaje `arrow`, y en `Imagen.from_array()`, que ya existía (D-c). Un `bool`, un entero, un
+  `time` o un enum con máscara también es un error. Un decimal suelto, o de un mensaje chico
+  (`compact`), sale como `nan`: ya quiere decir "no se mide" (§3.2) y no publica lo tapado.
+- **`Grid.from_occupancy()` pide siempre `occupied=1` o `occupied=100`** (D-d): qué número es
+  "ocupado" en el arreglo. Con 1 trae -1, 0 y 1, y el 1 se publica como 100; con 100 va de -1 a
+  100. Solo enteros, y otro valor es un error: nada se recorta. Sin decirlo, un mapa 0/1 se
+  leería como "1 % ocupado", o sea, libre. Con `occupied=100` y un máximo de 1 sale un aviso,
+  una vez por proceso, nunca un error. Hubo 2 votos por pedirlo solo cuando el máximo es 1 y 1
+  por pedirlo siempre; el orquestador eligió pedirlo siempre, porque los tres señalaron el
+  mismo riesgo (un nodo que truena según los datos) y la función aún no se publica.
+
+**Cómo ve Foxglove los mensajes grandes.** Otro consejo de tres, la misma noche, también por
+delegación de Adán, que puede revertirlo. Miraron el código de Lichtblick, la versión abierta;
+Foxglove real no se pudo verificar. Todo vale igual en vivo y en `agmen export --foxglove`.
+
+- **Un rayo sin eco (infinito) sale como `1e999`** (3 de 3): es JSON válido, `JSON.parse` lo lee
+  como infinito y ese rayo no se dibuja; con `null` se dibujaría a 0 m. Un `nan` sale igual, y
+  un aviso dice cuántos: la grabación conserva el original. **Un lector de JSON estricto puede
+  rechazar ese archivo exportado.** En `intensities` el infinito se pinta con el color máximo:
+  si traen `nan` o infinito, van vacías, con aviso.
+- **Con `nan` o infinito en una pose, en los ángulos o en el tamaño de una celda, el mensaje no
+  se manda** (2 de 3, también `PosesInFrame`). El aviso dice cuántas poses, cuál es la primera
+  y que lo que se ve es el último mensaje bueno. Un cuaternión que no mide 1 cuenta igual: es
+  la regla de `/tf`, y vale en toda pose que sale a Foxglove, también `Pose` y `Odometry`.
+- **Va el `timestamp` del mensaje, aunque sea 0** (3 de 3), con aviso si es 0 y el del sobre no.
+  El aviso de §3.2 (difieren más de 1 ms) sale tras 10 mensajes seguidos así: uno suelto es
+  normal.
+- **`FrameTransforms` fuera de `/tf` va como datos** (3 de 3), sin tipo de Foxglove. El aviso
+  dice que se publique en `/tf`; en `/tf_static`, que se declare como `[[frame]]`.
+- **Sin `/frames`, el `/tf` de Agmen se manda a los 3 s** (3 de 3), con aviso de que no se revisa
+  de qué cuelga. De lo que llegó en esos 3 s se guarda el último de cada marco. Al exportar no
+  hay que esperar.
+- **Las reglas de `/tf` (§3.7) se quedan**, y se dicen: un marco que caduca (Foxglove lo sigue
+  dibujando donde estaba), uno cuyo padre caducó, y dos nodos con el mismo marco. De esos vale
+  el que llegó primero mientras no calle 3 s; un nodo que se reinicia no se avisa. También se
+  dice si un marco cambia de padre a cada rato, aunque sí se manda.
+- **Un `frame_id` vacío, o que no está en `/frames` ni en `/tf`, se avisa** con el nombre más
+  parecido: es la causa más común de "no sale nada". En vivo se esperan 3 s, por si el marco
+  viene en camino. No se revisa si hay un `/tf` y nadie lo mira, ni en las imágenes.
+- **El panel** no ofrece Foxglove para lo que no dibuja (`JointTrajectory`), y en una grabación
+  dice que el resumen solo sale en vivo y menciona `agmen export`.
+- **Cada aviso sale una vez por motivo y topic**, y otra si se arregló y volvió a pasar tras 60 s.
+  Lo que no se manda suma en "mensajes que no se mandaron" del panel; al exportar, en el
+  aviso final.
+
+Quedan para después: protobuf para láser, nubes y mapas (sin el rodeo de `1e999` ni base64), y
+una captura con la aplicación real de Foxglove.
 
 ## 6. Las partes difíciles
 

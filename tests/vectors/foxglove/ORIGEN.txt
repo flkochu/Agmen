@@ -1,5 +1,5 @@
-Copia sin cambios de los esquemas oficiales de Foxglove que usa python/test_foxglove_marcos.py para
-revisar lo que Agmen le manda a Foxglove (RFC 0013 §3.10).
+Copia sin cambios de los esquemas oficiales de Foxglove que usa python/test_foxglove_marcos.py,
+python/test_foxglove_grandes.py y scripts/foxglove_check.py para revisar lo que Agmen le manda a Foxglove (RFC 0013 §3.5 y §3.10).
 
 Origen:   https://github.com/foxglove/foxglove-sdk, carpeta schemas/jsonschema, rama main
 Bajados:  2026-12-29
@@ -8,6 +8,10 @@ Licencia: MIT, Copyright (c) Foxglove Technologies Inc (el archivo LICENSE de es
 Identificador de cada archivo en Git (git hash-object), para compararlos con los del repositorio:
 
 260a1920e3e85d343cbccdd5bf8501810c4be9f9  FrameTransforms.json
+e353e43ee99f869c10bba90901df8827afab2514  Grid.json
 3f910347bc0ab2995ca9fa68411dbbfe0aa687c6  JointStates.json
+317521f469d1cca57867d64b654262a01f86f9b8  LaserScan.json
 8d21c12774a65e8520cca6799f2589d77e36a1d6  Odometry.json
+5d1c6dd261bbcb2723b41694458723e9e6c2be66  PointCloud.json
 ffae7f962e90275b2ed4a8d0ee3cfbb576f41364  PoseInFrame.json
+51b8b0064fda85fc7e7983c368483d29cc777c11  PosesInFrame.json

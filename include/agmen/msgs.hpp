@@ -68,6 +68,41 @@ enum class JointType : std::uint8_t {
                                      ", que no es un JointType (REVOLUTE, PRISMATIC)");
 }
 
+/// El tipo de un número dentro de `data` (foxglove.NumericType), en little-endian.
+/// Ojo con ROS 2: sus números son otros (en sensor_msgs/PointField el 9 es INT64,
+/// aquí es FLOAT16). Un puente traduce por nombre, nunca por número.
+enum class NumericType : std::uint8_t {
+    UNKNOWN = 0,  ///< no se sabe: no se puede leer
+    UINT8 = 1,
+    INT8 = 2,
+    UINT16 = 3,
+    INT16 = 4,
+    UINT32 = 5,
+    INT32 = 6,
+    FLOAT32 = 7,
+    FLOAT64 = 8,
+    FLOAT16 = 9,  ///< media precisión (IEEE 754)
+};
+
+/// El nombre de cada valor de NumericType (para logs). "" si no es ninguno.
+[[nodiscard]] constexpr std::string_view to_string(NumericType v) {
+    switch (v) { case NumericType::UNKNOWN: return "UNKNOWN"; case NumericType::UINT8: return "UINT8"; case NumericType::INT8: return "INT8"; case NumericType::UINT16: return "UINT16"; case NumericType::INT16: return "INT16"; case NumericType::UINT32: return "UINT32"; case NumericType::INT32: return "INT32"; case NumericType::FLOAT32: return "FLOAT32"; case NumericType::FLOAT64: return "FLOAT64"; case NumericType::FLOAT16: return "FLOAT16"; }
+    return {};
+}
+
+/// El entero que llegó en los bytes → NumericType. Si no es ninguno de sus valores, error claro.
+[[nodiscard]] inline NumericType NumericType_from_raw(std::uint8_t raw, std::string_view campo) {
+    switch (raw) {
+        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9:
+            return static_cast<NumericType>(raw);
+        default:
+            break;
+    }
+    throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadValue,
+                                 "'" + std::string(campo) + "' llegó con " + std::to_string(raw) +
+                                     ", que no es un NumericType (UNKNOWN, UINT8, INT8, UINT16, INT16, UINT32, INT32, FLOAT32, FLOAT64, FLOAT16)");
+}
+
 /// Una imagen sin comprimir, renglón por renglón. En Python, as_array() la da
 /// como numpy.ndarray (alto, ancho, canales) sin copiar, y from_array() la arma
 /// desde uno.
@@ -1102,6 +1137,491 @@ struct FrameTree {
 static_assert(agmen::wire::Message<FrameTree>);
 static_assert(agmen::wire::is_arrow_v<FrameTree>);
 static_assert(agmen::wire::schema_id_v<FrameTree> == 0xd97346b4541ac88eULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Una vuelta de un láser plano (los campos de foxglove.LaserScan). Un rayo sin
+/// eco (muy lejos) es +inf, uno demasiado cerca es -inf y una lectura mala es NaN.
+/// LaserScan · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 LaserScan{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation} pose;f64 start_angle;f64 end_angle;f64[] ranges;f64[] intensities}
+struct LaserScan {
+    static constexpr std::string_view kName = "LaserScan";
+    static constexpr std::string_view kSchema = "LaserScan{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation} pose;f64 start_angle;f64 end_angle;f64[] ranges;f64[] intensities}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::int64_t timestamp{};  ///< cuándo se midió
+    std::string frame_id{};  ///< el marco de referencia (ej. "laser")
+    Pose pose{};  ///< el origen del láser en su marco (casi siempre, sin mover)
+    double start_angle{};  ///< el ángulo del primer rayo (rad): 0 = eje +x, positivo hacia la izquierda
+    double end_angle{};  ///< el ángulo del último rayo (rad)
+    std::vector<double> ranges{};  ///< distancias (m), a ángulos iguales entre start_angle y end_angle
+    std::vector<double> intensities{};  ///< una por rayo, o vacío si el láser no las da
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::integer(timestamp),
+            agmen::arrow::Value::text(frame_id),
+            pose.to_value(),
+            agmen::arrow::Value::real(start_angle),
+            agmen::arrow::Value::real(end_angle),
+            agmen::arrow::Value::raw<double>(std::span<const double>(ranges)),
+            agmen::arrow::Value::raw<double>(std::span<const double>(intensities)),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a LaserScan.
+    [[nodiscard]] static LaserScan from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 7) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'LaserScan' debía traer 7 campos");
+        }
+        LaserScan _m;
+        _m.timestamp = _v.items[0].as<std::int64_t>();
+        _m.frame_id = std::string(_v.items[1].text());
+        _m.pose = Pose::from_value(_v.items[2]);
+        _m.start_angle = _v.items[3].as<double>();
+        _m.end_angle = _v.items[4].as<double>();
+        _m.ranges = _v.items[5].numbers<double>();
+        _m.intensities = _v.items[6].numbers<double>();
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static LaserScan decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const LaserScan&, const LaserScan&) = default;
+};
+
+static_assert(agmen::wire::Message<LaserScan>);
+static_assert(agmen::wire::is_arrow_v<LaserScan>);
+static_assert(agmen::wire::schema_id_v<LaserScan> == 0xde0034a32f1e5e0cULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Un campo de cada punto o de cada celda (los campos de foxglove.PackedElementField).
+/// PackedElementField · tamaño variable (arrow, por TCP) · Tipo auxiliar: va dentro de otros.
+/// agmen/1 PackedElementField{string name;u32 offset;u8 type}
+struct PackedElementField {
+    static constexpr std::string_view kName = "PackedElementField";
+    static constexpr std::string_view kSchema = "PackedElementField{string name;u32 offset;u8 type}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::string name{};  ///< "x", "y", "z", "intensity", "red"...
+    std::uint32_t offset{};  ///< en qué byte empieza, dentro de cada punto o celda
+    NumericType type = NumericType::UNKNOWN;  ///< el tipo de su número
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::text(name),
+            agmen::arrow::Value::uinteger(offset),
+            agmen::arrow::Value::integer(static_cast<std::int64_t>(type)),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a PackedElementField.
+    [[nodiscard]] static PackedElementField from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 3) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'PackedElementField' debía traer 3 campos");
+        }
+        PackedElementField _m;
+        _m.name = std::string(_v.items[0].text());
+        _m.offset = _v.items[1].as<std::uint32_t>();
+        _m.type = NumericType_from_raw(_v.items[2].as<std::uint8_t>(), "type");
+        return _m;
+    }
+
+    friend bool operator==(const PackedElementField&, const PackedElementField&) = default;
+};
+
+/// Una nube de puntos (los campos de foxglove.PointCloud).
+/// PointCloud · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 PointCloud{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation} pose;u32 point_stride;PackedElementField{string name;u32 offset;u8 type}[] fields;bytes data}
+struct PointCloud {
+    static constexpr std::string_view kName = "PointCloud";
+    static constexpr std::string_view kSchema = "PointCloud{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation} pose;u32 point_stride;PackedElementField{string name;u32 offset;u8 type}[] fields;bytes data}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::int64_t timestamp{};  ///< cuándo se midió
+    std::string frame_id{};  ///< el marco de referencia (ej. "lidar")
+    Pose pose{};  ///< el origen de la nube en su marco (casi siempre, sin mover)
+    std::uint32_t point_stride{};  ///< bytes por punto
+    std::vector<PackedElementField> fields{};  ///< qué trae cada punto; para dibujarla, al menos dos de x, y, z (m)
+    std::vector<std::uint8_t> data{};  ///< los puntos, uno tras otro
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::integer(timestamp),
+            agmen::arrow::Value::text(frame_id),
+            pose.to_value(),
+            agmen::arrow::Value::uinteger(point_stride),
+            agmen::arrow::list_of(fields, [&](const auto& _e) { return _e.to_value(); }),
+            agmen::arrow::Value::blob(agmen::wire::ByteView(data)),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a PointCloud.
+    [[nodiscard]] static PointCloud from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 6) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'PointCloud' debía traer 6 campos");
+        }
+        PointCloud _m;
+        _m.timestamp = _v.items[0].as<std::int64_t>();
+        _m.frame_id = std::string(_v.items[1].text());
+        _m.pose = Pose::from_value(_v.items[2]);
+        _m.point_stride = _v.items[3].as<std::uint32_t>();
+        _m.fields.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[4], "fields")) {
+            PackedElementField _t0{};
+            _t0 = PackedElementField::from_value(_e0);
+            _m.fields.push_back(std::move(_t0));
+        }
+        _m.data.assign(_v.items[5].bytes().begin(), _v.items[5].bytes().end());
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static PointCloud decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const PointCloud&, const PointCloud&) = default;
+};
+
+static_assert(agmen::wire::Message<PointCloud>);
+static_assert(agmen::wire::is_arrow_v<PointCloud>);
+static_assert(agmen::wire::schema_id_v<PointCloud> == 0x09ac145efc4b2b42ULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Un mapa 2D (los campos de foxglove.Grid). Un mapa de ocupación es una Grid con
+/// un solo campo "occupancy" de tipo INT8: -1 no se sabe, 0 libre, 100 ocupado, y
+/// lo de en medio es qué tan probable es que esté ocupado, en por ciento.
+/// Grid · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 Grid{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation} pose;u32 column_count;Vector2{f64 x;f64 y} cell_size;u32 row_stride;u32 cell_stride;PackedElementField{string name;u32 offset;u8 type}[] fields;bytes data}
+struct Grid {
+    static constexpr std::string_view kName = "Grid";
+    static constexpr std::string_view kSchema = "Grid{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation} pose;u32 column_count;Vector2{f64 x;f64 y} cell_size;u32 row_stride;u32 cell_stride;PackedElementField{string name;u32 offset;u8 type}[] fields;bytes data}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::int64_t timestamp{};  ///< cuándo se hizo
+    std::string frame_id{};  ///< el marco de referencia (ej. "map")
+    Pose pose{};  ///< la esquina de la celda (0, 0)
+    std::uint32_t column_count{};  ///< cuántas columnas (a lo largo de x)
+    Vector2 cell_size{};  ///< m por celda, en x y en y
+    std::uint32_t row_stride{};  ///< bytes por renglón
+    std::uint32_t cell_stride{};  ///< bytes por celda
+    std::vector<PackedElementField> fields{};  ///< qué trae cada celda
+    std::vector<std::uint8_t> data{};  ///< renglón por renglón; el primero es el de y = 0
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::integer(timestamp),
+            agmen::arrow::Value::text(frame_id),
+            pose.to_value(),
+            agmen::arrow::Value::uinteger(column_count),
+            cell_size.to_value(),
+            agmen::arrow::Value::uinteger(row_stride),
+            agmen::arrow::Value::uinteger(cell_stride),
+            agmen::arrow::list_of(fields, [&](const auto& _e) { return _e.to_value(); }),
+            agmen::arrow::Value::blob(agmen::wire::ByteView(data)),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a Grid.
+    [[nodiscard]] static Grid from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 9) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'Grid' debía traer 9 campos");
+        }
+        Grid _m;
+        _m.timestamp = _v.items[0].as<std::int64_t>();
+        _m.frame_id = std::string(_v.items[1].text());
+        _m.pose = Pose::from_value(_v.items[2]);
+        _m.column_count = _v.items[3].as<std::uint32_t>();
+        _m.cell_size = Vector2::from_value(_v.items[4]);
+        _m.row_stride = _v.items[5].as<std::uint32_t>();
+        _m.cell_stride = _v.items[6].as<std::uint32_t>();
+        _m.fields.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[7], "fields")) {
+            PackedElementField _t0{};
+            _t0 = PackedElementField::from_value(_e0);
+            _m.fields.push_back(std::move(_t0));
+        }
+        _m.data.assign(_v.items[8].bytes().begin(), _v.items[8].bytes().end());
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static Grid decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const Grid&, const Grid&) = default;
+};
+
+static_assert(agmen::wire::Message<Grid>);
+static_assert(agmen::wire::is_arrow_v<Grid>);
+static_assert(agmen::wire::schema_id_v<Grid> == 0xbb40b4446256d96fULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Varias poses en un mismo marco (los campos de foxglove.PosesInFrame): un camino.
+/// PosesInFrame · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 PosesInFrame{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation}[] poses}
+struct PosesInFrame {
+    static constexpr std::string_view kName = "PosesInFrame";
+    static constexpr std::string_view kSchema = "PosesInFrame{time timestamp;string frame_id;Pose{Vector3{f64 x;f64 y;f64 z} position;Quaternion{f64 x;f64 y;f64 z;f64 w} orientation}[] poses}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::int64_t timestamp{};  ///< cuándo se calculó
+    std::string frame_id{};  ///< el marco de referencia (ej. "map")
+    std::vector<Pose> poses{};  ///< las poses, en orden
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::integer(timestamp),
+            agmen::arrow::Value::text(frame_id),
+            agmen::arrow::list_of(poses, [&](const auto& _e) { return _e.to_value(); }),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a PosesInFrame.
+    [[nodiscard]] static PosesInFrame from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 3) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'PosesInFrame' debía traer 3 campos");
+        }
+        PosesInFrame _m;
+        _m.timestamp = _v.items[0].as<std::int64_t>();
+        _m.frame_id = std::string(_v.items[1].text());
+        _m.poses.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[2], "poses")) {
+            Pose _t0{};
+            _t0 = Pose::from_value(_e0);
+            _m.poses.push_back(std::move(_t0));
+        }
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static PosesInFrame decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const PosesInFrame&, const PosesInFrame&) = default;
+};
+
+static_assert(agmen::wire::Message<PosesInFrame>);
+static_assert(agmen::wire::is_arrow_v<PosesInFrame>);
+static_assert(agmen::wire::schema_id_v<PosesInFrame> == 0x1828de147188788bULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Una transformación con los nombres de sus marcos (los campos de foxglove.FrameTransform).
+/// FrameTransform · tamaño variable (arrow, por TCP) · Tipo auxiliar: va dentro de otros.
+/// agmen/1 FrameTransform{time timestamp;string parent_frame_id;string child_frame_id;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation}
+struct FrameTransform {
+    static constexpr std::string_view kName = "FrameTransform";
+    static constexpr std::string_view kSchema = "FrameTransform{time timestamp;string parent_frame_id;string child_frame_id;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::int64_t timestamp{};  ///< de cuándo es
+    std::string parent_frame_id{};  ///< el marco padre
+    std::string child_frame_id{};  ///< el marco hijo
+    Vector3 translation{};  ///< dónde está el origen del hijo, visto desde el padre (m)
+    Quaternion rotation{};  ///< cómo está girado el hijo, visto desde el padre
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::integer(timestamp),
+            agmen::arrow::Value::text(parent_frame_id),
+            agmen::arrow::Value::text(child_frame_id),
+            translation.to_value(),
+            rotation.to_value(),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a FrameTransform.
+    [[nodiscard]] static FrameTransform from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 5) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'FrameTransform' debía traer 5 campos");
+        }
+        FrameTransform _m;
+        _m.timestamp = _v.items[0].as<std::int64_t>();
+        _m.parent_frame_id = std::string(_v.items[1].text());
+        _m.child_frame_id = std::string(_v.items[2].text());
+        _m.translation = Vector3::from_value(_v.items[3]);
+        _m.rotation = Quaternion::from_value(_v.items[4]);
+        return _m;
+    }
+
+    friend bool operator==(const FrameTransform&, const FrameTransform&) = default;
+};
+
+/// Varias transformaciones (los campos de foxglove.FrameTransforms), para marcos
+/// que no se conocen de antemano. Los demás se declaran en robot.toml.
+/// FrameTransforms · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 FrameTransforms{FrameTransform{time timestamp;string parent_frame_id;string child_frame_id;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation}[] transforms}
+struct FrameTransforms {
+    static constexpr std::string_view kName = "FrameTransforms";
+    static constexpr std::string_view kSchema = "FrameTransforms{FrameTransform{time timestamp;string parent_frame_id;string child_frame_id;Vector3{f64 x;f64 y;f64 z} translation;Quaternion{f64 x;f64 y;f64 z;f64 w} rotation}[] transforms}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::vector<FrameTransform> transforms{};
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::list_of(transforms, [&](const auto& _e) { return _e.to_value(); }),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a FrameTransforms.
+    [[nodiscard]] static FrameTransforms from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 1) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'FrameTransforms' debía traer 1 campos");
+        }
+        FrameTransforms _m;
+        _m.transforms.clear();
+        for (const auto& _e0 : agmen::arrow::items_of(_v.items[0], "transforms")) {
+            FrameTransform _t0{};
+            _t0 = FrameTransform::from_value(_e0);
+            _m.transforms.push_back(std::move(_t0));
+        }
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static FrameTransforms decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const FrameTransforms&, const FrameTransforms&) = default;
+};
+
+static_assert(agmen::wire::Message<FrameTransforms>);
+static_assert(agmen::wire::is_arrow_v<FrameTransforms>);
+static_assert(agmen::wire::schema_id_v<FrameTransforms> == 0x288813c49b0df461ULL,
+              "el schema_id de C++ no coincide con el de agmen gen");
+
+/// Una trayectoria de N articulaciones en T instantes. Quien mueve el robot la
+/// revisa antes de usarla: check() en Python y agmen::msgs::check() en C++
+/// (<agmen/trajectory.hpp>).
+/// JointTrajectory · tamaño variable (arrow, por TCP) · Un mensaje: se puede publicar.
+/// agmen/1 JointTrajectory{time timestamp;string joints;duration[] time_from_start;tensor<f32,2> positions;tensor<f32,2> velocities;tensor<f32,2> accelerations;tensor<f32,2> effort}
+struct JointTrajectory {
+    static constexpr std::string_view kName = "JointTrajectory";
+    static constexpr std::string_view kSchema = "JointTrajectory{time timestamp;string joints;duration[] time_from_start;tensor<f32,2> positions;tensor<f32,2> velocities;tensor<f32,2> accelerations;tensor<f32,2> effort}";
+    static constexpr std::size_t kPayloadLen = 0;  // arrow: no es fijo
+
+    std::int64_t timestamp{};  ///< cuándo empieza
+    std::string joints{};  ///< el grupo de [[joints]] (ej. "brazo")
+    std::vector<std::int64_t> time_from_start{};  ///< T instantes, desde timestamp
+    agmen::Tensor<float> positions{{0, 0}, {}};  ///< [T, N] (rad, o m si se desliza)
+    agmen::Tensor<float> velocities{{0, 0}, {}};  ///< [T, N] (rad/s o m/s), o vacío
+    agmen::Tensor<float> accelerations{{0, 0}, {}};  ///< [T, N] (rad/s² o m/s²), o vacío
+    agmen::Tensor<float> effort{{0, 0}, {}};  ///< [T, N] (N·m o N), o vacío
+
+    /// El struct como valor arrow. Presta los textos, bytes y arreglos: úsalo de inmediato.
+    [[nodiscard]] agmen::arrow::Value to_value() const {
+        return agmen::arrow::Value::structure({
+            agmen::arrow::Value::integer(timestamp),
+            agmen::arrow::Value::text(joints),
+            agmen::arrow::Value::raw<std::int64_t>(std::span<const std::int64_t>(time_from_start)),
+            agmen::arrow::Value::tensor<float>(positions.shape, std::span<const float>(positions.data)),
+            agmen::arrow::Value::tensor<float>(velocities.shape, std::span<const float>(velocities.data)),
+            agmen::arrow::Value::tensor<float>(accelerations.shape, std::span<const float>(accelerations.data)),
+            agmen::arrow::Value::tensor<float>(effort.shape, std::span<const float>(effort.data)),
+        });
+    }
+
+    /// De un valor arrow (lo que decodifica agmen::arrow::Codec) a JointTrajectory.
+    [[nodiscard]] static JointTrajectory from_value(const agmen::arrow::Value& _v) {
+        if (_v.kind != agmen::arrow::Value::Kind::Struct || _v.items.size() != 7) {
+            throw agmen::wire::WireError(agmen::wire::WireError::Kind::BadArrow,
+                                         "'JointTrajectory' debía traer 7 campos");
+        }
+        JointTrajectory _m;
+        _m.timestamp = _v.items[0].as<std::int64_t>();
+        _m.joints = std::string(_v.items[1].text());
+        _m.time_from_start = _v.items[2].numbers<std::int64_t>();
+        _m.positions.shape = _v.items[3].shape;
+        _m.positions.data = _v.items[3].numbers<float>();
+        _m.velocities.shape = _v.items[4].shape;
+        _m.velocities.data = _v.items[4].numbers<float>();
+        _m.accelerations.shape = _v.items[5].shape;
+        _m.accelerations.data = _v.items[5].numbers<float>();
+        _m.effort.shape = _v.items[6].shape;
+        _m.effort.data = _v.items[6].numbers<float>();
+        return _m;
+    }
+
+    /// El codificador arrow de este tipo (se arma una vez).
+    static const agmen::arrow::Codec& codec() {
+        static const agmen::schema::Layout _layout(kSchema);
+        static const agmen::arrow::Codec _codec(_layout);
+        return _codec;
+    }
+
+    void encode_payload(agmen::wire::Bytes& _out) const { codec().encode(to_value(), _out); }
+
+    [[nodiscard]] static JointTrajectory decode_payload(agmen::wire::ByteView _p) {
+        return from_value(codec().decode(_p));
+    }
+
+    friend bool operator==(const JointTrajectory&, const JointTrajectory&) = default;
+};
+
+static_assert(agmen::wire::Message<JointTrajectory>);
+static_assert(agmen::wire::is_arrow_v<JointTrajectory>);
+static_assert(agmen::wire::schema_id_v<JointTrajectory> == 0x5138fada51a98b70ULL,
               "el schema_id de C++ no coincide con el de agmen gen");
 
 }  // namespace agmen::msgs

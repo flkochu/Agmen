@@ -332,6 +332,27 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_msgs)
     add_test(NAME msgs COMMAND test_msgs)
 
+    # Los mensajes estándar grandes (RFC 0013 §3.5) contra sus vectores, los mismos que revisan Python y
+    # JavaScript; tensores sin llenar; y agmen::msgs::check() de <agmen/trajectory.hpp>, también con -ffast-math.
+    agmen_add_messages(grandes_usuario_msgs tests/grandes_usuario.agmen)
+    add_executable(test_grandes tests/test_grandes.cpp)
+    target_link_libraries(test_grandes PRIVATE grandes_usuario_msgs)
+    target_compile_definitions(test_grandes PRIVATE
+        AGMEN_GRANDES_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/grandes.txt")
+    agmen_set_warnings(test_grandes)
+    add_test(NAME grandes COMMAND test_grandes)
+
+    add_executable(test_trajectory_fast tests/test_trajectory_fast.cpp)
+    target_link_libraries(test_trajectory_fast PRIVATE agmen::core)
+    agmen_set_warnings(test_trajectory_fast)
+    if(MSVC)
+        target_compile_options(test_trajectory_fast PRIVATE /fp:fast)
+    else()
+        target_compile_options(test_trajectory_fast PRIVATE -O2 -ffast-math)
+        target_link_options(test_trajectory_fast PRIVATE -ffast-math)
+    endif()
+    add_test(NAME trajectory_fast COMMAND test_trajectory_fast)
+
     # Pruebas de cazador del bloque 1 del RFC 0013: los headers se bastan solos, un .agmen de usuario
     # que importa agmen/msgs.agmen, y el compañero de C++ de scripts/estandar_smoke.py.
     add_executable(test_geometry_solo tests/test_geometry_solo.cpp tests/test_geometry_solo2.cpp)

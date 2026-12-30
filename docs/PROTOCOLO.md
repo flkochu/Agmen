@@ -82,6 +82,39 @@ cumple se rechaza, también en un anuncio):
 El texto de un esquema llega de la red en los anuncios: estos límites hacen
 que leerlo cueste lo mismo que su largo, sin importar qué mande el emisor.
 
+### Mensajes grandes (desde 0.15.0, bloque 5)
+
+> [RFC 0013](rfc/0013-mensajes-estandar-y-marcos.md) §3.5 y §5.3. El formato no cambia: son mensajes
+> `arrow` como `Imagen`, con el sobre y el anuncio de siempre. Esto es lo que necesita quien escribe
+> un lector en otro lenguaje o un puente.
+
+Los `schema_id` de `agmen/msgs.agmen` (en hexadecimal, los que comprueban C++ y Python):
+
+| Mensaje | `schema_id` |
+|---|---|
+| `LaserScan` | `0xde0034a32f1e5e0c` |
+| `PointCloud` | `0x09ac145efc4b2b42` |
+| `Grid` | `0xbb40b4446256d96f` |
+| `PosesInFrame` | `0x1828de147188788b` |
+| `FrameTransforms` | `0x288813c49b0df461` |
+| `JointTrajectory` | `0x5138fada51a98b70` |
+
+- `NumericType` es un `u8` con el valor de cada tipo de número en `data`: `UNKNOWN = 0`,
+  `UINT8 = 1`, `INT8 = 2`, `UINT16 = 3`, `INT16 = 4`, `UINT32 = 5`, `INT32 = 6`, `FLOAT32 = 7`,
+  `FLOAT64 = 8` y `FLOAT16 = 9` (IEEE 754 de media precisión, en little-endian).
+- Un puente con otro sistema traduce **por nombre**, nunca por número. En `sensor_msgs/PointField`
+  el 9 es `INT64`.
+- Un `tensor<f32,2>` (como `positions` de `JointTrajectory`) va como `[forma, datos]` en orden de
+  renglones. Una forma con 0 es un tensor vacío, y no es un error del formato.
+- Un `nan` o un infinito viajan tal cual, y lo que quieren decir depende del campo:
+  - En `ranges` de `LaserScan`, `+inf` es "no tocó nada". `-inf` es "hay algo **demasiado cerca**", y
+    cuenta como obstáculo. `nan` es una lectura mala: no quiere decir que esté libre.
+  - En `positions` de `JointTrajectory`, un `nan` o un infinito es un error, y `check()` lo rechaza. En
+    `velocities`, `accelerations` y `effort`, `nan` es "no lo mando" y un infinito es un error.
+    ("Sin objetivo de posición" es de otro mensaje: `position` en `JointCommand`.)
+- Al leer una `JointTrajectory` no se revisa nada de eso. Quien mueve el robot tiene que revisarla
+  antes, y comparar además con su robot: `check()` no conoce el grupo, los límites ni dónde está el brazo.
+
 ## Payload `compact` (encoding = 1)
 
 El layout de un `struct` de C:
