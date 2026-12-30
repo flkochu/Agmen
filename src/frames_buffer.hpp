@@ -36,6 +36,7 @@ inline constexpr std::int64_t kRestartNs = 1 * kSec;         // retroceder más 
 inline constexpr std::int64_t kTreeSilenceNs = 2'500'000'000;   // cuánto puede callar quien publica /frames
 inline constexpr std::int64_t kForeverNs = 5'000'000'000'000'000'000;   // 158 años: con sane(), la suma cabe en 64 bits
 inline constexpr std::string_view kTfTopic = "/tf";
+inline constexpr const char* kTfNotice = "tf\nescucho";   // la clave del único aviso que sale en una consulta, y no al recibir
 inline constexpr std::size_t kTfSamples = 100'000;           // tope de muestras entre todos los marcos de /tf (unos 8 MB)
 inline constexpr std::string_view kPublishTree = "arranca con agmen run, o corre agmen frame publish robot.toml";
 

@@ -435,6 +435,36 @@ void test_who_reads_the_notices() {
     agmen::log::set_sink({});
 }
 
+/// Quien recibe el aviso de que se empieza a escuchar /tf también puede pedir las cuentas. Aquí el primero que pregunta por un
+/// marco que no está es frames.on: su topic no dice su marco en /frames, así que no se sabe antes del mensaje.
+void test_who_reads_the_notice_of_tf() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    std::atomic<int> opened{0};
+    agmen::log::set_sink([&](std::string_view line) {
+        const auto s = frames.subscriptions();
+        (void)frames.topics();
+        (void)frames.lookup({.source = "nadie", .target = "odom", .at = LATEST});
+        if (line.find("Desde ahora escucho también /tf") != std::string_view::npos) opened += static_cast<int>(s.size());
+    });
+    frames.on<Foto>("/otra", [](const auto&, const auto&) {}, {.target = "nadie"});
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<Foto> other("/otra");
+    std::thread script([&] {
+        CHECK(until([&] { return opened > 0; }, [&] {
+            (void)tree.publish(robot());
+            (void)other.publish(foto(1, "base", 1), 1);
+        }));
+        node.stop();
+    });
+    node.spin_for(60s);
+    script.join();
+    CHECK(opened == 1);
+    frames.close();
+    agmen::log::set_sink({});
+}
+
 /// En cuanto se puede entregar algo se despierta al grupo, aunque se le acabe de despertar por otro mensaje.
 void test_wakes_soon() {
     FakeHub h;
@@ -1101,6 +1131,7 @@ int main(int argc, char** argv) {
     test_on();
     test_what_is_dropped();
     test_who_reads_the_notices();
+    test_who_reads_the_notice_of_tf();
     test_wakes_soon();
     test_destroyed_later_in_another_thread();
     test_a_tree_that_never_stops_changing();

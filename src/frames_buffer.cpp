@@ -774,7 +774,7 @@ bool Buffer::prepare(const std::shared_ptr<State>& state, const Pair& pair, std:
         }
         if (opened && !recorded_ && say_) {
             const std::string& name = tree.has(pair.first) ? pair.second : pair.first;
-            say_("tf\nescucho", "'" + text::show(name) + "' no está en /frames" + suggestion(tree, name, {})[1] +
+            say_(kTfNotice, "'" + text::show(name) + "' no está en /frames" + suggestion(tree, name, {})[1] +
                                     "Desde ahora escucho también /tf, por si llega por ahí");
         }
         if ((listen(*state, topics) || opened) && on_topics_) on_topics_();   // (una grabación lo lee ahí)

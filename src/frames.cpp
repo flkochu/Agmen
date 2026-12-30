@@ -359,7 +359,7 @@ struct Live {
     explicit Live(Node& n)
         : node(n),
           who(n.name()),
-          buffer(kHistoryNs, [this](const std::string& key, const std::string& what) { say_once(key, what); },
+          buffer(kHistoryNs, [this](const std::string& key, const std::string& what) { say(key, what); },
                  [this] {
                      topics_changed = true;
                      poke();
@@ -368,6 +368,14 @@ struct Live {
           bell_address(net::Address::resolve("127.0.0.1:" + std::to_string(bell.local_port()))),
           tree(std::make_unique<TreeFeed>([this](const std::string& what) { say_once(what, what); })) {
         buffer.set_clock(static_cast<int>(clock::domain()));
+    }
+
+    /// Los avisos de Buffer. El de que se empieza a escuchar /tf sale en una consulta, que puede ser la de un Frames::on con su
+    /// candado: lo dice el hilo de Frames antes de escucharlo, para que quien recibe los avisos pueda pedir las cuentas.
+    void say(const std::string& key, const std::string& what) {
+        if (key != kTfNotice) return say_once(key, what);
+        std::lock_guard lock(told_mu);
+        opened_tf = what;
     }
 
     void say_once(const std::string& key, const std::string& what) {
@@ -516,7 +524,15 @@ struct Live {
                     for (const auto& o : all_ons()) listen_early(*o);
                 }
                 const bool changed = topics_changed.exchange(false);
-                if (changed) listen();
+                if (changed) {
+                    std::string what;
+                    {
+                        std::lock_guard lock(told_mu);
+                        what.swap(opened_tf);
+                    }
+                    if (!what.empty()) say_once(kTfNotice, what);
+                    listen();
+                }
                 const bool more = read_topics(ready, everything);
                 if (everything || changed) notes(now - started);
                 if (everything || (hub_clocks && any_of(ready, {hub_clocks->handle()}))) look_at_clocks(now);
@@ -783,6 +799,7 @@ struct Live {
     std::atomic<bool> closed{false}, stop{false}, topics_changed{false};
     std::mutex told_mu;
     Told told{256};
+    std::string opened_tf;   // el aviso de que se empieza a escuchar /tf, si falta decirlo
     Buffer buffer;
     net::UdpSocket bell;                 // se manda a sí mismo: así despierta al hilo quien le habla
     const net::Address bell_address;
