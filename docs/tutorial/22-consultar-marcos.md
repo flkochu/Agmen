@@ -818,7 +818,8 @@ if r and not r.clock_warning:
     print(f"estoy en x = {r.transform.translation.x:.3f} m, y nadie se ha quejado de los relojes")
 ```
 
-A veces, sobre todo al arrancar, sale antes otro texto:
+Si el reloj de la otra computadora va adelantado, casi siempre sale primero este otro texto, y el de
+arriba llega unos 30 segundos después (`10.77.0.2` es la IP de la otra computadora):
 
 <!-- tutorial_check: ver-relojes-antes -->
 ```
@@ -1009,10 +1010,13 @@ a arrancarlo).
   usa la hora del mensaje, con un aviso. Si es de más de 1 s después de la hora a la que se mandó,
   ese dato se tira, con otro aviso.
 - **Tu primera imagen puede tirarse.** Con `@frames.on`, si llega un mensaje medido desde una
-  etiqueta que nadie ha anunciado, se tira con `UNKNOWN_FRAME`. Solo la espera si tu nodo acaba de
-  empezar a escuchar `/tf` (1.5 s): si esperara siempre, un nombre mal escrito tardaría en notarse.
+  etiqueta que nadie ha anunciado, se tira con `UNKNOWN_FRAME`. Durante el
+  primer segundo y medio de escuchar `/tf` sí la espera, pero solo lo que diga `max_wait`. Si esperara
+  siempre, un nombre mal escrito tardaría en notarse.
   Si tu detector publica las dos cosas, que mande primero el marco. Aun así, los primeros mensajes
   se pueden perder; los que siguen ya pasan.
+- **`agmen frame list` y `agmen frame echo` solo conocen los marcos de `robot.toml`.** Para ver lo que
+  llega por `/tf`: `agmen topic echo /tf`.
 
 ¿Y por qué no mandar todo por `/tf`? Porque quien escucha `/tf` recibe **todos** los marcos que van
 ahí, aunque pregunte por uno. Y `agmen run` no puede revisar un nombre que no conoce. Si sabes que
