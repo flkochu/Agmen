@@ -626,7 +626,11 @@ class _Base(unittest.TestCase):
         # de latido hasta 1.7 s seguidos y, a veces, más de 3 s (medido también sin ningún fork y con el
         # código de antes de este PR): el hub los vence y los vuelve a registrar al siguiente latido. Que el
         # padre siga latiendo (G6) se comprueba en el propio padre.
-        self.assertEqual([x for x in list(self.log) if "se quita de" in x and "no latió" not in x], [], self.log)
+        # Solo cuentan las del padre: si el sistema le da el puerto de un proceso de otra prueba, que murió sin
+        # despedirse, el hub quita a ese otro, y está bien.
+        padre = f"'python-{res['ppid']}' "
+        self.assertEqual([x for x in list(self.log) if padre in x.partition("se quita de")[0] and "se quita de" in x
+                          and "no latió" not in x], [], self.log)
         self.assertTrue(res["latiendo"], f"el padre dejó de latir tras los forks: {res}")
         if self.backend == "pure":
             self.assertEqual(res["links"], 3, res)
