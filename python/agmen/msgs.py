@@ -3,8 +3,10 @@ con los mismos campos que los tipos de Foxglove (RFC 0008, D4), `MuxEstado`,
 quién tiene el mando de un `[[mux]]` (RFC 0012), y los mensajes chicos de
 geometría, velocidad, odometría e IMU (RFC 0013): `Vector2`, `Vector3`,
 `Quaternion`, `Pose`, `Transform`, `Twist`, `Odometry`, `Vector3f`,
-`Quaternionf` e `Imu`. Y el estado y el comando de N articulaciones,
-`JointState[N]` y `JointCommand[N]` (RFC 0013 §3.4; viven en agmen.joints).
+`Quaternionf` e `Imu`. El estado y el comando de N articulaciones,
+`JointState[N]` y `JointCommand[N]` (RFC 0013 §3.4; viven en agmen.joints). Y
+lo que va en `/frames` (RFC 0013 §3.7): `FrameTree`, con `Frame`, `JointGroup`,
+`TopicFrame`, `FrameKind` y `JointType`.
 
     from agmen.msgs import Imagen, ImagenComprimida, MuxEstado, Pose, Quaternion
 
@@ -159,15 +161,21 @@ Odometry = _mod.Odometry
 Vector3f = _mod.Vector3f
 Quaternionf = _mod.Quaternionf
 Imu = _mod.Imu
+FrameKind = _mod.FrameKind
+JointType = _mod.JointType
+Frame = _mod.Frame
+JointGroup = _mod.JointGroup
+TopicFrame = _mod.TopicFrame
+FrameTree = _mod.FrameTree
 JointState = joints.JointState          # JointState[12]: la clase para 12 articulaciones
 JointCommand = joints.JointCommand
 gains = joints.gains                    # gains("/patas/cmd", 12): kp y kd de [[joints]] (RFC 0013 §5.1, B2)
 # Que se llamen agmen.msgs.Imagen (en repr y en pickle) y no agmen_msgs.msgs.Imagen:
 # así otro proceso los encuentra con solo importar agmen.
 for _cls in (Imagen, ImagenComprimida, MuxEstado, Vector2, Vector3, Quaternion, Pose, Transform, Twist, Odometry,
-             Vector3f, Quaternionf, Imu):
+             Vector3f, Quaternionf, Imu, FrameKind, JointType, Frame, JointGroup, TopicFrame, FrameTree):
     _cls.__module__ = __name__
 
-__all__ = ["ENCODINGS", "Imagen", "ImagenComprimida", "Imu", "JointCommand", "JointState", "MuxEstado", "Odometry",
-           "PATH", "Pose", "Quaternion", "Quaternionf", "Transform", "Twist", "Vector2", "Vector3", "Vector3f", "gains",
-           "types"]
+__all__ = ["ENCODINGS", "Frame", "FrameKind", "FrameTree", "Imagen", "ImagenComprimida", "Imu", "JointCommand",
+           "JointGroup", "JointState", "JointType", "MuxEstado", "Odometry", "PATH", "Pose", "Quaternion", "Quaternionf",
+           "TopicFrame", "Transform", "Twist", "Vector2", "Vector3", "Vector3f", "gains", "types"]

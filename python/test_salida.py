@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from puertos_prueba import puerto_libre
 
 ROOT = Path(__file__).resolve().parent
 
@@ -34,9 +35,7 @@ class TestPanel(unittest.TestCase):
             time.sleep(5)
             return "lento"
 
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = puerto_libre()
         with mock.patch("socket.getfqdn", dns_lento):
             t0 = time.monotonic()
             panel = Panel(f"127.0.0.1:{port}", None)

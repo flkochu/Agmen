@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 
 from . import _mcap, _shm, clock, relojes, wire
 from . import hub as hubmod
+from ._shell import shell_command
 from ._version import __version__
 from .pubsub import _Receiver, hub_address
 
@@ -748,7 +749,7 @@ def cmd_info(args) -> int:
         print(f"  adjuntos: {', '.join(d['attachments'])}")
     if not d["complete"]:
         print(f"  ⚠ le falta el índice (el grabador no cerró el archivo). Se lee igual; para "
-              f"arreglarlo: agmen info --reparar {path}")
+              f"arreglarlo: {shell_command('agmen', 'info', '--reparar', path)}")
     return 0
 
 
@@ -783,8 +784,9 @@ def cmd_record(args) -> int:
         pass
     s = rec.stop()
     files = ", ".join(s.files)
-    print(f"[agmen] ⏹ {files}: {s.messages} mensajes, {size_text(s.bytes)}, {s.seconds:.1f} s"
-          + (f" · ⚠ {s.lost} perdidos (agmen info {s.files[-1]})" if s.lost else ""), file=sys.stderr, flush=True)
+    lost = f" · ⚠ {s.lost} perdidos ({shell_command('agmen', 'info', s.files[-1])})" if s.lost else ""
+    print(f"[agmen] ⏹ {files}: {s.messages} mensajes, {size_text(s.bytes)}, {s.seconds:.1f} s{lost}",
+          file=sys.stderr, flush=True)
     return 0
 
 

@@ -32,11 +32,15 @@ for _stream in (sys.stdout, sys.stderr):
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 from agmen import _mcap, wire  # noqa: E402
 
 WORK = ROOT / "build" / "grabar_smoke"         # build/ no se sube al repositorio
-URL = "http://127.0.0.1:8181"
-ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1"}
+
+
+URL = f"http://127.0.0.1:{puerto_libre()}"
+ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+       "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
 results = []
 
 ROBOT = """\
@@ -50,6 +54,9 @@ cmd = "../bin/publisher --rate 100 --to /imu"
 [[node]]
 name = "eco"
 cmd = "python eco.py"
+
+[web]
+listen = "{listen}"
 """
 
 ECO = '''\
@@ -139,7 +146,7 @@ def eco_line(out: str):
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
-    (WORK / "robot.toml").write_text(ROBOT, encoding="utf-8")
+    (WORK / "robot.toml").write_text(ROBOT.format(listen=f"127.0.0.1:{puerto_libre()}"), encoding="utf-8")
     (WORK / "eco.py").write_text(ECO, encoding="utf-8")
     outs = []
 

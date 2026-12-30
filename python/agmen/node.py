@@ -38,6 +38,7 @@ import weakref
 from dataclasses import dataclass
 
 from . import _backend, _tcp, clock, wire
+from ._signals import StopEvent
 from . import hubproto as hp
 from .pubsub import (
     Publisher,
@@ -266,7 +267,7 @@ class _PureNode:
         self.name = name or node_name()
         self._groups: dict[str, _GroupRt] = {"": _GroupRt("")}
         self._pubs: list[Publisher] = []
-        self._stop = threading.Event()
+        self._stop = StopEvent()
         self._running = False
         self._error: BaseException | None = None
         self._err_lock = threading.Lock()
@@ -274,10 +275,11 @@ class _PureNode:
         _nodos.add(self)
 
     # --- armar el nodo ---
-    def publisher(self, msg_type, to: str, *, names=None) -> Publisher:
-        """Un publicador de este nodo (t_data = node.now() si no das otro). `names`: los nombres de
-        las articulaciones en el orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
-        p = Publisher(msg_type, to, names=names)
+    def publisher(self, msg_type, to: str, topic: str | None = None, *, names=None) -> Publisher:
+        """Un publicador de este nodo (t_data = node.now() si no das otro). `topic`: si `to` es una dirección,
+        de qué topic es lo que mandas (como en Publisher). `names`: los nombres de las articulaciones en el
+        orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
+        p = Publisher(msg_type, to, topic, names=names)
         self._pubs.append(p)
         return p
 
@@ -403,7 +405,7 @@ class _PureNode:
         old = {}
 
         def handler(signum, frame):
-            self._stop.set()
+            self._stop.ask()   # nunca set(): aquí podría colgar el nodo (ver _signals)
             signal.signal(signum, signal.SIG_DFL)   # un segundo Ctrl+C sí mata al proceso
 
         for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
@@ -592,8 +594,7 @@ class _PureNode:
             return
         try:
             if self._stats_sock is None:
-                self._stats_sock = _tcp.propio(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-                self._stats_sock.bind(("127.0.0.1", 0))
+                self._stats_sock = _tcp.bind_libre(_tcp.propio(wire.udp_socket()), hp.LOCALHOST)
                 self._stats_sock.setblocking(False)
             host, port = hub_address().rsplit(":", 1)
             self._stats_sock.sendto("\n".join(lines).encode(), (host, int(port)))
@@ -623,10 +624,11 @@ class _NativeNode:
         _nodos.add(self)
 
     # --- armar el nodo ---
-    def publisher(self, msg_type, to: str, *, names=None) -> Publisher:
-        """Un publicador de este nodo (t_data = node.now() si no das otro). `names`: los nombres de
-        las articulaciones en el orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
-        p = Publisher(msg_type, to, names=names)
+    def publisher(self, msg_type, to: str, topic: str | None = None, *, names=None) -> Publisher:
+        """Un publicador de este nodo (t_data = node.now() si no das otro). `topic`: si `to` es una dirección,
+        de qué topic es lo que mandas (como en Publisher). `names`: los nombres de las articulaciones en el
+        orden de los arreglos (RFC 0013 §3.4), que el hub compara con robot.toml."""
+        p = Publisher(msg_type, to, topic, names=names)
         self._pubs.append(p)
         return p
 

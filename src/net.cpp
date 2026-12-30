@@ -191,6 +191,14 @@ NetError::NetError(int os_code, const std::string& what)
                         os_code != 0 ? what + " (" + os_message(os_code) + ")" : what) {}
 
 UdpSocket UdpSocket::bind(std::string_view address) {
+    auto sock = bind_any(address);
+    if (address.ends_with(":0") && sock.local_port() == hub::hub_port()) {
+        return bind_any(address);   // con el primero todavía abierto, el sistema no puede repetir ese número
+    }
+    return sock;
+}
+
+UdpSocket UdpSocket::bind_any(std::string_view address) {
     ensure_winsock();
     const sockaddr_in addr = resolve(address);
     const NativeSocket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);

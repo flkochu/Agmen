@@ -22,6 +22,7 @@ import agmen
 from agmen import _tcp, pubsub, wire
 from agmen import hub as hubmod
 from agmen import hubproto as hp
+from puertos_prueba import puerto_libre
 
 
 @dataclass
@@ -584,9 +585,7 @@ class TestDireccionFija(unittest.TestCase):
                 ip = ""
         if not ip or ip.startswith("127.") or ip == "0.0.0.0":
             self.skipTest("esta máquina no tiene una IP de red fuera de 127.x")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind((ip, 0))
-            puerto = s.getsockname()[1]
+        puerto = puerto_libre(ip)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             pub = agmen.Publisher(Img, f"{ip}:{puerto}")
@@ -614,9 +613,7 @@ class TestDireccionFija(unittest.TestCase):
     def test_local_donde_nadie_escucha(self):
         # Una dirección de esta computadora sigue con 50 ms. Rechazada en el acto (Linux) o todavía en curso
         # (Windows tarda ~1 s en rechazar): en los dos casos no hay conexión, y se avisa una sola vez (§14).
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            puerto = s.getsockname()[1]
+        puerto = puerto_libre()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             t = time.perf_counter()

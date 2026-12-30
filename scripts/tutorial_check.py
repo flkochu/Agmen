@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -21,6 +20,8 @@ for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "python"))
+from puertos_prueba import puerto_libre  # noqa: E402
 EXE = ".exe" if sys.platform == "win32" else ""
 BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build" / "bin"
 ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8"}
@@ -29,7 +30,7 @@ ENV = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "ut
 def run_case(name, sender_cmd, expected, motor_args=()):
     """El motor C++ escucha 4 s; el emisor le manda `expected` comandos. Los dos por correr(): si alguno se cuelga,
     se dice y se mata su árbol, sin traceback."""
-    env = {**ENV, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}   # (si algo buscara un hub: el suyo)
+    env = {**ENV, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}   # (si algo buscara un hub: el suyo)
     motor: dict = {}
     tope = 30
     hilo = threading.Thread(target=lambda: motor.update(r=correr([str(BIN / f"tutorial_motor{EXE}"), "4",
@@ -197,13 +198,14 @@ def run_dataset() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Capítulo 19 (RFC 0013 §3.4): articulaciones. El código y las salidas se sacan del
+# Capítulos 19 (RFC 0013 §3.4, articulaciones) y 20 (§3.6 y §3.7, marcos). El código y las salidas se sacan del
 # propio capítulo, de los bloques marcados con <!-- tutorial_check: NOMBRE --> en la
 # línea de antes de la valla. Si el capítulo y lo que pasa de verdad no coinciden,
 # la prueba dice cuál línea del capítulo no salió.
 # ---------------------------------------------------------------------------
 
 CAP19 = ROOT / "docs" / "tutorial" / "19-articulaciones.md"
+CAP20 = ROOT / "docs" / "tutorial" / "20-marcos.md"
 CAP19_REL = CAP19.relative_to(ROOT).as_posix()
 _MARCA = re.compile(r"^(\s*)<!-- tutorial_check: (\S+) -->\s*$")
 
@@ -225,6 +227,7 @@ class Bloque:
 
 def bloques_marcados(md: Path) -> dict[str, Bloque]:
     lineas = md.read_text(encoding="utf-8").splitlines()
+    rel = md.relative_to(ROOT).as_posix()
     bloques: dict[str, Bloque] = {}
     for i, linea in enumerate(lineas):
         m = _MARCA.match(linea)
@@ -233,33 +236,40 @@ def bloques_marcados(md: Path) -> dict[str, Bloque]:
         sangria, nombre = len(m.group(1)), m.group(2)
         valla = lineas[i + 1] if i + 1 < len(lineas) else ""
         if not valla.lstrip().startswith("```"):
-            raise ValueError(f"{CAP19_REL}:{i + 1}: la marca '{nombre}' debe ir justo antes de la valla ``` del bloque")
+            raise ValueError(f"{rel}:{i + 1}: la marca '{nombre}' debe ir justo antes de la valla ``` del bloque")
         cuerpo, j = [], i + 2
         while j < len(lineas) and not lineas[j].lstrip().startswith("```"):
             cuerpo.append(lineas[j][sangria:] if lineas[j][:sangria].strip() == "" else lineas[j])
             j += 1
         if j == len(lineas):
-            raise ValueError(f"{CAP19_REL}:{i + 2}: el bloque '{nombre}' no se cierra (falta la valla ```)")
+            raise ValueError(f"{rel}:{i + 2}: el bloque '{nombre}' no se cierra (falta la valla ```)")
         if nombre in bloques:
-            raise ValueError(f"{CAP19_REL}:{i + 1}: la marca '{nombre}' está dos veces")
+            raise ValueError(f"{rel}:{i + 1}: la marca '{nombre}' está dos veces")
         bloques[nombre] = Bloque(nombre, i + 3, cuerpo)
     return bloques
 
 
 def normalizar(texto: str) -> str:
     """Solo lo que cambia en cada corrida: versión, puertos, pid, tiempos, el ángulo
-    que se lee (depende de cuándo arrancó cada nodo) y los espacios de las columnas."""
+    que se lee (depende de cuándo arrancó cada nodo) y los espacios de las columnas. Del
+    capítulo 20: el avance del robot en agmen frame echo, el resumen del árbol (sus últimos
+    dígitos dependen de la computadora), el nombre de la grabación y las \\ de Windows."""
     t = re.sub(r"\x1b\[[0-9;]*m", "", texto)
     t = re.sub(r"\bAgmen \d+\.\d+\.\d+\S*", "Agmen X.Y.Z", t)
     t = re.sub(r"\b127\.0\.0\.1:\d+", "127.0.0.1:PUERTO", t)
     t = re.sub(r"\bpid \d+", "pid N", t)
     t = re.sub(r"latió hace [\d.]+ s", "latió hace T s", t)
+    t = re.sub(r"\bversión \d+", "versión V", t)
+    t = re.sub(r"\bxyz \( +-?\d+\.\d{4},", "xyz ( X,", t)
+    t = re.sub(r"\bedad [\d.]+ s", "edad T s", t)
+    t = re.sub(r"\bagmen-\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.mcap", "agmen-FECHA_HORA.mcap", t)
+    t = re.sub(r"; [\d.]+ s\), lo manda", "; T s), lo manda", t).replace("\\", "/")
     t = re.sub(r"cadera FR = -?\d+\.\d+ rad", "cadera FR = X rad", t)
     return re.sub(r"\s+", " ", t).strip()
 
 
 # El [web] listen del panel cuando robot.toml no lo dice (el robot.toml del capítulo no lo dice). Al correr agmen run,
-# Cap19 le pone uno libre (otro programa puede tener este) y, en lo que sale, lo traduce de vuelta a este.
+# Capitulo le pone uno libre (otro programa puede tener este) y, en lo que sale, lo traduce de vuelta a este.
 _LISTEN_CAPITULO = "127.0.0.1:7400"
 
 _HUB_DE = re.compile(r"\[hub\] \S+ '([^']+)' ")
@@ -341,15 +351,9 @@ def impreso_igual(real: str, comentario: str) -> bool:
     return bool(resto) and _VALOR.match(resto) is None
 
 
-def puerto_libre(tipo: int) -> int:
-    with socket.socket(socket.AF_INET, tipo) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def matar_arbol(proc: subprocess.Popen, salida: str = "") -> None:
     """Mata a `proc` y a sus hijos y nietos: su grupo de procesos (lo arrancó correr() en uno propio) y, como en
-    Cap19.agmen_run, los pid que salieron como "▶ iniciado (pid N)" (los nodos de un agmen run)."""
+    Capitulo.agmen_run, los pid que salieron como "▶ iniciado (pid N)" (los nodos de un agmen run)."""
     pids = re.findall(r"▶ iniciado \(pid (\d+)\)", salida)
     if os.name == "nt":
         for pid in [str(proc.pid), *pids]:
@@ -422,9 +426,12 @@ def correr(cmd: list[str], tope: float, **kw) -> tuple[subprocess.CompletedProce
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err), ""
 
 
-class Cap19:
-    def __init__(self, work: Path) -> None:
-        self.work, self.ok, self.b = work, True, bloques_marcados(CAP19)
+class Capitulo:
+    """Lo común de los capítulos que se revisan contra sus propios bloques: correr de verdad y comparar."""
+
+    def __init__(self, numero: int, md: Path, work: Path) -> None:
+        self.numero, self.rel = numero, md.relative_to(ROOT).as_posix()
+        self.work, self.ok, self.b = work, True, bloques_marcados(md)
         # El capítulo corre "python simulador.py": primero el Python de esta prueba.
         path = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
         # PYTHONUNBUFFERED: lo que un nodo imprime sin flush no se queda atrás de lo que escribe en stderr (agmen run
@@ -441,7 +448,7 @@ class Cap19:
         return re.sub(re.escape(self.listen) + r"(?!\d)", _LISTEN_CAPITULO, texto)
 
     def reporta(self, nombre: str, ok: bool, detalle: str = "", salida: str = "") -> bool:
-        print(f"{'OK  ' if ok else 'FALLA'} capítulo 19: {nombre}" + ("" if ok or not detalle else f"\n{detalle}"))
+        print(f"{'OK  ' if ok else 'FALLA'} capítulo {self.numero}: {nombre}" + ("" if ok or not detalle else f"\n{detalle}"))
         if not ok and salida:
             print(f"--- salida real ---\n{salida.rstrip()}\n--- fin de la salida real ---")
         self.ok &= ok
@@ -449,39 +456,39 @@ class Cap19:
 
     def compara(self, nombre: str, esperado: Bloque, salida: str) -> bool:
         malas = faltan(esperado, salida)
-        detalle = "\n".join(f"  {CAP19_REL}:{n} {que}:\n    {t.strip()}" for n, t, que in malas)
+        detalle = "\n".join(f"  {self.rel}:{n} {que}:\n    {t.strip()}" for n, t, que in malas)
         return self.reporta(nombre, not malas, detalle, salida)
 
-    # -- el robot de la sección 4, con agmen run de verdad --------------------------------------
-
-    def carpeta(self, nombre: str, robot: str, politica: str) -> Path:
-        d = self.work / nombre / "patas"
-        d.mkdir(parents=True)
-        for archivo, texto in (("robot.toml", robot), ("simulador.py", self.b["simulador.py"].texto),
-                               ("politica.py", politica)):
-            (d / archivo).write_text(texto, encoding="utf-8")
-        return d
-
-    def agmen_run(self, carpeta: Path, listo, tope: float, mientras=None) -> str:
-        """Corre `agmen run robot.toml` en la carpeta hasta que `listo(salida)` (o el tope), y lo
+    def agmen_run(self, carpeta: Path, listo, tope: float, mientras=None, archivo: str = "robot.toml",
+                  args: tuple = ()) -> str:
+        """Corre `agmen run ARCHIVO ARGS` en la carpeta hasta que `listo(salida)` (o el tope), y lo
         detiene como Ctrl+C. Con su propio hub y panel en puertos libres (también el [web] listen del
-        panel: se le agrega al robot.toml de la carpeta, y en la salida se traduce de vuelta al del
+        panel: se le agrega al ARCHIVO de la carpeta, y en la salida se traduce de vuelta al del
         capítulo). `mientras(env)` corre con el robot vivo. Nunca deja procesos: si agmen run no se
         detiene, se matan él y sus nodos."""
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
-        toml = carpeta / "robot.toml"
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
+        toml = carpeta / archivo
         texto = toml.read_text(encoding="utf-8")
         if re.search(r"^\s*\[web\]", texto, re.M):
             self.reporta("el robot.toml del capítulo ya trae [web]: tutorial_check no sabe darle al panel un "
-                         "[web] listen libre (ajusta Cap19.agmen_run)", False, salida=texto)
+                         "[web] listen libre (ajusta Capitulo.agmen_run)", False, salida=texto)
             return ""
-        self.listen = f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"
+        self.listen = f"127.0.0.1:{puerto_libre()}"
+        # (en la carpeta queda el archivo del capítulo: agmen run lo lee al arrancar, y luego se deja como estaba)
         toml.write_text(f'{texto.rstrip()}\n\n[web]\nlisten = "{self.listen}"\n', encoding="utf-8")
-        http = f"127.0.0.1:{puerto_libre(socket.SOCK_STREAM)}"
+        http = f"127.0.0.1:{puerto_libre()}"
+        try:
+            return self.agmen_vivo(["run", archivo, *args, "--no-browser", "--http", http], carpeta, env, listo, tope,
+                                   mientras)
+        finally:
+            toml.write_text(texto, encoding="utf-8")
+
+    def agmen_vivo(self, args: list[str], carpeta: Path, env: dict, listo, tope: float, mientras=None) -> str:
+        """`agmen ARGS`, un comando que no termina solo: hasta `listo(salida)` (o el tope), y se detiene como Ctrl+C."""
         grupo = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
-        proc = subprocess.Popen([sys.executable, "-m", "agmen", "run", "robot.toml", "--no-browser", "--http", http],
-                                cwd=carpeta, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **grupo)
+        proc = subprocess.Popen([sys.executable, "-m", "agmen", *args], cwd=carpeta, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", **grupo)
         lineas: list[str] = []
 
         # Se lee mientras corre: si nadie lee, la tubería se llena y agmen run se traba.
@@ -513,9 +520,24 @@ class Cap19:
                             os.kill(int(pid), signal.SIGKILL)
                         except OSError:
                             pass
-                lineas.append("\n(agmen run no se detuvo en 20 s con Ctrl+C: lo maté a él y a sus nodos)\n")
+                self.reporta(f"agmen {args[0]} no se detuvo en 20 s con Ctrl+C: lo maté a él y a sus nodos", False)
             lector.join(10)
         return self.traduce("".join(lineas))
+
+
+class Cap19(Capitulo):
+    def __init__(self, work: Path) -> None:
+        super().__init__(19, CAP19, work)
+
+    # -- el robot de la sección 4, con agmen run de verdad --------------------------------------
+
+    def carpeta(self, nombre: str, robot: str, politica: str) -> Path:
+        d = self.work / nombre / "patas"
+        d.mkdir(parents=True)
+        for archivo, texto in (("robot.toml", robot), ("simulador.py", self.b["simulador.py"].texto),
+                               ("politica.py", politica)):
+            (d / archivo).write_text(texto, encoding="utf-8")
+        return d
 
     def robot(self) -> None:
         robot, politica = self.b["robot.toml"].texto, self.b["politica.py"].texto
@@ -595,7 +617,7 @@ class Cap19:
         (d / "robot_error.toml").write_text(
             robot.replace(lista, "[" + ", ".join(f'"{n}"' for n in repetida) + "]", 1), encoding="utf-8")
         # Con su propio hub en un puerto libre, como los demás: si por error arrancara, no toca el de nadie.
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         r, parcial = correr([sys.executable, "-m", "agmen", "run", "patas/robot_error.toml", "--no-web"], 60,
                             cwd=d.parent, env=env)
         if r is None:
@@ -612,7 +634,7 @@ class Cap19:
         """Corre un fragmento. None si se colgó (más de 60 s): ya se reportó FALLA y no quedó ningún proceso."""
         archivo = self.work / "fragmento.py"
         archivo.write_text(codigo, encoding="utf-8")
-        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"}
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         r, parcial = correr([sys.executable, str(archivo)], 60, cwd=self.work, env=env)
         if r is None:
             self.reporta(f"{que}: el fragmento se colgó (más de 60 s); lo maté a él y a sus hijos", False,
@@ -724,8 +746,200 @@ def run_articulaciones() -> bool:
         shutil.rmtree(work, ignore_errors=True)
 
 
+class Cap20(Capitulo):
+    """Marcos. El robot es una copia de examples/tutorial y examples/sim: las rutas que salen son las del capítulo."""
+
+    ROBOT, MIO = "examples/tutorial/robot_marcos.toml", "examples/tutorial/mi_robot.toml"
+
+    def __init__(self, work: Path) -> None:
+        super().__init__(20, CAP20, work)
+        for d in ("tutorial", "sim"):
+            shutil.copytree(ROOT / "examples" / d, work / "examples" / d,
+                            ignore=shutil.ignore_patterns("__pycache__", "grabaciones"))
+        self.robot = (work / self.ROBOT).read_text(encoding="utf-8")
+
+    def lista(self, que: str, bloque: str, texto: str, codigo: int = 0, archivo: str = MIO, avisos: int | None = None):
+        """`agmen frame list ARCHIVO` con ese texto: sale el bloque, con ese código y (si se da) ese número de avisos."""
+        (self.work / archivo).write_text(texto, encoding="utf-8")
+        r, parcial = correr([sys.executable, "-m", "agmen", "frame", "list", archivo], 60, cwd=self.work, env=self.env)
+        if r is None:
+            self.reporta(f"{que}: agmen frame list se colgó (más de 60 s); lo maté", False, salida=parcial)
+            return
+        salida = r.stderr + r.stdout          # como en la terminal: los avisos salen antes que el árbol
+        self.compara(que, self.b[bloque], salida)
+        if r.returncode != codigo:
+            self.reporta(f"{que}: el código", False, f"  salió con {r.returncode} y debía ser {codigo}")
+        n = sum(t.startswith("⚠") for t in salida.splitlines())
+        if avisos is not None and n != avisos:
+            self.reporta(f"{que}: los avisos", False, f"  salieron {n} y debían ser {avisos}", salida)
+
+    def con(self, bloque: str) -> str:
+        return f"{self.robot.rstrip()}\n\n{self.b[bloque].texto}"
+
+    def codigo(self) -> None:
+        nodo = (ROOT / "examples" / "tutorial" / "odometria.py").read_text(encoding="utf-8")
+        self.reporta("el odometria.py del capítulo es examples/tutorial/odometria.py", self.b["odometria.py"].texto == nodo,
+                     "  no son iguales: copia uno en el otro")
+
+    def sin_mujoco(self) -> None:
+        self.lista("sin el paquete mujoco, el error dice cómo instalarlo (sección 5)", "salida-sin-mujoco", self.robot, 2,
+                   self.ROBOT)
+
+    def arboles(self) -> None:
+        self.lista("agmen frame list (sección 1)", "salida-list", self.robot, archivo=self.ROBOT, avisos=1)
+        self.lista("un marco fijo (sección 2)", "salida-lidar", self.con("frame-lidar"))
+        i = self.robot.index("[[joints]]")
+        self.lista("sin [[joints]] (sección 4)", "salida-sin-joints", self.robot[:i], avisos=2)
+        self.lista("un modelo que no existe (sección 5)", "salida-no_existe",
+                   self.robot.replace("../sim/robot.xml", "no_existe.xml"), 2)
+        self.lista("la rueda loca con topic: sin avisos (sección 6.1)", "salida-loca-topic", self.con("frame-loca-topic"),
+                   avisos=0)
+        fija = self.con("frame-loca-fija")
+        self.lista("la rueda loca fija a propósito: sin avisos (sección 6.1)", "salida-loca-fija", fija, avisos=0)
+        sin_giro = re.sub(r"^rpy_deg = \[0, 0, 0\].*\n", "", fija, flags=re.M)
+        self.lista("la misma sin rpy_deg: un aviso (sección 6.1)", "salida-loca-incompleta", sin_giro, avisos=1)
+        self.lista("la rueda loca sin topic ni override (sección 6.1)", "salida-loca-error",
+                   re.sub(r"^(xyz = \[-0\.07|override = true).*\n", "", sin_giro, flags=re.M), 2)
+        i = self.robot.index('[[frame]]\nname = "robot"')
+        self.lista("sin el [[frame]] de robot (sección 6.2)", "salida-libre",
+                   self.robot[:i] + self.robot[self.robot.index("[[topic]]", i):], avisos=2)
+        self.dos_ejes()
+        camara = self.con("frame-camara")
+        self.lista("la cámara movida con override (sección 6.4)", "salida-camara", camara, avisos=1)
+        self.lista("la misma sin override (sección 6.4)", "salida-camara-error",
+                   re.sub(r"^override = true.*\n", "", camara, flags=re.M), 2)
+        self.lista("frame en el topic que mueve al robot (sección 8)", "salida-odom-frame",
+                   self.robot + '\n[[topic]]\nname = "/odom"\ntype = "Odometry"\nframe = "robot"\n', 2)
+
+    def dos_ejes(self) -> None:
+        """Sección 6.3: una copia del modelo con otra articulación en rueda_izq, como la describe el capítulo."""
+        sim = self.work / "examples" / "sim"
+        modelo, n = re.subn(r'(\n *)(<joint name="rueda_izq"[^>]*/>)',
+                            r'\1\2\1<joint name="rueda_izq_2" axis="1 0 0" pos="0 0 0.02"/>',
+                            (sim / "robot.xml").read_text(encoding="utf-8"))
+        if n != 1:
+            self.reporta("examples/sim/robot.xml ya no tiene la articulación rueda_izq que usa la sección 6.3", False)
+            return
+        (sim / "dos_ejes.xml").write_text(modelo, encoding="utf-8")
+        texto = self.robot.replace("robot.xml\"", "dos_ejes.xml\"") + (
+            '\n[[frame]]\nname = "rueda_izq"\nparent = "robot"\nxyz = [0.04, 0.09, 0]\njoint = "rueda_izq"\n'
+            'axis = [0, 1, 0]\noverride = true\n')
+        self.lista("dos articulaciones en un cuerpo: el aviso (sección 6.3)", "salida-dos-ejes", texto)
+        self.lista("... y los [[frame]] para copiar (sección 6.3)", "salida-dos-ejes-tablas", texto)
+
+    def pregunta(self, env: dict, vistos: dict, clave: str, args: list[str], codigo: int = 0) -> None:
+        """Un comando `agmen frame …` con algo corriendo: guarda lo que salió, para compararlo después."""
+        r, parcial = correr([sys.executable, "-m", "agmen", "frame", *args], 40, cwd=self.work, env=env)
+        vistos[clave] = (f"(agmen frame {' '.join(args)} se colgó más de 40 s)\n{parcial}" if r is None else
+                         r.stderr + r.stdout + ("" if r.returncode == codigo else f"\n(salió con {r.returncode} y debía ser "
+                                                                                  f"{codigo})\n"))
+        if r is not None and r.returncode != codigo:
+            self.reporta(f"agmen frame {' '.join(args)}: el código", False, f"  salió con {r.returncode}", vistos[clave])
+
+    def en_vivo(self) -> None:
+        vistos: dict[str, str] = {}
+
+        # 1. El árbol sin robot (sección 7), y sin nadie en /odom (sección 3)
+        def sin_odom(env: dict) -> None:
+            self.pregunta(env, vistos, "salida-echo-count", ["echo", "robot", "odom", "--count", "3"], 1)
+
+        (self.work / self.ROBOT).write_text(self.robot, encoding="utf-8")
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
+        esperado = self.b["salida-publish"]
+        salida = self.agmen_vivo(["frame", "publish", self.ROBOT], self.work, env, lambda s: not faltan(esperado, s), 20,
+                                 sin_odom)
+        self.compara("agmen frame publish (sección 7)", esperado, salida)
+        eco = vistos.get("salida-echo-count", "")
+        self.compara("agmen frame echo sin nadie en /odom (sección 3)", self.b["salida-echo-no_data"], eco)
+        self.compara("... y con --count sale con 1 y dice por qué (sección 3)", self.b["salida-echo-count"], eco)
+
+        # 2. El robot en MuJoCo con su /odom, grabando (secciones 3, 7 y 11)
+        def con_robot(env: dict) -> None:
+            rueda = self.b["salida-echo-rueda"]          # (sin --count no termina solo: hasta que salga, y Ctrl+C)
+            vistos["salida-echo-rueda"] = self.agmen_vivo(["frame", "echo", "rueda_izq", "odom"], self.work, env,
+                                                          lambda s: not faltan(rueda, s), 15)
+            self.pregunta(env, vistos, "salida-echo", ["echo", "robot", "odom", "--max-hz", "2", "--count", "3"])
+            self.pregunta(env, vistos, "salida-echo-camara", ["echo", "camara_optical", "odom", "--max-hz", "2", "--count", "1"])
+            self.pregunta(env, vistos, "salida-list-vivo", ["list"])
+
+        (self.work / self.ROBOT).write_text(self.con("nodo-odometria"), encoding="utf-8")
+        esperado = self.b["salida-run"]
+        salida = self.agmen_run(self.work, lambda s: not faltan(esperado, s), 40, con_robot, self.ROBOT, ("--sim", "--record"))
+        self.compara("agmen run --sim con odometria.py (sección 3)", esperado, salida)
+        for clave, que in (("salida-echo", "agmen frame echo robot odom (sección 3)"),
+                           ("salida-echo-camara", "agmen frame echo camara_optical odom (sección 3)"),
+                           ("salida-echo-rueda", "agmen frame echo rueda_izq odom: nadie publica las ruedas (sección 4)"),
+                           ("salida-list-vivo", "agmen frame list con el robot corriendo (sección 7)")):
+            self.compara(que, self.b[clave], vistos.get(clave, ""))
+
+        # 3. Reproducir esa grabación, y con las ruedas en otro orden (sección 11)
+        grabadas = sorted((self.work / "examples" / "tutorial" / "grabaciones").glob("*.mcap"))
+        if not self.reporta("agmen run --record dejó la grabación en examples/tutorial/grabaciones", len(grabadas) == 1,
+                            f"  hay {len(grabadas)}", salida):
+            return
+        mcap = grabadas[0].relative_to(self.work).as_posix()
+
+        def sin_camara(texto: str) -> str:   # donde MuJoCo sí puede dibujar, /camara también está en la grabación
+            texto = texto.replace(".mcap (/camara, ", ".mcap (").replace("--play-topic /camara ", "")
+            aviso = "[hub] ⚠ 'agmen run' publica '/camara', que no está declarado en robot.toml."   # si alcanza a salir
+            return "\n".join(x for x in texto.split("\n") if x.partition("│ ")[2].strip() != aviso)
+
+        esperado = self.b["salida-play"]
+        salida = sin_camara(self.agmen_run(self.work, lambda s: not faltan(esperado, sin_camara(s)), 30, None, self.ROBOT,
+                                           ("--play", mcap, "--skip", "odometria")))
+        self.compara("agmen run --play --skip odometria (sección 11)", esperado, salida)
+        orden = "examples/tutorial/robot_orden.toml"
+        (self.work / orden).write_text(self.con("nodo-odometria").replace('["rueda_izq", "rueda_der"]',
+                                                                          '["rueda_der", "rueda_izq"]'), encoding="utf-8")
+        env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
+        r, parcial = correr([sys.executable, "-m", "agmen", "run", orden, "--play", mcap, "--skip", "odometria"], 60, cwd=self.work,
+                            env=env)
+        self.compara("reproducir con las ruedas en otro orden: no arranca (sección 11)", self.b["salida-orden"],
+                     sin_camara(parcial if r is None else r.stdout + r.stderr))
+        if r is None or r.returncode == 0:
+            self.reporta("... y sale con un error", False, "  se colgó" if r is None else "  salió con 0")
+
+
+def run_marcos() -> bool:
+    """Capítulo 20 (RFC 0013 §3.6 y §3.7): [[frame]], [robot] model, agmen frame y /frames."""
+    import importlib.util
+    import tempfile
+
+    work = Path(tempfile.mkdtemp(prefix="agmen-cap20-"))
+    t0 = time.monotonic()
+    try:
+        try:
+            cap = Cap20(work)
+        except (OSError, ValueError) as e:
+            print(f"FALLA capítulo 20: no pude leer los bloques del capítulo: {e}")
+            return False
+        usadas = set(re.findall(r'"((?:salida|frame|nodo)-[\w-]+|odometria\.py)"',
+                                Path(__file__).read_text(encoding="utf-8").split("class Cap20", 1)[1]))
+        if usadas != set(cap.b):
+            print(f"FALLA capítulo 20: las marcas <!-- tutorial_check: ... --> no son las que se revisan. Faltan: "
+                  f"{', '.join(sorted(usadas - set(cap.b))) or 'ninguna'}. De más: "
+                  f"{', '.join(sorted(set(cap.b) - usadas)) or 'ninguna'}")
+            return False
+        cap.codigo()
+        if importlib.util.find_spec("mujoco") is None:
+            cap.sin_mujoco()
+            # El CI siempre lo instala: ahí, que falte es un error, no una prueba que se salta sin que nadie lo vea.
+            falta = bool(os.environ.get("CI"))
+            print(f"{'FALLA' if falta else 'SALTA'} capítulo 20: lo demás necesita MuJoCo (pip install mujoco)")
+            return cap.ok and not falta
+        if shutil.which("python", path=cap.env["PATH"]) is None:
+            print("FALLA capítulo 20: robot_marcos.toml corre 'python ../sim/mundo.py' y no hay ningún 'python' en el PATH")
+            return False
+        cap.arboles()
+        cap.en_vivo()
+        print(f"     capítulo 20: {time.monotonic() - t0:.1f} s en total")
+        return cap.ok
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _cap3():
-    destino = f"127.0.0.1:{puerto_libre(socket.SOCK_DGRAM)}"
+    destino = f"127.0.0.1:{puerto_libre()}"
     return ([sys.executable, str(ROOT / "examples" / "tutorial" / "cerebro.py"), "40", "--destino", destino], 40,
             ("--escuchar", destino))
 
@@ -741,6 +955,7 @@ def main():
         run_vision(),
         run_dataset(),
         run_articulaciones(),
+        run_marcos(),
     ]
     sys.exit(0 if all(results) else 1)
 

@@ -165,16 +165,21 @@ def main(args) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     stop = threading.Event()
-    worker = threading.Thread(target=echo.run, args=(stop, args.count), daemon=True)
-    worker.start()
-    if args.count:
-        worker.join()
-    else:
+
+    def work() -> None:
         try:
-            _wait_for_ctrl_c(stop)
+            echo.run(stop, args.count)
         finally:
-            stop.set()
-            worker.join(1)
+            if args.count:
+                stop.set()       # ya salieron todos
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    try:
+        _wait_for_ctrl_c(stop)   # también con --count: con worker.join(), Ctrl+C sale con traceback (o no sale: Windows)
+    finally:
+        stop.set()
+        worker.join(1)
     echo.rx.close()
     if not args.json:
         for line in echo.summary():

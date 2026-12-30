@@ -145,3 +145,63 @@ message Imu {
     Vector3f    angular_velocity      # rad/s, en el marco de la IMU
     Vector3f    linear_acceleration   # m/s², en el marco de la IMU (quieta y con z arriba marca +9.81 en z)
 }
+
+# ---------------------------------------------------------------------------
+# El árbol de marcos y los nombres de las articulaciones, para /frames (RFC
+# 0013 §3.7). Llevan texto y listas: van en arrow. Las mismas unidades y ejes
+# que los mensajes chicos.
+# ---------------------------------------------------------------------------
+
+# Cómo se mueve un marco respecto a su padre.
+enum FrameKind : u8 {
+    FIXED = 0                     # no se mueve: solo la parte fija
+    TOPIC = 1                     # su pose llega por un topic
+    JOINT = 2                     # lo mueve una articulación
+}
+
+# Cómo se mueve una articulación.
+enum JointType : u8 {
+    REVOLUTE = 0                  # gira alrededor de su eje (rad)
+    PRISMATIC = 1                 # se desliza a lo largo de su eje (m)
+}
+
+# Un marco del árbol: dónde está respecto a su padre y qué lo mueve.
+struct Frame {
+    string     name               # cómo se llama (ej. "imu")
+    string     parent             # su padre (ej. "base_link"); "" en la raíz
+    FrameKind  kind               # qué lo mueve: nada, un topic o una articulación
+    Vector3    translation        # la parte fija: dónde está, visto desde el padre (m)
+    Quaternion rotation           # la parte fija: cómo está girado, visto desde el padre
+    string     topic              # TOPIC: de dónde llega su pose
+    u32        hold_ms            # TOPIC: cuánto sigue valiendo la última muestra (0 = nada)
+    string     joint              # JOINT: el nombre de la articulación
+    JointType  joint_type         # JOINT: si gira o se desliza
+    Vector3    axis               # JOINT: el eje, después de la parte fija
+}
+
+# Un grupo de articulaciones ([[joints]] en robot.toml): sus topics y sus nombres.
+struct JointGroup {
+    string   name                 # el nombre del grupo (ej. "patas")
+    string   state                # el topic del estado
+    string   command              # el topic del comando ("" si no hay)
+    string[] names                # EL orden: names[i] es la articulación i del estado y del comando
+    f32[]    kp                   # ganancias por defecto, una por articulación (vacío si no se declaran)
+    f32[]    kd                   # lo mismo, para kd
+}
+
+# En qué marco se mide lo que llega por un topic.
+struct TopicFrame {
+    string topic                  # el topic (ej. "/imu")
+    string frame                  # su marco (ej. "imu")
+}
+
+# El árbol completo de un robot: sus marcos, los nombres de sus articulaciones
+# y el marco de cada topic. Va en /frames.
+message FrameTree {
+    string       robot            # [robot] name
+    string       profile          # el perfil activo (RFC 0011)
+    u64          version          # cambia si cambia cualquier cosa de abajo
+    Frame[]      frames           # los marcos
+    JointGroup[] joints           # los grupos de articulaciones
+    TopicFrame[] topics           # el marco de cada topic
+}

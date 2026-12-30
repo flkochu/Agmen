@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 from agmen.run import ConfigError, Printer, load_config
+from puertos_prueba import puerto_libre
 
 MINIMO = '[robot]\nname = "r"\n\n[[node]]\nname = "motor"\ncmd = "./build/bin/motor --rate 10"\n'
 
@@ -134,6 +135,151 @@ def nodo(name, profile=None, extra=""):
 
 # El robot del RFC 0011 §3.2
 ROBOT_RFC = (nodo("imu", '"real"') + nodo("motor", '"real"') + nodo("mundo", '"sim"') + nodo("cerebro"))
+
+
+class TestArchivoRaro(unittest.TestCase):
+    """Lo que antes daba un traceback de Python: archivos que no son UTF-8, enteros enormes, miles de niveles y
+    tablas o valores de otro tipo. Siempre ConfigError, con qué hacer."""
+
+    def load(self, raw):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "robot.toml"
+            path.write_bytes(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
+            return load_config(path)
+
+    def error(self, raw, *trozos: str) -> str:
+        with self.assertRaises(ConfigError) as ctx:
+            self.load(raw)
+        for t in trozos:
+            self.assertIn(t, str(ctx.exception))
+        self.assertLess(len(str(ctx.exception)), 700)
+        return str(ctx.exception)
+
+    def test_ansi(self):
+        for fin in ("\n", "\r\n"):
+            for bom in (b"", b"\xef\xbb\xbf"):
+                raw = bom + (MINIMO + "# la cámara\n").replace("\n", fin).encode("cp1252")
+                msg = self.error(raw, "robot.toml:7: el archivo no está guardado en UTF-8 (el byte 0xE1, que en ANSI es 'á'",
+                                 "Codificación: UTF-8", "VS Code")
+                self.assertTrue(msg.startswith("robot.toml:7: "))
+        self.error(MINIMO.encode() + b"# \x81", "robot.toml:7: ", "(el byte 0x81; suele")       # no es nada en ANSI
+
+    def test_utf16(self):
+        self.error(MINIMO.encode("utf-16"), "está guardado en UTF-16", "Codificación: UTF-8")
+
+    def test_bom(self):
+        """El Bloc de notas ofrece "UTF-8 con BOM": se lee igual."""
+        self.assertEqual(self.load(b"\xef\xbb\xbf" + MINIMO.encode()).name, "r")
+        self.error(b"\xef\xbb\xbf" + (MINIMO + '[[frame]]\nname = "a"\nparent = "b"\n').encode(), "robot.toml:7: el marco")
+
+    def test_saltos_de_linea(self):
+        texto = MINIMO + "[node.env]\nX = \"\"\"a\nb\"\"\"\n"
+        for fin in ("\n", "\r\n", "\r"):
+            self.assertEqual(self.load(texto.replace("\n", fin)).nodes[0].env["X"], "a\nb")
+
+    def test_no_se_puede_leer(self):
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(ConfigError, "no se puede leer"):
+            load_config(d)
+
+    def test_enteros_enormes(self):
+        for valor in ("9" * 5000, "0x" + "f" * 4000, "-" + "9" * 4001, "[1, 0x" + "f" * 4000 + "]"):
+            self.error(MINIMO + f"restart = {valor}\n", "robot.toml:7: ", "un entero de más de 4000 cifras")
+        self.error(MINIMO + "restart = 0x" + "f" * 4000 + "\n", "'restart' trae un entero")
+        dos = "# " + "a" * 4000 + "\n" + MINIMO + "restart = 0x" + "f" * 4000 + "\n"      # no se sabe cuál de los dos es
+        self.assertTrue(self.error(dos).startswith("robot.toml: 'restart' trae"))
+
+    def test_miles_de_niveles(self):
+        for n in (70, 300, 20000):
+            self.error(MINIMO + "[node.env]\nX = " + "[" * n + "]" * n + "\n", "más de 64 listas o tablas una dentro de otra")
+        self.error(MINIMO + "[node.env" + ".a" * 5000 + "]\n", "más de 64 listas o tablas")
+        self.assertTrue(self.load(MINIMO + "[node.env]\nX = " + "[" * 50 + "]" * 50 + "\n").nodes)
+
+    def test_una_tabla_que_no_es_tabla(self):
+        nodo = '[[node]]\nname = "n"\ncmd = "x"\n'
+        for texto, donde in (("topic = [1]\n" + nodo, "[[topic]] #1 es una tabla, y llegó 1. Escribe [[topic]] en una línea"),
+                             ("node = [1]\n", "[[node]] #1 es una tabla"), ("mux = [[]]\n" + nodo, "[[mux]] #1 es una tabla"),
+                             ("robot = 1\n" + nodo, "[robot] es una tabla"), ('hub = ""\n' + nodo, "[hub] es una tabla"),
+                             (nodo + "[web]\nteleop = 3\n", "[web.teleop] es una tabla"),
+                             (nodo + '[[mux]]\nname = "m"\noutput = "/o"\ninput = [1]\n',
+                              "[[mux]] 'm' [[mux.input]] es una tabla, y llegó 1. Escribe [[mux.input]] en")):
+            with self.subTest(texto[:20]):
+                self.error(texto, donde)
+
+    def test_valores_de_otro_tipo(self):
+        mux = '\n[[mux]]\nname = "m"\noutput = "/o"\ninput = [{name = "a", topic = "/i", priority = 1}]\n'
+        for texto, dice in ((MINIMO.replace('"r"', "3"), "[robot] name es el nombre del robot"),
+                            (MINIMO.replace('"r"', '"r"\nbefore = "make"'), "[robot] before es una lista"),
+                            (MINIMO + "cwd = 3\n", "cwd es la carpeta"),
+                            (MINIMO + mux.replace('"/o"', "7500"), "output es a dónde reenviar"),
+                            (MINIMO + mux.replace('"/i"', "7500"), "el topic de la entrada 'a' es un texto"),
+                            (MINIMO + mux.replace('topic = "/i"', "listen = []"), "el listen de la entrada 'a' es un texto"),
+                            (MINIMO + mux.replace('name = "a"', "name = []"), "el name de una entrada es un texto"),
+                            (MINIMO + mux + "hold_ms = 1" + "0" * 400, "hold_ms debe ser un número de milisegundos"),
+                            (MINIMO + "[web]\nhttp = 8080\n", "[web] http es una dirección"),
+                            (MINIMO + "[web.teleop]\ntarget = 3\n", "[web.teleop]: target es a dónde manda"),
+                            (MINIMO + '[web.teleop]\ntarget = "/c"\nmax_speed = "a"\n', "max_speed es un número"),
+                            (MINIMO + "[record]\nsplit = 1" + "0" * 400, "es demasiado grande. Usa un tamaño")):
+            with self.subTest(dice):
+                self.error(texto, dice)
+
+    def test_comillas_sin_cerrar_y_caracter_nulo(self):
+        """Lo que da traceback en shlex o en el sistema, no en TOML: un apóstrofo en cmd o before, y un \\0 en una ruta."""
+        panel = '[[web.command]]\nname = "c"\ntarget = "/c"\ntype = "Imu"\nmessages = "\\u0000"\n'
+        nodo, before = '[[node]]\nname = "n"\ncmd = "python n.py %s"\n', MINIMO.replace('"r"', '"r"\nbefore = ["echo %s"]')
+        for texto, dice in ((nodo % "'hola", "[[node]] 'n'"), (before % "'hola", "[robot] before")):
+            with self.subTest(dice):
+                self.error(texto, dice, "sin cerrar", "Escríbelo como lista")
+        for texto, dice in ((nodo % "it's", "[[node]] 'n'"), (before % "it's", "[robot] before")):
+            with self.subTest(dice + ", a media palabra"):
+                if os.name == "nt":     # en Windows, un ' a media palabra es una letra más: el comando se entiende
+                    self.assertIn("it's", str(self.load(texto)))
+                else:
+                    self.error(texto, dice, "sin cerrar", "Escríbelo como lista")
+        self.error('[[node]]\nname = "n"\ncmd = "x"\ncwd = "\\u0000"\n', "cwd es la carpeta")
+        self.error(MINIMO + panel, "no se puede leer messages")
+
+    def test_cualquier_valor_en_cualquier_clave(self):
+        """Ningún valor, en ninguna clave de ninguna tabla, da otra cosa que una configuración o un ConfigError."""
+        nodo = '[[node]]\nname = "n"\ncmd = "x"\n'
+        valores = ("1", "nan", "true", '""', '"/a"', "[]", "{}", "[1]", "[[]]", "{a = 1}", "[{a = 1}]", "1979-05-27", "1e999",
+                   "1" + "0" * 400, "0x" + "f" * 5000, '"' + "z" * 3000 + '"')
+        tablas = {"[robot]": ({}, "name before profile"), "[hub]": ({}, "enabled"),
+                  "[[node]]": ({"name": '"m"', "cmd": '"x"'}, "name cmd restart autostart cwd env profile machine"),
+                  "[[mux]]": ({"name": '"m"', "output": '"/o"', "input": '[{name = "i", topic = "/i", priority = 1}]'},
+                              "name output hold_ms input profile machine"),
+                  "[[topic]]": ({"name": '"/t"'}, "name type required max_gap_ms profile frame"),
+                  "[web]": ({}, "enabled http listen open_browser teleop token allow_origins command"),
+                  "[web.teleop]": ({"target": '"/c"'}, "target type max_speed"),
+                  "[[web.command]]": ({"target": '"/c"', "type": '"MotorCommand"', "default": "{left = 0, right = 0}",
+                                       "fields": "{left = {min = 0, max = 1}}"},
+                                      "name target type messages button fields default"),
+                  "[clock]": ({"mode": '"sim"'}, "mode speed source paused"),
+                  "[record]": ({}, "topics dir split compress auto"), "[profile]": ({}, "sim"),
+                  "[profile.sim]": ({}, "clock web record local"),
+                  "[[machine]]": ({"name": '"m"', "host": '"10.0.0.1"'}, "name host"),
+                  "[[joints]]": ({"name": '"g"', "state": '"/s"', "names": '["a"]'},
+                                 "name state command kp kd names require_names profile"),
+                  "[[frame]]": ({"name": '"f"'}, "name parent profile topic xyz joint")}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "robot.toml"
+
+            def probar(texto: str) -> None:
+                path.write_text(texto, encoding="utf-8")
+                try:
+                    load_config(path).topics_used()
+                except ConfigError:
+                    pass
+                except Exception as e:
+                    self.fail(f"{type(e).__name__}: {e}\n{texto[:300]}")
+
+            for tabla, (base, claves) in tablas.items():
+                for clave in claves.split():
+                    for v in valores:
+                        cuerpo = "".join(f"{k} = {x}\n" for k, x in {**base, clave: v}.items())
+                        probar(f"{nodo}{tabla}\n{cuerpo}")
+            for clave in "robot node mux topic hub web clock record profile machine joints frame otra".split():
+                for v in valores:
+                    probar(f"{clave} = {v}\n" + (nodo if clave != "node" else ""))
 
 
 class TestPerfiles(unittest.TestCase):
@@ -1165,7 +1311,7 @@ class TestJoints(unittest.TestCase):
         self.assertEqual((j.state, j.command), ("", "/patas/cmd"))
 
     def test_nombres_de_mujoco_y_urdf(self):
-        nombres = ["FR_hip", "brazo/codo.1", "joint-2", "J3"]
+        nombres = ["FR_hip", "brazo/codo.1", "joint-2", "robot0:slide0"]
         j = self.load(MINIMO + joints(names=nombres, kp=1, kd=0)).joints[0]
         self.assertEqual(j.names, tuple(nombres))
         self.assertEqual(j.kp, (1.0,) * 4)
@@ -1320,12 +1466,12 @@ class TestJoints(unittest.TestCase):
     def test_nombres_invalidos(self):
         casos = {"": "está vacío", "FR hip": "tiene un espacio", "a,b": "tiene una coma", "a=b": "tiene un '='",
                  "a\tb": "carácter de control", "a\x01": "carácter de control", "cadera_izquierdá": "tiene 'á'",
-                 "a:b": "tiene ':'"}
+                 ":a": "empieza con ':'"}
         for nombre, por_que in casos.items():
             with self.subTest(nombre=nombre):
                 self.assertConfigError(MINIMO + joints(names=["ok", nombre], kp=1, kd=1),
                                        "[[joints]] 'patas': names[1] =", "no es un nombre de articulación válido",
-                                       por_que, "'_', '-', '.' o '/'")
+                                       por_que, "'_', '-', '.', '/' o ':'")
 
     def test_mas_articulaciones_de_las_que_caben(self):
         from agmen.joints import max_joints
@@ -1529,7 +1675,6 @@ class TestJoints(unittest.TestCase):
     def test_hub_de_verdad_con_joints(self):
         """De punta a punta: un hub con lo que le pasa agmen run. JointState[12] en el state del grupo no
         es "no declarado"; Imu en el command avisa como un [[topic]] con type."""
-        import socket
 
         import agmen
         from agmen import hub as H
@@ -1541,10 +1686,7 @@ class TestJoints(unittest.TestCase):
         cmd = next(n for n in cfg.nodes if n.name == "hub").cmd
         esperados = H.parse_expected([cmd[i + 1] for i, a in enumerate(cmd) if a == "--expect"],
                                      [cmd[i + 1] for i, a in enumerate(cmd) if a == "--require"])
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        addr = f"127.0.0.1:{s.getsockname()[1]}"
-        s.close()
+        addr = f"127.0.0.1:{puerto_libre()}"
         logs: list[str] = []
         hub = H.Hub(addr, esperados, log=logs.append, grace_s=0.0)
         stop = threading.Event()

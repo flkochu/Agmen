@@ -6,7 +6,7 @@
    C++ y Python) debe dar EXACTAMENTE lo mismo que Python con los vectores de
    prueba compartidos (tests/vectors/v1.txt): texto canónico, schema_id,
    tamaño, sobre, anuncios y valores decodificados. Y con los de los mensajes
-   estándar chicos (tests/vectors/estandar.txt, RFC 0013), NaN incluidos.
+   estándar (tests/vectors/estandar.txt, RFC 0013), NaN incluidos.
 
 Usa Node si está instalado; si no, se salta (en el CI de GitHub Node siempre
 está).
@@ -224,6 +224,18 @@ process.stdout.write(JSON.stringify(out));
                 self.assertEqual(res["rows"], norm([json.loads(cols[3])]))
                 if cols[1] == "Imu" and cols[2] in ("por_defecto", "sin_orientacion"):
                     self.assertEqual(sorted(res["nan"]), ["orientation.w", "orientation.x", "orientation.y", "orientation.z"])
+
+    def test_vectores_frame_tree(self):
+        """FrameTree (RFC 0013 §3.7), que va en arrow: agmen.js da el mismo texto y schema_id, y lee lo mismo
+        que Python: enums, structs en listas, listas vacías y acentos."""
+        cols = [line.split("\t") for line in VECTORS_ESTANDAR.read_text(encoding="utf-8").splitlines()]
+        (tipo,) = [c for c in cols if c[0] == "tipo_arrow"]
+        valores = [c for c in cols if c[0] == "valor_arrow"]
+        self.assertEqual(len(valores), 4)
+        got = self._run([{"kind": "arrow", "input": tipo[3], "payload": c[4]} for c in valores])
+        for c, res in zip(valores, got, strict=True):
+            with self.subTest(c[2]):
+                self.assertEqual(res, {"text": tipo[3], "id": tipo[4], "encoding": 2, "rows": [_norm(json.loads(c[3]))]})
 
     def test_inspector_muestra_nan(self):
         """El inspector del panel (fmtVal en index.html) escribe NaN, no null ni un error."""

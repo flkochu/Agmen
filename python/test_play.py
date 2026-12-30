@@ -14,7 +14,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +29,7 @@ from agmen import _mcap, _shm, _tcp, clock, play, wire
 from agmen import hub as hubmod
 from agmen.cli import _profile_line
 from agmen.run import load_config
+from puertos_prueba import puerto_libre
 
 ROOT = Path(__file__).resolve().parents[1]
 T0 = 1_700_000_000_000_000_000          # la grabación es "de 2023"
@@ -417,9 +417,7 @@ class TestPlayConMachines(PlayCase):
         super().setUp()
         # 3b: "otra computadora" = 127.0.0.1 con AGMEN_REMOTE_HOSTS y un puerto donde no escucha nadie
         # (agmen run intenta conectar y recibe "rechazada", sin esperar tiempos de red)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.cerrado = s.getsockname()[1]
+        self.cerrado = puerto_libre()
         self.AJENA = f"127.0.0.1:{self.cerrado}"
         self.toml = os.path.join(self.dir, "robot.toml")
         with open(self.toml, "w", encoding="utf-8") as f:
@@ -688,9 +686,7 @@ class TestPlayConMachinesDePuntaAPunta(PlayCase):
     def test_play_con_machine_con_panel(self):
         self.con_machine = True
         self.robot(True)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            puerto = s.getsockname()[1]
+        puerto = puerto_libre()
         code, out = self.corre("--http", f"127.0.0.1:{puerto}", "--play", self.path)
         self.revisa(code, out)
         self.assertIn(f"panel web: http://127.0.0.1:{puerto}", out)
@@ -1172,7 +1168,7 @@ class TestPlayConNombres(unittest.TestCase):
         """La grabación no guarda la lista con que se grabó: al empezar, se dice una vez por topic con lista que se
         declara la de robot.toml y que no se revisa contra la de cuando se grabó. Sin lista (o con otro número de
         articulaciones), no se dice nada."""
-        aviso = ("[agmen] declaro en '/patas/cmd' la lista de robot.toml; la grabación no guarda la suya, así que no "
+        aviso = ("[agmen] ⚠ declaro en '/patas/cmd' la lista de robot.toml; la grabación no guarda la suya, así que no "
                  "se revisa que coincida con la de cuando se grabó")
         for names, veces in (({"/patas/cmd": NOMBRES3}, 1), (None, 0), ({"/patas/cmd": ("a", "b")}, 0)):
             with self.subTest(names=names):
@@ -1230,10 +1226,7 @@ class TestAgmenRunPlayConNombres(unittest.TestCase):
             f.write('[robot]\nname = "r"\n\n[[node]]\nname = "lector"\ncmd = ["python", "lector.py"]\n\n'
                     '[[joints]]\nname = "patas"\ncommand = "/patas/cmd"\nnames = ["cadera", "rodilla", "tobillo"]\n'
                     'require_names = true\n\n[web]\nenabled = false\n')
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        hub = f"127.0.0.1:{s.getsockname()[1]}"
-        s.close()
+        hub = f"127.0.0.1:{puerto_libre()}"
         env = {**os.environ, "PYTHONPATH": str(ROOT / "python"), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
                "AGMEN_HUB": hub}
         kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
@@ -1358,11 +1351,7 @@ def grabacion_de_tres(path: str, n: int = 5) -> None:
 
 def puerto_sin_hub() -> str:
     """Un puerto UDP de 127.0.0.1 donde no escucha nadie (para correr sin hub)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    addr = f"127.0.0.1:{s.getsockname()[1]}"
-    s.close()
-    return addr
+    return f"127.0.0.1:{puerto_libre()}"
 
 
 class TestPlaySinRespuestaDelHub(unittest.TestCase):

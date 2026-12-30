@@ -218,10 +218,15 @@ class TestNativoHubCallado(Base):
         self.assertTrue(until(lambda: len(subg.filenos()) == 3, every=lambda: subg.receive(0.02)))
         h.callar(True)
         t0 = time.monotonic()
+        receive_all(sub, 0.1)                       # lo que venía en camino (un `ok`, quizá)
+        fin = time.monotonic() + hp.NET_EXPIRE_S + 0.5
         # Caduca: la conexión de fuera se cierra (§9.2).
         self.assertTrue(until(lambda: len(subg.filenos()) == 2, tope=hp.NET_EXPIRE_S + 3,
                               every=lambda: (sub.receive(0.05), subg.receive(0.05))))
         self.assertGreater(time.monotonic() - t0, hp.NET_EXPIRE_S - 1.5)   # no antes de tiempo
+        # Cada Subscriber cuenta desde su propio último `ok`: el de /q puede ser hasta un latido más nuevo.
+        while time.monotonic() < fin:
+            self.assertIsNone(sub.receive(0.05))
         par = raw_sock(self, "127.0.0.4")
         dest = ("127.0.0.1", sub.port)
         for n in (1, 2):

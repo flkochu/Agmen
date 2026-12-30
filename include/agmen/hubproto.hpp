@@ -68,7 +68,7 @@ void check_topic(std::string_view topic);
 // línea de siempre. La definición de referencia es python/agmen/hubproto.py (check_joint_names); los
 // textos de error son los mismos, palabra por palabra.
 //
-//   names  = nombre ("," nombre)*        nombre = [A-Za-z0-9_][A-Za-z0-9_./-]*
+//   names  = nombre ("," nombre)*        nombre = [A-Za-z0-9_][A-Za-z0-9_./:-]*
 //
 // Todos esos signos van sin "%XX", así que la lista viaja tal cual.
 
@@ -138,6 +138,8 @@ void check_peer_ip(std::string_view ip, bool loopback = false);
 
 [[nodiscard]] std::string format_peers(const std::vector<std::pair<std::string, std::string>>& peers);
 
+/// El puerto de hub_address(), o 0 si no se entiende (el error claro lo da quien lo usa).
+[[nodiscard]] std::uint16_t hub_port() noexcept;
 /// Dónde está el hub: $AGMEN_HUB o 127.0.0.1:7390.
 [[nodiscard]] std::string hub_address();
 

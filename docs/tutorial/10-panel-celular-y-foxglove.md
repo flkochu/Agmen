@@ -203,6 +203,8 @@ Notas:
 - Foxglove no entiende el formato compacto de Agmen, así que el puente le
   convierte los mensajes a JSON, **solo a él**. Tu panel sigue recibiendo
   bytes.
+- Si tu robot declara marcos de referencia (capítulo 20), Foxglove recibe además el
+  canal `/tf`, con el árbol de tu robot.
 - Desde la versión web de Foxglove, el navegador solo te deja conectar a tu
   propia computadora. Para ver un robot en otra máquina usa la app de
   escritorio con el link de `--red` (`ws://192.168.1.20:8080/ws?t=…`).

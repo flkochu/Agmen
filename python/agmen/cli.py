@@ -7,10 +7,11 @@
     agmen echo IP:PUERTO       muestra cualquier mensaje que llegue (sin código del tipo)
     agmen hub                  el directorio de topics (agmen run lo arranca solo)
     agmen topic list|info|echo|hz      ver los topics por dentro
+    agmen frame list|echo|publish      los marcos de referencia (RFC 0013)
     agmen record [TOPIC...]    graba topics en un .mcap (RFC 0010)
     agmen info ARCHIVO.mcap    resume una grabación (--reparar si quedó cortada)
     agmen play ARCHIVO.mcap    la reproduce con su tiempo original
-    agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap
+    agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap (/tf pide /frames)
     agmen node list            los nodos registrados
     agmen version              muestra la versión
 """
@@ -25,32 +26,28 @@ import sys
 import threading
 
 from . import _backend
+from ._shell import shell_command
+from ._signals import SLICE_S, StopEvent
 from ._version import __version__
 
 
 def _wait_for_ctrl_c(stop: threading.Event, got: list | None = None) -> None:
     """Espera a Ctrl+C (o Ctrl+Break, SIGTERM) o a que alguien prenda `stop`. En `got`, si se da,
     queda el número de la señal que llegó."""
+    seen: list = []
+
     def handler(signum, frame):
-        if got is not None and not got:
-            got.append(signum)
-        stop.set()
+        seen.append(signum)   # y nada más: aquí stop.set() podría colgar el programa (ver _signals)
 
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
     if hasattr(signal, "SIGBREAK"):  # Windows
         signal.signal(signal.SIGBREAK, handler)
-    while not stop.wait(0.3):
+    while not seen and not stop.wait(SLICE_S):
         pass
-
-
-def _ctrl_break_like_ctrl_c() -> None:
-    """Windows: Ctrl+Break (CTRL_BREAK_EVENT, lo único que se le puede mandar a un grupo de
-    procesos) llega como SIGBREAK, y Python no le pone manejador: el de la consola termina
-    el proceso en el acto (código 0xC000013A), sin limpiar nada. Con esto Ctrl+Break es lo
-    mismo que Ctrl+C: un KeyboardInterrupt. No hace nada fuera de Windows."""
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    if seen and got is not None and not got:
+        got.append(seen[0])
+    stop.set()
 
 
 # Las señales cuyo manejador cambia agmen run (_CtrlC, _wait_for_ctrl_c); cmd_run deja las de antes al salir.
@@ -58,36 +55,57 @@ _RUN_SIGNALS = tuple(getattr(signal, s) for s in ("SIGINT", "SIGTERM", "SIGBREAK
 
 
 class _CtrlC:
-    """Ctrl+C (en Windows también Ctrl+Break) mientras agmen run arranca, hasta que empieza a
+    """Ctrl+C (o SIGTERM; en Windows también Ctrl+Break) mientras agmen run arranca, hasta que empieza a
     esperar en _wait_for_ctrl_c (RFC 0011, parte 3b; regla 1).
 
     Con catch(), Ctrl+C no corta a la mitad lo que se está haciendo (un nodo recién arrancado
-    que nadie anotó quedaría vivo): se anota en `pressed`, se prende `stop` y cmd_run lo revisa
+    que nadie anotó quedaría vivo): se anota en `pressed` y en `stop`, y cmd_run lo revisa
     entre una fase y otra. Solo lo que puede tardar sin fin y sabe cancelarse (pedir la clave,
     conectarse, los comandos de [robot] before) corre dentro de interruptible(), donde Ctrl+C es
-    el KeyboardInterrupt de siempre. Un segundo Ctrl+C mientras se limpia solo se anota."""
+    el KeyboardInterrupt de siempre, pero una sola vez: un segundo Ctrl+C mientras se limpia (matar
+    el comando de before, despedirse) solo se anota."""
 
-    def __init__(self, stop: threading.Event) -> None:
+    def __init__(self, stop: StopEvent) -> None:
         self.stop = stop
         self.pressed = False
+        self.cut = False     # interruptible() ya lanzó su KeyboardInterrupt
+        self.term: bool | None = None   # la PRIMERA que llegó fue SIGTERM (kill, systemd), no Ctrl+C; las demás no cuentan
+
+    def _first(self, signum) -> None:
+        if self.term is None:
+            self.term = signum == signal.SIGTERM
 
     def _note(self, signum, frame) -> None:
+        self._first(signum)
         self.pressed = True
-        self.stop.set()
+        self.stop.ask()      # nunca stop.set() (ver _signals)
+
+    def _interrupt(self, signum, frame) -> None:
+        if self.cut:         # ya se está limpiando por la primera: cortar eso dejaría procesos vivos
+            return
+        self.cut = True
+        self._first(signum)
+        raise KeyboardInterrupt
 
     def catch(self) -> None:
-        signal.signal(signal.SIGINT, self._note)
-        if hasattr(signal, "SIGBREAK"):  # Windows
-            signal.signal(signal.SIGBREAK, self._note)
+        for s in _RUN_SIGNALS:   # también SIGTERM: si no, mata a agmen run y deja vivos los nodos ya arrancados
+            signal.signal(s, self._note)
 
     @contextlib.contextmanager
     def interruptible(self):
-        try:   # dentro del try: si Ctrl+C llega recién puesto default_int_handler, el finally pone el que anota
-            signal.signal(signal.SIGINT, signal.default_int_handler)
-            _ctrl_break_like_ctrl_c()
+        self.cut = False
+        try:   # dentro del try: si Ctrl+C llega recién puesto _interrupt, el finally pone el que anota
+            for s in _RUN_SIGNALS:
+                signal.signal(s, self._interrupt)
             if self.pressed:   # se anotó justo antes de entrar: que no se pierda
                 raise KeyboardInterrupt
             yield
+            if self.cut:       # alguien se tragó el KeyboardInterrupt (ej. una biblioteca que lo cambia por otra cosa)
+                raise KeyboardInterrupt
+        except Exception:
+            if self.cut:       # una falla por cortarla a la mitad (ej. MuJoCo a medio cargar) no es un error que contar
+                raise KeyboardInterrupt from None
+            raise
         finally:   # queda una ventana de microsegundos: un Ctrl+C ya aquí dentro, antes de que catch() ponga
             self.catch()   # el que anota, sale como KeyboardInterrupt; en Python no se puede cerrar del todo
 
@@ -102,9 +120,9 @@ def _finish_all(remotes: dict) -> str:
     return " (les avisé a las otras computadoras)" if told else ""
 
 
-def _cancelled(when: str, what: str) -> int:
-    print(f"\nagmen │ cancelado (Ctrl+C) {when}: {what}", file=sys.stderr)
-    return 130
+def _cancelled(when: str, what: str, term: bool | None = False) -> int:
+    print(f"\nagmen │ cancelado ({'SIGTERM' if term else 'Ctrl+C'}) {when}: {what}", file=sys.stderr)
+    return 143 if term else 130
 
 
 def cmd_run(args) -> int:
@@ -127,10 +145,19 @@ def cmd_run(args) -> int:
 
 
 def _run(args) -> int:
-    from .panel import Panel, Teleop
-    from .run import ConfigError, Launcher, joint_names_table, load_config, prepare_hub
+    stop = StopEvent()
+    ctrl_c = _CtrlC(stop)
+    ctrl_c.catch()   # desde aquí Ctrl+C se revisa entre fases (y corta lo que puede tardar sin fin)
 
-    _ctrl_break_like_ctrl_c()   # mientras lee el archivo: Ctrl+Break como Ctrl+C (luego, _CtrlC)
+    def cancelled(when: str, what: str) -> int:
+        return _cancelled(when, what, ctrl_c.term)
+
+    def _cancelled_or(code: int, when: str = "antes de arrancar los nodos", what: str = "no arrancó ningún nodo") -> int:
+        """Si Ctrl+C ya se anotó, gana la cancelación (130), aunque además haya salido un error."""
+        return cancelled(when, what) if ctrl_c.pressed else code
+
+    from .panel import Panel, Teleop
+    from .run import ConfigError, Launcher, error_in, joint_names_table, load_config, prepare_hub
 
     # El perfil (RFC 0011 §3.2): --profile X, --sim (= --profile sim) o, con --play, "replay".
     if args.sim and args.profile not in (None, "sim"):
@@ -147,30 +174,25 @@ def _run(args) -> int:
         profile = "replay"                  # en reproducción no corren los nodos 'real'
 
     try:
-        config = load_config(args.archivo, profile)
+        with ctrl_c.interruptible():   # un modelo grande (o cargar MuJoCo) puede tardar
+            config = load_config(args.archivo, profile)
+    except KeyboardInterrupt:
+        return cancelled(f"mientras leía {args.archivo}", "no arrancó nada")
     except ConfigError as e:
-        print(f"error en {args.archivo}: {e}", file=sys.stderr)
+        print(error_in(args.archivo, e), file=sys.stderr)
         return 2
     if args.forget_key is not None:
         return _forget_key(config, args.forget_key, args.archivo)
     if config.profile == "replay" and not args.play:
-        print(f"error: el perfil replay es el de --play: agmen run {args.archivo} --play ARCHIVO.mcap",
-              file=sys.stderr)
+        print(f"error: el perfil replay es el de --play: "
+              f"{shell_command('agmen', 'run', args.archivo, '--play', 'ARCHIVO.mcap')}", file=sys.stderr)
         return 2
-    stop = threading.Event()
-    ctrl_c = _CtrlC(stop)
-    ctrl_c.catch()   # desde aquí Ctrl+C se revisa entre fases (y corta lo que puede tardar sin fin)
-
-    def _cancelled_or(code: int, when: str = "antes de arrancar los nodos", what: str = "no arrancó ningún nodo") -> int:
-        """Si Ctrl+C ya se anotó, gana la cancelación (130), aunque además haya salido un error."""
-        return _cancelled(when, what) if ctrl_c.pressed else code
-
     try:
         if config.hub and any(name == "hub" for name, _ in config.skipped):   # igual en todos los perfiles
             raise ConfigError("hay un nodo llamado 'hub': ese nombre lo usa Agmen para el directorio de topics")
         config, hub_note = prepare_hub(config)
     except ConfigError as e:
-        print(f"error en {args.archivo}: {e}", file=sys.stderr)
+        print(error_in(args.archivo, e), file=sys.stderr)
         return 2
     names = [n.name for n in config.nodes]
     skipped = dict(config.skipped)
@@ -187,30 +209,33 @@ def _run(args) -> int:
         return 2
     for n in config.nodes:
         if n.name in args.skip:
-            n.autostart = False             # se puede arrancar desde el panel
+            n.autostart, n.by_skip = False, True   # se puede arrancar desde el panel
         if args.play:                       # RFC 0010: todos con el tiempo de la grabación
             n.env.update({"AGMEN_CLOCK": "replay", "AGMEN_CLOCK_SOURCE": "agmen"})
+    player, tree, play_lines = None, None, []
+    if args.play:   # la grabación se revisa antes que nada: ni la red, ni [robot] before, ni los nodos
+        from .play import Player
+
+        try:
+            with ctrl_c.interruptible():   # una grabación cortada se recorre entera: puede tardar
+                player = Player(args.play, args.play_topic or None, paused=True, out=None, from_run=True,
+                                names=joint_names_table(config))
+                tree, play_lines = _plan_play(config, args, player)
+        except KeyboardInterrupt:
+            if player is not None:
+                player.stop()
+            return cancelled("mientras abría la grabación", "no arrancó nada")
+        except (ValueError, OSError) as e:
+            if player is not None:
+                player.stop()
+            print(f"error: --play: {e}", file=sys.stderr)
+            return _cancelled_or(2, "mientras abría la grabación", "no arrancó nada")
     places = {}   # RFC 0011 §3.4: dónde corre cada [[machine]]; nunca medio robot en silencio.
     # Después de los errores del archivo: esta consulta puede tardar hasta 1.5 s (DNS)
-    player = None
     remotes: dict = {}   # [[machine]] de otra computadora → su agmen agent (agent.AgentLink)
     if config.machines:
         from .machines import address_error, place_machines
 
-        if args.play:   # la grabación tampoco depende de la red: se revisa antes
-            from .play import Player
-
-            try:
-                with ctrl_c.interruptible():   # una grabación cortada se recorre entera: puede tardar
-                    player = Player(args.play, args.play_topic or None, paused=True, from_run=True,
-                                    names=joint_names_table(config))
-            except KeyboardInterrupt:
-                if player is not None:
-                    player.stop()
-                return _cancelled("mientras abría la grabación", "no arrancó nada")
-            except (ValueError, OSError) as e:
-                print(f"error: --play: {e}", file=sys.stderr)
-                return _cancelled_or(2, "antes de conectarme", "no arrancó nada")
         places = place_machines(config)
         remote = address_error(config, places)
         keys = {}
@@ -220,7 +245,7 @@ def _run(args) -> int:
             if ctrl_c.pressed:   # mientras consultaba dónde está cada [[machine]] (DNS)
                 if player is not None:
                     player.stop()
-                return _cancelled("antes de conectarme", "no arrancó nada")
+                return cancelled("antes de conectarme", "no arrancó nada")
             try:
                 with ctrl_c.interruptible():
                     remotes, keys = _links_for(config, places, args.archivo)
@@ -229,8 +254,9 @@ def _run(args) -> int:
             except (KeyboardInterrupt, KeyPromptCancelled) as e:   # Ctrl+C o Ctrl+D mientras pedía la clave
                 if player is not None:
                     player.stop()
-                tecla = "Ctrl+D" if isinstance(e, KeyPromptCancelled) else "Ctrl+C"
-                print(f"\nagmen │ cancelado ({tecla}) antes de conectarme: no arrancó nada", file=sys.stderr)
+                if not isinstance(e, KeyPromptCancelled):
+                    return cancelled("antes de conectarme", "no arrancó nada")
+                print("\nagmen │ cancelado (Ctrl+D) antes de conectarme: no arrancó nada", file=sys.stderr)
                 return 130
         if remote:
             if player is not None:
@@ -265,7 +291,7 @@ def _run(args) -> int:
             launcher.printer.close()
             if player is not None:
                 player.stop()
-            return _cancelled("antes de conectarme", "no arrancó nada")
+            return cancelled("antes de conectarme", "no arrancó nada")
         # RFC 0011 parte 4b: con hub, "tablas" y cómo se llama esta computadora para los robots (`desde`).
         desde = None
         if config.hub:
@@ -286,9 +312,7 @@ def _run(args) -> int:
             launcher.printer.close()
             if player is not None:
                 player.stop()
-            print("\nagmen │ cancelado (Ctrl+C) mientras me conectaba con las otras computadoras: les avisé y no "
-                  "arrancó nada", file=sys.stderr)
-            return 130
+            return cancelled("mientras me conectaba con las otras computadoras", "les avisé y no arrancó nada")
         if error:
             launcher.printer.close()
             if player is not None:
@@ -317,7 +341,7 @@ def _run(args) -> int:
         launcher.printer.close()
         if player is not None:
             player.stop()
-        return _cancelled(when, f"no arrancó ningún nodo{told}")
+        return cancelled(when, f"no arrancó ningún nodo{told}")
 
     if ctrl_c.pressed:
         return cancel_before_nodes("antes de arrancar los nodos")
@@ -342,30 +366,18 @@ def _run(args) -> int:
             player.stop()
         return 1
     if args.play:
-        if player is not None:      # ya revisada antes de la consulta de red ([[machine]])
-            player.out = out
-        else:
-            from .play import Player
-
-            try:
-                with ctrl_c.interruptible():   # una grabación cortada se recorre entera: puede tardar
-                    player = Player(args.play, args.play_topic or None, paused=True, out=out, from_run=True,
-                                    names=joint_names_table(config))
-            except KeyboardInterrupt:
-                return cancel_before_nodes("mientras abría la grabación")
-            except (ValueError, OSError) as e:
-                for link in remotes.values():   # (aquí no hay: con [[machine]] la grabación se abre antes)
-                    link.finish()
-                launcher.printer.close()
-                print(f"error: --play: {e}", file=sys.stderr)
-                return _cancelled_or(2)
+        player.out = out
+        for line in play_lines:
+            launcher.say(line)
         if config.clock.mode == "sim":
             launcher.say("⚠ --play usa el tiempo de la grabación: no aplica [clock] mode = \"sim\"")
         player.start()
         clock_server = player
-        launcher.say(f"reloj: reproducción de {args.play} ({', '.join(player.topics)}; {player.duration / 1e9:.1f} s), "
+        replayed = ", ".join(player.topics) or "ningún topic que sirva"
+        launcher.say(f"reloj: reproducción de {args.play} ({replayed}; {player.duration / 1e9:.1f} s), "
                      f"lo manda agmen run en /clock (pausa y velocidad en el panel)")
     else:
+        tree = _frames_for(config, launcher)
         clock_server, clock_note = _setup_clock(config.clock)
         if clock_note:
             launcher.say(clock_note)
@@ -443,16 +455,27 @@ def _run(args) -> int:
         launcher.start_all()
         if not ctrl_c.pressed:
             launcher.say("todo arrancado. Ctrl+C para detener todo.")
+    resume = None
     if player is not None and not ctrl_c.pressed:   # que los nodos alcancen a suscribirse antes del primer mensaje
-        threading.Timer(2.0, player.resume).start()
+        resume = threading.Timer(2.0, player.resume)
+        resume.start()
 
     def close_recording():
         if recording.rec is not None:
             recording.stop()
 
+    frames = None
     try:
+        if tree is not None and not stop.is_set():
+            from .frames_pub import FramesPublisher
+
+            frames = FramesPublisher(tree, launcher.say).start()
         _wait_for_ctrl_c(stop)
     finally:
+        if resume is not None:
+            resume.cancel()      # si no, Ctrl+C recién arrancado espera a que se cumplan los 2 s
+        if frames is not None:
+            frames.close()
         if bridge is not None:
             bridge.close()   # sin `red` ni latidos: los hubs vuelven solos a modo local
         launcher.stop_all(then=close_recording)
@@ -463,8 +486,48 @@ def _run(args) -> int:
         elif clock_server:
             clock_server.close()
     if ctrl_c.pressed:   # antes de "todo arrancado": lo que alcanzó a arrancar ya se detuvo arriba
-        return _cancelled("mientras arrancaba", "detuve todo lo que alcanzó a arrancar")
+        return cancelled("mientras arrancaba", "detuve todo lo que alcanzó a arrancar")
     return 1 if lost else 0
+
+
+def _frames_for(config, launcher):
+    """El árbol que agmen run publica en /frames (RFC 0013 §3.7), o None si no publica ninguno; y dice lo que haya que
+    decir. Sin marcos ni articulaciones, nada: ni una línea."""
+    if not (config.frames or config.joints):
+        return None                          # (un [[topic]] con frame necesita un [[frame]])
+    from .frames_pub import plan
+
+    tree, lines = plan(config)
+    for line in lines:
+        launcher.say(line)
+    return tree
+
+
+def _other_options(args) -> list[str]:
+    """Las opciones que escribiste en agmen run, menos --play y --play-topic. Si a un comando sugerido le falta una, corre
+    otra cosa: sin --skip, el nodo y la grabación publicarían el mismo topic a la vez."""
+    out = []
+    for name in ("profile", "http"):
+        if (value := getattr(args, name)) is not None:
+            out += [f"--{name}", value]
+    for node in args.skip:
+        out += ["--skip", node]
+    return out + [f"--{name.replace('_', '-')}" for name in ("record", "no_web", "no_browser", "red", "no_net_check")
+                  if getattr(args, name) is True]
+
+
+def _plan_play(config, args, player):
+    """Con --play: (el árbol que publica agmen run o None, lo que hay que decir). ValueError si la grabación trae otra
+    lista de articulaciones que robot.toml (RFC 0013 §5.2). Sin marcos ni articulaciones en ningún lado, nada."""
+    if not (config.frames or config.joints or player.has_topic("/frames")):
+        return None, []
+    from .frames_pub import plan, recorded_trees
+    from .play_names import check
+
+    trees = recorded_trees(player) if player.has_topic("/frames") else ([], "")
+    lines = check(config, player, trees[0], args.archivo, _other_options(args))
+    tree, more = plan(config, player, trees)
+    return tree, lines + more
 
 
 def _forget_key(config, name: str, archivo: str) -> int:
@@ -713,7 +776,8 @@ def _net_checks(launcher, links: list, stop, lost: list) -> str:
         if not link.waiting:
             parts.append(f"(en '{link.name}' sí corrió su preparación, porque su agmen agent no esperó a la prueba de "
                          f"red: es un Agmen anterior, o no pasa topics con esta computadora. Al despedirme se detiene)")
-    parts.append(f"Si sabes que la red está bien, puedes saltártela: agmen run {links[0].toml_hint} --no-net-check "
+    parts.append(f"Si sabes que la red está bien, puedes saltártela: "
+                 f"{shell_command('agmen', 'run', links[0].toml_hint, '--no-net-check')} "
                  f"(pero entonces, si un firewall bloquea los topics, Agmen no te lo va a decir)")
     return "\n".join(parts)
 
@@ -723,7 +787,7 @@ def cmd_agent(args) -> int:
     agmen run y corre los nodos de SU robot.toml que dicen machine = esta computadora."""
     from .agent import AgentError, AgentServer, agent_key_path, load_agent_key, pick_machine
     from .machines import _address
-    from .run import ConfigError, Printer, load_config
+    from .run import ConfigError, Printer, error_in, load_config
 
     if args.show_key:
         return _show_agent_key(args)
@@ -731,12 +795,12 @@ def cmd_agent(args) -> int:
     try:
         config = load_config(archivo)
     except ConfigError as e:
-        print(f"error en {archivo}: {e}", file=sys.stderr)
+        print(error_in(archivo, e), file=sys.stderr)
         return 2
     try:
         me = pick_machine(config, args.machine)
     except AgentError as e:
-        print(f"error en {archivo}: {e}", file=sys.stderr)
+        print(error_in(archivo, e), file=sys.stderr)
         return 2
     if args.port is not None and not 1 <= args.port <= 65535:
         print(f"error: --port {args.port}: el puerto es un número entre 1 y 65535", file=sys.stderr)
@@ -1160,6 +1224,9 @@ def main(argv: list[str] | None = None) -> int:
                         "rechaza a quien declare otra lista")
     p.add_argument("--require-names", action="append", metavar="TOPIC",
                    help="quien publique en TOPIC debe declarar su lista de nombres (require_names de [[joints]])")
+    p.add_argument("--frame-topic", action="append", metavar="TOPIC=MARCO",
+                   help="topic que mueve un marco (de [[frame]] en robot.toml): avisa si llega con un tipo que no trae "
+                        "una pose")
     p.add_argument("--robot", default="", metavar="NOMBRE",
                    help="el robot al que pertenece (lo pone agmen run: así otro agmen run sabe de quién es)")
     p.set_defaults(func=cmd_hub)
@@ -1167,6 +1234,10 @@ def main(argv: list[str] | None = None) -> int:
     from .topic import add_parsers as add_topic_parsers
 
     add_topic_parsers(sub)
+
+    from .frames_cmd import add_parser as add_frame_parser
+
+    add_frame_parser(sub)
 
     from .record import add_parsers as add_record_parsers
 
@@ -1195,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-    if args.cmd in ("run", "record", "play", "topic", "node", "web", "echo", "mux"):
+    if args.cmd in ("run", "record", "play", "topic", "node", "frame", "web", "echo", "mux"):
         # Su nombre para el hub ("▶ 'agmen play' publica /imu"), si no trae AGMEN_NODE.
         from .pubsub import set_default_node_name
 

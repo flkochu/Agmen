@@ -6,6 +6,7 @@
 #include <mutex>
 
 #include <cstdio>
+#include <charconv>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -150,7 +151,7 @@ bool joint_first(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-bool joint_char(unsigned char c) { return joint_first(c) || c == '.' || c == '/' || c == '-'; }
+bool joint_char(unsigned char c) { return joint_first(c) || c == '.' || c == '/' || c == ':' || c == '-'; }
 
 /// Un carácter UTF-8 que empieza en text[i]: su código y cuántos bytes mide; 0 bytes si no es UTF-8
 /// válido (cortado, de más bytes de los necesarios, una mitad de par sustituto o más allá de U+10FFFF).
@@ -234,7 +235,7 @@ std::string too_long(std::string_view what, std::size_t size, std::size_t count)
 }
 
 constexpr std::string_view kJointNameHelp =
-    "Usa letras (sin acentos), dígitos, '_', '-', '.' o '/', y empieza con letra, dígito o '_', como en el "
+    "Usa letras (sin acentos), dígitos, '_', '-', '.', '/' o ':', y empieza con letra, dígito o '_', como en el "
     "modelo (MuJoCo o URDF), ej. \"FR_hip\" o \"brazo/codo.1\"";
 
 }  // namespace
@@ -506,6 +507,20 @@ std::string format_peers(const std::vector<std::pair<std::string, std::string>>&
 }
 
 std::string hub_address() { return env_or("AGMEN_HUB", kDefaultHub); }
+
+std::uint16_t hub_port() noexcept {
+    try {
+        const auto addr = hub_address();
+        const auto colon = addr.rfind(':');
+        std::uint16_t port = 0;
+        if (colon == std::string::npos) return 0;
+        const char* end = addr.data() + addr.size();
+        const auto [last, ec] = std::from_chars(addr.data() + colon + 1, end, port);
+        return ec == std::errc{} && last == end ? port : std::uint16_t{0};
+    } catch (...) {
+        return 0;
+    }
+}
 
 std::string process_id() {
 #ifdef _WIN32

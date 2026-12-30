@@ -36,6 +36,7 @@ sys.path.insert(0, str(HERE))
 import agmen  # noqa: E402
 from agmen import _backend, joints, msgs, schema, wire  # noqa: E402
 from agmen.msgs import JointCommand, JointState  # noqa: E402
+from puertos_prueba import puerto_libre  # noqa: E402
 
 ROOT = HERE.parent
 VECTORS = ROOT / "tests" / "vectors" / "joints.txt"
@@ -364,14 +365,10 @@ class TestHub(unittest.TestCase):
     def test_2_contra_12_en_el_mismo_topic(self):
         """El número es parte del tipo: el hub rechaza al segundo (ya lo hacía por schema_id) y dice en qué
         cambian: f32[12] contra f32[2]."""
-        import socket
 
         from agmen import hub as H
 
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        addr = f"127.0.0.1:{s.getsockname()[1]}"
-        s.close()
+        addr = f"127.0.0.1:{puerto_libre()}"
         hub = H.Hub(addr, [], log=lambda _: None, grace_s=0.3)
         stop = threading.Event()
         th = threading.Thread(target=hub.serve, args=(stop,), daemon=True)

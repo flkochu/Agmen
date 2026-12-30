@@ -28,7 +28,6 @@ pyarrow (`pip install agmen[datasets]`).
 from __future__ import annotations
 
 import dataclasses
-import json
 import os
 import re
 import sys
@@ -59,7 +58,8 @@ class RecordedSample(Sample):
 
 # Los messages de agmen/msgs.agmen, por nombre. Si agregas uno allá, agrégalo aquí:
 # python/test_msgs_estandar.py falla si falta alguno.
-STANDARD_MESSAGES = ("Imagen", "ImagenComprimida", "MuxEstado", "Pose", "Transform", "Twist", "Odometry", "Imu")
+STANDARD_MESSAGES = ("Imagen", "ImagenComprimida", "MuxEstado", "Pose", "Transform", "Twist", "Odometry", "Imu",
+                     "FrameTree")
 
 
 def _known_types() -> dict[int, type]:
@@ -528,10 +528,12 @@ class Recording:
     def to_foxglove(self, output, topics=None, *, compression: str | None = None) -> int:
         """Escribe otro MCAP con los mensajes en JSON, que Foxglove abre directo
         (RFC 0010 §3.6): lo mismo que el puente del panel le manda en vivo (las
-        imágenes de agmen.msgs como foxglove.RawImage y foxglove.CompressedImage).
-        Lleva los metadatos y los adjuntos de la grabación. Devuelve cuántos
-        mensajes escribió."""
-        from .panel.bridge import foxglove_name, foxglove_row, foxglove_schema
+        imágenes de agmen.msgs como foxglove.RawImage y foxglove.CompressedImage;
+        con el /frames de la grabación, las poses en su marco, las articulaciones
+        con su nombre y los marcos en /tf, RFC 0013 §3.10). /tf se escribe si se
+        exporta /frames. Lleva los metadatos y los adjuntos de la grabación.
+        Devuelve cuántos mensajes de la grabación escribió (sin contar /tf)."""
+        from .panel.foxglove import FRAME_TREE, FRAMES_TOPIC, Exporter
 
         output = os.fspath(output)
         if os.path.abspath(output) == os.path.abspath(self.path):
@@ -539,30 +541,28 @@ class Recording:
         names = self._pick(topics)
         self._r._check_open()                # antes de crear la salida
         w = _mcap.Writer(output, profile="", library=f"agmen {__version__}", compression=compression)
-        n = 0
         try:
-            chans = {}
-            for topic in names:
-                layout = self._layouts[topic]
-                sid = w.add_schema(foxglove_name(layout), "jsonschema",
-                                   json.dumps(foxglove_schema(layout), ensure_ascii=False).encode())
-                chans[topic] = w.add_channel(topic, "json", sid)
+            exp = Exporter(w, {t: self._layouts[t] for t in names}, self._layouts,
+                           self._frame_trees(FRAMES_TOPIC, FRAME_TREE),
+                           lambda text: print(f"[agmen] ⚠ {text}", file=sys.stderr, flush=True))
             for m in self._r.messages(names):
-                env, payload = wire.parse(m.data)
-                layout = self._layouts[m.channel.topic]
-                if env.schema_id != layout.schema_id:
-                    continue
-                for row in layout.unpack_rows(payload):
-                    data = json.dumps(foxglove_row(layout, row), separators=(",", ":"), ensure_ascii=False).encode()
-                    w.add_message(chans[m.channel.topic], m.log_time, max(0, env.t_pub), env.seq & 0xFFFFFFFF, data)
-                    n += 1
+                exp.message(m.channel.topic, m.log_time, *wire.parse(m.data))
+            exp.flush()
             for name, values in self._r.metadata:
                 w.add_metadata(name, values)
             for a in self._r.attachments:
                 w.add_attachment(a.name, a.media_type, a.data, a.log_time, a.create_time)
         finally:
             w.close()
-        return n
+        return exp.written
+
+    def _frame_trees(self, topic: str, schema_id: int):
+        """(log_time, t_data, source_id, payload) de cada /frames grabado, aunque no se exporte: dice los marcos de los demás."""
+        if topic in self._layouts and self._layouts[topic].schema_id == schema_id:
+            for m in self._r.messages([topic]):
+                env, payload = wire.parse(m.data)
+                if env.schema_id == schema_id:
+                    yield m.log_time, env.t_data, env.source_id, bytes(payload)
 
     # --- cerrar ---
     def close(self) -> None:
@@ -620,6 +620,8 @@ def add_parser(sub) -> None:
     what = p.add_mutually_exclusive_group(required=True)
     what.add_argument("--parquet", metavar="CARPETA",
                       help="una tabla .parquet por topic (necesita pip install agmen[datasets])")
-    what.add_argument("--foxglove", metavar="SALIDA.mcap", help="otro MCAP con los mensajes en JSON, para Foxglove")
+    what.add_argument("--foxglove", metavar="SALIDA.mcap",
+                      help="otro MCAP con los mensajes en JSON, para Foxglove. Los marcos van en /tf: si eliges topics, "
+                           "agrega /frames y los que mueven marcos")
     p.add_argument("--compress", choices=["zstd", "lz4"], help="con --foxglove: comprimir (pip install agmen[grabar])")
     p.set_defaults(func=cmd_export)

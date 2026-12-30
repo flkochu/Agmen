@@ -44,6 +44,7 @@ from typing import Callable
 
 from . import hubproto as hp
 from . import relojes
+from ._shell import shell_command
 from ._version import __version__
 from .run import MuxConfig, Node, joint_gains_text
 
@@ -103,6 +104,7 @@ ERROR_TEXT_OLD = 2000           # … a una laptop anterior a 0.15.0, que corta 
 GAIN_DIFFS_MAX = 6              # diferencias de ganancias que se escriben una por una (de las demás, cuántas son)
 NAME_DIFFS_MAX = 6              # lo mismo, de los nombres de [[joints]]
 MUX_DIFFS_MAX = 6               # … y de los [[mux]]
+FRAME_DIFFS_MAX = 6             # … y de los marcos
 NODE_NAME_MAX = 1024            # caracteres del nombre de un nodo que manda la laptop
 
 _HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -788,7 +790,7 @@ def _twin(name: str, others: dict[str, str], ours: bool, other: str = "otro") ->
 
 
 # ---------------------------------------------------------------------------
-# Los nombres y las ganancias de [[joints]], y los [[mux]] (RFC 0013 §5.1)
+# Los nombres y las ganancias de [[joints]], y los [[mux]] (RFC 0013 §5.1); los marcos (§3.7), en agmen.frames_tree
 # ---------------------------------------------------------------------------
 
 def joint_names(config) -> dict[str, tuple[str, ...]]:
@@ -888,7 +890,7 @@ def diff_names(profile: str, theirs: dict, mine: dict, required: tuple[set[str],
     return _first_diffs(out, NAME_DIFFS_MAX, "los nombres de [[joints]]")
 
 
-def _not_compared(names: bool, gains: bool, muxes: bool) -> tuple[str, str]:
+def _not_compared(names: bool, gains: bool, muxes: bool, frames: bool = False) -> tuple[str, str]:
     """Con un Agmen anterior del otro lado: qué no se comparó (al menos una cosa), y qué pasa si no es lo mismo."""
     what, risk = [], []
     if names and gains:
@@ -903,7 +905,42 @@ def _not_compared(names: bool, gains: bool, muxes: bool) -> tuple[str, str]:
     if muxes:
         what.append("los [[mux]]")
         risk.append("puede mandar una fuente que no esperas")
+    if frames:
+        what.append("los marcos")
+        risk.append("cada computadora puede ubicar distinto la misma cosa")
     return " ni ".join(what), "; además, ".join(risk)
+
+
+def _has_frames(config) -> bool:
+    """¿El perfil activo declara un [[frame]], o el frame de un [[topic]]? (Un robot que solo tiene [[joints]] también
+    tiene árbol, pero de sus articulaciones ya se avisa aparte.)"""
+    return bool(getattr(config, "frames", None) or any(t.frame for t in getattr(config, "topics", None) or []))
+
+
+def _frame_tree(config):
+    """El árbol del perfil activo, o None (sin cargar los tipos de los marcos si no hay ninguno)."""
+    if not (_has_frames(config) or getattr(config, "joints", None)):
+        return None
+    from .frames_tree import frame_tree
+
+    return frame_tree(config)
+
+
+def _frames_field(config, room: int) -> dict:
+    """El campo `marcos` de la sesión (frames_tree.session_fields); si mide más de `room` bytes, sin el detalle: así el
+    árbol nunca es lo que hace que una sesión no quepa."""
+    tree = _frame_tree(config)
+    if tree is None:
+        return {}
+    from .frames_tree import session_fields, session_summary
+
+    fields = session_fields(tree)
+    return fields if _json_size(fields) <= room else session_summary(fields)
+
+
+def _json_size(value) -> int:
+    """Cuántos bytes ocupa en un mensaje (como lo escribe Channel.send)."""
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
 def gains_text(config) -> str:
@@ -918,8 +955,8 @@ def _any_gain(gains: dict) -> bool:
 
 
 def _says_equal(msg: dict | None, key: str) -> bool:
-    """¿El agente dijo que comparó los "nombres" (o las "ganancias", o los "muxes") y son iguales (`key`: 1 en
-    sesion_ok)?"""
+    """¿El agente dijo que comparó los "nombres" (o las "ganancias", los "muxes" o los "marcos") y son iguales (`key`:
+    1 en sesion_ok)?"""
     value = (msg or {}).get(key)
     return type(value) is int and value == 1
 
@@ -1172,6 +1209,7 @@ class _Plan:
     names_equal: bool = False    # la laptop mandó los nombres de sus [[joints]] y son los de aquí (RFC 0013 §5.1)
     gains_equal: bool = False    # … y sus ganancias
     muxes_equal: bool = False    # … y sus [[mux]]
+    frames_equal: bool = False   # … y sus marcos (§3.7)
     joints_warning: str = ""     # la laptop es anterior y no mandó algo de eso, que aquí sí hay
 
 
@@ -1744,21 +1782,30 @@ class AgentServer:
             except hp.ProtocolError as e:
                 raise _Refused("protocolo", f"{m}: la sesión no trae bien los [[mux]]: {_clean(e, 300)}. "
                                             f"¿Las dos computadoras tienen la misma versión de Agmen?") from None
+        their_frames = None
+        if msg.get("marcos", {}) != {}:   # ({}: la laptop no tiene; sin el campo: es anterior)
+            from .frames_tree import parse_session
+
+            try:
+                their_frames = parse_session(msg["marcos"])
+            except ValueError as e:
+                raise _Refused("protocolo", f"{m}: la sesión no trae bien los marcos: {_clean(e, 300)}. "
+                                            f"¿Las dos computadoras tienen la misma versión de Agmen?") from None
         if machine != m:
             raise _Refused("maquina", f"esta computadora es '{m}' en su robot.toml, no '{machine}'. Revisa host de "
                                       f"[[machine]] '{machine}' en tu robot.toml (¿es la IP de otra computadora?), "
                                       f"o arranca ahí el agente con --machine {machine}")
         file = self.path.name
-        try:
-            base = load_config(self.path)
-        except ConfigError as e:
-            raise _Refused("config", f"{m}: su {file} tiene un error: {e}. Arréglalo en {m} (¿git pull?)") from None
-        if profile not in base.profiles:
-            raise _Refused("perfil", f"{m}: su {file} no tiene el perfil '{profile}' (tiene: "
-                                     f"{', '.join(base.profiles)}). Haz git pull en {m}")
-        try:
+        try:   # una sola vez: leer el modelo del robot ([robot] model) puede tardar
             cfg = load_config(self.path, profile)
         except ConfigError as e:
+            try:   # ¿es de todo el archivo, de ese perfil, o ese perfil no existe?
+                known = load_config(self.path).profiles
+            except ConfigError as whole:
+                raise _Refused("config", f"{m}: su {file} tiene un error: {whole}. Arréglalo en {m} (¿git pull?)") from None
+            if profile not in known:
+                raise _Refused("perfil", f"{m}: su {file} no tiene el perfil '{profile}' (tiene: {', '.join(known)}). Haz "
+                                         f"git pull en {m}") from None
             raise _Refused("config", f"{m}: su {file} tiene un error en el perfil '{profile}': {e}. Arréglalo en "
                                      f"{m} (¿git pull?)") from None
         if m not in [x.name for x in cfg.machines]:
@@ -1780,9 +1827,17 @@ class AgentServer:
             moved = moved_muxes(their_muxes, my_muxes)
         if their_gains is not None:
             diffs += diff_gains(profile, their_gains, parse_gains(gains_text(cfg)), both_names)
+        if "marcos" in msg:
+            my_frames = _frame_tree(cfg)
+            if their_frames is not None or my_frames is not None:
+                from .frames_tree import session_diff
+
+                told = {t for t in {*both_names[0], *both_names[1]} if both_names[0].get(t) != both_names[1].get(t)}
+                diffs += _first_diffs([_clean(d, 600) for d in session_diff(their_frames, my_frames, told)],
+                                      FRAME_DIFFS_MAX, "los marcos")
         # Lo que hay aquí y no llegó, en un solo aviso (de lo que aquí no hay no se avisa).
         missing = (bool(cfg.joints) and their_names is None, bool(cfg.joints) and their_gains is None,
-                   bool(cfg.muxes) and their_muxes is None)
+                   bool(cfg.muxes) and their_muxes is None, _has_frames(cfg) and "marcos" not in msg)
         if any(missing):
             what, risk = _not_compared(*missing)
             joints_warning = (f"no comparé {what} con los de la laptop: su Agmen ({version}) es anterior y no los manda. "
@@ -1818,7 +1873,7 @@ class AgentServer:
             self.say(f"⚠ la laptop usa Agmen {version} y esta computadora Agmen {__version__}")
         return _Plan(sub, {m: Place(True, "agent")}, names, hub_note, profile, tuple(held), hub_warnings,
                      names_equal=their_names is not None, gains_equal=their_gains is not None,
-                     muxes_equal=their_muxes is not None, joints_warning=joints_warning)
+                     muxes_equal=their_muxes is not None, frames_equal="marcos" in msg, joints_warning=joints_warning)
 
 
 class _Outbox:
@@ -2527,6 +2582,8 @@ class _Session:
                 ok["ganancias"] = 1
             if plan.muxes_equal:
                 ok["muxes"] = 1
+            if plan.frames_equal:
+                ok["marcos"] = 1
             self.send(ok)
             self.ready.set()
             with self.server.lock:   # la IP de la última sesión ACEPTADA conserva su lugar aunque otros fallen
@@ -3111,6 +3168,9 @@ def session_message(config, machine: str, clock: str, desde: str | None = None, 
     msg["ganancias"] = gains_text(config)
     msg["muxes"] = written_muxes(config)
     msg["relojes"] = 1   # bloque 5 (8.5): mide la diferencia de relojes en ping/pong (con o sin puente)
+    # §3.7: los marcos, lo mismo. Al final: su detalle solo va si cabe en lo que queda de la línea (256: el número y la
+    # firma del mensaje, y el nombre del campo).
+    msg["marcos"] = _frames_field(config, MAX_LINE - 256 - _json_size(msg))
     return msg
 
 
@@ -3363,12 +3423,14 @@ class AgentLink:
         self._reader.start()
 
     def _check_joints(self, ok: dict) -> None:
-        """RFC 0013 §5.1: si el agente no dijo que comparó los nombres y las ganancias de [[joints]], o los [[mux]] (es
-        anterior), se avisa una vez, solo de lo que aquí hay."""
+        """RFC 0013 §5.1 y §3.7: si el agente no dijo que comparó los nombres y las ganancias de [[joints]], los [[mux]] o
+        los marcos (es anterior), se avisa una vez, solo de lo que aquí hay."""
         session = self._session or {}
         joints, muxes = bool(session.get("nombres")), bool(session.get("muxes"))
+        tree = session.get("marcos") or {}
+        frames = bool(tree) and bool(tree.get("frames", True) or tree.get("topics"))   # (sin el detalle: hay marcos)
         missing = (joints and not _says_equal(ok, "nombres"), joints and not _says_equal(ok, "ganancias"),
-                   muxes and not _says_equal(ok, "muxes"))
+                   muxes and not _says_equal(ok, "muxes"), frames and not _says_equal(ok, "marcos"))
         if self._told_joints or not any(missing):
             return
         self._told_joints = True
@@ -3487,7 +3549,7 @@ class AgentLink:
                                             source_address=(net_ip, 0) if net_ip else None)
         except ConnectionRefusedError:
             raise LinkError("rechazada", f"{where} no contesta: ¿está corriendo agmen agent ahí? En {self.name}: "
-                                         f"agmen agent {self.toml_hint}") from None
+                                         f"{shell_command('agmen', 'agent', self.toml_hint, elsewhere=True)}") from None
         except socket.timeout:
             raise LinkError("tiempo", f"{where} no contestó en {connect_timeout:g} s: ¿está prendida y en la misma "
                                       f"red que esta computadora? Revisa host de [[machine]] '{self.name}' en "
@@ -4622,13 +4684,17 @@ class AgentLink:
             self._peer.lose()
         if channel is None:
             return
-        if esp is not None and esp.channel is channel and not esp.done.is_set():
+        if esp is not None and esp.channel is channel:
             # 4c §5.1: el agente esperaba la prueba de red (no corrió nada allá): el lector de la espera se despide
             # (adios) y cierra; nunca dos lectores
             esp.halt.set()
             if not esp.done.wait(STOP_POLL + BYE_TIMEOUT + 1.0):
                 channel.close()
-            return
+                return
+            if esp.error is not None:
+                return
+            # Su sesion_ok llegó antes de que el lector viera `halt`: terminó sin despedirse. Lo de allá ya corre, así
+            # que el adios se manda aquí (sin él, el agente ni lo detenía hasta perder la conexión y su gracia).
         if not self.lost:
             _bye(channel, self._reader)   # adios, y lee lo que el agente aún mande hasta que cierre
         else:

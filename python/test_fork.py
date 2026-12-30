@@ -29,7 +29,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -40,6 +39,7 @@ from pathlib import Path
 
 from agmen import _backend
 from agmen import hub as H
+from puertos_prueba import puerto_libre
 
 AQUI = Path(__file__).resolve().parent
 HAY_FORK = hasattr(os, "fork")
@@ -471,12 +471,6 @@ AVISOS = ("regresó sin liberar el puerto", "esperó", "al salir no terminaron",
           "terminate called", "Fatal Python error")
 
 
-def puerto_libre() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @unittest.skipUnless(HAY_FORK, "os.fork: solo POSIX")
 class _Base(unittest.TestCase):
     backend = ""
@@ -632,7 +626,11 @@ class _Base(unittest.TestCase):
         # de latido hasta 1.7 s seguidos y, a veces, más de 3 s (medido también sin ningún fork y con el
         # código de antes de este PR): el hub los vence y los vuelve a registrar al siguiente latido. Que el
         # padre siga latiendo (G6) se comprueba en el propio padre.
-        self.assertEqual([x for x in list(self.log) if "se quita de" in x and "no latió" not in x], [], self.log)
+        # Solo cuentan las del padre: si el sistema le da el puerto de un proceso de otra prueba, que murió sin
+        # despedirse, el hub quita a ese otro, y está bien.
+        padre = f"'python-{res['ppid']}' "
+        self.assertEqual([x for x in list(self.log) if padre in x.partition("se quita de")[0] and "se quita de" in x
+                          and "no latió" not in x], [], self.log)
         self.assertTrue(res["latiendo"], f"el padre dejó de latir tras los forks: {res}")
         if self.backend == "pure":
             self.assertEqual(res["links"], 3, res)

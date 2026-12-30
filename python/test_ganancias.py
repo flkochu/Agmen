@@ -17,7 +17,6 @@ import json
 import math
 import os
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from agmen import joints as J  # noqa: E402
 from agmen import msgs, run  # noqa: E402
 from agmen.msgs import JointCommand, JointState, gains  # noqa: E402
 from agmen.run import ConfigError, load_config  # noqa: E402
+from puertos_prueba import puerto_libre  # noqa: E402
 import test_agent  # noqa: E402  (el agente de prueba: ServerCase)
 
 ROOT = HERE.parent
@@ -410,9 +410,7 @@ class TestAgmenRun(Caso):
             (Path(d) / "driver.py").write_text(DRIVER_PY, encoding="utf-8")
             path = Path(d) / "robot.toml"
             path.write_text(toml + "\n[hub]\nenabled = false\n\n[web]\nenabled = false\n", encoding="utf-8")
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.bind(("127.0.0.1", 0))
-                hub = f"127.0.0.1:{s.getsockname()[1]}"
+            hub = f"127.0.0.1:{puerto_libre()}"
             env = {**os.environ, "PYTHONPATH": str(HERE), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1", "AGMEN_HUB": hub,
                    ENV: "/patas/cmd=2:3f800000:3f800000"}      # la de un agmen run de afuera: no debe llegar
             kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
