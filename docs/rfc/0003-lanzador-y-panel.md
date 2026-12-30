@@ -140,8 +140,10 @@ cada `[[mux]]` publica quién manda en `/mux/<nombre>` (RFC 0012).
   muera por su cuenta.
 - Variables que reciben los nodos: `PYTHONUNBUFFERED=1` (para que los logs
   de Python salgan al momento), `PYTHONIOENCODING=utf-8` y `AGMEN_NODE=<nombre>`. Desde 2026-12-29, también
-  `AGMEN_RUN_OUTPUT=1`: con ella, `import agmen` hace que cada línea de Python salga
-  en una sola escritura, y la quita para que no la hereden los programas que lance el nodo.
+  `AGMEN_RUN_OUTPUT`, que dice cuál es el tubo por el que `agmen run` lee al nodo
+  (`st_dev:st_ino`; en Windows, `1`): en un proceso que escribe en él, `import agmen`
+  hace que cada línea de Python salga en una sola escritura. En Windows un tubo no se
+  distingue de otro, y `import agmen` quita la variable para que nadie la herede.
 
 ### 4.1 Paralelismo (0.3.0)
 

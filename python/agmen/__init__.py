@@ -69,14 +69,18 @@ def _write_whole_lines() -> None:
     así print() escribe el texto y su salto por separado: si dos hilos avisan a la vez, sus líneas salen pegadas. Con
     line_buffering la línea sale entera, igual de pronto.
 
-    La variable es solo para este proceso, y se quita: un programa que lance el nodo, con su propio tubo, no la hereda. Si
-    no, un print("> ", end="") suyo se quedaría guardado, y quien lo espera, esperando para siempre."""
-    if not os.environ.pop("AGMEN_RUN_OUTPUT", None):
+    Solo lo que escribe en ese tubo, sea el nodo o un proceso suyo: AGMEN_RUN_OUTPUT dice cuál es. A un programa con su
+    propio tubo no lo cambia: un print("> ", end="") suyo se quedaría guardado, y quien lo espera, esperando para siempre.
+    En Windows un tubo no se puede distinguir de otro: ahí vale para este proceso, y se quita para que nadie la herede."""
+    pipe = os.environ.pop("AGMEN_RUN_OUTPUT", None) if os.name == "nt" else os.environ.get("AGMEN_RUN_OUTPUT")
+    if not pipe:
         return
     for stream in (sys.stdout, sys.stderr):
         try:                                           # tu programa pudo cambiarlos, cerrarlos o quitarlos (None)
             if isinstance(stream, io.TextIOWrapper) and stream.fileno() in (1, 2):
-                stream.reconfigure(line_buffering=True, write_through=False)
+                st = os.fstat(stream.fileno())
+                if os.name == "nt" or f"{st.st_dev}:{st.st_ino}" == pipe:
+                    stream.reconfigure(line_buffering=True, write_through=False)
         except Exception:                              # nunca impide importar agmen
             pass
 

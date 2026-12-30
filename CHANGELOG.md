@@ -367,7 +367,10 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
 - **Con `agmen run`, dos avisos de un nodo que salen a la vez ya no quedan pegados en una línea.**
   Antes, si dos hilos escribían al mismo tiempo, salía el texto de los dos junto y luego una línea
   vacía. Ahora cada línea sale en una sola escritura, en Python y en C++. Todavía se pueden mezclar
-  las líneas de más de 4096 bytes y el último renglón de un `print` de varios renglones. En Python,
+  las líneas de más de 4096 bytes, el último renglón de un `print` de varios renglones, y en Python
+  lo que se imprime antes de importar `agmen` o en un nodo que no lo importa. En Windows, tampoco
+  quedan protegidos los procesos que lance el nodo; y si un nodo que no importa `agmen` lanza con su
+  propio tubo un Python que sí, lo que ese imprima sin salto de línea sale más tarde. En Python,
   un texto sin salto de línea al final (`print(x, end="")`) sale con el siguiente salto, con
   `flush=True` o al terminar; si el nodo muere de golpe (`os._exit`, una señal), se pierde.
 - **Una grabación con el índice del final dañado ya no contesta mal sin avisar.** Antes, un

@@ -2467,55 +2467,116 @@ class TestSalidaDeUnNodo(unittest.TestCase):
 
     def test_cada_linea_llega_en_cuanto_sale(self):
         """No se guardan para después: se ven aunque el nodo siga corriendo."""
-        with subprocess.Popen([sys.executable, "-c", "import agmen, time; print('ya'); time.sleep(60)"], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, env=self.entorno()) as p:
+        with tempfile.TemporaryDirectory() as d:
+            cfg = run_mod.NodeConfig(name="n", cmd=[sys.executable, "-c", "import agmen, time; print('ya'); time.sleep(60)"],
+                                     env={"PYTHONPATH": self.entorno()["PYTHONPATH"]})
+            visto = threading.Event()
+            n = run_mod.Node(cfg, Path(d), run_mod.LogBook(), lambda _, texto, kind="out": texto == "ya" and visto.set())
+            n.start()
             try:
-                reloj = threading.Timer(30, p.kill)
-                reloj.start()
-                self.assertEqual(p.stdout.readline().strip(), b"ya")
-                self.assertIsNone(p.poll())
+                self.assertTrue(visto.wait(30))
+                self.assertEqual(n.state, "corriendo")
             finally:
-                reloj.cancel()
-                p.kill()
+                n.stop()
+                n.proc.stdout.close()
 
     @staticmethod
     def entorno(**mas) -> dict:
         ruta = str(Path(run_mod.__file__).resolve().parent.parent)
         env = {k: v for k, v in os.environ.items() if k != "AGMEN_RUN_OUTPUT"}
-        return {**env, "PYTHONPATH": ruta, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "AGMEN_RUN_OUTPUT": "1", **mas}
+        return {**env, "PYTHONPATH": ruta, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", **mas}
 
-    def modo(self, antes="", salida=subprocess.PIPE, error=subprocess.STDOUT, **env) -> str:
-        """write_through de stdout tras importar agmen: False = el arreglo está puesto."""
-        with tempfile.TemporaryDirectory() as d:
-            nota = Path(d) / "nota"
-            codigo = f"import io, sys; {antes}\nimport agmen\nwith open({str(nota)!r}, 'w') as f: f.write(str(getattr(sys.__stdout__, 'write_through', None)))"
-            codigo += "\nimport os; os._exit(0)"              # al cerrar, Python mismo se queja de una salida cerrada
-            env = {k: v for k, v in self.entorno(**env).items() if v is not None}
-            r = subprocess.run([sys.executable, "-c", codigo], stdout=salida, stderr=error, env=env, timeout=60)
-            self.assertEqual(r.returncode, 0, r.stdout)
-            return nota.read_text()
+    def modo(self, antes="", salida=None, error=subprocess.STDOUT, suyo=True, **env) -> str:
+        """write_through de stdout y stderr tras importar agmen: False = el arreglo está puesto. `suyo`: AGMEN_RUN_OUTPUT dice
+        el tubo de su salida, como lo hace agmen run."""
+        leer, escribir = os.pipe()
+        try:
+            st = os.fstat(escribir)
+            if suyo:
+                env["AGMEN_RUN_OUTPUT"] = f"{st.st_dev}:{st.st_ino}" if os.name != "nt" else "1"
+            with tempfile.TemporaryDirectory() as d:
+                nota = Path(d) / "nota"
+                codigo = (f"import io, sys; {antes}\nimport agmen\nwith open({str(nota)!r}, 'w') as f: "
+                          "f.write(' '.join(str(getattr(x, 'write_through', None)) for x in (sys.__stdout__, sys.__stderr__)))"
+                          "\nimport os; os._exit(0)")        # al cerrar, Python mismo se queja de una salida cerrada
+                r = subprocess.run([sys.executable, "-c", codigo], stdout=escribir if salida is None else salida, stderr=error,
+                                   env=self.entorno(**env), timeout=60)
+                self.assertEqual(r.returncode, 0)
+                return nota.read_text()
+        finally:
+            os.close(leer)
+            os.close(escribir)
 
     def test_solo_en_la_salida_de_agmen_run(self):
-        self.assertEqual(self.modo(), "False")
-        self.assertEqual(self.modo(AGMEN_RUN_OUTPUT=None, AGMEN_NODE="n"), "True")       # AGMEN_NODE lo ponen otros
+        self.assertEqual(self.modo(), "False False")
+        self.assertEqual(self.modo(suyo=False, AGMEN_NODE="n"), "True True")       # AGMEN_NODE lo ponen otros
+        if os.name == "posix":                     # en Windows no se distingue un tubo de otro
+            self.assertEqual(self.modo(suyo=False, AGMEN_RUN_OUTPUT="1"), "True True")
+            self.assertEqual(self.modo(salida=subprocess.PIPE), "True True")
+            self.assertEqual(self.modo(error=subprocess.PIPE), "False True")
 
     def test_un_programa_que_lanza_el_nodo_no_cambia(self):
         """Con su propio tubo: pregunta algo sin salto de línea y espera la respuesta. Lo que pregunta llega al momento."""
         hijo = "import agmen, sys; print('> ', end=''); sys.stdin.readline(); print('listo')"
-        for error in ("STDOUT", "PIPE"):
-            with self.subTest(stderr=error):
-                lineas, codigo = self.corre(f"""
-                    import subprocess, sys, threading
-                    import agmen
-                    p = subprocess.Popen([sys.executable, "-c", {hijo!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.{error})
-                    reloj = threading.Timer(20, p.kill)
-                    reloj.start()
-                    print("recibí", p.stdout.read(2))
-                    print("luego", p.communicate(b"si\\n")[0].split())
-                    reloj.cancel()
-                """)
-                self.assertEqual((codigo, lineas), (0, ["recibí b'> '", "luego [b'listo']"]))
+        for nodo in ("import agmen", "pass"):
+            if nodo == "pass" and os.name == "nt":
+                continue                           # el nodo no usa agmen: en Windows nadie quita la variable
+            for error in ("STDOUT", "PIPE"):
+                with self.subTest(nodo=nodo, stderr=error):
+                    lineas, codigo = self.corre(f"""
+                        import subprocess, sys, threading
+                        {nodo}
+                        p = subprocess.Popen([sys.executable, "-c", {hijo!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.{error})
+                        reloj = threading.Timer(20, p.kill)
+                        reloj.start()
+                        print("recibí", p.stdout.read(2))
+                        print("luego", p.communicate(b"si\\n")[0].split())
+                        reloj.cancel()
+                    """)
+                    self.assertEqual((codigo, lineas), (0, ["recibí b'> '", "luego [b'listo']"]))
+
+    @unittest.skipIf(os.name == "nt", "en Windows, los procesos del nodo no quedan protegidos")
+    def test_los_procesos_del_nodo_que_escriben_en_su_salida(self):
+        """multiprocessing y un programa lanzado sin tubo propio: varios escriben a la vez en el tubo de agmen run."""
+        hijo = "import agmen\nfor _ in range(10000): print('una línea del otro')"
+        for como in ("fork", "spawn", "programa"):
+            for nodo in ("import agmen", "pass"):
+                if como != "programa" and nodo == "pass":
+                    continue                       # no lo importa nadie: sus líneas son las de Python
+                with self.subTest(como=como, nodo=nodo):
+                    lineas, codigo = self.corre(f"""
+                        import multiprocessing, subprocess, sys
+                        {nodo}
+                        def escribe(juntos):
+                            juntos.wait()
+                            for _ in range(10000):
+                                print("una línea del otro")
+                        if __name__ == "__main__":
+                            if {como!r} == "programa":
+                                ps = [subprocess.Popen([sys.executable, "-c", {hijo!r}]) for _ in range(3)]
+                                [p.wait() for p in ps]
+                            else:
+                                ctx = multiprocessing.get_context({como!r})
+                                juntos = ctx.Barrier(3)
+                                ps = [ctx.Process(target=escribe, args=(juntos,)) for _ in range(3)]
+                                [p.start() for p in ps]
+                                [p.join() for p in ps]
+                    """)
+                    rotas = [x for x in lineas if x != "una línea del otro"]
+                    self.assertEqual((codigo, len(rotas), rotas[:3], len(lineas)), (0, 0, [], 30000))
+
+    def test_no_deja_abierto_su_extremo_del_tubo(self):
+        """El tubo lo crea agmen: ni al fallar ni al terminar queda abierto."""
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("sin /proc")
+        antes = len(os.listdir("/proc/self/fd"))
+        for _ in range(3):
+            self.corre("print('ya')")
+            n = run_mod.Node(run_mod.NodeConfig(name="n", cmd=["./no-existe"]), Path("."), run_mod.LogBook(), lambda *a, **k: None)
+            n.start()
+            self.assertEqual(n.state, "falló")
+        self.assertEqual(len(os.listdir("/proc/self/fd")), antes)
 
     def test_el_aviso_de_ciclos_saltados_sale_en_una_escritura(self):
         """Tiene varios renglones: si el último salto saliera aparte, el aviso de otro hilo quedaría pegado."""
