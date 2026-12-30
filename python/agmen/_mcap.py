@@ -31,6 +31,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import datetime
+import gc
 import heapq
 import inspect
 import itertools
@@ -567,24 +568,36 @@ class Reader:
             pass                      # ídem
         if self._mm is not None:
             mm, self._mm = self._mm, None
-            try:
-                mm.close()
-            except BufferError:
+            if not self._close_map(mm):
                 self._mm_left = weakref.ref(mm)
                 self._warn_open()
         elif self._mm_left is not None:
             mm = self._mm_left()
             if mm is None or mm.closed:
                 self._mm_left = None          # ya se soltó solo (la última vista se liberó)
+            elif self._close_map(mm):
+                self._mm_left = None
             else:
-                try:
-                    mm.close()
-                    self._mm_left = None
-                except BufferError:
-                    self._warn_open()         # solo avisa si no había avisado
+                self._warn_open()             # solo avisa si no había avisado
         if self._file is not None:
             self._file.close()        # el mapa tiene su propia copia del descriptor
             self._file = None
+
+    @staticmethod
+    def _close_map(mm) -> bool:
+        """Cierra el mapa. False = algo lo sigue usando de verdad.
+
+        Una vista puede quedar en objetos que ya nadie usa y que el recolector de Python aún no soltó. Por ejemplo, en
+        3.12.16: si suelta un generador abandonado mientras corre una función de aquí, ese generador se queda con las
+        variables de esa función hasta la siguiente vuelta. Eso no lo guarda tu programa: se recoge, y se prueba otra vez."""
+        for again in (True, False):
+            try:
+                mm.close()
+                return True
+            except BufferError:
+                if again:
+                    gc.collect()
+        return False
 
     @property
     def _mapped(self) -> bool:

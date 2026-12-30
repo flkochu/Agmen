@@ -503,6 +503,47 @@ class TestCerrar(unittest.TestCase):
                 del it, error, got
                 self.assertEqual(close_quoting(src), "")
 
+    def test_lo_que_ya_nadie_usa_no_avisa(self):
+        """Una vista en objetos que nadie usa, y que el recolector aún no soltó: close() cierra, sin culpar al programa."""
+        def gen():
+            try:
+                raise RuntimeError("guardado")
+            except RuntimeError as e:
+                capturado = e
+            yield capturado
+
+        def abandona():
+            """Un generador a medias, en un ciclo: solo lo suelta el recolector."""
+            g = gen()
+            error = next(g)
+            with contextlib.suppress(RuntimeError):
+                raise error
+
+        class Lector(_mcap.Reader):
+            def _attachment(self, c):
+                a = super()._attachment(c)
+                gc.collect()                      # el recolector pasa justo aquí: en 3.12.16, el generador se queda con `a`
+                return a
+
+        def un_ciclo():
+            r = _mcap.Reader(self.path)
+            guarda = [next(r.messages())]
+            guarda.append(guarda)
+            return r
+
+        def el_generador():
+            abandona()
+            return Lector(self.path)
+
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        for abre in (un_ciclo, el_generador):
+            with self.subTest(abre.__name__):
+                r = abre()
+                self.assertEqual(close_quoting(r), "")
+                self.assertFalse(r._mapped)
+
     def test_paquete_cortado_no_culpa_al_programa(self):
         """wire.parse (y decode_payload) reciben las vistas del archivo: al salir por su error, sus marcos (de
         agmen.wire, de Agmen) también se sueltan. Sin aviso y sin mapear, aunque el error siga vivo."""
