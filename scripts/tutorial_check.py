@@ -1261,7 +1261,33 @@ class Cap22(Capitulo):
         """Sección 4: la IMU con @frames.on."""
         salida = self.corre_robot(self.COMANDOS[3], lambda s: s.count("aceleración en odom") >= 3, 60)
         self.mismas("imu_en_odom.py con --sim: lo que tira es del arranque (sección 4)", "ver-imu", "aceleración en odom", salida, 3)
-        self.mismas("... y avisa una vez (sección 4)", "ver-imu-aviso", r"^imu_en_odom.*TOO_OLD: ", salida)
+
+        # Si /odom llega antes que la IMU no se tira nada, y eso cambia de una corrida a otra. Aquí se provoca: odometria.py
+        # espera a que imu_en_odom ya haya tirado algo (sin /odom no caben más de 8). Lo que guarda es de antes que /odom.
+        carpeta, archivo = (self.work / self.ROBOT).parent, "examples/tutorial/odometria_al_final.toml"
+        ya, toml = carpeta / "ya", (self.work / self.ROBOT).read_text(encoding="utf-8")
+        cambiado = toml.replace('"python odometria.py"', '"python odometria_al_final.py"')
+        self.reporta("robot_consulta.toml corre odometria.py", cambiado != toml, "  esta prueba la retrasa, y ya no sabe cómo")
+        (self.work / archivo).write_text(cambiado, encoding="utf-8")
+        (carpeta / "odometria_al_final.py").write_text(
+            "import pathlib, runpy, time\n"
+            "aqui = pathlib.Path(__file__).parent\n"
+            "while not (aqui / 'ya').exists():\n"
+            "    time.sleep(0.02)\n"
+            "runpy.run_path(str(aqui / 'odometria.py'), run_name='__main__')\n", encoding="utf-8")
+
+        def listo(s: str) -> bool:
+            if re.search(r"(?m)^imu_en_odom.*QUEUE_FULL: ", s):
+                ya.touch()
+            return "aceleración en odom" in s
+
+        salida = self.corre_robot(self.COMANDOS[3].replace(self.ROBOT, archivo), listo, 60)
+        self.mismas("... si /odom llega al final, tira los de antes y avisa (sección 4)", "ver-imu-aviso",
+                    r"^imu_en_odom.*TOO_OLD: ", salida)
+        cuentas = re.findall(r"(?m)^imu_en_odom.*tirados \{.*'TOO_OLD': (\d+)", salida)
+        avisos = len(re.findall(r"(?m)^imu_en_odom.*TOO_OLD: ", salida))
+        self.reporta("... una sola vez, y los cuenta (sección 4)", avisos == 1 and bool(cuentas) and 1 <= int(cuentas[0]) <= 12,
+                     f"  {avisos} avisos; tirados por TOO_OLD: {cuentas or 'ninguno'}, y caben 8 (y alguno que va llegando)", salida)
 
     def compila(self) -> Path | None:
         """Sección 7: el proyecto del capítulo, con la carpeta de Agmen en su lugar (una ruta, en vez de una copia)."""

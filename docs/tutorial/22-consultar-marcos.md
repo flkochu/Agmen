@@ -369,9 +369,11 @@ imu_en_odom │ aceleración en odom: z = 9.8 m/s² · entregados 360 de 397 · 
 imu_en_odom │ aceleración en odom: z = 9.8 m/s² · entregados 560 de 597 · tirados {'QUEUE_FULL': 25, 'TOO_OLD': 9}
 ```
 
-Mira los `tirados`. **Son del arranque**, cuando todavía no llegaba `/frames` ni `/odom`, y ya no
-suben. Los pocos que faltan para completar la cuenta están guardados, esperando. Agmen avisa una vez
-por motivo. Este es uno de esos avisos, también real:
+Mira los `tirados`. **Son del arranque**: la IMU ya mandaba, y todavía no llegaba `/frames` o `/odom`.
+Después ya no suben. Cuántos salen depende de qué nodo arranca primero: si `/odom` llega antes que la
+IMU, no se tira ninguno, y sale `tirados {}`. Los pocos que faltan para completar la cuenta están
+guardados, esperando. Si se tira alguno, Agmen avisa una vez por motivo. Este es uno de esos avisos,
+también real:
 
 <!-- tutorial_check: ver-imu-aviso -->
 ```
