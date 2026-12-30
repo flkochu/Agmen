@@ -419,7 +419,7 @@ Y en la **otra terminal**, corre otra vez `python examples/tutorial/preguntas.py
 ¿dónde está el robot?
   sí: x = 0.355 m
 ¿y la 'camra'?
-  UNKNOWN_FRAME: 'camra' no está en /frames. ¿Quisiste decir 'camara'?
+  NO_DATA: 'camra' no está en /frames. ¿Quisiste decir 'camara'? Acabo de empezar a escuchar /tf, por si llega por ahí. Pregunta otra vez en un momento, o usa @frames.on, que espera
 ¿y visto desde 'world'?
   NO_PATH: 'robot' y 'world' no están en el mismo árbol: uno llega a la raíz 'map' y el otro a 'world'. Para unirlas, dile a robot.toml de dónde cuelga una: [[frame]] con name = "world", parent = "map" y topic = "/…" si se mueve, o xyz si no
 ¿y justo ahora?

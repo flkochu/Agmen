@@ -1441,11 +1441,11 @@ class Buffer:
                                        f"{seconds(first, d)}: llegan tantas muestras por /tf que no caben {self.keep / SEC:g} s. "
                                        f"Publica menos marcos, o a menos Hz")
         if slowest is not None:
-            slow, end = slowest
-            if self.keep is not None and at >= last - self.keep and (slow.name or feed.name):   # nadie dejó de llegar
-                return FrameError(TOO_OLD, f"{what} y lo primero que tengo de {topic} es de {seconds(first, d)}: empecé a "
-                                           f"escucharlo después. Pregunta otra vez en un momento")
-            slow = slow.what
+            slow, end = slowest[0].what, slowest[1]
+            if self.keep is not None and at >= last - self.keep:                      # quizá nadie dejó de llegar
+                return FrameError(TOO_OLD, f"{what} y lo primero que tengo de {topic} es de {seconds(first, d)}. Al empezar es "
+                                           f"normal: pregunta otra vez en un momento. Si sigue igual, {slow} dejó de llegar: "
+                                           f"revisa a quien lo publica")
             return FrameError(TOO_OLD, f"lo último de {slow} es {seconds(last - end, 1)} más viejo que lo último de "
                                        f"{topic}, del que {kept or 'no hay nada tan viejo'}: {slow} dejó de llegar. Revisa "
                                        f"a quien lo publica")

@@ -1277,7 +1277,7 @@ class TestTf(EnVivo):
         contestan = [k for k, r in sueltas if r]
         for k, r in sueltas:
             if r.reason == "TOO_OLD":                        # al empezar: la primera etiqueta es de antes que el primer /odom que oí
-                self.assertTrue(k < contestan[0] and "/odom" in r.text and "empecé a escucharlo después" in r.text, (k, r))
+                self.assertTrue(k < contestan[0] and "/odom" in r.text and "Al empezar es normal" in r.text, (k, r))
             elif not r:
                 self.assertIn(r.reason, ("NO_TREE", "NO_DATA"), (k, r))
         self.assertLess(contestan[0], 50)

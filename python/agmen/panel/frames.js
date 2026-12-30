@@ -1860,9 +1860,9 @@
       if (feed.name && view.h.lost !== null && view.h.lost >= last - this.keep)
         return old(`${what} y de ${topic} solo tengo ${seconds(last - first, 1)}, desde t = ${seconds(first, d)}: llegan tantas muestras por /tf `
           + `que no caben ${general(Number(this.keep) / 1e9, 6)} s. Publica menos marcos, o a menos Hz`);
-      if (slowest && this.keep !== null && at >= last - this.keep && (slowest[0].name || feed.name))     // nadie dejó de llegar
-        return old(`${what} y lo primero que tengo de ${topic} es de ${seconds(first, d)}: empecé a escucharlo después. Pregunta otra vez `
-          + "en un momento");
+      if (slowest && this.keep !== null && at >= last - this.keep)     // quizá nadie dejó de llegar
+        return old(`${what} y lo primero que tengo de ${topic} es de ${seconds(first, d)}. Al empezar es normal: pregunta otra vez en un `
+          + `momento. Si sigue igual, ${slowest[0].what} dejó de llegar: revisa a quien lo publica`);
       if (slowest)
         return old(`lo último de ${slowest[0].what} es ${seconds(last - slowest[1], 1)} más viejo que lo último de ${topic}, del que `
           + `${kept || "no hay nada tan viejo"}: ${slowest[0].what} dejó de llegar. Revisa a quien lo publica`);

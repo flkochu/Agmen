@@ -2707,7 +2707,7 @@
 {"lookup": {"source": "tag", "target": "base_link", "at": "0", "now": null}},
 {"sample": "/odom", "t": "5020000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
 {"sample": "/tf", "t": "5020000000", "clock": 0, "source": 1, "tf": [["tag", "odom", "4960000000", [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]]},
-{"lookup": {"source": "tag", "target": "base_link", "at": "LATEST", "now": "5030000000"}, "reason": "TOO_OLD", "text": "lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s: empecé a escucharlo después. Pregunta otra vez en un momento"},
+{"lookup": {"source": "tag", "target": "base_link", "at": "LATEST", "now": "5030000000"}, "reason": "TOO_OLD", "text": "lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s. Al empezar es normal: pregunta otra vez en un momento. Si sigue igual, tag en /tf dejó de llegar: revisa a quien lo publica"},
 {"sample": "/odom", "t": "5100000000", "clock": 0, "source": 1, "pose": [2, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
 {"sample": "/tf", "t": "5120000000", "clock": 0, "source": 1, "tf": [["tag", "odom", "5060000000", [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]]},
 {"lookup": {"source": "tag", "target": "base_link", "at": "LATEST", "now": "5130000000"}, "translation": [-0.5, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "age": 0.07, "held": false},
@@ -2720,16 +2720,18 @@
 {"sample": "/odom", "t": "5020000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
 {"sample": "/tf", "t": "5020000000", "clock": 0, "source": 1, "tf": [["tag", "odom", "4960000000", [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]]},
 {"sample": "/odom", "t": "14960000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
-{"lookup": {"source": "tag", "target": "base_link", "at": "LATEST", "now": "14970000000"}, "reason": "TOO_OLD", "text": "lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s: empecé a escucharlo después. Pregunta otra vez en un momento"},
+{"lookup": {"source": "tag", "target": "base_link", "at": "LATEST", "now": "14970000000"}, "reason": "TOO_OLD", "text": "lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s. Al empezar es normal: pregunta otra vez en un momento. Si sigue igual, tag en /tf dejó de llegar: revisa a quien lo publica"},
 {"sample": "/odom", "t": "14960000001", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
 {"lookup": {"source": "tag", "target": "base_link", "at": "LATEST", "now": "14970000000"}, "reason": "TOO_OLD", "starts": "lo último de tag en /tf es 10.0 s más viejo que lo último de /odom"}
 ]},
-{"nombre": "/tf: con dos de /frames, el texto es el de siempre", "grabacion": false, "clock": 0, "tf": true, "pasos": [
+{"nombre": "/tf: lo mismo con dos de /frames", "grabacion": false, "clock": 0, "tf": true, "pasos": [
 {"tree": {"frames": [{"name": "map", "parent": "", "kind": 0}, {"name": "odom", "parent": "map", "kind": 1, "topic": "/localizacion", "hold_ms": 1500}, {"name": "base_link", "parent": "odom", "kind": 1, "topic": "/odom"}, {"name": "laser", "parent": "base_link", "kind": 0, "translation": [0.1, 0.0, 0.2]}, {"name": "FR_hip", "parent": "base_link", "kind": 2, "translation": [0.2, -0.05, 0.0], "joint": "FR_hip", "axis": [1.0, 0.0, 0.0]}, {"name": "FR_calf", "parent": "FR_hip", "kind": 2, "translation": [0.0, 0.0, -0.2], "joint": "FR_calf", "axis": [0.0, 1.0, 0.0]}, {"name": "mesa", "parent": "", "kind": 0}], "joints": [{"name": "patas", "state": "/patas/estado", "names": ["FR_hip", "FR_calf"]}], "topics": [{"topic": "/laser", "frame": "laser"}]}},
 {"lookup": {"source": "laser", "target": "map", "at": "0", "now": null}},
 {"sample": "/odom", "t": "1000000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
 {"sample": "/localizacion", "t": "1100000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
-{"lookup": {"source": "laser", "target": "map", "at": "LATEST", "now": "1100000000"}, "reason": "TOO_OLD", "text": "lo último de /odom es 0.1 s más viejo que lo último de /localizacion, del que solo se guardan 10 s: /odom dejó de llegar. Revisa a quien lo publica"}
+{"lookup": {"source": "laser", "target": "map", "at": "LATEST", "now": "1100000000"}, "reason": "TOO_OLD", "text": "lo último que todos pueden contestar es t = 1.000 s, por /odom, y lo primero que tengo de /localizacion es de 1.100 s. Al empezar es normal: pregunta otra vez en un momento. Si sigue igual, /odom dejó de llegar: revisa a quien lo publica"},
+{"sample": "/odom", "t": "1200000000", "clock": 0, "source": 1, "pose": [1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+{"lookup": {"source": "laser", "target": "map", "at": "LATEST", "now": "1200000000"}, "translation": [2.1, 0.0, 0.2], "rotation": [0.0, 0.0, 0.0, 1.0], "age": 0.1, "held": true}
 ]},
 {"nombre": "/tf: la hora de cada marco", "grabacion": false, "clock": 0, "tf": true, "pasos": [
 {"tree": {"frames": [{"name": "map", "parent": "", "kind": 0}, {"name": "odom", "parent": "map", "kind": 1, "topic": "/localizacion", "hold_ms": 1500}, {"name": "base_link", "parent": "odom", "kind": 1, "topic": "/odom"}, {"name": "laser", "parent": "base_link", "kind": 0, "translation": [0.1, 0.0, 0.2]}, {"name": "FR_hip", "parent": "base_link", "kind": 2, "translation": [0.2, -0.05, 0.0], "joint": "FR_hip", "axis": [1.0, 0.0, 0.0]}, {"name": "FR_calf", "parent": "FR_hip", "kind": 2, "translation": [0.0, 0.0, -0.2], "joint": "FR_calf", "axis": [0.0, 1.0, 0.0]}, {"name": "mesa", "parent": "", "kind": 0}], "joints": [{"name": "patas", "state": "/patas/estado", "names": ["FR_hip", "FR_calf"]}], "topics": [{"topic": "/laser", "frame": "laser"}]}},

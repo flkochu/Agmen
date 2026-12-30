@@ -1373,6 +1373,11 @@ También, por lo que notaron los votantes:
   preguntar por antes es `TOO_OLD`: lo mismo que contestaría en vivo al final. *Lo eligió el
   orquestador entre dos propuestas; la otra es guardar el padre de cada tramo*, que contesta más
   pero hace que el camino dependa del instante. Se puede agregar después sin romper nada.
+- **`NO_PATH` si no cuelga de ninguno de `/frames`**, o si forma un ciclo; antes de los 1.5 s, si
+  falta su padre, `NO_DATA`. *Se eligió al implementar, y Adán puede revertirlo.*
+- **El tope de todo `/tf` son 100 000 muestras.** Medido: en Python, 44 MB con 200 marcos y 90 MB
+  con 2000; en C++, 16 MB con 2000. Con 200 marcos a 50 Hz caben los 10 s; con 2000 a 10 Hz, unos
+  5 s.
 - **Límite:** pasados los 1.5 s, la imagen que llega antes que la primera noticia de su etiqueta se
   tira con `UNKNOWN_FRAME`. Esperar siempre haría que un nombre mal escrito tardara en notarse.
 

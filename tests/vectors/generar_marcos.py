@@ -1645,24 +1645,25 @@ def los_de_tf():
            "de 8.000 s (llega a 10 Hz)" + ESPERA)
     yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO]).paso(counts="/tf", received=62, used=62, discarded={})
 
+    tarde = "lo último que todos pueden contestar es t = {0} s, por {1}, y lo primero que tengo de {2} es de {3} s. Al empezar es normal: "
+    tarde += "pregunta otra vez en un momento. Si sigue igual, {1} dejó de llegar: revisa a quien lo publica"
     c = caso("la primera etiqueta es de antes que el primer /odom", ("tag", "base_link")).muestra("/odom", s(5.02), pose(1))
-    c.tf(s(5.02), ("tag", "odom", pose(1), s(4.96))).pide("tag", "base_link", "LATEST", s(5.03), reason="TOO_OLD",
-        text="lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s: "
-             "empecé a escucharlo después. Pregunta otra vez en un momento")
+    c.tf(s(5.02), ("tag", "odom", pose(1), s(4.96))).pide("tag", "base_link", "LATEST", s(5.03), reason="TOO_OLD", text=tarde.format(
+        "4.960", "tag en /tf", "/odom", "5.020"))
     c.muestra("/odom", s(5.1), pose(2)).tf(s(5.12), ("tag", "odom", pose(1), s(5.06))).pide("tag", "base_link", "LATEST", s(5.13))
     c.muestra("/odom", s(16), pose(2))
     yield c.pide("tag", "base_link", "LATEST", s(15), reason="TOO_OLD", text="lo último de tag en /tf es 10.9 s más viejo que lo último de "
                  "/odom, del que solo se guardan 10 s: tag en /tf dejó de llegar. Revisa a quien lo publica")
 
-    tarde = "lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s: empecé a "
-    tarde += "escucharlo después. Pregunta otra vez en un momento"
     c = caso("y 10 s después, ni un ns más", ("tag", "base_link")).muestra("/odom", s(5.02), pose(1)).tf(s(5.02), ("tag", "odom", pose(1), s(4.96)))
-    c.muestra("/odom", s(14.96), pose(1)).pide("tag", "base_link", "LATEST", s(14.97), reason="TOO_OLD", text=tarde)
+    c.muestra("/odom", s(14.96), pose(1)).pide("tag", "base_link", "LATEST", s(14.97), reason="TOO_OLD", text=tarde.format(
+        "4.960", "tag en /tf", "/odom", "5.020"))
     yield c.muestra("/odom", s(14.96) + 1, pose(1)).pide("tag", "base_link", "LATEST", s(14.97), reason="TOO_OLD",
                                                         starts="lo último de tag en /tf es 10.0 s más viejo que lo último de /odom")
-    c = caso("con dos de /frames, el texto es el de siempre", ("laser", "map")).muestra("/odom", s(1), pose(1))
-    yield c.muestra("/localizacion", s(1.1), pose(1)).pide("laser", "map", "LATEST", s(1.1), reason="TOO_OLD", text="lo último de /odom es "
-        "0.1 s más viejo que lo último de /localizacion, del que solo se guardan 10 s: /odom dejó de llegar. Revisa a quien lo publica")
+    c = caso("lo mismo con dos de /frames", ("laser", "map")).muestra("/odom", s(1), pose(1))
+    c.muestra("/localizacion", s(1.1), pose(1)).pide("laser", "map", "LATEST", s(1.1), reason="TOO_OLD", text=tarde.format(
+        "1.000", "/odom", "/localizacion", "1.100"))
+    yield c.muestra("/odom", s(1.2), pose(1)).pide("laser", "map", "LATEST", s(1.2))
 
     # Vale el timestamp de cada marco; si es 0, la hora del sobre; y no puede ser de más de 1 s después
     c = caso("la hora de cada marco", ("tag", "odom"), ("caja", "odom"))

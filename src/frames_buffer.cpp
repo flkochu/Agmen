@@ -1824,9 +1824,10 @@ FrameResult Buffer::too_old(const Why& why, std::optional<std::int64_t> now) con
     }
     if (why.slowest != nullptr) {
         const std::string slow = why.slowest->what();
-        if (keep_ && why.at >= why.last - *keep_ && !(why.slowest->name.empty() && feed.name.empty())) {   // nadie dejó de llegar
+        if (keep_ && why.at >= why.last - *keep_) {   // quizá nadie dejó de llegar
             return failed(kTooOld, what + " y lo primero que tengo de " + topic + " es de " + seconds(why.first, d) +
-                                       ": empecé a escucharlo después. Pregunta otra vez en un momento");
+                                       ". Al empezar es normal: pregunta otra vez en un momento. Si sigue igual, " + slow +
+                                       " dejó de llegar: revisa a quien lo publica");
         }
         return failed(kTooOld, "lo último de " + slow + " es " + seconds(why.last - why.slowest_last, 1) +
                                    " más viejo que lo último de " + topic + ", del que " +
