@@ -55,7 +55,7 @@
   const SILENCE_NS = SEC, SILENCE_MAX_NS = 3n * SEC, DOUBT_NS = 100n * MS, SETTLE_NS = 5n * SEC;
   const SOURCE_GONE_NS = 3n * SEC;        // /frames sale cada segundo: con cuánto silencio se pierde a su dueño (hub.py)
   const SURE_NS = 500n * MS;
-  const CLOCK_MEMORY_NS = 60n * SEC, CLOCK_NOTICE_NS = 30n * SEC;    // cuánto vale la última medida que alcanzó; cada cuánto se avisa
+  const CLOCK_MEMORY_NS = 60n * SEC, CLOCK_NOTICE_NS = 30n * SEC;    // cuánto vale la última medida que alcanzó; cada cuánto se avisa, por computadora
   const CLOCK_BAD_NS = 10n * MS, CLOCK_GOOD_NS = 8n * MS;                // como en relojes.py: mal al pasar de 10 ms, y bien por debajo de 8
   const PERIODS = 8, RATE_SAMPLES = 50, SLOW_HZ = 5;
   const MAX_BYTES = 512 * 1024 * 1024;    // solo aquí: lo más que guarda una grabación entera (keep: null)

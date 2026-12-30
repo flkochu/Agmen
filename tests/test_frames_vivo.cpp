@@ -970,6 +970,35 @@ void test_a_tag_detector() {
     CHECK(it != all.end() && it->frames == std::vector<std::string>{"tag"} && it->used > 0);
 }
 
+/// Un nombre que no ha llegado se espera 1.5 s desde que se escucha /tf, aunque por ahí ya lleguen otros.
+void test_a_name_is_waited_for() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::FrameTransforms> tf("/tf");
+    const auto why = [&](const char* name) {
+        const FrameResult r = frames.lookup({.source = name, .target = "odom", .at = LATEST});
+        return std::string(r ? "bien" : r.reason);
+    };
+    CHECK(until([&] { return why("tag") == "NO_DATA"; }, [&] { (void)tree.publish(robot()); }));
+    const auto start = std::chrono::steady_clock::now();   // desde aquí, o poco antes, se escucha /tf
+    bool came = false;
+    std::string other;
+    CHECK(until([&] {
+        came = came || why("tag") == "bien";
+        return (other = why("otro")) != "NO_DATA";
+    }, [&] {
+        const std::int64_t t = agmen::clock::now_ns();
+        m::FrameTransforms msg;
+        msg.transforms = {in_tf("tag", "odom", {1.0, 0.0, 0.0}, t)};
+        (void)tf.publish(msg, t);
+    }));
+    CHECK(came);
+    CHECK(other == "UNKNOWN_FRAME");
+    CHECK(std::chrono::steady_clock::now() - start > 1200ms);
+}
+
 /// Un hilo cambia de padre a la etiqueta y trae marcos nuevos sin parar; otros consultan. Nunca sale lo de un padre con lo de otro.
 void test_tf_and_threads() {
     Logs logs;
@@ -1143,6 +1172,7 @@ int main(int argc, char** argv) {
     test_when_a_clock_is_known();
     test_a_time_in_the_future();
     test_a_tag_detector();
+    test_a_name_is_waited_for();
     test_tf_and_threads();
     test_control_loop();
     test_threads();

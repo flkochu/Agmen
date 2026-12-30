@@ -65,6 +65,7 @@ from array import array
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from itertools import islice, starmap
 from typing import NamedTuple
 
 from . import frames_math as fm
@@ -94,7 +95,7 @@ TREE_SILENCE_NS = 2_500_000_000   # lo mismo para /frames, que sale una vez por 
 SETTLE_NS = 5 * SEC               # tramos: cuánto tardan todos en volver a empezar después del primero
 FOREVER_NS = 5 * 10**18           # 158 años: esperar más es "siempre" (en C++, lo que cabe en 64 bits)
 CLOCK_MEMORY_NS = 60 * SEC        # cuánto vale la última medida de un reloj que alcanzó para saber, si las de después no alcanzan
-CLOCK_NOTICE_NS = 30 * SEC        # de los relojes de una computadora, a lo más un aviso cada tanto
+CLOCK_NOTICE_NS = 30 * SEC        # de los relojes, a lo más un aviso cada tanto por cada computadora (no en total)
 SURE_NS = 500_000_000             # con cuánto margen se compara cuándo se midió un reloj con cuándo llegó una muestra
 RATE_SAMPLES = 50                 # con cuántas de las últimas se calcula a qué ritmo llega
 STOPPED_NS = 1 * SEC              # sin llegar más que esto (y que 5 periodos): se detuvo
@@ -533,6 +534,15 @@ class _State:
         self.feeds: dict[str, Feed] = {}
         self.named: dict[tuple[str, str], _Plan] = {}    # los caminos con marcos de /tf
         self.where = {t.topic: t.frame for t in tree.message.topics}
+        self.near: dict[str, tuple[int, str]] = {}       # nombre que no se conoce → (_Tf.version, el parecido en palabras)
+
+
+class _Lost(Exception):
+    """Un nombre que no se conoce, y lo que se sabía de él con el candado tomado. Las palabras se arman sin él: _unknown."""
+
+    def __init__(self, name: str, below: str, gone: bool, feed: Feed) -> None:
+        self.name, self.below, self.gone = name, below, gone         # below: el marco de /tf que se pidió y que cuelga de él
+        self.note, self.detail, self.wrong, self.needs = feed.note, feed.detail, feed.wrong, feed.needs      # ("" = se pidió ese)
 
 
 class _Tf:
@@ -549,17 +559,46 @@ class _Tf:
         self.told: dict[str, set[str]] = {}              # aviso → los marcos de los que ya se dijo
 
 
+class Notices:
+    """Avisos que esperan. Mientras se cambia algo, o con un candado tomado, solo se juntan (add); se dicen después (send):
+    quien los recibe puede ser de otro (un sys.stderr propio, una consola gráfica), y consultar otra vez desde ahí, o esperar a
+    otro hilo que consulta. Los que un Ctrl+C no dejó decir siguen aquí, y los dice el send() que sigue."""
+
+    def __init__(self, say) -> None:
+        self._say = say                                  # (clave, texto)
+        self._due: deque[tuple] = deque()
+
+    def add(self, key, text: str) -> None:
+        self._due.append((key, text))
+
+    def send(self) -> None:
+        while self._due:
+            mine: list = []
+            said: list = []
+            # Un Ctrl+C cae entre dos pasos de Python, y nunca a la mitad de un extend: `mine` y `said` siempre dicen la verdad.
+            try:
+                mine.extend(islice(iter(self._due.popleft, None), 1))
+                said.extend(starmap(self._say, mine))
+            except BaseException as e:
+                if not mine and isinstance(e, IndexError):
+                    return                               # lo tomó otro hilo
+                if mine and not said and not isinstance(e, Exception):
+                    self._due.appendleft(mine[0])
+                raise
+
+
 class Buffer:
     """Ver el módulo. `keep`: cuánto historial (None = todo). `say(clave, texto)`: a dónde van los avisos; quien lo recibe
-    los dice una vez por clave. `on_topics()`: se llama cuando una consulta pide topics nuevos. `tf`: ¿quien lo usa escucha
-    /tf si topics() lo pide? Si no, un marco que no está en /frames es UNKNOWN_FRAME."""
+    los dice una vez por clave, y puede consultar desde ahí. `on_topics()`: se llama cuando una consulta pide topics nuevos.
+    Ninguno de los dos se llama con un candado tomado. `tf`: ¿quien lo usa escucha /tf si topics() lo pide? Si no, un marco
+    que no está en /frames es UNKNOWN_FRAME."""
 
     def __init__(self, keep: int | None = HISTORY_NS, say=None, on_topics=None, recorded: bool = False,
                  tf: bool = False) -> None:
         self.keep, self.recorded = keep, recorded
         self.clock = wire.CLOCK_REAL                     # el reloj de este nodo (el campo `clock` de los mensajes)
         self.tree_note = "new"                           # sin árbol: "new", "nobody", o el motivo en palabras
-        self._say = say or (lambda key, text: None)
+        self.notices = Notices(say or (lambda key, text: None))
         self._on_topics = on_topics or (lambda: None)
         self._lock = threading.Lock()                    # cambiar de árbol o pedir un camino nuevo; consultar, no
         self._pairs: set[tuple[str, str]] = set()        # los caminos que alguien consultó
@@ -604,7 +643,7 @@ class Buffer:
         feeds = {topic: f for topic, f in state.feeds.items() if topic in topics}
         plans = {pair: p for pair, p in state.plans.items() if all(f.topic in topics for f in p.feeds)}
         with self._lock:
-            state.feeds, state.plans, state.named = feeds, plans, {}
+            state.feeds, state.plans, state.named, state.near = feeds, plans, {}, {}
             self._pairs &= plans.keys()
             if self._tf is not None:
                 self._tf.topics &= topics
@@ -683,6 +722,10 @@ class Buffer:
         plan = state.named.get((source, target))
         if plan is not None and self._still(plan, mono):
             return plan
+        if self._tf.feed is None and not self.recorded:  # (la primera vez: el aviso se arma antes de tomar el candado)
+            name = source if source not in state.tree.frames else target
+            text = (f"'{fm._show(name)}' no está en /frames{self._meant(state, name)[1]}Desde ahora escucho también /tf, por si "
+                    f"llega por ahí")
         opened = False
         while True:                                      # otra vez si se empezó a escuchar /tf: una grabación ya lo leyó
             plan = error = None
@@ -691,21 +734,25 @@ class Buffer:
                 known = len(state.feeds)
                 opened = not opened and self._tf.feed is None
                 if opened:
-                    self._tf.feed = Feed(TF_TOPIC, 0)
                     if not self.recorded:
-                        name = source if source not in state.tree.frames else target
-                        self._say(("tf", "escucho"), f"'{fm._show(name)}' no está en /frames{self._meant(state, name)[1]}"
-                                                     f"Desde ahora escucho también /tf, por si llega por ahí")
+                        self.notices.add(("tf", "escucho"), text)
+                    self._tf.feed = Feed(TF_TOPIC, 0)
                 try:
                     plan = self._draft(state, source, target, mono)
-                except FrameError as e:
+                except (FrameError, _Lost) as e:
                     error = e
+            self.notices.send()
             if opened or len(state.feeds) > known:
                 self._on_topics()
             if not opened:
                 break
+        if isinstance(error, _Lost):
+            error = self._unknown(state, error)
         if error is not None:
-            raise error
+            try:
+                raise error
+            finally:
+                error = None                             # si no, el error y esta función se guardan uno al otro
         self._still(plan, mono)                          # (tira lo que ya no sirve)
         return plan
 
@@ -739,7 +786,7 @@ class Buffer:
                 self._forget(name)
                 feed = None
             if feed is None:
-                raise self._unknown(state, name, out[0].name if out else "")
+                raise _Lost(name, out[0].name if out else "", name in tf.gone, tf.feed)
             out.append(feed.tracks[0].frame)
             seen.add(name)
             name = out[-1].parent
@@ -769,27 +816,36 @@ class Buffer:
 
     def _meant(self, state: _State, name: str) -> tuple[str, str]:
         """El nombre parecido, para el final de una frase; y para el medio."""
-        near = state.tree.meant(name, self._tf.frames)
+        # Con 2000 marcos son unos 40 ms: se busca sin el candado, y una sola vez mientras los marcos sean los mismos.
+        version = self._tf.version
+        known = state.near.get(name)
+        if known is None or known[0] != version:
+            if len(state.near) >= TF_PLANS:
+                state.near.clear()
+            known = state.near[name] = version, state.tree.meant(name, [*self._tf.frames])
+        near = known[1]
         return (f". {near}", f". {near} " if near.endswith("?") else f". {near}. ") if near else ("", ". ")
 
-    def _unknown(self, state: _State, name: str, below: str) -> FrameError:
-        """No se sabe qué es `name`. `below`: el marco de /tf que se pidió y que cuelga de él ("" = se pidió `name`)."""
-        feed, gone, (meant, then) = self._tf.feed, name in self._tf.gone, self._meant(state, name)
+    def _unknown(self, state: _State, lost: _Lost) -> FrameError:
+        """No se sabe qué es ese marco: por qué, en palabras. Va sin el candado."""
+        name, below = lost.name, lost.below
         who = f"'{fm._show(below)}' llega por /tf y cuelga de '{fm._show(name)}', que" if below else f"'{fm._show(name)}'"
-        if gone:
+        if lost.gone and not below:
+            return FrameError(UNKNOWN_FRAME, f"{who} no está en /frames, y hace más de 10 s que no llega por /tf: quien lo publica "
+                                             f"dejó de verlo, o se detuvo")
+        if not lost.gone and lost.note == "error":
+            return FrameError(NO_DATA, f"{who} no está en /frames, y no puedo escuchar /tf, por donde podría llegar: "
+                                       f"{lost.detail}")
+        meant, then = self._meant(state, name)
+        if lost.gone:
             who += " no está en /frames, y hace más de 10 s que no llega por /tf"
-            if not below:
-                return FrameError(UNKNOWN_FRAME, f"{who}: quien lo publica dejó de verlo, o se detuvo")
-        elif feed.note == "new":
+        elif lost.note == "new":
             return FrameError(NO_DATA, f"{who} no está en /frames{then}Acabo de empezar a escuchar /tf, por si llega por "
                                        f"ahí{WAIT_NEW}")
-        elif feed.note == "error":
-            return FrameError(NO_DATA, f"{who} no está en /frames, y no puedo escuchar /tf, por donde podría llegar: "
-                                       f"{feed.detail}")
-        elif feed.note == "missing":
+        elif lost.note == "missing":
             who += " no está en /frames, y la grabación no trae /tf"
         else:
-            who += " no está en /frames ni llega por /tf" + (f", que trae {feed.wrong} y ahí va {feed.needs}" if feed.wrong else
+            who += " no está en /frames ni llega por /tf" + (f", que trae {lost.wrong} y ahí va {lost.needs}" if lost.wrong else
                                                              "")
         if below:
             return FrameError(NO_PATH, f"{who}. Todo lo de /tf tiene que colgar, directo o por otros de /tf, de un marco de "
@@ -866,10 +922,13 @@ class Buffer:
         self._order += 1
         now = t if now is None else now
         real = now if real is None else real
-        if topic == TF_TOPIC:
-            return self._add_named(feed, t, clock, source, message.transforms, now, real, host, wall)
-        feed.received += 1
-        return self._enter(feed, t, clock, source, now, real, host, wall, t) and self._put(feed, t, message)
+        try:
+            if topic == TF_TOPIC:
+                return self._add_named(feed, t, clock, source, message.transforms, now, real, host, wall)
+            feed.received += 1
+            return self._enter(feed, t, clock, source, now, real, host, wall, t) and self._put(feed, t, message)
+        finally:
+            self.notices.send()
 
     def _enter(self, feed: Feed, t: int, clock: int, source: int, now: int, real: int, host: str, wall: int | None,
                sent: int) -> bool:
@@ -1056,8 +1115,8 @@ class Buffer:
 
     def _full(self, feed: Feed, n: int) -> bool:
         feed.discarded[TOO_MANY] += n
-        self._say(("tf", "lleno"), f"⚠ /tf trae más de {LIST_MAX} marcos a la vez: no uso los que pasan de ahí. ¿Un nodo "
-                                   f"inventa un nombre nuevo en cada mensaje?{COUNTED}")
+        self.notices.add(("tf", "lleno"), f"⚠ /tf trae más de {LIST_MAX} marcos a la vez: no uso los que pasan de ahí. ¿Un "
+                                          f"nodo inventa un nombre nuevo en cada mensaje?{COUNTED}")
         return False
 
     def _shrink(self) -> None:
@@ -1078,14 +1137,15 @@ class Buffer:
         if feed.name:
             self._tell(why, feed.name, text)
         else:
-            self._say((feed.topic, why), text)
+            self.notices.add((feed.topic, why), text)
 
     def _tell(self, why: str, name: str, text: str) -> None:
         """Los avisos de TF_NOTICES marcos de /tf por motivo: quien inventa nombres no se lleva los de los demás."""
         told = self._tf.told.setdefault(why, set())
         if name not in told and len(told) < TF_NOTICES:
-            told.add(name)
-            self._say(("tf", why, name), text + (" Si hay más marcos así, ya no los digo." if len(told) == TF_NOTICES else ""))
+            last = " Si hay más marcos así, ya no los digo." if len(told) == TF_NOTICES - 1 else ""
+            self.notices.add(("tf", why, name), text + last)
+            told.add(name)                               # después: si un Ctrl+C cae entre los dos, no se pierde
 
     def _put(self, feed: Feed, t: int, message) -> bool:
         if not feed.count:
@@ -1126,6 +1186,7 @@ class Buffer:
                 feed.wrong = name
             self._discard(feed, WRONG_TYPE, f"{topic}{feed.moves and f', de donde sale {feed.moves},'} trae {name} y ahí va "
                                             f"{feed.needs}")
+            self.notices.send()
 
     def unreadable(self, topic: str, problem: str) -> None:
         """Por `topic` llegó un mensaje que no se pudo leer."""
@@ -1135,6 +1196,7 @@ class Buffer:
             for track in feed.tracks:
                 track.bad = problem
             self._discard(feed, BAD_SAMPLE, f"{topic} trae un mensaje que no se puede leer ({problem})")
+            self.notices.send()
 
     def _discard(self, feed: Feed, why: str, text: str, then: str = "no uso esos datos") -> bool:
         feed.discarded[why] += 1
@@ -1190,6 +1252,7 @@ class Buffer:
         wrong = self._skewed | {f.host for f in feeds if f.early.by}
         self._warned = {host: told for host, told in self._warned.items() if host in wrong}      # si vuelve a pasar, se repite
         self._said = {host: at for host, at in self._said.items() if real - at < CLOCK_NOTICE_NS}
+        self.notices.send()
 
     def _measured(self, host: str) -> Reloj | None:
         """La última medida de su reloj que alcanzó para saber si va mal, mientras se siga midiendo."""
@@ -1241,7 +1304,7 @@ class Buffer:
         if news and real - self._said.get(host, real - CLOCK_NOTICE_NS) >= CLOCK_NOTICE_NS:      # (o se dirá en otro set_clocks)
             told[cause], self._said[host] = (skew, err), real
             self._warnings += 1
-            self._say(("relojes", host, self._warnings), f"⚠ {text}")
+            self.notices.add(("relojes", host, self._warnings), f"⚠ {text}")
 
     @staticmethod
     def _with_clocks(r: FrameResult, *plans: _Plan) -> FrameResult:

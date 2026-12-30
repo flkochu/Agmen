@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import functools
 import math
 import operator
 import os
@@ -54,8 +55,8 @@ from dataclasses import dataclass, field
 from . import _mcap, _tcp, clock, msgs, relojes, schema, wire
 from . import hubproto as hp
 from .frames_buffer import (FOREVER_NS, LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, SETTLE_NS, TOO_OLD, TREE_SILENCE_NS,
-                            TF_TOPIC, THIS_HOST, UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting,
-                            seconds, split_restarts, waits, without_wait)
+                            TF_TOPIC, THIS_HOST, UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Notices, Owner, Segment,
+                            Waiting, seconds, split_restarts, waits, without_wait)
 from .frames_math import FrameError
 from .frames_tree import TF_BYTES_MAX, BadTree, checked_tree, tree_diff, tree_version
 from .node import Group
@@ -238,8 +239,7 @@ class Frames:
     def _setup(self, who: str) -> None:
         self._who = who
         self._closed = False
-        self._told: set = set()
-        self._told_lock = threading.Lock()
+        self._told: dict = {}
 
     @classmethod
     def from_recording(cls, rec, segment: int | None = None) -> "Frames":
@@ -259,13 +259,23 @@ class Frames:
             raise
 
     def _say_once(self, key, text: str) -> None:
-        with self._told_lock:
-            if key in self._told:
+        """Dice un aviso, una vez por clave. Nunca con un candado tomado: sys.stderr puede ser de tu programa, y consultar."""
+        told, line = self._told, f"[{self._who}] {text}\n"
+        written: list = []                                     # también es la marca de quién lo dice
+        try:
+            if key in told:
                 return
-            if len(self._told) >= 256:                         # claves que cambian sin fin no llenan la memoria
-                self._told.clear()
-            self._told.add(key)
-        print(f"[{self._who}] {text}", file=sys.stderr, flush=True)
+            if len(told) >= 256:                               # claves que cambian sin fin no llenan la memoria
+                told.clear()
+            if told.setdefault(key, written) is written:
+                written.extend(map(functools.partial(print, end="", file=sys.stderr, flush=True), [line]))
+        except Exception as e:  # noqa: BLE001 — una consola que falla no deja al robot sin marcos
+            with contextlib.suppress(Exception):
+                print(f"{line[:-1]} (sys.stderr falló: {e!r})", file=sys.__stderr__, flush=True)
+        except BaseException:                                  # Ctrl+C: si no alcanzó a salir, se dirá después
+            if not written and told.get(key) is written:
+                del told[key]
+            raise
 
     # --- consultar ---
     def lookup(self, *, source: str, target: str, at=None, source_time=None, target_time=None,
@@ -453,6 +463,7 @@ class Frames:
         self._poke()
         if self._thread is not threading.current_thread():
             self._thread.join(3.0)
+        self._buffer.notices.send()                            # si un Ctrl+C no dejó decir alguno
         for w in self._wakers.values():
             w.publisher.close()
         self._bell.close()
@@ -665,7 +676,8 @@ class _RecordedFrames(Frames):
         self._names = {}
         self._ons = []
         self._reading = threading.RLock()                      # consultar desde varios hilos: uno lee y los demás esperan
-        self._buffer = Buffer(keep=None, say=self._say_once, on_topics=self._load, recorded=True, tf=True)
+        self._notices = Notices(self._say_once)                # lo que se junta al leer: se dice al soltar _reading
+        self._buffer = Buffer(keep=None, say=self._notices.add, on_topics=self._load, recorded=True, tf=True)
         self._loaded: set[str] = set()                         # los topics que ya se leyeron enteros
         self._halfway = False                                  # ¿se quedó a medias una consulta?
         self._segment, self._segments = None, []
@@ -675,12 +687,14 @@ class _RecordedFrames(Frames):
         if self._segment is not None:                          # en su tramo manda quien habla ahí, aunque sea corto
             trees, problem = self._read_trees()
         self._use_tree_of(trees, problem)
+        self._notices.send()
 
     def on(self, *_args, **_kwargs):
         raise RuntimeError("Frames.from_recording no espera mensajes: recorre rec.messages(topic) y usa lookup(at=...)")
 
     def close(self) -> None:
         self._closed = True
+        self._notices.send()
 
     @staticmethod
     def _now() -> int | None:
@@ -689,16 +703,19 @@ class _RecordedFrames(Frames):
     _mono = _now
 
     def _answer(self, *args) -> FrameResult:
-        with self._reading:
-            self._finish()
-            self._halfway = True
-            try:
-                out = super()._answer(*args)
-            except BaseException as e:
-                _mcap._clear_own_frames(e.__traceback__)
-                raise
-            self._halfway = False
-            return out
+        try:
+            with self._reading:
+                self._finish()
+                self._halfway = True
+                try:
+                    out = super()._answer(*args)
+                except BaseException as e:
+                    _mcap._clear_own_frames(e.__traceback__)
+                    raise
+                self._halfway = False
+                return out
+        finally:
+            self._notices.send()
 
     def _finish(self) -> None:
         """Si la consulta anterior no terminó (Ctrl+C, un error al leer), lo que alcanzó a leer no cuenta."""
