@@ -493,6 +493,7 @@ class Reader:
         self._file = None
         self._mm = None
         self._mm_left = None               # el mapa que close() no pudo cerrar (weakref): se cierra en otro close()
+        self._collected = False            # ¿ya se le pidió al recolector que soltara lo que nadie usa?
         self._closed = False
         self._warned = False
         self._on_error = False             # close() por un error: el aviso lo dice así
@@ -583,21 +584,22 @@ class Reader:
             self._file.close()        # el mapa tiene su propia copia del descriptor
             self._file = None
 
-    @staticmethod
-    def _close_map(mm) -> bool:
+    def _close_map(self, mm) -> bool:
         """Cierra el mapa. False = algo lo sigue usando de verdad.
 
         Una vista puede quedar en objetos que ya nadie usa y que el recolector de Python aún no soltó. Por ejemplo, en
         3.12.16: si suelta un generador abandonado mientras corre una función de aquí, ese generador se queda con las
-        variables de esa función hasta la siguiente vuelta. Eso no lo guarda tu programa: se recoge, y se prueba otra vez."""
-        for again in (True, False):
+        variables de esa función hasta la siguiente vuelta. Eso no lo guarda tu programa: se recoge, y se prueba otra vez.
+        Una sola vez por lector, y no en cada close(): con millones de objetos, recoger detiene al programa un rato."""
+        while True:
             try:
                 mm.close()
                 return True
             except BufferError:
-                if again:
-                    gc.collect()
-        return False
+                if self._collected:
+                    return False
+                self._collected = True
+                gc.collect()
 
     @property
     def _mapped(self) -> bool:
