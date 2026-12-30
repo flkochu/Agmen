@@ -17,7 +17,8 @@ sistema ("Bad file descriptor") y no pierde ni duplica donde no debe:
 
 Cada caso corre en un SUBPROCESO (un aborto del núcleo no tumba la suite) con tope de tiempo. Un caso pasa
 si no hay aborto, cuelgue, error del sistema ni pérdida/duplicado prohibidos: nunca depende de ganar una
-carrera. Los hijos corren con el turno del GIL corto (sys.setswitchinterval(0.0001)) y con NumPy ya
+carrera. Los hijos corren con el turno del GIL corto (sys.setswitchinterval(0.0001); en Windows,
+node_hilos_del_usuario usa 1 ms: ahí dice por qué) y con NumPy ya
 importado antes de lanzar hilos: así la batería prueba el intercalado entre hilos, no el convoy del GIL. El
 convoy con el turno por omisión (5 ms) lo cubre TestPullConTope (python/test_node.py: pull() con tope por
 tiempo) y el import perezoso de NumPy desde un hilo, TestNumpyAlCrear (python/test_arrow.py).
@@ -1189,6 +1190,11 @@ termina()
 caso("node_hilos_del_usuario", modos=("topic",), tipos=("compact", "arrow"))(PUBLICA + r'''
 # Un Node que corre (spin) con un every() y un on(); hilos del usuario publican por node.publisher(), otros
 # leen timers(), subscriptions() y now(), y otro pide stop(); después close() con los hilos aún publicando.
+if os.name == "nt":
+    # CPython en Windows espera el GIL en milisegundos enteros (Python/condvar.h, us/1000): 0.1 ms es 0, y cada hilo
+    # que lo espera gira sin pausa y le quita el procesador al que lo tiene. Aquí eso dejaba al every(5 ms) con 2 a 4
+    # pulsos en 8 s. Solo en este caso: los demás necesitan ese turno para encontrar sus carreras (pub_x_pub).
+    sys.setswitchinterval(0.001)
 for r in range(max(1, RONDAS // 3)):
     topic = "/hilos/%d/nd%d" % (PID, next(_cont))
     node = agmen.Node("hilos%d" % r)
