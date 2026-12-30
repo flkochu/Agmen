@@ -24,13 +24,15 @@ from pathlib import Path
 from unittest import mock
 
 from agmen import _shell
-from agmen._shell import shell_command
+from agmen._shell import option, shell_command
 
 IGUALES = ["robot.toml", "examples/tutorial/robot_dos.toml", "/tmp/x/robot.toml", "--play-topic", "/patas/cmd",
            "127.0.0.1:8080", "--mjcf=/tmp/robot.xml", "cañón/robot_ñandú.toml", "grabaciones/2026-12-29_10-00.mcap"]
 RAROS = ["l'odo", "robot(1).toml", "robot's.toml", "a&b", "mi robot.toml", "a;b", "a|b", "a<b>c", "a^b", "x=1,2", "@lista",
-         "#uno", "*", "a?b", "[a]{b,c}", "~/robot.toml", "a!b", "‘raras’ comillas", "sangría\u00a0dura"]
+         "#uno", "*", "a?b", "[a]{b,c}", "~/robot.toml", "a!b", "‘raras’ comillas", "sangría\u00a0dura", "=ls",
+         "a=~/x", "a=b:~/x"]
 SOLO_POWERSHELL = ["$HOME x", "$HOME", "$(whoami)", "a`b", "100%", "%PATH%", "l'odo $HOME", "‘a’ $b", "“a” b"]
+EN_WINDOWS_NO = ['a"b', '"', "a\nb", "a\r\nb", "a\tb"]       # nadie los puede escribir ahí para un programa
 MUESTRA = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
 NOTA = " (cópialo en PowerShell, no en cmd)"
 
@@ -46,7 +48,8 @@ class TestReglas(unittest.TestCase):
 
     def test_linux_y_macos(self):
         for texto, espera in (("l'odo", "'l'\"'\"'odo'"), ("robot(1).toml", "'robot(1).toml'"), ("$HOME x", "'$HOME x'"),
-                              ("a&b", "'a&b'"), (r"a\b", r"'a\b'"), ("", "''"), ("~/x", "'~/x'"), ("a\nb", "'a\nb'")):
+                              ("a&b", "'a&b'"), (r"a\b", r"'a\b'"), ("", "''"), ("~/x", "'~/x'"), ("a\nb", "'a\nb'"),
+                              ("=ls", "'=ls'"), ("a=~/x", "'a=~/x'"), ("='x", "'='\"'\"'x'"), ("a=b", "a=b")):
             self.assertEqual(shell_command("agmen", texto, windows=False), f"agmen {espera}")
 
     def test_windows_vale_en_cmd_y_en_powershell(self):
@@ -57,16 +60,36 @@ class TestReglas(unittest.TestCase):
         self.assertEqual(shell_command("agmen", "C:\\mi robot\\x.toml", windows=True), 'agmen "C:\\mi robot\\x.toml"')
 
     def test_windows_lo_que_no_vale_en_los_dos_sale_para_powershell_y_lo_dice(self):
-        for texto in [*SOLO_POWERSHELL, 'a"b', "a„b"]:
+        for texto in [*SOLO_POWERSHELL, "a„b"]:
             sale = shell_command("agmen", "run", texto, "--sim", windows=True)
             doble = re.sub("(['‘’‚‛])", r"\1\1", texto)
             self.assertEqual(sale, f"agmen run '{doble}' --sim{NOTA}")
+
+    def test_windows_lo_que_no_tiene_forma_se_dice(self):
+        for texto in EN_WINDOWS_NO:
+            sale = shell_command("agmen", "run", "mi robot.toml", *option("--skip", texto), windows=True)
+            self.assertEqual(sale, f"agmen run … (no te doy el comando entero: {texto!r} lleva comillas dobles, un salto "
+                                   "de línea u otro carácter de control, y en Windows no se puede escribir en la terminal; "
+                                   "cámbiale el nombre)")
+            self.assertNotIn("\n", sale)
+
+    def test_un_guion_al_principio(self):
+        self.assertEqual(option("--skip", "motor"), ["--skip", "motor"])
+        self.assertEqual(option("--skip", "-x"), ["--skip=-x"])
+        for windows in (False, True):
+            self.assertEqual(shell_command("agmen", *option("--skip", "-x"), windows=windows), "agmen --skip=-x")
+            self.assertEqual(shell_command("agmen", "--skip=-x.y", "-o", "a-b.c", windows=windows),
+                             "agmen --skip=-x.y -o a-b.c")
+        for texto in ("-x.toml", "-a-b.toml", "-x:1"):          # PowerShell los parte: -x y .toml
+            self.assertEqual(shell_command("agmen", texto, windows=True), f'agmen "{texto}"')
+        self.assertEqual(shell_command("agmen", "-x.toml", windows=False), "agmen -x.toml")
 
     def test_en_otra_computadora_vale_en_todos_si_se_puede(self):
         for windows in (False, True):
             for texto in ("mi robot.toml", "l'odo", "a&b", "robot(1).toml"):
                 self.assertEqual(shell_command("agmen", texto, windows=windows, elsewhere=True), f'agmen "{texto}"')
-            for texto in ("$HOME x", "a`b", "%PATH%", "a b!", r"a \b"):          # si no se puede, el de este sistema
+            # si no se puede, el de este sistema
+            for texto in ("$HOME x", "a`b", "%PATH%", "a b!", r"a \b", 'a"b', "a\nb"):
                 self.assertEqual(shell_command("agmen", texto, windows=windows, elsewhere=True),
                                  shell_command("agmen", texto, windows=windows))
 
@@ -97,9 +120,9 @@ class TestIdaYVuelta(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "las terminales de Linux y macOS")
     def test_bash_sh_y_zsh(self):
-        partes = [*IGUALES, *RAROS, *SOLO_POWERSHELL, 'a"b', "C:\\mi robot\\", "", "a\nb"]
+        partes = [*IGUALES, *RAROS, *SOLO_POWERSHELL, *EN_WINDOWS_NO, "C:\\mi robot\\", "", "-x.toml", "--skip=-x"]
         orden = shell_command(sys.executable, str(self.programa), *partes)
-        otra = [p for p in partes if not re.search(r'[$`%"“”„!\\]', p)]        # lo que se copia en otra computadora
+        otra = [p for p in partes if not re.search(r'[$`%"“”„!\\\0-\x1f]', p)]        # lo que se copia en otra computadora
         vistas = 0
         for terminal in filter(None, map(shutil.which, ("bash", "sh", "zsh"))):
             with self.subTest(terminal=terminal):
@@ -112,7 +135,7 @@ class TestIdaYVuelta(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "cmd solo existe en Windows")
     def test_cmd(self):
-        partes = [*IGUALES, *RAROS, "C:\\mi robot\\"]
+        partes = [*IGUALES, *RAROS, "C:\\mi robot\\", "-x.toml", "--skip=-x"]
         for grupo in (partes, *([p] for p in partes)):
             orden = shell_command(sys.executable, str(self.programa), *grupo)
             self.assertNotIn(NOTA, orden)
@@ -120,7 +143,9 @@ class TestIdaYVuelta(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell solo existe en Windows")
     def test_powershell(self):
-        partes = [*IGUALES, *RAROS, *SOLO_POWERSHELL, "C:\\mi robot\\"]
+        # Sin EN_WINDOWS_NO: PowerShell 5.1, el que trae Windows, le quita las " a lo que le pasa a un programa, y para eso
+        # shell_command() no da un comando (test_windows_lo_que_no_tiene_forma_se_dice).
+        partes = [*IGUALES, *RAROS, *SOLO_POWERSHELL, "C:\\mi robot\\", "-x.toml", "--skip=-x"]
         for grupo in (partes, RAROS, SOLO_POWERSHELL):
             orden = shell_command(sys.executable, str(self.programa), *grupo).removesuffix(NOTA)
             codigo = base64.b64encode(f"& {orden}\nexit $LASTEXITCODE".encode("utf-16-le")).decode()
@@ -171,12 +196,44 @@ class TestMensajes(unittest.TestCase):
             f"En robot: {shell_command('agmen', 'agent', str(toml), elsewhere=True)}"), ctx.exception)
 
     def test_los_marcos_del_archivo(self):
+        """Con su carpeta: se copia desde donde se corrió, no desde donde está el archivo."""
         from agmen.frames_config import _Tree
+        from agmen.run import load_config
 
-        archivo = f"{self.RARO}.toml"
-        for perfil, resto in (("real", ()), ("sim", ("--profile", "sim"))):
-            arbol = mock.Mock(places=mock.Mock(file=archivo), profile=perfil)
-            self.assertEqual(_Tree.command.fget(arbol), shell_command("agmen", "frame", "list", archivo, *resto))
+        toml = Path(os.path.realpath(self.dir)) / "carpeta" / f"{self.RARO}.toml"
+        toml.parent.mkdir()
+        toml.write_text('[robot]\nname = "r"\nmodel = "m.urdf"\n\n[[node]]\nname = "motor"\ncmd = "./motor"\n', encoding="utf-8")
+        (toml.parent / "m.urdf").write_text("<robot><link name='base'/>" + "".join(
+            f"<link name='b{i}'/><joint name='j{i}' type='planar'><parent link='base'/><child link='b{i}'/></joint>"
+            for i in range(30)) + "</robot>", encoding="utf-8")
+        antes = os.getcwd()
+        self.addCleanup(os.chdir, antes)
+        os.chdir(toml.parent.parent)
+        aviso = load_config(toml).warnings[-1]
+        os.chdir(antes)
+        self.assertTrue(aviso.endswith(
+            f"Todos: {shell_command('agmen', 'frame', 'list', os.path.join('carpeta', toml.name))}"), aviso)
+        for perfil, resto in (("sim", ["--profile", "sim"]), ("-x", ["--profile=-x"])):
+            arbol = mock.Mock(places=mock.Mock(path="robot.toml"), profile=perfil)
+            self.assertEqual(_Tree.command.fget(arbol), shell_command("agmen", "frame", "list", "robot.toml", *resto))
+
+    def test_olvidar_la_clave(self):
+        from agmen import cli
+
+        for nombre, resto in (("robot", ["--forget-key", "robot"]), ("-x", ["--forget-key=-x"])):
+            link = mock.Mock(toml_hint=f"{self.RARO}.toml")
+            link.name = nombre
+            self.assertIn(f"bórrala con {shell_command('agmen', 'run', link.toml_hint, *resto)} y vuelve",
+                          cli._key_hint(link, "guardada", "clave"))
+            self.assertIn(f"en la terminal de {nombre}", cli._key_hint(link, "escrita", "clave"))
+            self.assertEqual(cli._key_hint(link, "guardada", "otro"), "")
+
+    def test_las_opciones_que_se_conservan(self):
+        from agmen import cli
+
+        args = argparse.Namespace(profile="-x", http=None, skip=["motor", "-x"], record=True, no_web=False, no_browser=False,
+                                  red=False, no_net_check=False)
+        self.assertEqual(cli._other_options(args), ["--profile=-x", "--skip", "motor", "--skip=-x", "--record"])
 
     def test_el_modelo(self):
         from agmen import model
@@ -185,7 +242,7 @@ class TestMensajes(unittest.TestCase):
         xacro.write_text('<robot xmlns:xacro="http://www.ros.org/wiki/xacro"/>', encoding="utf-8")
         with self.assertRaises(model.ModelError) as ctx:
             model.load_model(xacro)
-        self.assertIn(f"Conviértelo con: {shell_command('xacro', xacro.name, '-o', self.RARO + '.urdf')}   (viene",
+        self.assertIn(f"Conviértelo con: {shell_command('xacro', str(xacro), '-o', str(xacro.with_suffix('.urdf')))}   (viene",
                       str(ctx.exception))
         try:
             import mujoco  # noqa: F401
@@ -200,13 +257,17 @@ class TestMensajes(unittest.TestCase):
 
     def test_gen_desactualizado(self):
         from agmen import gen
+        from agmen.cli import main
 
         esquema = self.dir / f"{self.RARO}.agmen"
         esquema.write_text("package prueba\n\nstruct Uno {\n  f32 x\n}\n", encoding="utf-8")
         codigo, texto = self.errores(gen.main, argparse.Namespace(archivos=[str(esquema)], cpp=str(self.dir), python=None,
                                                                   check=False, check_files=True))
         self.assertEqual(codigo, 1, texto)
-        self.assertIn(f"(corre {shell_command('agmen', 'gen', str(esquema))} para regenerarlo)", texto)
+        self.assertIn(f"(corre {shell_command('agmen', 'gen', str(esquema), '--cpp', str(self.dir))} para regenerarlo)", texto)
+        with contextlib.redirect_stdout(io.StringIO()):                 # y ese comando sí lo regenera
+            self.assertEqual(main(["gen", str(esquema), "--cpp", str(self.dir)]), 0)
+        self.assertEqual(self.errores(main, ["gen", str(esquema), "--cpp", str(self.dir), "--check-files"])[0], 0)
 
     def test_una_grabacion_sin_indice(self):
         from agmen import _mcap, record
@@ -218,7 +279,7 @@ class TestMensajes(unittest.TestCase):
         ruta.write_bytes(entero[:len(entero) // 2])
         codigo, texto = self.errores(record.cmd_info, argparse.Namespace(archivo=str(ruta), reparar=False))
         self.assertEqual(codigo, 0, texto)
-        self.assertIn(f"arreglarlo: {shell_command('agmen', 'info', '--reparar', str(ruta))}\n", texto)
+        self.assertIn(f"arreglarlo en una copia: {shell_command('agmen', 'info', '--reparar', str(ruta))}\n", texto)
 
     def test_solo_lo_demas_de_la_grabacion(self):
         """El comando que sale al no coincidir las articulaciones, a bash de verdad."""
@@ -246,8 +307,7 @@ class TestMensajes(unittest.TestCase):
         """Un comando con un dato metido en el texto (agmen run {archivo}) no lleva comillas: va con shell_command()."""
         a_mano = re.compile(r"agmen (?:run|agent|web|info|gen|record|play|echo|frame \w+|topic \w+|node \w+)"
                             r"(?: --?[a-z-]+| [\w-]+\.toml)* \{[^}]*\}")
-        # El nombre de una [[machine]] solo lleva letras, dígitos, _ y -; y "# agmen topic hz /imu · …" es un título.
-        valen = {"agmen run --forget-key {name}", "agmen run --forget-key {link.name}", "agmen topic hz {args.topic}"}
+        valen = {"agmen topic hz {args.topic}"}                      # "# agmen topic hz /imu · …" es un título
         vistos = set()
         for archivo in sorted((Path(_shell.__file__).parent).rglob("*.py")):
             texto = archivo.read_text(encoding="utf-8")

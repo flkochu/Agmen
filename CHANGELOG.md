@@ -13,10 +13,13 @@ articulaciones, `[[joints]]` en `robot.toml`, los nombres declarados al hub, las
 ganancias de `[[joints]]` para el driver, la herencia de la lista por el `[[mux]]` y el
 aviso de hub anterior (con el capítulo 19
 del tutorial). Del bloque 3 están hechos los marcos en `robot.toml`, `/frames`, `/tf` en
-Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Del bloque 5
-están hechos los mensajes grandes (láser, nube, mapa, camino y trayectoria), su resumen en
-el panel y su camino a Foxglove, con el capítulo 21 del tutorial. Faltan los bloques 4, 6
-y 7. El mapeo de los mensajes chicos a Foxglove
+Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Del bloque 4
+están hechas las consultas de marcos en el tiempo, en Python, C++ y JavaScript (con el
+capítulo 22 del tutorial). Del bloque 5 están hechos los mensajes grandes (láser, nube, mapa,
+camino y trayectoria), su resumen en el panel y su camino a Foxglove, con el capítulo 21 del
+tutorial. Faltan los
+bloques 6 y 7 y, del bloque 4, consultar los marcos que llegan por `/tf` y avisar cuando los
+relojes de dos computadoras no coinciden. El mapeo de los mensajes chicos a Foxglove
 pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
 1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
 
@@ -78,6 +81,29 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   trayectoria) para ver los mensajes grandes sin hardware. El capítulo 21 lo usa, y
   `tutorial_check` vigila sus bloques.
 
+- **`agmen.frames`: preguntar dónde estaba algo en un instante** (RFC 0013 §3.8 y §5.4, bloque
+  4). `Frames(nodo)` y `lookup(source=, target=, at=)`, con la hora del dato o con `LATEST`.
+  También entre dos instantes (`source_time`, `target_time` y `fixed`). La respuesta convierte
+  puntos (`apply`), velocidades (`apply_vector`) y poses (`apply_pose`). Guarda 10 s por marco e
+  interpola entre dos muestras. No extrapola, ni rellena un hueco de más de 1 s. Cuando no puede
+  contestar, la respuesta es falsa y dice el motivo (`UNKNOWN_FRAME`, `TOO_OLD`, `NOT_YET`…) y
+  qué hacer. El nodo escucha solo los topics de los caminos que consulta.
+- **`@frames.on(Tipo, topic, target=…)`**: entrega cada mensaje cuando ya se puede transformar.
+  `max_wait` y `queue` limitan la espera, y `group` dice en qué hilo corre. Lo que se tira se
+  cuenta (`frames.subscriptions()`) y se avisa una vez por motivo.
+- **`Frames.from_recording(rec)`**: las mismas consultas sobre una grabación, con todo su
+  historial. Si el tiempo vuelve a empezar dentro de la grabación, pide decir qué tramo
+  (`segment=`). Si a la grabación le falta el final, avisa hasta qué hora se lee bien y contesta
+  solo con eso. Si la parte que necesita está dañada, no contesta con el resto: es un error que
+  dice hasta dónde se lee bien.
+- **Lo mismo en C++**: `<agmen/frames.hpp>`, con la biblioteca de CMake `agmen::frames`. Es
+  aparte: solo la lleva el nodo que la pide. No trae `from_recording`.
+- **Lo mismo en JavaScript**: `frames.js`, que el panel sirve en `/frames.js`. El panel todavía
+  no lo usa.
+- **`scripts/marcos_interop.py`**, en el CI: Python y C++ hacen las mismas preguntas en vivo.
+- **Capítulo 22 del tutorial** (`docs/tutorial/22-consultar-marcos.md`), con el robot
+  `examples/tutorial/robot_consulta.toml` y sus nodos. `tutorial_check` corre sus comandos,
+  compila su ejemplo de C++ y compara las salidas.
 - **Marcos de referencia en `robot.toml`** (RFC 0013 §3.6, bloque 3). `[[frame]]` declara
   cada marco con `name` y, salvo la raíz, `parent`. Un marco es fijo (`xyz` con `rpy_deg`,
   `quat` u `optical`), lo mueve un topic (`topic`, con un mensaje `Odometry`, `Pose` o
@@ -101,7 +127,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   `imu`). Va una sola vez en `robot.toml`, no en cada mensaje.
 - **`agmen frame list [archivo] [--profile]`, `agmen frame echo ORIGEN DESTINO` y `agmen frame
   publish [archivo]`**: el árbol (de `/frames` o de un `robot.toml`), la pose de un marco vista
-  desde otro, en vivo y con su edad, y `/frames` sin `agmen run`.
+  desde otro, en vivo y con su edad, y `/frames` sin `agmen run`. `echo` usa un mismo instante
+  para todo el camino: si un topic va más de 10 s atrás de otro, dice `TOO_OLD` en vez de
+  juntarlos.
 - **Foxglove recibe el canal `/tf`** (`foxglove.FrameTransforms`) con los marcos, y `/odom`
   como `foxglove.Odometry`. Un marco malo queda fuera con lo que cuelga de él; un árbol
   ilegible se rechaza entero y sigue valiendo el anterior. Lo comprobó el cliente oficial de
@@ -221,6 +249,18 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **`agmen info --reparar` ya no modifica tu grabación: escribe una copia al lado.** Antes
+  reemplazaba el archivo. Ahora la lee entera:
+  - Si está bien y con su índice, lo dice y no crea nada: sirve también para revisarla.
+  - Si se leyó todo lo que había, la copia es `vuelta1-reparada.mcap` y termina con código 0.
+  - Si algo no se pudo leer, es `vuelta1-rescatada.mcap`, con lo que va antes y después. Dice de
+    qué hora a qué hora falta y termina con código 1. En un archivo sin bloques (los hay de otras
+    herramientas), después de un mensaje con el largo dañado ya no se busca nada, y lo dice.
+  - Si el archivo se sigue grabando, lo dice y termina con código 1.
+  - Nunca pisa otro archivo (`-2`, `-3`…). La copia ocupa más o menos lo mismo que la original:
+    bórrala tú cuando compruebes la copia. Si tienes un script que usa `--reparar`, cambia el
+    nombre del archivo que abre después.
+- **`agmen info` dice que solo leyó el índice, no los datos**, y qué correr para revisarlos completos.
 - **`Imagen.from_array()` ya no trunca el `timestamp`**: un decimal (`timestamp=1.5`) es
   error y dice que son nanosegundos enteros (`agmen.clock.now_ns()`). Antes se guardaba como
   `1`.
@@ -243,6 +283,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   con `agmen export`. Antes, si el robot tenía NumPy, llegaba como listas anidadas: si una
   gráfica tuya de Foxglove leía esas listas, cambia su ruta para leer `data`. `agmen topic
   echo --json` no cambió.
+- **`agmen::TypeInfo` (C++, `<agmen/pubsub.hpp>`) tiene un campo más al final, `any`**, apagado.
+  Lo usa la biblioteca de marcos y no es parte de la API. Si usas `Publisher<M>`, `Subscriber<M>`
+  o `Node`, no tienes que cambiar nada. Vuelve a compilar tus nodos de C++ con la versión nueva.
+- **Algunos errores de C++ al leer un mensaje `arrow` dañado dicen `arrow mal formado: …`**, igual
+  que en Python. Antes decían `arrow: …`. Afecta a quien busca ese texto; el tipo del error es el
+  mismo.
 - **Ahora son error, en `robot.toml`, valores que antes cargaban**: `before = ""` (ahora
   `before` es una lista de comandos), `[web] http = 8080` (un número; `http` es un texto con
   su puerto, también con `enabled = false`), y `name = 1.5` en una entrada de `[[mux.input]]`
@@ -311,6 +357,52 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
 - **Un mensaje grande atrasa mucho menos a los chicos en una red lenta.** Antes, todo iba en una
   sola cola, en orden: varias imágenes en espera dejaban atrás a los demás. Ahora lo chico espera,
   como mucho, a que termine lo que ya va saliendo.
+- **El comando que sugiere Agmen para borrar una clave guardada ya sirve tal cual**: lleva tu
+  archivo (`agmen run mi_robot.toml --forget-key robot`). Antes salía sin él, y solo servía si tu
+  archivo se llama `robot.toml` y estás en su carpeta.
+- **`agmen gen --check-files` sugiere el comando con tus `--cpp` y `--python`.** Antes salía sin
+  ellos.
+- **Las rutas con espacios salen con comillas en esos comandos**, para copiarlos y pegarlos. En
+  Windows, si una parte lleva comillas dobles, Agmen dice que no puede dar el comando entero.
+- **El panel ya no borra un U+FEFF (un carácter que no se ve) al principio de un texto** de un
+  mensaje. Ahora lo conserva, igual que Python.
+- **Con `agmen run`, dos avisos de un nodo que salen a la vez ya no quedan pegados en una línea.**
+  Antes, si dos hilos escribían al mismo tiempo, salía el texto de los dos junto y luego una línea
+  vacía. Ahora cada línea sale en una sola escritura, en Python y en C++. Todavía se pueden mezclar
+  las líneas de más de 4096 bytes, el último renglón de un `print` de varios renglones, y en Python
+  lo que se imprime antes de importar `agmen` o en un nodo que no lo importa. En Windows, tampoco
+  quedan protegidos los procesos que lance el nodo; y si un nodo que no importa `agmen` lanza con su
+  propio tubo un Python que sí, lo que ese imprima sin salto de línea sale más tarde; si además espera
+  una respuesta por su entrada, puede no salir nunca. Qué hacer: `print("> ", end="", flush=True)`. En Python,
+  un texto sin salto de línea al final (`print(x, end="")`) sale con el siguiente salto, con
+  `flush=True` o al terminar; si el nodo muere de golpe (`os._exit`, una señal), se pierde.
+- **Cerrar una grabación ya no avisa "la grabación sigue abierta" si tu programa ya no usa nada de
+  ella.** Podía pasar, muy de vez en cuando, si algo que ya nadie usaba seguía en la memoria de
+  Python (visto con Python 3.12.16). Ahora se suelta eso primero.
+- **`agmen export vuelta1.mcap --parquet datos/ /imu` ya no da "unrecognized arguments"** en Python
+  3.12.3, el de Ubuntu 24.04. En `agmen export`, `play`, `record` y `gen`, los topics (o los archivos)
+  pueden ir antes o después de las opciones, en cualquier versión de Python.
+- **Una grabación con el índice del final dañado ya no contesta mal sin avisar.** Antes, un
+  índice con un número cambiado podía saltarse bloques enteros, y faltaban mensajes o topics sin
+  que nadie lo dijera. Ahora Agmen comprueba ese índice. Si está dañado, no lo usa: lee el archivo
+  de principio a fin y lo avisa una vez, también en el panel ("⚠ índice dañado"). En ese caso,
+  `Recording.complete` es `False`.
+- **`agmen info --reparar` ya no puede borrar mensajes buenos.** Antes escribía encima de la
+  grabación aunque no la hubiera podido leer entera, y terminaba con "✓ índice reescrito": a una
+  comprimida con zstd, sin el paquete `zstandard`, le quitaba todos los mensajes; a una con un
+  bloque dañado en medio, todo lo que iba después; y a una que se seguía grabando, todo lo que
+  llegaba desde entonces. Ahora no toca el archivo (mira "Cambiado").
+- **Una parte dañada ya dice qué archivo, desde qué hora y qué hacer.** Antes, `agmen play`,
+  `agmen export`, `agmen run --play`, `Recording`, `Frames` y el panel decían solo "el chunk está
+  dañado (CRC)".
+- **Abrir una grabación comprimida sin su paquete ya da siempre el error que dice cuál
+  instalar.** Antes, si además estaba cortada, parecía que no traía mensajes.
+- **Una grabación sin índice y con una parte dañada ya lo avisa al abrirla**, con `agmen play`,
+  `agmen run --play`, `agmen export`, `agmen web`, `Recording` y en el panel: hasta qué hora se
+  lee y cómo rescatar lo demás. Antes se detenían ahí sin decir nada.
+- **Un hueco de ceros en una grabación (se fue la luz) ya no se lee como un bloque vacío.** Si
+  empezaba en el encabezado de un bloque, sus mensajes faltaban sin que nadie lo dijera; ahora
+  ese bloque está dañado, también en el panel.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía

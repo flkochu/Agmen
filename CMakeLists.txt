@@ -149,6 +149,24 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(agmen_core PUBLIC rt)
 endif()
 
+# ---------------------------------------------------------------------------
+# Los marcos de referencia: agmen::frames (RFC 0013 §3.8)
+# ---------------------------------------------------------------------------
+# Aparte del núcleo (D12): quien no consulta marcos no la enlaza. La wheel de Python no la lleva: allá es
+# agmen.frames, en Python.
+if(NOT SKBUILD)
+    add_library(agmen_frames
+        src/frames.cpp
+        src/frames_buffer.cpp
+        src/frames_math.cpp
+        src/frames_text.cpp
+        src/frames_tree.cpp)
+    add_library(agmen::frames ALIAS agmen_frames)
+    target_link_libraries(agmen_frames PUBLIC agmen_core)
+    set_target_properties(agmen_frames PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    agmen_set_warnings(agmen_frames)
+endif()
+
 # Mensajes en archivos .agmen → código de C++ (RFC 0005): agmen_add_messages().
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/AgmenMessages.cmake)
 
@@ -300,6 +318,12 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_platform)
     add_test(NAME platform COMMAND test_platform)
 
+    # log::write: cada aviso, entero en una sola escritura.
+    add_executable(test_log tests/test_log.cpp)
+    target_link_libraries(test_log PRIVATE agmen::core)
+    agmen_set_warnings(test_log)
+    add_test(NAME log COMMAND test_log)
+
     # Node y el reloj de Agmen (RFC 0006).
     add_executable(test_node tests/test_node.cpp)
     target_link_libraries(test_node PRIVATE agmen::core)
@@ -412,6 +436,45 @@ if(AGMEN_BUILD_TESTS)
     add_executable(joints_peer tests/joints_peer.cpp)
     target_link_libraries(joints_peer PRIVATE agmen::core)
     agmen_set_warnings(joints_peer)
+
+    # Los marcos (RFC 0013 §3.8): las cuentas y el historial contra los mismos casos que Python
+    # (python/test_frames_consulta.py), y agmen::Frames con un nodo, por la red y desde varios hilos.
+    add_executable(test_frames tests/test_frames.cpp)
+    target_link_libraries(test_frames PRIVATE agmen::frames)
+    target_include_directories(test_frames PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)   # sus partes internas
+    target_compile_definitions(test_frames PRIVATE
+        AGMEN_MARCOS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/marcos_consulta.json"
+        AGMEN_ARBOL_FILE="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/marcos_arbol.json")
+    agmen_set_warnings(test_frames)
+    add_test(NAME frames COMMAND test_frames)
+    add_executable(test_frames_vivo tests/test_frames_vivo.cpp tests/cuenta_memoria.cpp)
+    target_link_libraries(test_frames_vivo PRIVATE agmen::frames)
+    target_include_directories(test_frames_vivo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    agmen_set_warnings(test_frames_vivo)
+    add_test(NAME frames_vivo COMMAND test_frames_vivo)
+    # Destruir Frames desde su propio hilo: el programa dice qué pasó y termina.
+    add_test(NAME frames_en_su_hilo COMMAND test_frames_vivo destruir_en_su_hilo)
+    set_tests_properties(frames_en_su_hilo PROPERTIES
+        PASS_REGULAR_EXPRESSION "destruiste Frames en su propio hilo .*usa close" FAIL_REGULAR_EXPRESSION "terminate called;FALLA")
+
+    # Los ejemplos del encabezado y del RFC 0013 §5.4, tal cual: solo se compilan.
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(ejemplos_de ${CMAKE_CURRENT_SOURCE_DIR}/include/agmen/frames.hpp
+                    ${CMAKE_CURRENT_SOURCE_DIR}/docs/rfc/0013-mensajes-estandar-y-marcos.md)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/ejemplos_marcos.cpp
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ejemplos_marcos.py ${ejemplos_de}
+                ${CMAKE_CURRENT_BINARY_DIR}/generated/ejemplos_marcos.cpp
+        DEPENDS tests/ejemplos_marcos.py ${ejemplos_de}
+        VERBATIM)
+    add_executable(ejemplos_marcos ${CMAKE_CURRENT_BINARY_DIR}/generated/ejemplos_marcos.cpp)
+    target_link_libraries(ejemplos_marcos PRIVATE agmen::frames)
+    agmen_set_warnings(ejemplos_marcos)
+
+    # El compañero de C++ de scripts/marcos_interop.py (no es una prueba por sí solo).
+    add_executable(marcos_peer tests/marcos_peer.cpp)
+    target_link_libraries(marcos_peer PRIVATE agmen::frames)
+    agmen_set_warnings(marcos_peer)
 
     # Fuzzers (tests/fuzz). Las entradas que alguna vez rompieron el
     # decodificador (tests/fuzz/regresiones/) se vuelven a correr con cualquier

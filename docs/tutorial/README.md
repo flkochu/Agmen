@@ -34,6 +34,7 @@ de C++ **o** de Python. No necesitas saber de redes ni de ROS.
 | 19 | [Articulaciones: el estado y el comando de tu robot](19-articulaciones.md) | `JointState[N]` y `JointCommand[N]` en Python y C++; `[[joints]]` en `robot.toml`; la lista de nombres `names=` que el hub compara y rechaza si no coincide | 0.15.0 (en curso) |
 | 20 | [Marcos de referencia: dónde está cada cosa de tu robot](20-marcos.md) | `[[frame]]` fijos, por topic y por articulación; `[robot] model` con el modelo de MuJoCo o URDF; `agmen frame list`, `echo` y `publish`; el árbol en Foxglove (`/tf`); el modelo y los marcos en dos computadoras y en `--play` | 0.15.0 (en curso) |
 | 21 | [Mensajes grandes: láser, nube de puntos, mapa y trayectoria](21-mensajes-grandes.md) | `LaserScan`, `PointCloud`, `Grid` y `JointTrajectory` en Python y C++ con NumPy o sin él; `occupied=` de un mapa de ocupación; `check()` antes de mover el robot; el resumen en el panel, Foxglove y qué hacer con una red lenta | 0.15.0 (en curso) |
+| 22 | [Consultar los marcos: ¿dónde estaba eso cuando lo vi?](22-consultar-marcos.md) | `agmen.frames` y `<agmen/frames.hpp>`: `lookup` en un instante, con `LATEST` y entre dos instantes; `@frames.on`, que espera a los marcos; qué hace el robot sin pose; las mismas preguntas a una grabación; comparación con tf2 | 0.15.0 (en curso) |
 
 ## Convenciones
 

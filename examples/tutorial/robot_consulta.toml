@@ -1,0 +1,78 @@
+# robot_consulta.toml — el robot del capítulo 22: pregunta dónde está lo que vio su cámara.
+#
+#   agmen run examples/tutorial/robot_consulta.toml          # tiempo real, sin física
+#   agmen run examples/tutorial/robot_consulta.toml --sim    # con MuJoCo y su reloj
+#
+# Son los marcos del capítulo 20 (robot_marcos.toml), con nodos que preguntan por ellos. Las rutas son
+# relativas a este archivo.
+
+[robot]
+name = "robot del tutorial (consultar marcos)"
+model = "../sim/robot.xml"                     # de aquí salen camara, camara_optical, imu y las ruedas
+
+[[node]]
+name = "mundo"                                 # MuJoCo: solo con --sim
+cmd = "python ../sim/mundo.py"
+profile = "sim"
+
+[[node]]
+name = "odometria"                             # dice dónde está el robot: avanza 0.1 m/s (capítulo 20)
+cmd = "python odometria.py"
+
+[[node]]
+name = "vision"                                # una cámara de mentira: ve cajas y tarda 100 ms
+cmd = "python vision.py"
+
+[[node]]
+name = "donde_caja"                            # pregunta dónde está esa caja
+cmd = "python donde_caja.py"
+
+[[node]]
+name = "imu_en_odom"                           # espera a los marcos con @frames.on: solo con --sim
+cmd = "python imu_en_odom.py"
+profile = "sim"
+
+[[node]]
+name = "seguir"                                # avanza solo si sabe dónde está
+cmd = "python seguir.py"
+
+[[frame]]
+name = "map"
+
+[[frame]]
+name = "odom"
+parent = "map"
+
+[[frame]]
+name = "robot"
+parent = "odom"
+topic = "/odom"
+
+[[topic]]
+name = "/odom"
+type = "Odometry"
+
+[[topic]]
+name = "/caja"
+type = "Pose"
+frame = "camara_optical"                       # la caja está medida desde el marco óptico de la cámara
+
+[[topic]]
+name = "/imu"
+type = "ImuSample"
+frame = "imu"
+
+[[topic]]
+name = "/camara"
+type = "Imagen"
+frame = "camara_optical"
+profile = "sim"
+
+[[topic]]
+name = "/cmd"
+type = "MotorCommand"
+
+[[joints]]
+name = "ruedas"
+state = "/ruedas/estado"
+names = ["rueda_izq", "rueda_der"]

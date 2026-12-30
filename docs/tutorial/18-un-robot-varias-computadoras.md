@@ -152,7 +152,7 @@ clave de agmen agent en 'robot' (192.168.1.20:7391); la muestra agmen agent al a
 ```
 
 Cuando la Pi acepta la clave, la laptop la guarda (`guardé la clave de robot en
-tu usuario (agmen run --forget-key robot la borra)`) y sigue. Así se ve la
+tu usuario (agmen run examples/tutorial/robot_dos.toml --forget-key robot la borra)`) y sigue. Así se ve la
 terminal de la laptop. Quitamos algunas líneas, marcadas con `…`:
 
 ```
@@ -320,7 +320,7 @@ con código 2, sin arrancar nada.
    ejemplo porque alguien corrió `--new-key` en la Pi:
 
    ```
-   error: robot (192.168.1.20:7391) rechazó la clave. La clave guardada ya no sirve (¿alguien corrió agmen agent --new-key?): bórrala con agmen run --forget-key robot y vuelve a correr agmen run (te pide la nueva)
+   error: robot (192.168.1.20:7391) rechazó la clave. La clave guardada ya no sirve (¿alguien corrió agmen agent --new-key?): bórrala con agmen run examples/tutorial/robot_dos.toml --forget-key robot y vuelve a correr agmen run (te pide la nueva)
    ```
 
    Qué hacer: corre el comando que dice el error y vuelve a correr `agmen run`.

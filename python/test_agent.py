@@ -44,6 +44,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from agmen import agent, machines
+from agmen._shell import shell_command
 from agmen._version import __version__
 from agmen.agent import (AgentError, AgentKeyError, Channel, ChannelClosed, ChannelError, ChannelTimeout,
                          HandshakeError, MessageTooLarge, client_handshake, agent_handshake, derive_key, diff_nodes,
@@ -5084,7 +5085,7 @@ class E2E(E2EBase):
         t = self.texto(lr)
         self.assertIn("rechazó la clave", t)
         self.assertIn("La clave guardada ya no sirve", t)
-        self.assertIn("agmen run --forget-key robot", t)
+        self.assertIn(f"bórrala con {shell_command('agmen', 'run', str(self.toml), '--forget-key', 'robot')} y vuelve", t)
         self.assertNotIn("aaaa-bbbb-cccc", t)
         self.assertFalse((self.marks / "arranque_ia").exists(), "no debe arrancar nada local")
 

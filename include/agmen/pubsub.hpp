@@ -73,11 +73,14 @@ struct TypeInfo {
     std::uint64_t schema_id = 0;
     std::size_t payload_size = 0;   ///< tamaño compact (0 = no revisar)
     bool arrow = false;             ///< campos de tamaño variable: codificación arrow, por TCP (RFC 0008)
+    /// Un SubscriberCore por topic que recibe cualquier tipo (compact o arrow, como RawSubscriber de Python) y no
+    /// revisa ni el tipo ni el tamaño. Para la biblioteca de marcos (agmen/frames.hpp); no es API.
+    bool any = false;
 
     template <wire::Message M>
     [[nodiscard]] static TypeInfo of() {
         return TypeInfo{std::string(M::kName), wire::schema_text<M>(), wire::schema_id_v<M>,
-                        wire::compact_size_v<M>, wire::is_arrow_v<M>};
+                        wire::compact_size_v<M>, wire::is_arrow_v<M>, false};
     }
 };
 

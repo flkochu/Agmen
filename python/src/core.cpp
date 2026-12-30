@@ -1113,8 +1113,8 @@ void set_log_sink(nb::object fn) {
         });
         if (!sent) {
             // Cerrando (o ya sin intérprete): directo a stderr, sin tomar el GIL.
-            std::fwrite(line.data(), 1, line.size(), stderr);
-            std::fputc('\n', stderr);
+            const std::string whole = std::string(line) + '\n';     // en una sola escritura, como log::write
+            std::fwrite(whole.data(), 1, whole.size(), stderr);
             std::fflush(stderr);
         }
     });
@@ -1217,9 +1217,8 @@ void cierre(nb::handle resto, nb::handle modulo, double limit_s) {
     }
     if (!done && !pending) {
         const std::string line = "[agmen] ⚠ al salir: Ctrl+C repetido, el cierre quedó a medias" +
-                                 (what.empty() ? std::string() : " (siguen corriendo: " + what + ")");
-        std::fwrite(line.data(), 1, line.size(), stderr);
-        std::fputc('\n', stderr);
+                                 (what.empty() ? std::string() : " (siguen corriendo: " + what + ")") + '\n';
+        std::fwrite(line.data(), 1, line.size(), stderr);      // en una sola escritura, como log::write
         std::fflush(stderr);
     }
     if (pending) throw std::move(*pending);   // atexit la reporta, como con cualquier otra función

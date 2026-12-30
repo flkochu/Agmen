@@ -1255,7 +1255,7 @@ setInterval(renderInspector, 100);
 // Viendo una grabación, el panel deja de mostrar lo que llega en vivo: los mensajes salen del
 // archivo (leído por partes con su índice, aunque mida varios GB) a su tiempo, y se dibujan con
 // el mismo código que los en vivo. Aquí sí se puede saltar a cualquier punto: no hay nodos.
-const utf8text = new TextDecoder();
+const utf8text = new TextDecoder("utf-8", { ignoreBOM: true });
 function fmtBytes(n) { return n < 1048576 ? (n / 1024).toFixed(0) + " kB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB"; }
 function baseName(p) { return String(p || "").split(/[\\/]/).pop(); }
 function recNs(sec) { return rec.t0 + BigInt(Math.round(sec * 1e9)); }
@@ -1313,8 +1313,9 @@ function renderRecPlayer() {
   const i = rec.info, lost = Number(rec.lostMeta.total || 0);
   $("recmeta").textContent = `${rec.dur.toFixed(1)} s · ${Object.keys(rec.topics).length} topics` +
     (i.version ? ` · grabado con Agmen ${i.version}` + (i.computadora ? ` en ${i.computadora}` : "") : "") +
-    (i.reloj && i.reloj !== "real" ? ` · reloj ${i.reloj}` : "") + (i.perfil ? ` · perfil ${i.perfil}` : "") + (rec.reader.complete ? "" : " · sin índice (se leyó completa)");
-  $("recwarn").textContent = (lost ? `⚠ se perdieron ${lost} mensajes al grabar (agmen info dice cuáles). ` : "") + (rec.lastErr ? `⚠ ${rec.lastErr}` : "");
+    (i.reloj && i.reloj !== "real" ? ` · reloj ${i.reloj}` : "") + (i.perfil ? ` · perfil ${i.perfil}` : "") + (rec.reader.complete ? "" : (rec.reader.damaged ? " · ⚠ índice dañado; agmen info --reparar saca una copia con su índice" : " · sin índice") +
+      (rec.reader.broken ? " (se leyó hasta la parte dañada)" : rec.reader.truncated ? " (se leyó hasta donde se pudo)" : " (se leyó completa)"));
+  $("recwarn").textContent = (rec.reader.broken ? `⚠ tiene una parte dañada: se lee hasta ${rec.dur.toFixed(1)} s, y lo que sigue no (agmen info --reparar rescata lo demás en otro archivo, sin tocar este). ` : "") + (lost ? `⚠ se perdieron ${lost} mensajes al grabar (agmen info dice cuáles). ` : "") + (rec.lastErr ? `⚠ ${rec.lastErr}` : "");
   $("recwarn").className = "note warn";
   $("recplay").textContent = rec.playing ? "⏸ pausar" : rec.pos >= rec.dur ? "↺ otra vez" : "▶ reproducir";
   showRecTime(rec.pos);
