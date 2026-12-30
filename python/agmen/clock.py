@@ -25,6 +25,7 @@ El reloj nunca va hacia atrás.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import sys
 import threading
@@ -60,6 +61,8 @@ class _Global:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.configured = False
+        self.due = ""            # el aviso de que AGMEN_CLOCK está mal, mientras no se diga
+        self.telling: dict = {}  # ese aviso → quién lo está diciendo
         self.mode = REAL
         self.stepped = False     # el tiempo lo manda un simulador: no se interpola
         self.listen = True
@@ -79,15 +82,37 @@ _g = _Global()
 def _ensure_configured_locked() -> None:
     if _g.configured:
         return
-    _g.configured = True
     m = os.environ.get("AGMEN_CLOCK", "")
     if m in (SIM, REPLAY):
         _g.mode = m
         src = os.environ.get("AGMEN_CLOCK_SOURCE", "")
         _g.stepped = bool(src) and src != "agmen"
     elif m and m != REAL:
-        print(f"[agmen] ⚠ AGMEN_CLOCK='{m}' no existe (usa real, sim o replay): uso el reloj real",
-              file=sys.stderr, flush=True)
+        _g.due = f"[agmen] ⚠ AGMEN_CLOCK='{m}' no existe (usa real, sim o replay): uso el reloj real\n"
+    _g.configured = True
+
+
+def _tell() -> None:
+    """Dice, una vez y ya sin el candado, que AGMEN_CLOCK está mal: sys.stderr puede ser del programa, y preguntar la hora.
+    Si un Ctrl+C no lo deja salir, lo dice quien pregunte después."""
+    line, written = _g.due, []
+    if not line:
+        return
+    try:
+        if _g.telling.setdefault(line, written) is not written:
+            return                                   # lo está diciendo otro, o quien lo recibe preguntó la hora
+        written.extend(map(functools.partial(print, end="", file=sys.stderr, flush=True), [line]))
+        _g.due = ""
+    except Exception as e:  # noqa: BLE001 — una consola que falla no deja al nodo sin hora
+        _g.due = ""
+        with contextlib.suppress(Exception):
+            print(f"{line[:-1]} (sys.stderr falló: {e!r})", file=sys.__stderr__, flush=True)
+    except BaseException:
+        if written:
+            _g.due = ""
+        elif _g.telling.get(line) is written:
+            del _g.telling[line]
+        raise
 
 
 def _listen_forever() -> None:
@@ -123,12 +148,14 @@ def _sim_now_locked() -> int:
 
 def mode() -> str:
     """El modo de este proceso: "real" (por defecto), "sim" o "replay"."""
-    if _g.configured and (_g.mode == REAL or _g.listener is not None or not _g.listen):
+    if _g.configured and not _g.due and (_g.mode == REAL or _g.listener is not None or not _g.listen):
         return _g.mode
     with _g.lock:
         _ensure_configured_locked()
         _start_listener_locked()
-        return _g.mode
+        m = _g.mode
+    _tell()
+    return m
 
 
 def domain() -> int:
@@ -192,7 +219,8 @@ def state() -> State:
         out = State(_g.st.t, _g.st.speed, _g.st.paused, _g.st.received)
         if _g.mode != REAL:
             out.t = _sim_now_locked()
-        return out
+    _tell()
+    return out
 
 
 def wait_change(timeout: float) -> None:
@@ -236,6 +264,7 @@ def update(m: Clock) -> None:
         _g.st = State(int(m.t), float(m.speed), bool(m.paused), True)
         _g.at_wall = time.monotonic_ns()
         _g.changed.notify_all()
+    _tell()
 
 
 # ---------------------------------------------------------------------------

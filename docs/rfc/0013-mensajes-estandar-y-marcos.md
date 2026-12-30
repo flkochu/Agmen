@@ -770,7 +770,7 @@ qué hacer:
 | **Un nombre mal escrito solo falla al consultar** | Los marcos se declaran: `agmen run` revisa el árbol antes de arrancar, y un nombre desconocido se sugiere corregido |
 | **Dos fuentes para la misma transformación** se mezclan sin aviso | Un marco, un topic; si hay dos fuentes, `[[mux]]`; si dos se alternan sin mux, se avisa |
 | **El tiempo retrocede** (reiniciar el simulador o la grabación): `TF_OLD_DATA` | El reloj de Agmen nunca va hacia atrás (RFC 0006), así que no sirve de señal. La biblioteca mira los datos: una muestra un poco más vieja que la última (un paquete UDP que llegó en desorden) se descarta y se cuenta; si retrocede **más de 1 s**, es un reinicio: se vacía el historial de ese marco y se dice una vez. **En los caminos que pasan por él tampoco se usa lo que los otros topics mandaron antes de ese reinicio**; vale en cuanto manden algo nuevo, y los demás caminos no cambian. Mientras tanto es `NO_DATA`, que dice qué topic volvió a empezar y cuál falta, y `@frames.on` lo espera. Un marco que se publica una sola vez se queda así hasta que lo repitan: va fijo, o se publica una vez por segundo (esta regla la eligió el orquestador y Adán puede revertirla; §5.4). Reiniciar un simulador sin reiniciar los nodos sigue teniendo el límite del RFC 0006 (el reloj se frena hasta que el simulador lo alcanza); con `--loop`, `agmen play` ya suma tiempo en cada vuelta (RFC 0010) y no hay salto |
-| **Relojes de dos computadoras** | El `clock` del sobre separa simulación de real (`OTHER_CLOCK`). Entre computadoras, la diferencia se va a medir desde 0.14.0 (RFC 0011 D10): si pasa de unos milisegundos, las consultas lo dicen. Corregirla es del nivel 11 |
+| **Relojes de dos computadoras** | El `clock` del sobre separa simulación de real (`OTHER_CLOCK`). Entre computadoras, la diferencia se mide desde 0.14.0 (RFC 0011 D10): si pasa de 10 ms, las consultas lo dicen. El nodo también lo avisa, con un renglón cada 30 s a lo más **por cada computadora**, no en total: con tres que van mal pueden ser tres. Corregirla es del nivel 11 |
 | **Sin incertidumbre** | Tampoco aquí, por ahora (D13) |
 | **Solo árbol** | También aquí, a propósito: un padre por marco, como REP-105 y Rerun. Se revisa al arrancar |
 | **Varios robots: nombres globales sin prefijo** | No entra (§4); `/` queda reservado en los nombres |
@@ -1346,6 +1346,41 @@ Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se 
 - `max_age=` en `lookup`, para rechazar un `LATEST` demasiado viejo.
 - Una espera con tope para scripts, que no tienen `node.spin()`.
 
+### 5.5 Lo que quedó por decidir al consultar los marcos que llegan por `/tf`
+
+Lo votó otro consejo de tres agentes el 2026-12-29, por delegación de Adán, que puede revertirlo.
+En una frase: **un marco de `/tf` es como uno con topic sin `hold_ms`, con su propio dueño, que se
+olvida a los 10 s de no llegar.** Lo de `/frames` manda siempre. Los casos van en
+`tests/vectors/marcos_consulta.json`.
+
+| Qué | Votos | Por qué |
+|---|---|---|
+| **Al empezar a escuchar, `NO_DATA`** durante 1.5 s en tiempo real, y después `UNKNOWN_FRAME`. El texto sugiere el nombre parecido desde la primera vez | 3 de 3 | `@frames.on` no espera con `UNKNOWN_FRAME`: tiraría los primeros mensajes buenos |
+| **`/tf` se escucha desde la primera consulta que lo necesita, y ya no se deja.** Se avisa una vez, y `frames.topics()` lo muestra | 3 de 3 | Al volver a empezar se pierden el historial y el dueño: quien pregunta cada 15 s nunca tendría respuesta |
+| **Vale el `timestamp` de cada marco**; si es 0, la hora del sobre, con aviso. Si va más de 1 s después del sobre, esa muestra se tira y se avisa. El aviso de relojes es por marco | 3 de 3 (lo de 1 s, un votante) | Una detección tarda en calcularse: con la hora del sobre, un robot que gira la pone en otro lugar |
+| **Visto una sola vez:** `LATEST` lo contesta con su edad; un instante posterior es `NOT_YET`. A los 10 s de haber **llegado** ya no existe: se cuenta contra ahora, no contra la última muestra | 3 de 3 | Sostenerlo sería inventar que sigue ahí |
+| **Si cambia de padre, su historial se vacía**, y se avisa si va y viene (3 veces en 10 s). Un mensaje atrasado con el padre anterior no cambia nada. Preguntar por antes del cambio es `TOO_OLD`, con su propio texto | 3 de 3 | Nunca se interpola entre dos padres |
+| **10 s de historial, como los demás**, con el tope por topic que ya existe (20 000) usado por marco, los del puente (2000 marcos, 1 MiB por mensaje) y uno para todo `/tf`. Al llegar a él se recorta lo más viejo del marco que más ocupa, y `TOO_OLD` dice lo que de verdad se guarda | 2 de 3 | El tercero prefería 256 muestras por marco: a 100 Hz son 2.6 s, y §3.8 promete 10 |
+| **Un dueño por marco**, con la misma regla de §5.4 (3 de sus periodos, entre 1 y 3 s, con los dos relojes). Al cambiar se vacía el historial. El aviso dice "dales nombres distintos", no `[[mux]]` | 2 de 3 | En `/tf` publican varios nodos (§3.7), así que no puede ser por topic. El tercero prefería los 3 s fijos del puente, que bastan para dibujar |
+
+También, por lo que notaron los votantes:
+
+- **La regla de reinicio de §5.4 vale por marco**: una etiqueta de la corrida anterior no se junta
+  con el `/odom` nuevo.
+- **El topic que mueve al marco declarado se escucha desde la primera consulta**, aunque lo de `/tf`
+  todavía no llegue.
+- **En una grabación** tampoco se interpola entre dos padres. Vale el último padre, con aviso, y
+  preguntar por antes es `TOO_OLD`: lo mismo que contestaría en vivo al final. *Lo eligió el
+  orquestador entre dos propuestas; la otra es guardar el padre de cada tramo*, que contesta más
+  pero hace que el camino dependa del instante. Se puede agregar después sin romper nada.
+- **`NO_PATH` si no cuelga de ninguno de `/frames`**, o si forma un ciclo; antes de los 1.5 s, si
+  falta su padre, `NO_DATA`. *Se eligió al implementar, y Adán puede revertirlo.*
+- **El tope de todo `/tf` son 100 000 muestras.** Medido: en Python, 44 MB con 200 marcos y 90 MB
+  con 2000; en C++, 16 MB con 2000. Con 200 marcos a 50 Hz caben los 10 s; con 2000 a 10 Hz, unos
+  5 s.
+- **Límite:** pasados los 1.5 s, la imagen que llega antes que la primera noticia de su etiqueta se
+  tira con `UNKNOWN_FRAME`. Esperar siempre haría que un nombre mal escrito tardara en notarse.
+
 ## 6. Las partes difíciles
 
 | # | Reto | Por qué es difícil | Cómo se enfrenta |
@@ -1357,7 +1392,7 @@ Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se 
 | 5 | **Esperar una transformación sin frenar al nodo** | El dato llega antes que la transformación de su instante. Si un callback esperara, detendría a los demás del grupo (RFC 0006: corren de una en una) y la transformación que espera ni siquiera entraría | `lookup` nunca espera; `@frames.on` guarda pocos mensajes, con tope de tiempo, y cuenta los que tira; la biblioteca recibe en su propio grupo. Medido en `paralelo_check`: un control a 1 kHz no pierde ciclos junto a un `@frames.on` |
 | 6 | **El primer segundo** | Un nodo que arranca todavía no tiene `/frames` | `agmen run` lo manda también en cuanto ve un suscriptor nuevo; mientras, `NO_TREE` lo dice y `@frames.on` guarda lo que llega |
 | 7 | **Datos que retroceden en el tiempo** (se reinicia el nodo que publica la odometría, o el simulador) | El reloj de Agmen no retrocede (RFC 0006), así que no avisa; un historial con muestras "del futuro" contesta mal | Por marco: una muestra un poco más vieja que la última se descarta y se cuenta; si retrocede más de 1 s, se vacía su historial y se dice una vez. Reiniciar el simulador con los nodos vivos queda con el límite del RFC 0006 |
-| 8 | **Relojes de dos computadoras** | La odometría sale del robot y el láser se procesa en la laptop: con 5 ms de diferencia, la consulta interpola en el instante equivocado | Se usará la diferencia que medirá el RFC 0011 (D10) para avisar; corregir es del nivel 11. El tutorial recomienda consultar en la misma computadora donde se producen los datos |
+| 8 | **Relojes de dos computadoras** | La odometría sale del robot y el láser se procesa en la laptop: con 5 ms de diferencia, la consulta interpola en el instante equivocado | Las consultas avisan (`clock_warning`) si pasa de 10 ms. Usan la diferencia que mide `agmen run` (RFC 0011, D10) y, sin esa medida, notan los datos que llegan antes de la hora que traen. Corregir es del nivel 11. El tutorial recomienda consultar en la misma computadora donde se producen los datos |
 | 9 | **`f64` en un microcontrolador** | En algunos de 8 bits (avr-gcc, el del Arduino Uno) `double` mide 4 bytes: un struct escrito a mano tendría otro tamaño. En los de 32 bits, el layout `compact` alinea `f64` a 8 y algunos compiladores a 4 (RFC 0001, reto 4) | Lo que arma un microcontrolador (`Imu`, articulaciones) es todo `f32`. La geometría se arma en la computadora (§3.10); si un microcontrolador de 32 bits la arma, con el código generado y sus `static_assert` |
 | 10 | **Servos que no dicen su posición** (de hobby, por PWM) | La política necesita `position`, y el servo no la da | Lo que no se mide va en `NaN`; el driver nunca devuelve el comando como si fuera una lectura sin decirlo. Qué hacer con eso es del RFC de control |
 | 11 | **El puente con Foxglove** | Armar `JointStates` y los marcos de las articulaciones con lo que dice `robot.toml`, sin frenar al robot | Corre en `agmen run`, como hoy, a 30 veces por segundo como mucho y solo con un Foxglove conectado; se mide en `paralelo_check` con el estado de 12 articulaciones a 500 Hz |
@@ -1387,8 +1422,8 @@ Python y JavaScript donde aplique) y la revisión ciega.
    cuentas y los mismos vectores de prueba (`agmen.frames` en Python,
    `<agmen/frames.hpp>` en C++ y el módulo de JavaScript del panel): historial, interpolación,
    motivos, `hold_ms`, `@frames.on`, marcos por articulación, `/tf`,
-   `Frames.from_recording`. (Dos partes van después, en su propio cambio: los marcos
-   de `/tf`, porque su mensaje, `FrameTransforms`, llega con el bloque 5, y el aviso de
+   `Frames.from_recording`. (Dos partes van en su propio PR, después del resto: los marcos
+   de `/tf` (§5.5), porque su mensaje, `FrameTransforms`, llegó con el bloque 5, y el aviso de
    relojes de dos computadoras de §3.9. Lo ordenó así el orquestador; Adán puede cambiarlo.)
 5. **Mensajes grandes**: `LaserScan`, `PointCloud`, `Grid`, `PosesInFrame`,
    `FrameTransforms` y `JointTrajectory`; `as_array()` y `from_array()`;

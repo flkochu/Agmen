@@ -36,7 +36,7 @@ sys.path.insert(0, str(HERE))
 
 from agmen import frames_buffer as fb  # noqa: E402
 from agmen import frames_math as fm  # noqa: E402
-from agmen import frames_config, frames_tree, hub, hubproto, joints, msgs, schema, wire  # noqa: E402
+from agmen import frames_config, frames_tree, hub, hubproto, joints, msgs, relojes, schema, wire  # noqa: E402
 
 PANEL = HERE / "agmen" / "panel"
 INDEX = PANEL / "index.html"
@@ -677,30 +677,39 @@ const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const big = (x) => x === null || x === undefined ? x : BigInt(x);
 const pose = (p) => ({ position: v(p), orientation: q(p.slice(3)) });
 const plain = (p) => [...Object.values(p.position), ...Object.values(p.orientation)];
+const transforms = ({ tf, fill = 1 }, more) => ({ transforms: tf.flatMap(([child, parent_frame_id, t, p]) => {
+  const { position: translation, orientation: rotation } = pose(p.map(number)), timestamp = BigInt(t) && BigInt(t) + more;
+  return Array.from({ length: fill }, (_, i) => ({ child_frame_id: child.replace("#", i), parent_frame_id, timestamp, translation, rotation }));
+}) });
 const instants = ["at", "source_time", "target_time", "now", "real"];
 const said = (r) => ({ ok: r.ok, reason: r.reason, text: r.text, age: Number.isNaN(r.age) ? null : r.age, held: r.held,
+  clock_warning: r.clock_warning,
   transform: r.transform && [...Object.values(r.transform.translation), ...Object.values(r.transform.rotation)] });
 function run(c) {
   const told = new Map();
-  const b = new F.Buffer({ keep: c.grabacion ? null : F.HISTORY_NS, recorded: c.grabacion, say: (k, t) => told.has(k) || told.set(k, t) });
+  const b = new F.Buffer({ keep: c.grabacion ? null : F.HISTORY_NS, recorded: c.grabacion, tf: c.tf === true, say: (k, t) => told.has(k) || told.set(k, t) });
   b.clock = c.clock;
   let list;
   return c.pasos.map((p) => {
     if (p.tree && c.sin_revisar) return b._use(tree(p.tree)), null;
     if (p.tree) { if (!b.set_tree(tree(p.tree))) throw new Error("no usó el árbol"); return null; }
     if (p.tree_note) { b.tree_note = p.tree_note; return null; }
-    if (p.note) { b.feed(p.topic).note = p.note; return null; }
+    if (p.note) { const f = b.feed(p.topic); if (f) f.note = p.note; return null; }
     if (p.wrong_type) return b.wrong_type(p.topic, p.wrong_type, p.source, big(p.now), big(p.real));
     if (p.sample) {
-      const values = (p.pose || p.position).map(number), message = p.pose ? pose(values) : { position: values };
+      const values = (p.pose || p.position || []).map(number), message = p.pose ? pose(values) : { position: values };
       const now = BigInt(p.now === undefined ? p.t : p.now), real = p.real === undefined ? now : BigInt(p.real);
       let last;
       for (let k = 0n; k < BigInt(p.repeat || 1); k++) {
         const more = k * BigInt(p.every || 0);
-        last = b.add(p.sample, BigInt(p.t) + more, p.clock, p.source, message, now + more, real + more);
+        last = b.add(p.sample, BigInt(p.t) + more, p.clock, p.source, p.tf ? transforms(p, more) : message, now + more, real + more, p.host, p.wall && BigInt(p.wall) + more);
       }
       return last;
     }
+    if (p.clocks)
+      return b.set_clocks(new Map(Object.entries(p.clocks).map(([ip, [name, ahead, err, at]]) => [ip, {
+        name, ahead: big(ahead), err: big(err), at: big(at) }])),
+        BigInt(p.real)), null;
     if (p.on) {
       const { source, target, max_wait, queue } = p.on;
       list = new F.Waiting(BigInt(max_wait), queue, (held) => b.lookup({ source, target, at: held.at }));
@@ -711,7 +720,7 @@ function run(c) {
       if (p.message) list.add(p.message, BigInt(p.at), now);
       return [...list.pump(() => now)].map(([held, r]) => ({ id: held.item, reason: r.reason, text: r.text }));
     }
-    if (p.counts) { const f = b.feed(p.counts); return [f.received, f.used, f.discarded]; }
+    if (p.counts) { const f = b.feed(p.counts); return f && [f.received, f.used, { ...f.discarded }]; }
     if (p.said) return [...told.values()];
     const ask = { ...p.lookup };
     for (const k of instants) if (typeof ask[k] === "string") ask[k] = ask[k] === "LATEST" ? F.LATEST : BigInt(ask[k]);
@@ -772,6 +781,8 @@ class TestFramesJs(unittest.TestCase):
                 self.assertIsInstance(salen, list, salen)
                 for i, (p, r) in enumerate(zip(caso["pasos"], salen, strict=True)):
                     donde = f"{caso['nombre']}, paso {i}: {json.dumps(p, ensure_ascii=False)[:300]}\n{r}"
+                    if "lookup" in p:
+                        self.assertEqual(r["clock_warning"], p.get("clock_warning", ""), donde)
                     if "out" in p:
                         self.assertEqual([{k: x[k] for k in y} for x, y in zip(r, p["out"])] + r[len(p["out"]):], p["out"], donde)
                     elif "counts" in p:
@@ -792,7 +803,7 @@ class TestFramesJs(unittest.TestCase):
                             sale = {**r, "transform": r["apply_pose"], "age": 0.0, "held": False}
                             self.igual(sale, p["apply_pose"][1][:3], p["apply_pose"][1][3:], 0.0, False, donde, tol)
                     else:
-                        self.assertTrue({"tree", "tree_note", "note", "wrong_type", "sample", "on", "lookup"} & set(p), donde)
+                        self.assertTrue({"tree", "tree_note", "note", "wrong_type", "sample", "on", "lookup", "clocks"} & set(p), donde)
                         continue
                     revisados += 1
                     if "lookup" in p:
@@ -805,9 +816,9 @@ class TestFramesJs(unittest.TestCase):
 
     # --- al azar, contra Python ---
     @staticmethod
-    def al_azar(rng, base: int) -> dict:
+    def al_azar(rng, base: int, tf: bool = False) -> dict:
         """Un caso con un árbol, muestras y preguntas al azar: huecos, desorden, reinicios, otros dueños, otros relojes, NaN,
-        árboles nuevos y nombres mal escritos."""
+        árboles nuevos y nombres mal escritos. `tf`: además, marcos que llegan por /tf."""
         sec = 1_000_000_000
 
         def giro():
@@ -833,6 +844,27 @@ class TestFramesJs(unittest.TestCase):
         duenio, real, pasos = dict.fromkeys(t, 1), base, [{"tree": arbol}]
         nombres = [f["name"] for f in arbol["frames"]] * 4 + ["M3", "m33"]
         paso = {k: rng.choice((3, 20, 90, 400, 1000)) * 1_000_000 for k in t}
+        tags = {f"tag{i}": [rng.choice(nombres), 1, True] for i in range(5)} if tf else {}      # su padre, su dueño, y si se ve
+        nombres += [*tags] * 6
+
+        def de_tf():
+            """Un mensaje de /tf: cada marco con su hora, su padre y su dueño, y a veces algo de todo eso mal."""
+            ultimo, juntos = max(t.values()), []
+            quien = rng.choice([x[1] for x in tags.values()]) if rng.random() < 0.97 else 99
+            for tag, suyo in tags.items():
+                if rng.random() < 0.02:
+                    suyo[0] = rng.choice(nombres + ["nadie"])
+                if rng.random() < 0.01:
+                    suyo[1] += 1
+                if rng.random() < 0.04:
+                    suyo[2] = not suyo[2]
+                if suyo[2] and (suyo[1] == quien or quien == 99):
+                    hora = ultimo - rng.choice((0, 0, 0, rng.randrange(400_000_000), -rng.randrange(1_500_000_000) * (rng.random() < 0.05)))
+                    juntos.append([tag if rng.random() < 0.99 else rng.choice(("m3", "a/b", "tag0")), suyo[0] if rng.random() < 0.99 else "m1",
+                                   str(hora if rng.random() < 0.97 else 0),
+                                   [rng.uniform(-9, 9) if rng.random() < 0.995 else None for _ in range(3)] + giro()])
+            return {"sample": "/tf", "t": str(ultimo), "clock": 1 if rng.random() < 0.02 else 0, "source": quien, "now": str(ultimo),
+                    "real": str(real), "tf": juntos}
 
         def pregunta():
             ultimo = max(t.values())
@@ -846,6 +878,10 @@ class TestFramesJs(unittest.TestCase):
                 return {"lookup": {"source": a, "source_time": ats[0], "target": b, "target_time": ats[1], "fixed": rng.choice(nombres), **hora}}
             return {"lookup": {"source": a, "target": b, "at": ats[0], **hora}}
 
+        con_relojes, casas = rng.random() < 0.5, ("127.0.0.1", "10.0.0.2", "10.0.0.3")
+        casa = {k: rng.choice(casas) for k in t}
+        cerca = (0, 7_999_999, 8_000_000, 9_000_000, 10_000_000, 10_000_001, 14_000_000, 2_250_000_000, 7200 * sec, rng.randrange(sec))
+        antes = {k: rng.choice(cerca) for k in t}            # cuánto antes de su hora llega cada topic; casi siempre, lo mismo
         pasos += [pregunta() for _ in range(12)]
         for vuelta in range(400):
             k = rng.choice(list(t))
@@ -864,22 +900,42 @@ class TestFramesJs(unittest.TestCase):
             pasos.append({"sample": k, "t": str(t[k] - (rng.randrange(1, 300_000_000) if rng.random() < 0.05 else 0)
                                                 - (3 * sec if otro and rng.random() < 0.5 else 0)),
                           "clock": 1 if rng.random() < 0.02 else 0, "source": 99 if otro else duenio[k], "now": str(t[k]), "real": str(real), **valor})
+            if con_relojes:
+                if rng.random() < 0.1:
+                    antes[k] = rng.choice(cerca)
+                pasos[-1] |= {"host": casa[k] if rng.random() < 0.98 else rng.choice(casas),
+                              "wall": str(t[k] - antes[k] - rng.choice((0, 0, 3_000_000, 11_000_000)))}
+                if rng.random() < 0.05:          # …y los relojes de las otras computadoras
+                    pasos.append({"real": str(real), "clocks": {ip: [
+                        f"c{ip[-1]}", None if rng.random() < 0.2 else str(rng.choice(cerca[:5] + cerca) * rng.choice((-1, 1))),
+                        str(rng.choice((0, 600_000, 10_000_000, 10_000_001, 40_000_000))),
+                        *[str(real - rng.randrange(8 * sec))] * (rng.random() < 0.7)]
+                        for ip in casas[1:] if rng.random() < 0.8}})
             if rng.random() < 0.01:
                 pasos.append({"wrong_type": "Imu", "topic": k, "source": rng.choice((duenio[k], 99)), "now": str(t[k]), "real": str(real)})
             if rng.random() < 0.004:             # otro árbol, a veces casi igual: se conserva lo que no cambió
                 arbol = nuevo() if rng.random() < 0.3 else {**arbol, "frames": [
                     {**f, "hold_ms": 700} if f["kind"] == 1 else f for f in arbol["frames"]]}
                 pasos.append({"tree": arbol})
+            if tf and rng.random() < 0.3:
+                pasos.append(de_tf())
+                if con_relojes:
+                    pasos[-1] |= {"host": rng.choice(casas), "wall": str(int(pasos[-1]["t"]) - rng.choice(cerca))}
+            if tf and rng.random() < 0.01:
+                pasos.append({"note": rng.choice(("silent", "nobody", "missing", "error", "new")), "topic": "/tf"} if rng.random() < 0.8 else
+                             {"wrong_type": "Pose", "topic": "/tf", "source": 1, "now": str(t[k]), "real": str(real)})
             pasos += [pregunta() for _ in range(rng.choice((0, 0, 1, 2)))]
-        return {"nombre": "al azar", "grabacion": grabacion, "clock": 0, "pasos": pasos + [{"said": True}]}
+        fin = [{"counts": "/tf"}] * tf + [{"said": True}]
+        return {"nombre": "al azar", "grabacion": grabacion, "clock": 0, "pasos": pasos + fin} | ({"tf": True} if tf else {})
 
     @staticmethod
     def python(caso) -> list:
         """Lo mismo que FRAMES_SCRIPT, con agmen.frames_buffer."""
-        from test_frames_consulta import TestVectores, arbol, estado, pose
+        from test_frames_consulta import TestVectores, arbol, mensaje
 
         dicho, out = {}, []
-        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"])
+        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"],
+                      tf=caso.get("tf", False))
         for p in caso["pasos"]:
             if "tree" in p:
                 for f in (tree := json.loads(json.dumps(p["tree"])))["frames"]:
@@ -888,10 +944,20 @@ class TestFramesJs(unittest.TestCase):
             elif "wrong_type" in p:
                 out.append(b.wrong_type(p["topic"], p["wrong_type"], p["source"], int(p["now"]), int(p["real"])))
             elif "sample" in p:
-                valor = [math.nan if x is None else float(x) for x in p.get("pose", p.get("position"))]
-                f = b.feed(p["sample"])
-                m = pose(valor) if "pose" in p else estado(valor) if valor else None
-                out.append(f is not None and b.add(p["sample"], int(p["t"]), p["clock"], p["source"], m, int(p["now"]), int(p["real"])))
+                out.append(b.add(p["sample"], int(p["t"]), p["clock"], p["source"], mensaje(p), int(p["now"]), int(p["real"]),
+                                 p.get("host", ""), int(p["wall"]) if "wall" in p else None))
+            elif "note" in p:
+                f = b.feed(p["topic"])
+                if f is not None:
+                    f.note = p["note"]
+                out.append(None)
+            elif "counts" in p:
+                f = b.feed(p["counts"])
+                out.append(f and [f.received, f.used, dict(f.discarded)])
+            elif "clocks" in p:
+                out.append(b.set_clocks({ip: relojes.Reloj(n, None if d is None else int(d), *map(int, mas))
+                                         for ip, (n, d, *mas) in p["clocks"].items()},
+                                        int(p["real"])))
             elif "said" in p:
                 out.append(list(dicho.values()))
             else:
@@ -899,7 +965,7 @@ class TestFramesJs(unittest.TestCase):
                     b.lookup_two(*TestFramesJs.dos(p["lookup"]))
                 t = None if r.transform is None else [*vars(r.transform.translation).values(), *vars(r.transform.rotation).values()]
                 out.append({"ok": bool(r), "reason": r.reason, "text": r.text, "age": None if math.isnan(r.age) else r.age, "held": r.held,
-                            "transform": t})
+                            "transform": t, "clock_warning": r.clock_warning})
         return out
 
     @staticmethod
@@ -921,7 +987,9 @@ class TestFramesJs(unittest.TestCase):
                 else:
                     motivos[e["reason"]] = motivos.get(e["reason"], 0) + 1
                     self.assertEqual((r["ok"], r["reason"], texto(r["text"]), r["held"]), (e["ok"], e["reason"], texto(e["text"]), e["held"]), donde)
-                    self.assertEqual(r["age"], e["age"], donde)
+                    self.assertEqual((r["age"], r["clock_warning"]), (e["age"], e["clock_warning"]), donde)
+                    if e["clock_warning"]:
+                        motivos["reloj"] = motivos.get("reloj", 0) + 1
                     if e["ok"]:
                         self.cerca(r["transform"], e["transform"], donde)
         return motivos
@@ -930,7 +998,13 @@ class TestFramesJs(unittest.TestCase):
         rng = random.Random(13)
         motivos = self.comparar([self.al_azar(rng, 0) for _ in range(40)])
         self.assertGreater(motivos[""], 2500)
-        self.assertGreater(min(motivos[k] for k in ("NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "OTHER_CLOCK")), 20, motivos)
+        self.assertGreater(min(motivos[k] for k in ("NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "OTHER_CLOCK", "reloj")), 20, motivos)
+
+    def test_al_azar_con_tf_igual_que_python(self):
+        rng = random.Random(18)
+        motivos = self.comparar([self.al_azar(rng, 0, tf=True) for _ in range(40)])
+        self.assertGreater(motivos[""], 1500)
+        self.assertGreater(min(motivos[k] for k in ("NOT_YET", "TOO_OLD", "NO_DATA", "NO_PATH", "UNKNOWN_FRAME", "OTHER_CLOCK", "reloj")), 20, motivos)
 
     @staticmethod
     def odom(hold: int, muestras, preguntas, grabacion: bool) -> dict:
@@ -1375,7 +1449,7 @@ process.stdout.write(JSON.stringify({
             self.assertRegex(e, dice)
 
     def test_con_lo_que_decodifica_agmen_js(self):
-        """Los bytes de la red, por agmen.js, a frames.js: /frames, un Odometry y un JointState. Y apply con lo que trae un
+        """Los bytes de la red, por agmen.js, a frames.js: /frames, un Odometry, un JointState y un FrameTransforms. Y apply con lo que trae un
         mensaje: puntos sueltos, un TypedArray y un tensor."""
         v, q = msgs.Vector3, msgs.Quaternion
         arbol = msgs.FrameTree(robot="r", profile="real", version=1, topics=[msgs.TopicFrame(topic="/laser", frame="brazo")], frames=[
@@ -1385,14 +1459,16 @@ process.stdout.write(JSON.stringify({
         t = 1_790_000_000_123_456_789
         odo = msgs.Odometry(pose=msgs.Pose(position=v(0.0, 2.0, 0.0), orientation=q(0.0, 0.0, 0.0, 1.0)))
         junta = msgs.JointState[2](position=[9.0, math.pi / 2], velocity=[0.0] * 2, effort=[0.0] * 2)
+        tag = msgs.FrameTransforms([msgs.FrameTransform(t, "brazo", "tag", v(0.0, 0.0, 3.0), q(0.0, 0.0, 0.0, 1.0))])
         paquetes = [[m.SCHEMA_TEXT, bytes(wire.encode(m, 0, t, t, topic=topic, source_id=2**64 - 5)).hex(), topic]
-                    for topic, m in (("/odom", odo), ("/j", junta))]
+                    for topic, m in (("/odom", odo), ("/j", junta), ("/tf", tag))]
         out = json.loads(self.node(r"""
 const F = require(process.argv[2]), A = require(process.argv[3]), d = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const hex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
-const b = new F.Buffer();
+const b = new F.Buffer({ tf: true, say() {} });
 b.set_tree(new A.Layout(d.arbol[0]).decodeRows(hex(d.arbol[1]))[0]);
 const first = b.lookup({ source: "brazo", target: "odom", at: F.LATEST }), topics = b.topics();
+b.lookup({ source: "tag", target: "odom", at: F.LATEST });
 let t;
 for (const [schema, bytes, topic] of d.paquetes) {
   const env = A.parseEnvelope(hex(bytes));
@@ -1400,15 +1476,18 @@ for (const [schema, bytes, topic] of d.paquetes) {
   if (!b.add(topic, env.tData, env.clock, env.sourceId, new A.Layout(schema).decodeRows(env.payload)[0])) throw new Error(topic);
 }
 const r = b.lookup({ source: b.frame_of("/laser"), target: "odom", at: t });
+const tag = b.lookup({ source: "tag", target: "odom", at: t }).apply([0, 0, 0]);
 const cloud = { shape: [2, 3], data: Float32Array.of(0, 0, 0, 1, 0, 0) };
 const fails = (p) => { try { r.apply(p); return "nada"; } catch (e) { return e.message; } };
-process.stdout.write(JSON.stringify({ first: first.reason, topics, one: r.apply([1, 0, 0]), obj: r.apply({ x: 1, y: 0, z: 0 }), list: r.apply([[0, 0, 0], [1, 0, 0]]),
+process.stdout.write(JSON.stringify({ first: first.reason, topics, tag, later: b.topics(), one: r.apply([1, 0, 0]), obj: r.apply({ x: 1, y: 0, z: 0 }), list: r.apply([[0, 0, 0], [1, 0, 0]]),
   none: r.apply([]), flat: Array.from(r.apply(cloud.data)), tensor: { shape: r.apply(cloud).shape, data: Array.from(r.apply(cloud).data) }, only: r.apply_vector([1, 0, 0]),
   kind: r.apply(cloud).data.constructor.name, same: Array.from(cloud.data),
   bad: [[1, 2], [[1, 2, 3, 4]], [1, "2", 3], new Float32Array(4), { shape: [3, 2], data: new Float32Array(6) }, new BigInt64Array(3), 7].map(fails) }));
 """, json.dumps({"arbol": [arbol.SCHEMA_TEXT, arbol.encode_payload().hex()], "paquetes": paquetes})))
         self.assertEqual((out["first"], out["topics"], out["none"], out["kind"]), ("NO_DATA", ["/j", "/odom"], [], "Float64Array"))
         a, c, f32 = [1.0, 2.0, 0.0], [1.0, 3.0, 0.0], 1e-6             # (las posiciones de un JointState son f32)
+        self.assertIn("/tf", out["later"])
+        self.cerca(out["tag"], [1.0, 2.0, 3.0], "una etiqueta de /tf", f32)
         self.cerca(out["one"], c, "un punto", f32)
         self.cerca([out["obj"][k] for k in "xyz"], c, "un Vector3", f32)
         self.cerca(sum(out["list"], []), a + c, "una lista", f32)
@@ -1531,7 +1610,7 @@ const m = new A.Layout(d.arbol[0]).decodeRows(hex(d.arbol[1]))[0], r = F.checked
     def test_las_mismas_constantes_que_python(self):
         js = FRAMES_JS.read_text(encoding="utf-8")
         for name in ("MAX_SAMPLES", "PERIODS", "RATE_SAMPLES", "SLOW_HZ", "RESTART_NS", "GAP_NS", "STOPPED_NS", "HISTORY_NS", "SILENCE_NS",
-                     "SILENCE_MAX_NS", "DOUBT_NS", "SETTLE_NS"):
+                     "SILENCE_MAX_NS", "DOUBT_NS", "SETTLE_NS", "CLOCK_MEMORY_NS", "CLOCK_NOTICE_NS", "TF_SAMPLES", "TF_NOTICES", "TF_PLANS"):
             valor = re.search(rf"\b{name} = ([^,;]+)", js).group(1)
             valor = re.sub(r"(\d)n\b", r"\1", valor)
             self.assertEqual(eval(valor, {"SEC": fb.SEC, "MS": 1_000_000}), getattr(fb, name), name)     # noqa: S307

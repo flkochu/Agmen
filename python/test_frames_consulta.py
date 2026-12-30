@@ -21,6 +21,8 @@ import math
 import os
 import random
 import re
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -36,11 +38,12 @@ sys.path.insert(0, str(HERE))
 
 import agmen  # noqa: E402
 from agmen import clock, frames as fr, frames_buffer as fb, frames_cmd as fc, frames_math as fm  # noqa: E402
-from agmen import _mcap, frames_pub, msgs, pubsub, wire  # noqa: E402
+from agmen import _mcap, frames_pub, hubproto as hp, msgs, pubsub, relojes, wire  # noqa: E402
 from agmen import hub as hubmod  # noqa: E402
 from agmen.clock import Clock  # noqa: E402
 from agmen.frames import LATEST, FrameError, Frames  # noqa: E402
 from agmen.record import Recorder  # noqa: E402
+from agmen.relojes import Reloj  # noqa: E402
 
 try:
     import numpy as np
@@ -81,6 +84,21 @@ def estado(valor):
     return msgs.JointState[n](position=[math.nan if x is None else x for x in valor], velocity=[0.0] * n, effort=[0.0] * n)
 
 
+def mensaje(p: dict, mas: int = 0):
+    """El mensaje de un paso "sample" de marcos_consulta.json."""
+    def numeros(valor):
+        return [math.nan if x is None else float(x) for x in valor]
+
+    if "tf" not in p:
+        return pose(numeros(p["pose"])) if "pose" in p else estado(numeros(p["position"])) if p["position"] else None
+    out = []
+    for hijo, padre, t, valor in p["tf"]:
+        x, t = numeros(valor), int(t)
+        out += [msgs.FrameTransform(t and t + mas, padre, hijo.replace("#", str(i)), msgs.Vector3(*x[:3]), msgs.Quaternion(*x[3:]))
+                for i in range(p.get("fill", 1))]
+    return msgs.FrameTransforms(out)
+
+
 def paquete(m, topic: str, t: int, clock: int = 0, source: int = 7) -> bytes:
     return bytes(wire.encode(m, 0, t, t, topic=topic, source_id=source, clock=clock))
 
@@ -92,6 +110,37 @@ def esperar(que, segundos: float = 5.0) -> bool:
             return True
         time.sleep(0.005)
     return bool(que())
+
+
+class Consola:
+    """Un sys.stderr propio (una consola gráfica): con cada aviso consulta los marcos, desde otro hilo y desde el mismo. Si no le
+    contestan en 5 s, el aviso se dijo con un candado tomado."""
+
+    def __init__(self, consulta):
+        self.consulta, self.dicho, self.atorados, self.dentro = consulta, [], [], threading.local()
+
+    def write(self, texto):
+        self.dicho.append(texto)
+        if texto.strip() and not getattr(self.dentro, "si", False):
+            self.dentro.si = True
+            try:
+                otro = threading.Thread(target=self.desde_otro, daemon=True)
+                otro.start()
+                otro.join(5)
+                if otro.is_alive():
+                    self.atorados.append(texto)                  # y desde el mismo hilo, ya no regresaría
+                else:
+                    self.consulta()
+            finally:
+                self.dentro.si = False
+        return len(texto)
+
+    def desde_otro(self):
+        self.dentro.si = True
+        self.consulta()
+
+    def flush(self):
+        pass
 
 
 class Comparar(unittest.TestCase):
@@ -127,26 +176,13 @@ class TestVectores(Comparar):
 
     def correr(self, caso, tol) -> set:
         dicho, motivos = {}, set()
-        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"])
+        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"],
+                      tf=caso.get("tf", False))
         b.clock = caso["clock"]
         for i, p in enumerate(caso["pasos"]):
             donde = f"{caso['nombre']}, paso {i}: {json.dumps(p, ensure_ascii=False)[:300]}"
-            if "tree" in p:
-                b.set_tree(arbol(p["tree"]))
-            elif "tree_note" in p:
-                b.tree_note = p["tree_note"]
-            elif "note" in p:
-                b.feed(p["topic"]).note = p["note"]
-            elif "wrong_type" in p:
-                b.wrong_type(p["topic"], p["wrong_type"], p.get("source"), int(p.get("now", 0)),
-                             int(p["real"]) if "real" in p else None)
-            elif "sample" in p:
-                valor = [math.nan if x is None else float(x) for x in p.get("pose", p.get("position"))]
-                now = int(p.get("now", p["t"]))
-                for k in range(p.get("repeat", 1)):
-                    mas = k * int(p.get("every", 0))
-                    b.add(p["sample"], int(p["t"]) + mas, p["clock"], p["source"],
-                          pose(valor) if "pose" in p else estado(valor), now + mas, int(p.get("real", now)) + mas)
+            if self.meter(b, p):
+                pass
             elif "on" in p:
                 on = p["on"]
                 lista = fb.Waiting(int(on["max_wait"]), on["queue"],
@@ -166,6 +202,7 @@ class TestVectores(Comparar):
             else:
                 r = self.preguntar(b, **p["lookup"])
                 motivos.add(r.reason)
+                self.assertEqual(r.clock_warning, p.get("clock_warning", ""), donde)
                 if "reason" in p:
                     self.assertEqual((bool(r), r.reason), (False, p["reason"]), f"{donde}\n{r}")
                     self.assertTrue(math.isnan(r.age) and r.transform is None and not r.held, donde)
@@ -176,6 +213,63 @@ class TestVectores(Comparar):
                     self.igual(r, p["translation"], p["rotation"], p["age"], p["held"], donde, tol)
                     self.usos(r, p, donde, tol)
         return motivos
+
+    @staticmethod
+    def meter(b, p) -> bool:
+        """Los pasos que no preguntan nada. False si no es uno de esos."""
+        if "tree" in p:
+            b.set_tree(arbol(p["tree"]))
+        elif "tree_note" in p:
+            b.tree_note = p["tree_note"]
+        elif "note" in p:
+            b.feed(p["topic"]).note = p["note"]
+        elif "wrong_type" in p:
+            b.wrong_type(p["topic"], p["wrong_type"], p.get("source"), int(p.get("now", 0)), int(p["real"]) if "real" in p else None)
+        elif "sample" in p:
+            now = int(p.get("now", p["t"]))
+            for k in range(p.get("repeat", 1)):
+                mas = k * int(p.get("every", 0))
+                b.add(p["sample"], int(p["t"]) + mas, p["clock"], p["source"], mensaje(p, mas), now + mas, int(p.get("real", now)) + mas,
+                      p.get("host", ""), int(p["wall"]) + mas if "wall" in p else None)
+        elif "clocks" in p:
+            b.set_clocks({ip: Reloj(n, None if d is None else int(d), *map(int, mas)) for ip, (n, d, *mas) in p["clocks"].items()},
+                         int(p["real"]))
+        else:
+            return False
+        return True
+
+    def test_quien_recibe_un_aviso_puede_consultar(self):
+        """Cada aviso que existe: se dice sin ningún candado tomado."""
+        data, vistos = json.loads((VECTORS / "marcos_consulta.json").read_text(encoding="utf-8")), set()
+        for caso in data["casos"]:
+            ya, pares = set(), [("nadie", "nada")]
+
+            def consulta():
+                for par in pares:
+                    b.lookup(*par, LATEST)
+                b.topics()
+
+            def di(clave, texto):
+                que = ("relojes",) if clave[0] == "relojes" else ("tf" if clave[0] == "tf" else "un topic", clave[1])
+                vistos.add(que)
+                if que not in ya:
+                    ya.add(que)
+                    consola.write(texto)
+            consola = Consola(consulta)
+            b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=di, recorded=caso["grabacion"], tf=caso.get("tf", False))
+            b.clock = caso["clock"]
+            for p in caso["pasos"]:
+                if not self.meter(b, p) and "lookup" in p:
+                    self.preguntar(b, **p["lookup"])
+                    pares[1:] = [(p["lookup"]["source"], p["lookup"]["target"])]
+                self.assertFalse(b.notices._due, "se quedó sin decir")
+            if feeds := b.feeds():
+                b.unreadable(feeds[-1].topic, "roto")
+                self.assertFalse(b.notices._due, "se quedó sin decir")
+            self.assertEqual(consola.atorados, [], caso["nombre"])
+        de_los_dos = {"BAD_SAMPLE", "OTHER_CLOCK", "OUT_OF_ORDER", "WRONG_TYPE", "callado", "dos", "dueño", "intruso", "reinicio"}
+        self.assertEqual(vistos, {("relojes",)} | {("un topic", x) for x in de_los_dos} | {("tf", x) for x in (
+            de_los_dos - {"WRONG_TYPE"} | {"declarado", "dos padres", "escucho", "lleno", "nombre", "padre", "t-cero"})})
 
     def usos(self, r, p, donde, tol):
         for que in ("apply", "apply_vector"):
@@ -414,6 +508,14 @@ class TestHistorial(unittest.TestCase):
             for i in range(3):
                 b.lookup(f"m{i}", "odom", 0)
             b.set_tree(arbol(tree))
+            for t in (1, 2):                                    # y los marcos de /tf: uno normal, uno que pasa a ser de /frames…
+                b.lookup("tag", "m1", LATEST, t * SEC, t * SEC, t * SEC)
+                b.add("/tf", t * SEC, 0, 1, msgs.FrameTransforms([
+                    msgs.FrameTransform(t * SEC, "m1" if t == 1 else "odom", n, rotation=msgs.Quaternion(w=1.0))
+                    for n in ("tag", "caja", "tag")]), t * SEC, t * SEC)
+            b.set_tree(arbol({"frames": [*tree["frames"], {"name": "caja", "parent": "odom", "kind": 0}]}))
+            b.lookup("tag", "odom", LATEST, 20 * SEC, 20 * SEC, 20 * SEC)       # …y al final, ninguno: ya caducaron
+            b.keep_only({"/t1", "/tf"})
             b.keep_only({"/t1"})
 
         def interrumpe(cual):
@@ -437,7 +539,7 @@ class TestHistorial(unittest.TestCase):
                         raise KeyboardInterrupt
                 return traza
 
-            b, antes = fb.Buffer(), sys.gettrace()
+            b, antes = fb.Buffer(tf=True, say=lambda *_: None), sys.gettrace()
             sys.settrace(traza)
             try:
                 usar(b)
@@ -818,12 +920,12 @@ class TestEnVivo(EnVivo):
                 p = frames_pub.FramesPublisher(arbol(d), say=lambda t: None).start()
                 self.assertTrue(esperar(lambda: self.err.getvalue().count("no uso el marco 'base_link'") == i + 1), malo)
                 self.assertRegex(self.err.getvalue(), "Tampoco lo que cuelga de él: laser, camara, brazo")
-                self.assertEqual(frames.lookup(source="base_link", target="odom", at=LATEST).reason, "UNKNOWN_FRAME")
                 self.assertIn("acabo de empezar" if i == 0 else "/localizacion",
                               frames.lookup(source="odom", target="map", at=LATEST).text)       # lo demás sigue
+                self.assertTrue(esperar(lambda: frames.lookup(source="base_link", target="odom", at=LATEST).reason == "UNKNOWN_FRAME"))
                 p.close()
                 time.sleep(0.4)
-        self.assertEqual(set(abiertos), {"/localizacion"})
+        self.assertEqual(set(abiertos), {"/localizacion", "/tf"})
         with mock.patch.object(frames._buffer, "set_tree", side_effect=AssertionError("no se aplica")):
             grande = msgs.FrameTree(frames=[msgs.Frame(name=f"m{i}") for i in range(2001)])
             self.assertFalse(fr._set_tree(frames._buffer, grande, frames._say_once))
@@ -967,6 +1069,663 @@ while p.poll() is None:
 print(json.dumps(vistos))
 f.close(); node.close(); publica.close()
 """
+
+
+class TestRelojDeOtraComputadora(EnVivo):
+    """RFC 0013 §3.9: la odometría sale de otra computadora (127.0.0.2), y esta es 127.0.0.3 (AGMEN_NET_IP)."""
+
+    def setUp(self):
+        entorno = mock.patch.dict(os.environ, {"AGMEN_NET_IP": "127.0.0.3"})
+        entorno.start()
+        self.addCleanup(entorno.stop)
+        super().setUp()
+        pregunta = mock.patch.object(relojes, "RELOJ_PREGUNTA_S", 0.1)
+        pregunta.start()
+        self.addCleanup(pregunta.stop)
+        self.puente = self.abrir(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.robot = self.abrir(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.robot.bind(("127.0.0.2", 0))
+
+    def red(self, **campos):
+        self.puente.sendto(hp.encode("red", peers="robot@127.0.0.2", modo="real", **campos), self.hub.sock.getsockname())
+
+    def mover(self, adelanto=0):
+        """Una odometría del robot, con su hora."""
+        t = clock.now_ns() + adelanto
+        for e in list(self.hub.endpoints.values()):
+            if e.kind == "sub" and e.topic == "/odom":
+                self.robot.sendto(paquete(msgs.Odometry(pose=pose([1.0, 0, 0, 0, 0, 0, 1])), "/odom", t), e.addr)
+
+    def test_la_diferencia_que_midio_agmen_run(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+
+        def pide(que, source="laser", target="odom", **campos):
+            def listo():
+                self.red(**campos)
+                self.mover()
+                r = frames.lookup(source=source, target=target, at=LATEST)
+                return r and que(r.clock_warning)
+            return esperar(listo, 10)
+
+        self.assertTrue(pide(lambda x: x == ""), self.err.getvalue())
+        self.assertTrue(pide(lambda x: "robot, y su reloj va 30.0 ms adelantado" in x, relojes="robot:30000000:600000:0"),
+                        self.err.getvalue())
+        self.assertTrue(pide(lambda x: x == "", "laser", "base_link"))             # ese camino no usa nada del robot
+        self.assertTrue(pide(lambda x: "va 31.0 ms adelantado" in x, relojes="robot:31000000:600000:0"))
+        self.assertEqual(self.err.getvalue().count("⚠ /odom viene de robot"), 1, self.err.getvalue())
+        self.assertTrue(pide(lambda x: x == "", relojes="robot:2000000:600000:0"))
+
+    def test_sin_medida(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+
+        def listo():
+            self.red(relojes="robot:-:anterior:-")
+            self.mover(2 * SEC)
+            r = frames.lookup(source="laser", target="odom", at=LATEST)
+            return r and "Viene de robot: su reloj va adelantado" in r.clock_warning
+        self.assertTrue(esperar(listo, 10), self.err.getvalue())
+        self.assertRegex(self.err.getvalue(), r"⚠ /odom llega (2\.00|1\.9\d) s antes de la hora que trae")
+
+    def test_en_simulacion_no_se_le_pregunta(self):
+        self.reloj("sim")
+        clock.update(Clock(t=50 * SEC))
+        self.publicar_arbol()
+        _, frames = self.nodo()
+
+        def listo():
+            self.red(relojes="robot:30000000:600000:0")
+            t = clock.now_ns() + 2 * SEC
+            for e in list(self.hub.endpoints.values()):
+                if e.kind == "sub" and e.topic == "/odom":
+                    self.robot.sendto(paquete(msgs.Odometry(pose=pose([1.0, 0, 0, 0, 0, 0, 1])), "/odom", t, wire.CLOCK_SIM), e.addr)
+            self.r = frames.lookup(source="laser", target="odom", at=LATEST)
+            return self.r
+        self.assertTrue(esperar(listo, 10), self.err.getvalue())
+        time.sleep(0.3)
+        self.assertEqual((frames.lookup(source="laser", target="odom", at=LATEST).clock_warning, frames._hub), ("", None))
+
+    def test_muchas_computadoras(self):
+        """La lista llega en varias partes, y se recuerdan 256."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as otro:
+            otro.bind(("127.0.0.1", 0))
+            otro.settimeout(5)
+            hub = relojes.DelHub(otro.getsockname())
+            self.addCleanup(hub.cerrar)
+            hub.preguntar()
+            de = otro.recvfrom(100)[1]
+            for i in range(300):
+                otro.sendto(hp.encode("maq", name=f"m{i}", ip=f"10.0.{i // 256}.{i % 256}", reloj=i, err=3, edad="0.1"), de)
+                hub.leer(1.0)
+            self.assertTrue(esperar(lambda: hub.leer(1.0) or len(hub.relojes(1.0)) == 256))
+            self.assertEqual(hub.relojes(1.0)["10.0.0.255"], Reloj("m255", 255, 3, 900_000_000))
+
+    def test_un_hub_que_ya_no_esta(self):
+        """Preguntarle no detiene a nadie, y lo que dijo caduca."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as otro:
+            otro.bind(("127.0.0.1", 0))
+            hub = relojes.DelHub(otro.getsockname())
+            hub.preguntar()
+            otro.settimeout(5)
+            de = otro.recvfrom(100)
+            self.assertEqual(de[0], hp.encode("query"))
+            lineas = [hp.line("parte", i=1, de=1, n=1), hp.line("maq", name="robot", ip="10.0.0.2", reloj=5, err=3, edad="4.0"),
+                      hp.line("maq", name="otra", ip="10.0.0.3", sin="vieja", edad="12.3"), hp.line("maq", name="lejos", sin="vieja"),
+                      "agmen-hub/1 maq name=%ZZ ip=10.0.0.4", hp.line("maq", name="mala", ip="10.0.0.5", reloj="x", err=3)]
+            otro.sendto("\n".join(lineas).encode(), de[1])
+            self.assertTrue(esperar(lambda: hub.leer(100.0) or hub.relojes(100.0)))
+        self.assertEqual(len(hub.relojes(100.0)), 3)
+        hub.preguntar()                                      # nadie en ese puerto: el sistema lo dice en la siguiente lectura
+        time.sleep(0.05)
+        hub.leer(106.0)
+        self.assertEqual(hub.relojes(110.0), {"10.0.0.2": Reloj("robot", 5, 3, 96 * SEC), "10.0.0.3": Reloj("otra"),
+                                              "10.0.0.5": Reloj("mala")})
+        self.assertEqual(hub.relojes(110.1), {})
+        hub.cerrar()
+
+    def test_cuando_deja_de_valer(self):
+        """Lo que caduca es que agmen run ya no mida, no la edad de la medición que eligió."""
+        antes = Reloj("robot", 5, 3, 91 * SEC), 100.0
+
+        def dice(antes=antes, **campos):
+            return relojes.DelHub._reloj("go2", relojes.leer_maq({k: str(v) for k, v in campos.items()}), antes, 104.0)
+        self.assertEqual(dice(reloj=7, err=3, edad="9.9"), Reloj("go2", 7, 3, 94_100_000_000))
+        self.assertEqual(dice(reloj=7, err=3), Reloj("go2", 7, 3))                 # no dijo cuándo: no se inventa
+        self.assertEqual(dice(sin="vieja", edad="13.0"), Reloj("go2", 5, 3, 91 * SEC))
+        for campos in ({"edad": "13.1"}, {}, {"edad": "11.0", "antes": None}):
+            self.assertEqual(dice(sin="vieja", **campos), Reloj("go2"), campos)
+        self.assertEqual(dice(sin="sin_conexion", edad="4.0"), Reloj("go2"))
+
+    def test_dentro_de_on(self):
+        """Los tiempos de verdad: se pregunta cada 4 s. El robot pone mal el t_data, y eso se afirma en cuanto se midió."""
+        self.enterContext(mock.patch.object(relojes, "RELOJ_PREGUNTA_S", 4.0))
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        vistos, laser = [], self.abrir(agmen.Publisher(LaserScan, "/laser"))
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append(r.clock_warning), target="odom")
+
+        def datos():
+            fin = time.monotonic() + 12
+            while time.monotonic() < fin and not (vistos and "sí coincide" in vistos[-1]):
+                self.red(relojes="robot:0:600000:1000")
+                self.mover(50_000_000)
+                t = clock.now_ns()
+                laser.publish(LaserScan(timestamp=t), t_data=t)
+                time.sleep(0.02)
+        self.correr(node, datos)
+        causas = [("sí coincide" in x, "Viene de " in x) for x in vistos if x]
+        self.assertGreater(causas.count((False, True)), 20, self.err.getvalue())
+        self.assertEqual((causas[-1], len(set(causas))), ((True, False), 2), self.err.getvalue())
+        self.assertEqual(self.err.getvalue().count("⚠ /odom llega"), 1, self.err.getvalue())    # el otro toca a los 30 s
+
+
+class TestLosTiemposDeVerdad(Comparar):
+    """Medidor, hub, DelHub y Buffer de verdad, con el reloj de la prueba: un ping y un `red` cada 2 s, una pregunta al hub cada 4,
+    la red de 0.6 a 6 ms, y las muestras a 10 Hz. Así la medida elegida llega con cualquier edad, de 0 a 10 s."""
+
+    def corre(self, reloj_de, nodo_de=lambda s: 0, dura=300, semilla=1, mide=lambda s: True, tarda=(0.3, 3)):
+        """`reloj_de(s)`, `nodo_de(s)`: a los `s` segundos, cuánto va adelantado el reloj del robot, y cuánto le suma su nodo (ms).
+        `tarda`: lo que tarda un mensaje, entre estos dos (ms).
+        → ([(s, clock_warning)], lo que salió en la consola)"""
+        ahora, azar = 1000.0, random.Random(semilla)
+        reloj = mock.Mock(wraps=time, monotonic=lambda: ahora)
+        self.enterContext(mock.patch.object(hubmod, "time", reloj))
+        hora = [0]
+        medidor = relojes.Medidor(hora=lambda: hora[0], mono=lambda: ahora, res=0)
+        hub = hubmod.Hub("127.0.0.1:0", log=lambda t: None)
+        self.addCleanup(hub.sock.close)
+        aqui = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(aqui.close)
+        aqui.bind(("127.0.0.1", 0))
+        aqui.settimeout(5)
+        pregunta = relojes.DelHub(aqui.getsockname())
+        self.addCleanup(pregunta.cerrar)
+        dicho, vistos = [], []
+        b = fb.Buffer(say=lambda clave, texto: dicho.append(texto))
+        b.set_tree(arbol(ROBOT))
+        b.lookup("laser", "odom", 0)
+        fase = azar.randrange(20)
+        for paso in range(dura * 10):
+            s = paso / 10
+            ahora, pared = 1000.0 + s, 1_790_000_000 * SEC + paso * SEC // 10
+            if paso % 20 == 0 and mide(s):
+                ida, vuelta = (round(azar.uniform(tarda[0] * 1e6, tarda[1] * 1e6)) for _ in range(2))
+                hora[0] = pared
+                medidor.ping(None, float(paso))
+                hora[0] = pared + ida + vuelta
+                rx = pared + ida + reloj_de(s) * 1_000_000
+                medidor.pong(None, {"t": float(paso), "reloj": {"rx": rx, "tx": rx}})
+            if paso % 20 == fase:
+                red = hp.encode("red", peers="robot@10.0.0.2", modo="real", relojes=relojes.formato_red([("robot", medidor.estado())]))
+                hub.handle(red, ("127.0.0.1", 9), ahora)
+            if paso % round(relojes.RELOJ_PREGUNTA_S * 10) == 0:
+                pregunta.preguntar()
+                aqui.sendto(hub.state_text().encode(), aqui.recvfrom(100)[1])
+                self.assertTrue(select.select([pregunta], [], [], 5)[0])
+            pregunta.leer(ahora)
+            real = round(ahora * SEC)
+            t = pared + (reloj_de(s) + nodo_de(s)) * 1_000_000
+            b.add("/odom", t, wire.CLOCK_REAL, 1, pose([1.0, 0, 0, 0, 0, 0, 1]), real, real, "10.0.0.2", pared)
+            b.set_clocks(pregunta.relojes(ahora), real)
+            vistos.append((s, b.lookup("laser", "odom", LATEST).clock_warning))
+        return vistos, dicho
+
+    def test_no_aparece_y_desaparece(self):
+        for ms in (-30, 30, -11):
+            for semilla in range(4):
+                with self.subTest(ms=ms, semilla=semilla):
+                    vistos, dicho = self.corre(lambda s, ms=ms: ms, semilla=semilla)
+                    self.assertEqual([s for s, aviso in vistos if s > 8 and not aviso], [])
+                    self.assertEqual({x for _, x in vistos if "sí coincide" in x}, set())
+                    self.assertLessEqual(len(dicho), 1 if ms < 0 else 2, dicho)
+                    self.assertIn("y su reloj va", dicho[-1])
+
+    def test_el_reloj_salta(self):
+        for ms in (50, 15):
+            for semilla in range(4):
+                with self.subTest(ms=ms, semilla=semilla):
+                    vistos, dicho = self.corre(lambda s, ms=ms: ms if 40 <= s < 80 else 0, dura=120, semilla=semilla)
+                    self.assertEqual([x for _, x in vistos if "sí coincide" in x], [])
+                    self.assertEqual([s for s, x in vistos if (41 <= s < 80) and not x], [])
+                    self.assertEqual([s for s, x in vistos if (s < 40 or s > 80 + 20) and x], [])
+                    self.assertIn("su reloj va adelantado, el de aquí va atrasado, o su nodo", dicho[0])
+                    self.assertEqual((len(dicho), "y su reloj va" in dicho[1]), (2, True), dicho)
+
+    def test_es_el_nodo(self):
+        for semilla in range(4):
+            with self.subTest(semilla=semilla):
+                vistos, dicho = self.corre(lambda s: 0, lambda s: 50 if 40 <= s < 80 else 0, dura=120, semilla=semilla)
+                self.assertEqual([s for s, x in vistos if 40 <= s < 80 and not x], [])
+                cuando = [s for s, x in vistos if "su reloj sí coincide" in x]
+                self.assertTrue(40.5 < cuando[0] < 57, cuando[0])      # 10 s de la ventana, 2 del `red` y 4 de la pregunta
+                self.assertEqual([s for s, x in vistos if cuando[0] <= s < 80 and "su reloj sí coincide" not in x], [])
+                self.assertEqual([("o su nodo" in x, "sí coincide" in x) for x in dicho], [(True, False), (False, True)])
+
+    def test_la_red_lenta(self):
+        """Un robot por WiFi: casi ninguna medida baja de ±10 ms. Ni se calla con el reloj mal, ni inventa con el reloj bien."""
+        for red in ((2, 30), (5, 40)):
+            for ms, avisos in ((-30, 1), (30, 2), (0, 0)):
+                for semilla in range(4):
+                    with self.subTest(red=red, ms=ms, semilla=semilla):
+                        vistos, dicho = self.corre(lambda s, ms=ms: ms, semilla=semilla, tarda=red)
+                        self.assertEqual([s for s, x in vistos if s > 20 and ("y su reloj va" in x) != (ms != 0)], [])
+                        self.assertEqual({x for _, x in vistos if x and ms == 0}, set())
+                        self.assertEqual(len(dicho), avisos, dicho)
+
+    def test_avisos_con_medida(self):
+        """El reloj en el puro límite, y un nodo que falla a ratos: a lo más un aviso cada 30 s."""
+        for reloj, nodo in ((lambda s: -10, lambda s: 0), (lambda s: 0, lambda s: 50 if s % 25 < 5 else 0),
+                            (lambda s: -30 if s % 60 < 30 else 40, lambda s: 0)):
+            for semilla in range(3):
+                _, dicho = self.corre(reloj, nodo, semilla=semilla)
+                self.assertTrue(1 <= len(dicho) <= 10, (len(dicho), dicho))
+
+    def test_ya_no_se_mide(self):
+        """agmen run deja de medir a los 100 s: se dice hasta que se sabe, y no más."""
+        vistos, _ = self.corre(lambda s: -30, dura=140, mide=lambda s: s <= 100)
+        ultimo = max(s for s, x in vistos if x)
+        self.assertTrue(110 <= ultimo <= 118, ultimo)
+
+
+class TestHoraEnElFuturo(EnVivo):
+    """Todo en una computadora, sin modo red: nadie mide nada."""
+
+    def mover(self, topic, adelanto):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        odom = self.abrir(agmen.Publisher(msgs.Odometry, topic))
+
+        def listo():
+            odom.publish(msgs.Odometry(pose=pose([1.0, 0, 0, 0, 0, 0, 1])), t_data=clock.now_ns() + adelanto)
+            self.r = frames.lookup(source="laser", target="odom", at=LATEST)
+            return self.r
+        self.assertTrue(esperar(listo, 10), self.err.getvalue())
+        for _ in range(20):
+            listo()
+            time.sleep(0.01)
+        self.assertIsNone(frames._hub)                       # no hay nada que preguntarle
+        return self.r.clock_warning
+
+    def test_dos_segundos(self):
+        self.assertIn("Lo publica un nodo de esta computadora", self.mover("/odom", 2 * SEC))
+        self.assertEqual(self.err.getvalue().count("⚠ /odom llega"), 1, self.err.getvalue())
+
+    def test_a_tiempo(self):
+        self.assertEqual((self.mover("/odom", 0), self.err.getvalue().count("⚠")), ("", 0))
+
+    def test_en_simulacion_no_se_compara(self):
+        self.reloj("sim")
+        clock.update(Clock(t=50 * SEC, speed=0.1))      # cámara lenta: los datos pueden ir por delante
+        self.assertEqual((self.mover("/odom", 2 * SEC), self.err.getvalue().count("⚠")), ("", 0))
+
+
+def girado(x, y, z, yaw):
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s_, 0, x], [s_, c, 0, y], [0, 0, 1, z], [0, 0, 0, 1.0]])
+
+
+def en_tf(hijo, padre, m, t) -> msgs.FrameTransform:
+    p = pose([*m[:3, 3], *_G.cuaternion(m[:3, :3])])
+    return msgs.FrameTransform(t, padre, hijo, p.position, p.orientation)
+
+
+class TestTf(EnVivo):
+    """Los marcos que no están en /frames y llegan por /tf (RFC 0013 §5.5)."""
+
+    def tf(self):
+        return self.abrir(agmen.Publisher(msgs.FrameTransforms, "/tf"))
+
+    @unittest.skipIf(np is None, "necesita NumPy")
+    def test_el_detector_de_etiquetas(self):
+        """Lo típico: una cámara montada en el robot, que avanza y gira, y un detector a 10 Hz que tarda 60 ms en encontrar una
+        etiqueta que no se mueve. A la mitad se reinicia el detector. La etiqueta siempre sale donde está."""
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        odom, tf, laser = self.abrir(agmen.Publisher(msgs.Odometry, "/odom")), self.tf(), self.abrir(agmen.Publisher(LaserScan, "/laser"))
+        etiqueta, camara, t0 = girado(3, 1, 0.8, 0.4), girado(0, 0, 0.5, 0), clock.now_ns()
+        vistos, sueltas, mandados = [], [], []
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append((s.message.timestamp, r)), target="tag")
+
+        def robot(t):
+            s_ = (t - t0) / 1e9
+            return girado(0.8 * s_, 0.3 * s_, 0, 1.5 * s_)
+
+        def datos():
+            nonlocal tf
+            cola, ahora = [], t0
+            for k in range(300):                             # 6 s, a 50 Hz
+                ahora = t0 + k * 20_000_000
+                time.sleep(max(0, (ahora - clock.now_ns()) / 1e9))
+                m = robot(ahora)
+                odom.publish(msgs.Odometry(pose=pose([*m[:3, 3], *_G.cuaternion(m[:3, :3])])), t_data=ahora)
+                if k % 5 == 0 and not 150 <= k < 170:        # de 3.0 a 3.4 s está apagado
+                    cola.append((k + 3, en_tf("tag", "camara", np.linalg.inv(m @ camara) @ etiqueta, ahora)))
+                if k == 170:
+                    tf.close()
+                    tf = self.tf()                           # otro proceso: otra fuente
+                    self.assertTrue(esperar(lambda: tf.subscribers))
+                while cola and cola[0][0] <= k:
+                    x = cola.pop(0)[1]
+                    tf.publish(msgs.FrameTransforms([x]), t_data=ahora)
+                    laser.publish(LaserScan(timestamp=x.timestamp), t_data=ahora)
+                    mandados.append(x.timestamp)
+                sueltas.append((k, frames.lookup(source="tag", target="odom", at=LATEST)))
+        self.correr(node, datos)
+
+        def cerca(r, que):
+            lejos = np.linalg.norm(r.apply((0.0, 0.0, 0.0)) - etiqueta[:3, 3])
+            self.assertLess(lejos, 0.01, que)
+        for k, r in sueltas:
+            if r:
+                cerca(r, k)
+        contestan = [k for k, r in sueltas if r]
+        for k, r in sueltas:
+            if r.reason == "TOO_OLD":                        # al empezar: la primera etiqueta es de antes que el primer /odom que oí
+                self.assertTrue(k < contestan[0] and "/odom" in r.text and "Al empezar es normal" in r.text, (k, r))
+            elif not r:
+                self.assertIn(r.reason, ("NO_TREE", "NO_DATA"), (k, r))
+        self.assertLess(contestan[0], 50)
+        self.assertEqual([k for k in range(contestan[0], 300) if k not in contestan and not 150 <= k < 260], [])
+        self.assertIn(299, contestan)
+        inversa = np.linalg.inv(etiqueta)
+        for t, r in vistos:                                  # el láser, visto desde la etiqueta, en el instante de la detección
+            debe = inversa @ robot(t) @ girado(0.1, 0, 0.2, 0)
+            np.testing.assert_allclose(r.apply((0.0, 0.0, 0.0)), debe[:3, 3], atol=0.01)
+        self.assertGreater(len(vistos), len(mandados) - 20)
+        s_ = {x.topic: x for x in frames.topics()}["/tf"]
+        self.assertEqual((s_.frames, s_.used + s_.discarded.get("OTHER_SOURCE", 0)), (["tag"], s_.received))
+        self.assertEqual(self.err.getvalue().count("Desde ahora escucho también /tf"), 1, self.err.getvalue())
+
+    def test_quien_no_lo_pide_no_lo_escucha(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="laser", target="map", at=LATEST).reason == "NO_DATA"))
+        time.sleep(0.5)
+        self.assertEqual((self.escuchado() - {"/frames", "/clock"}, {t.topic for t in frames.topics()}),
+                         ({"/odom", "/localizacion"},) * 2)
+        r = frames.lookup(source="lasr", target="map", at=LATEST)
+        self.assertEqual((r.reason, "¿Quisiste decir 'laser'?" in r.text), ("NO_DATA", True), r.text)
+        t0 = time.monotonic()
+        self.assertTrue(esperar(lambda: "/tf" in self.escuchado()))
+        self.assertTrue(esperar(lambda: frames.lookup(source="lasr", target="map", at=LATEST).reason == "UNKNOWN_FRAME"))
+        self.assertTrue(1.0 < time.monotonic() - t0 < 3.5)
+
+    def test_lo_que_no_sirve(self):
+        """Un mensaje de más de 1 MiB se cuenta, se dice, y lo demás sigue."""
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=LATEST).reason == "NO_DATA"))
+        tf = self.tf()
+        self.assertTrue(esperar(lambda: tf.subscribers))
+        t = clock.now_ns()
+        muchos = msgs.FrameTransforms([msgs.FrameTransform(t, "odom", f"m{i}", rotation=msgs.Quaternion(w=1.0)) for i in range(14_000)])
+        self.assertGreater(len(muchos.encode_payload()), 1 << 20)
+        tf.publish(muchos, t_data=t)
+        self.assertTrue(esperar(lambda: "y el máximo es 1048576" in self.err.getvalue()), self.err.getvalue())
+        tf.publish(msgs.FrameTransforms([msgs.FrameTransform(t, "odom", "tag", rotation=msgs.Quaternion(w=1.0))]), t_data=t)
+        self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=t)))
+        s_ = frames.topics()[-1]
+        self.assertEqual((s_.topic, s_.frames, s_.used, s_.discarded), ("/tf", ["tag"], 1, {"BAD_SAMPLE": 1}))
+
+    def test_no_se_puede_escuchar(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        crudo = pubsub.RawSubscriber
+
+        def falla(topic):
+            if topic == "/tf":
+                raise OSError("el puerto está ocupado")
+            return crudo(topic)
+        with mock.patch.object(fr, "RawSubscriber", falla):
+            self.assertTrue(esperar(lambda: "el puerto está ocupado" in frames.lookup(source="tag", target="odom", at=LATEST).text))
+        self.assertIn("no puedo escuchar /tf, por donde podría llegar", frames.lookup(source="tag", target="odom", at=LATEST).text)
+        self.assertIn("⚠ no puedo escuchar /tf: el puerto está ocupado", self.err.getvalue())
+
+
+class TestQuienRecibeLosAvisos(EnVivo):
+    """sys.stderr puede ser del programa (una consola gráfica, un registro), y consultar los marcos con cada aviso, o hacer esperar
+    a otro hilo que los consulta. Con un candado tomado se quedaría así para siempre."""
+
+    def consola(self, consulta) -> Consola:
+        c = Consola(consulta)
+        err = contextlib.redirect_stderr(c)
+        err.__enter__()
+        self.addCleanup(lambda: err.__exit__(None, None, None))
+        return c
+
+    def test_en_vivo(self):
+        pub = self.abrir(agmen.Publisher(msgs.FrameTree, "/frames"))
+        odom, laser, tf = (self.abrir(agmen.Publisher(c, t)) for c, t in ((msgs.Odometry, "/odom"), (LaserScan, "/laser"),
+                                                                          (msgs.FrameTransforms, "/tf")))
+        crudo = pubsub.RawSubscriber
+
+        def ocupado(topic):
+            if topic == "/localizacion":
+                raise OSError("el puerto está ocupado")
+            return crudo(topic)
+        sin_uno = mock.patch.object(fr, "RawSubscriber", ocupado)
+        sin_uno.start()
+        self.addCleanup(sin_uno.stop)
+        node, frames = self.nodo()
+
+        def consulta():
+            for a, b in (("tag", "odom"), ("nadie", "map"), ("laser", "odom")):
+                frames.lookup(source=a, target=b, at=LATEST)
+            frames.lookup(source="tag", source_time=1, target="laser", target_time=2, fixed="odom")
+            frames.topics(), frames.subscriptions()
+        consola, llegaron = self.consola(consulta), []
+        frames.on(LaserScan, "/laser", lambda s, r: llegaron.append(r), target="odom", max_wait=0.05)
+
+        def dicen(que, mientras=lambda: None):
+            def ya():
+                mientras()
+                return any(que in x for x in consola.dicho) or consola.atorados
+            self.assertTrue(esperar(ya, 15), f"{que}: {consola.dicho}")
+            self.assertEqual(consola.atorados, [])
+
+        def mover(q=1.0, **kw):
+            t = clock.now_ns()
+            odom.publish(msgs.Odometry(pose=msgs.Pose(orientation=msgs.Quaternion(w=q))), t_data=t)
+            tf.publish(msgs.FrameTransforms([msgs.FrameTransform(t, "odom", "tag", rotation=msgs.Quaternion(w=q))]), t_data=t)
+            laser.publish(LaserScan(timestamp=t, **kw), t_data=t)
+
+        def pasos():
+            malo = arbol(ROBOT)
+            malo.frames[1].parent = "no está"
+            dicen("no uso el marco 'odom'", lambda: pub.publish(malo))
+            dicen("no puedo escuchar /localizacion, de donde sale odom: el puerto está ocupado",
+                  lambda: (pub.publish(arbol(ROBOT)), frames.lookup(source="laser", target="map", at=LATEST)))
+            dicen("Desde ahora escucho también /tf")
+            self.assertTrue(esperar(lambda: mover() or frames.lookup(source="tag", target="odom", at=LATEST)))
+            dicen("tag en /tf trae una pose que no sirve", lambda: mover(q=0.0))
+            dicen("/odom trae una pose que no sirve")
+            dicen("dice frame_id = 'otro'", lambda: mover(frame_id="otro"))
+            dicen("UNKNOWN_FRAME", lambda: mover(frame_id="otro"))
+            dicen("su timestamp y su t_data difieren", lambda: laser.publish(LaserScan(timestamp=1), t_data=clock.now_ns()))
+            dicen("TOO_OLD")
+            with mock.patch.object(fr.Frames, "_serve", side_effect=[ValueError("se rompió"), *[None] * 10**4]):
+                dicen("se rompió. Lo sigo intentando")
+            n = len(llegaron)
+            self.assertTrue(esperar(lambda: mover() or len(llegaron) > n + 3), "los marcos ya no llegan")
+        self.correr(node, pasos, 60)
+
+    def test_una_consola_que_falla(self):
+        """El robot no se queda sin marcos porque su consola falle, y el aviso sale por la del sistema."""
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="laser", target="map", at=LATEST).reason == "NO_DATA"))
+        rota, sistema = mock.Mock(), io.StringIO()
+        rota.write.side_effect = RuntimeError("la ventana ya se cerró")
+        tf = self.abrir(agmen.Publisher(msgs.FrameTransforms, "/tf"))
+        with contextlib.redirect_stderr(rota), mock.patch.object(sys, "__stderr__", sistema):
+            self.assertEqual(frames.lookup(source="tag", target="odom", at=LATEST).reason, "NO_DATA")
+            self.assertTrue(esperar(lambda: tf.subscribers))
+            for q in (0.0, 1.0):
+                t = clock.now_ns()
+                tf.publish(msgs.FrameTransforms([msgs.FrameTransform(t, "odom", "tag", rotation=msgs.Quaternion(w=q))]), t_data=t)
+            self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=LATEST)))
+        dicho = sistema.getvalue().splitlines()
+        self.assertEqual(len(dicho), 2, dicho)
+        self.assertIn("Desde ahora escucho también /tf", dicho[0])
+        self.assertIn("tag en /tf trae una pose que no sirve", dicho[1])
+        self.assertTrue(all(x.endswith("(sys.stderr falló: RuntimeError('la ventana ya se cerró'))") for x in dicho), dicho)
+
+        def falla(clave, _):                                         # y si falla el say de un Buffer, los demás avisos siguen
+            pasaron.append(clave)
+            if clave == 0:
+                raise ValueError
+        pasaron, avisos = [], fb.Notices(falla)
+        for i in range(3):
+            avisos.add(i, "")
+        with self.assertRaises(ValueError):
+            avisos.send()
+        avisos.send()
+        self.assertEqual(pasaron, [0, 1, 2])
+
+    def en_cola(self, write):
+        """Un nodo que acaba de recibir en /tf tres poses que no sirven, con una consola que hace `write` con cada aviso."""
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=LATEST).reason == "NO_DATA"))
+        tf = self.abrir(agmen.Publisher(msgs.FrameTransforms, "/tf"))
+        self.assertTrue(esperar(lambda: tf.subscribers))
+        dichos, faltaban, empezo = [], [], threading.Event()
+
+        def escribe(texto):
+            if "no sirve" in texto:
+                dichos.append(texto)
+                faltaban.append(len(frames._buffer.notices._due))
+                empezo.set()
+                write(frames)
+            return len(texto)
+        err = contextlib.redirect_stderr(mock.Mock(write=escribe))
+        err.__enter__()
+        self.addCleanup(lambda: err.__exit__(None, None, None))
+        t = clock.now_ns()
+        tf.publish(msgs.FrameTransforms([msgs.FrameTransform(t, "odom", n, rotation=msgs.Quaternion(w=0.0)) for n in "abc"]), t_data=t)
+        self.assertTrue(empezo.wait(5))
+        self.assertEqual(faltaban, [2])
+        return node, frames, dichos
+
+    def test_cerrar_con_la_consola_tapada(self):
+        """Un tubo lleno que nadie lee: close() no espera más de 3 s, y lo que faltaba decir se tira."""
+        for cual in ("frames", "node"):
+            with self.subTest(cual):
+                destapa = threading.Event()
+                self.addCleanup(destapa.set)
+                node, frames, dichos = self.en_cola(lambda _: destapa.wait(60))
+                cierra, t0 = threading.Thread(target=(frames if cual == "frames" else node).close, daemon=True), time.monotonic()
+                cierra.start()
+                cierra.join(20)
+                self.assertFalse(cierra.is_alive(), "close() espera a la consola")
+                self.assertLess(time.monotonic() - t0, 4.5)
+                destapa.set()
+                frames._thread.join(5)
+                self.assertFalse(frames._thread.is_alive())
+                self.assertEqual(len(dichos), 1, dichos)
+
+    def test_cerrar_con_una_consola_lenta(self):
+        """El aviso que ya se estaba diciendo termina; los demás no empiezan."""
+        _, frames, dichos = self.en_cola(lambda _: time.sleep(0.4))
+        frames.close()
+        self.assertFalse(frames._thread.is_alive())
+        self.assertEqual(len(dichos), 1, dichos)
+
+    def test_cerrar_desde_el_aviso(self):
+        _, frames, dichos = self.en_cola(lambda f: f.close())
+        frames._thread.join(5)
+        self.assertFalse(frames._thread.is_alive())
+        self.assertEqual(len(dichos), 1, dichos)
+
+    def test_ctrl_c_no_pierde_avisos(self):
+        """Un Ctrl+C en cualquier paso de estas funciones: el aviso sale entonces, o en lo que sigue. (Python lo atiende al volver de
+        una llamada, al entrar a una función y en cada vuelta de un ciclo.) Aquí ninguno sale dos veces, pero uno que caiga adentro de
+        print(), ya escrito el renglón y sin anotarse, sí lo repite: es mejor que perderlo."""
+        dichos, pasos, donde = [], 0, {}
+        for f_ in (fb.Notices.send, fb.Notices.add, fb.Buffer._plan_named, Frames._say_once):
+            ins = list(dis.get_instructions(f_))
+            donde[f_.__code__] = {y.offset for x, y in zip(ins, ins[1:]) if x.opname.startswith(("CALL", "RESUME"))} | \
+                {x.offset for x in ins if x.opname.startswith("JUMP_BACKWARD")}
+
+        def usar(f, b):
+            f.dicho, f.consola = [], mock.Mock()
+            f.consola.write.side_effect = lambda s: f.dicho.append(s) if s else None
+            with contextlib.redirect_stderr(f.consola):
+                b.lookup("tag", "m0", LATEST, SEC, SEC, SEC)
+                for q in (0.0, 1.0):
+                    b.add("/tf", SEC, 0, 1, msgs.FrameTransforms([msgs.FrameTransform(SEC, "m0", "tag", rotation=msgs.Quaternion(w=q))]))
+
+        def nuevo():
+            f = Frames.__new__(Frames)
+            f._setup("nodo")
+            b = fb.Buffer(tf=True, say=f._say_once)
+            b.set_tree(arbol({"frames": [{"name": "m0", "kind": 0}]}))
+            return f, b
+
+        def interrumpe(cual) -> bool:
+            van = 0
+
+            def traza(marco, evento, _):
+                nonlocal van
+                if marco.f_code.co_filename != fb.__file__ and marco.f_code not in donde:
+                    return None
+                nuevo_ = not marco.f_trace_opcodes
+                marco.f_trace_opcodes = True                         # en cada evento: Python 3.13 lo olvida
+                if nuevo_ and sys.version_info[:2] == (3, 12):       # no le hace caso hasta el siguiente settrace
+                    sys.settrace(traza)
+                if evento == "opcode" and marco.f_lasti in donde.get(marco.f_code, ()):
+                    van += 1
+                    if van == cual:
+                        raise KeyboardInterrupt
+                return traza
+            f, b = nuevo()
+            antes = sys.gettrace()
+            sys.settrace(traza)
+            try:
+                usar(f, b)
+                return False
+            except KeyboardInterrupt:
+                return True
+            finally:
+                sys.settrace(antes)
+                self.assertFalse(b._lock.locked())
+                antes_ = f.dicho
+                usar(f, b)
+                with contextlib.redirect_stderr(f.consola):
+                    b.notices.send()                                 # el que sigue
+                dichos.append(sorted(antes_ + f.dicho))
+
+        while interrumpe(pasos + 1):
+            pasos += 1
+        self.assertGreater(pasos, 30)
+        self.assertEqual(len(dichos[-1]), 2, dichos[-1])             # sin interrumpir
+        for i, x in enumerate(dichos):
+            self.assertEqual(x, dichos[-1], i)
+
+    def test_los_nombres_parecidos(self):
+        """Con 2000 marcos en /tf, buscar el parecido tarda unos 40 ms: sin el candado, y una vez mientras sean los mismos."""
+        b = fb.Buffer(tf=True)
+        b.set_tree(arbol({"frames": [{"name": "odom", "kind": 0}]}))
+
+        def llegan(*nombres):
+            b.add("/tf", SEC, 0, 1, msgs.FrameTransforms([msgs.FrameTransform(SEC, "odom", n, rotation=msgs.Quaternion(w=1.0)) for n in nombres]))
+        b.lookup("tag", "odom", LATEST)
+        b.feed("/tf").note = "silent"
+        llegan(*(f"caja_{i}" for i in range(1999)))
+        tomado, busca = [], fm.similar
+
+        def buscar(*a):
+            tomado.append(b._lock.locked())
+            return busca(*a)
+        with mock.patch.object(fm, "similar", buscar):
+            for _ in range(20):
+                self.assertNotIn("Quisiste", b.lookup("tag", "odom", LATEST).text)
+            self.assertEqual(tomado, [False])
+            llegan("tagg")                                           # aparece otro: se busca otra vez
+            for _ in range(3):
+                self.assertIn("¿Quisiste decir 'tagg'?", b.lookup("tag", "odom", LATEST).text)
+            self.assertEqual(tomado, [False] * 2)
 
 
 class TestReinicioDelSimulador(EnVivo):
@@ -1423,6 +2182,97 @@ class TestGrabacion(EnVivo):
             b = f.read(1)
             f.seek(-1, os.SEEK_CUR)
             f.write(bytes([b[0] ^ 0xFF]))
+
+    @staticmethod
+    def con_tf(eventos, marcos, desde=0, topic="/tf"):
+        """`eventos`, y después de cada /odom una etiqueta: `marcos(k)` → (hijo, padre, x)."""
+        out, k = [], desde
+        for e in eventos:
+            out.append(e)
+            if e[0] == "/odom" and (que := marcos(k)):
+                hijo, padre, x = que
+                m = msgs.FrameTransform(e[1], padre, hijo, msgs.Vector3(x, 0.0, 0.0), msgs.Quaternion(w=1.0))
+                out.append((topic, e[1], msgs.FrameTransforms([m]), 1))
+            k += e[0] == "/odom"
+        return out
+
+    def test_tf(self):
+        q = dict(source="tag", target="odom")
+        g = self.abrir_grabacion(self.con_tf(self.corrida(), lambda k: ("tag", "base_link", 0.5) if k % 2 == 0 else None))
+        self.assertAlmostEqual(g.lookup(**q, at=SEC).transform.translation.x, 5.5)
+        self.assertAlmostEqual(g.lookup(**q, at=LATEST).transform.translation.x, 18.5)       # a la hora de la última etiqueta
+        self.assertEqual(g.lookup(**q, at=19 * SEC // 5).reason, "NOT_YET")
+        self.assertEqual(g.lookup(source="otra", target="odom", at=SEC).reason, "UNKNOWN_FRAME")
+        # (/localizacion mueve al otro marco: se escucha desde que se pregunta, por si hace falta)
+        self.assertEqual([(t.topic, t.frames, t.used) for t in g.topics()],
+                         [("/localizacion", ["odom"], 20), ("/odom", ["base_link"], 20), ("/tf", ["tag"], 10)])
+        self.assertEqual(self.err.getvalue().count("⚠"), 1, self.err.getvalue())             # solo que la primera trae timestamp = 0
+        g = self.abrir_grabacion(self.corrida())
+        r = g.lookup(**q, at=SEC)
+        self.assertEqual((r.reason, "la grabación no trae /tf" in r.text), ("UNKNOWN_FRAME", True), r.text)
+        # Cambia de padre: vale el último, y lo de antes ya no se sabe
+        g = self.abrir_grabacion(self.con_tf(self.corrida(), lambda k: ("tag", "base_link", 0.5) if k < 10 else ("tag", "laser", 0.5)))
+        self.assertAlmostEqual(g.lookup(**q, at=3 * SEC).transform.translation.x, 15.6)
+        r = g.lookup(**q, at=SEC)
+        self.assertEqual((r.reason, "antes, de 'base_link'" in r.text), ("TOO_OLD", True), r.text)
+        self.assertIn("en la grabación, tag en /tf cambia de padre", self.err.getvalue())
+
+    def test_tf_en_cada_tramo(self):
+        """Las etiquetas de un tramo no se ven en el otro, y /tf no abre ni cierra tramos."""
+        eventos = self.con_tf(self.corrida(), lambda k: ("tag", "base_link", 0.25)) + self.con_tf(
+            self.corrida(15, 50), lambda k: ("tag", "base_link", 0.75) if k != 3 else ("nueva", "base_link", 0.0))
+        rec = self.abrir(agmen.Recording(self.grabar(eventos)))
+        for segment, x0, dx, n in ((1, 0, 0.25, 20), (2, 50, 0.75, 14)):
+            g = Frames.from_recording(rec, segment)
+            for k in (0, 1, 5, 14):
+                self.assertAlmostEqual(g.lookup(source="tag", target="odom", at=k * SEC // 5).transform.translation.x, x0 + k + dx)
+            self.assertEqual({t.topic: t for t in g.topics()}["/tf"].received, n + (segment == 2))
+            r = g.lookup(source="nueva", target="odom", at=3 * SEC // 5)
+            self.assertEqual((r.reason, bool(r)), ("UNKNOWN_FRAME", False) if segment == 1 else ("", True))
+
+    def test_tf_cerca_de_un_reinicio(self):
+        """No todos vuelven a empezar a la vez: cerca del cambio, cada etiqueta es del tramo del que su hora queda más cerca."""
+        def una(nombre, t):
+            return ("/tf", t, msgs.FrameTransforms([msgs.FrameTransform(t, "base_link", nombre, rotation=msgs.Quaternion(w=1.0))]), 1)
+        uno, dos = self.corrida(40), self.corrida(40, 100)               # de 0 a 7.8 s, cada uno
+        # Antes de que /odom vuelva a empezar llega una de la corrida nueva; y después, una atrasada de la anterior.
+        # A más de 5 s del cambio no se reparte nada, diga lo que diga su hora: "sola" llega en 2.4 s, y "fin" en 6 s.
+        eventos = [*uno[:39], una("sola", SEC // 10), *uno[39:], una("nueva", SEC // 10), *dos[:3], una("vieja", 7 * SEC), *dos[3:93],
+                   una("fin", 76 * SEC // 10), *dos[93:]]
+        rec = self.abrir(agmen.Recording(self.grabar(eventos)))
+        for segment, estan in ((1, {"vieja", "sola"}), (2, {"nueva", "fin"})):
+            g = Frames.from_recording(rec, segment)
+            hay = {n for n in ("nueva", "vieja", "sola", "fin")
+                   if g.lookup(source=n, target="base_link", at=LATEST).reason != "UNKNOWN_FRAME"}
+            self.assertEqual(hay, estan, segment)
+
+    def test_los_avisos_no_atoran(self):
+        """Quien recibe un aviso puede consultar la misma grabación, también desde otro hilo; y lo leído no se revuelve."""
+        def una(nombre, padre, t, w=1.0):
+            return ("/tf", t, msgs.FrameTransforms([msgs.FrameTransform(t, padre, nombre, rotation=msgs.Quaternion(w=w))]), 1)
+        otro = json.loads(json.dumps(ROBOT))
+        otro["version"] = 2
+        otro["frames"][3]["translation"] = [7.0, 0.0, 0.0]
+        eventos = [*self.corrida(), una("tag", "odom", 1, 0.0), una("tag", "odom", SEC), una("tag", "laser", 2 * SEC), una("caja", "odom", 0),
+                   ("/odom", 4 * SEC, msgs.Odometry(pose=pose([0.0] * 7)), 1), ("/frames", 4 * SEC, arbol(otro), 1)]
+        path, g, r = self.grabar(eventos), None, []
+
+        def consulta():
+            if g is not None:
+                r.append([g.lookup(source=a, target="odom", at=2 * SEC).reason for a in ("tag", "nadie", "base_link")])
+                g.topics()
+        consola = Consola(consulta)
+        with contextlib.redirect_stderr(consola):
+            g = Frames.from_recording(self.abrir(agmen.Recording(path)))
+            self.assertTrue(g.lookup(source="tag", target="odom", at=2 * SEC))
+            self.assertEqual({t.topic: (t.received, t.used) for t in g.topics()},
+                             {"/localizacion": (20, 20), "/odom": (21, 20), "/tf": (4, 3)})
+            g.close()
+        self.assertEqual(consola.atorados, [])
+        for que in ("árboles distintos", "/odom trae una pose que no sirve", "tag en /tf trae una pose que no sirve", "cambia de padre",
+                    "sin hora"):
+            self.assertEqual(sum(que in x for x in consola.dicho), 1, (que, consola.dicho))
+        self.assertTrue(r and all(x == ["", "UNKNOWN_FRAME", ""] for x in r), r)
 
     def test_una_lectura_a_medias_no_cuenta(self):
         """Ctrl+C, o un error, a mitad de la primera consulta: la siguiente lee otra vez, y contesta como si nada."""

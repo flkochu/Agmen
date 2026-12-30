@@ -165,18 +165,24 @@ const Tree::Joint* Tree::joint(std::string_view name) const {
 
 const msgs::Frame& Tree::find(std::string_view name) const {
     if (const auto it = frames_.find(name); it != frames_.end()) return *it->second;
-    std::vector<std::string_view> names;
+    const std::string near = meant(name);
+    throw FrameError("UNKNOWN_FRAME", "'" + text::show(name) + "' no está en /frames. " + (near.empty() ? names() : near));
+}
+
+std::string Tree::meant(std::string_view name, const std::vector<std::string>& others) const {
+    std::vector<std::string_view> all;
+    for (const auto& f : message_.frames) all.push_back(f.name);
+    all.insert(all.end(), others.begin(), others.end());
+    const std::string near = text::similar(name, all);
+    return near.empty() ? near : text::meant(name, near);
+}
+
+std::string Tree::names() const {
+    if (message_.frames.empty()) return "Ese árbol no tiene ningún marco";
     std::vector<std::string> shown;
-    for (const auto& f : message_.frames) {
-        names.push_back(f.name);
-        if (shown.size() < 9) shown.push_back(text::show(f.name));
-    }
-    const std::string near = text::similar(name, names);
-    shown.resize(names.size());   // los que pasan de 8 solo se cuentan
-    throw FrameError("UNKNOWN_FRAME", "'" + text::show(name) + "' no está en /frames. " +
-                                          (!near.empty()      ? text::meant(name, near)
-                                           : !names.empty() ? "Marcos: " + text::some(shown, 8)
-                                                            : "Ese árbol no tiene ningún marco"));
+    for (std::size_t i = 0; i < std::min<std::size_t>(9, message_.frames.size()); ++i) shown.push_back(text::show(message_.frames[i].name));
+    shown.resize(message_.frames.size());   // los que pasan de 8 solo se cuentan
+    return "Marcos: " + text::some(shown, 8);
 }
 
 std::vector<const msgs::Frame*> Tree::ancestry(std::string_view name) const {
@@ -209,8 +215,13 @@ std::string Tree::topic_of(const msgs::Frame& frame) const {
 }
 
 Path Tree::path(std::string_view source, std::string_view target) const {
-    Path out;
     auto ups = ancestry(source), downs = ancestry(target);
+    return between(source, target, std::move(ups), std::move(downs));
+}
+
+Path Tree::between(std::string_view source, std::string_view target, std::vector<const msgs::Frame*> ups,
+                   std::vector<const msgs::Frame*> downs) const {
+    Path out;
     if (ups.back() != downs.back()) {
         const std::string a = text::show(ups.back()->name), b = text::show(downs.back()->name);
         // Cómo unirlas en robot.toml. De las dos, cuelga la que no es la de afuera (map, luego odom, luego world).

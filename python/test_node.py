@@ -6,13 +6,19 @@ Los márgenes de tiempo son amplios (el CI despierta tarde); la medición fina
 está en scripts/node_check.py.
 """
 
+import contextlib
+import dis
+import io
+import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
 import unittest.mock
 
 import agmen
-from agmen import clock, wire
+from agmen import _backend, clock, wire
 from agmen import node as node_mod
 from agmen.clock import Clock
 
@@ -277,6 +283,108 @@ class TestSimClock(unittest.TestCase):
     def test_real_mode_is_default(self):
         self.assertEqual(clock.mode(), clock.REAL)
         self.assertAlmostEqual(clock.now_ns() / 1e9, time.time(), delta=0.5)
+
+
+class TestAvisoDelModo(unittest.TestCase):
+    """AGMEN_CLOCK trae un valor que no existe: se avisa una vez, y nunca con el candado tomado."""
+
+    PREGUNTAS = ("mode()", "domain()", "now_ns()", "mono_ns()", "mono_jumps()", "state()", "wall_until(0)",
+                 "update(clock.Clock(t=1))")
+    # Un proceso por pregunta: AGMEN_CLOCK se lee una vez por proceso, y si se cuelga con el GIL no hay hilo que lo diga.
+    GUION = """
+import sys, threading
+from agmen import clock
+dicho = []
+class Consola:
+    def write(self, texto):
+        if "AGMEN_CLOCK" in texto:
+            dicho.append(texto)
+            otro = threading.Thread(target=clock.state, daemon=True)
+            otro.start()
+            otro.join(5)
+            if otro.is_alive():
+                dicho.append("atorado")
+            clock.now_ns(), clock.state()
+        return len(texto)
+    def flush(self):
+        pass
+sys.stderr = Consola()
+clock.%s
+""" + "".join(f"clock.{p}\n" for p in PREGUNTAS) + "print(ascii(dicho))\n"
+
+    def test_quien_lo_recibe_pregunta_la_hora(self):
+        """Un sys.stderr propio que pregunta la hora desde ahí y desde otro hilo: se colgaba para siempre."""
+        env = {**os.environ, "AGMEN_CLOCK": "simm", "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
+        for pregunta in self.PREGUNTAS:
+            with self.subTest(pregunta):
+                r = subprocess.run([sys.executable, "-c", self.GUION % pregunta], env=env, capture_output=True, text=True,
+                                   timeout=60)
+                self.assertEqual(r.stdout.strip(), ascii(["[agmen] ⚠ AGMEN_CLOCK='simm' no existe (usa real, sim o replay): "
+                                                          "uso el reloj real\n"]), r.stderr)
+
+
+# (con el núcleo de C++ el aviso pasa por pubsub._stderr y _core.set_log_sink, que se quedan con cualquier error de la consola)
+@unittest.skipIf(_backend.NATIVE, "en nativo, una consola que falla o un Ctrl+C mientras escribe pierden cualquier aviso")
+class TestAvisoDelModoEnPuro(unittest.TestCase):
+    """El mismo aviso, si la consola falla o llega un Ctrl+C."""
+
+    def setUp(self):
+        for p in (unittest.mock.patch.dict(os.environ, {"AGMEN_CLOCK": "simm"}), unittest.mock.patch.object(clock, "_g")):
+            p.start()
+            self.addCleanup(p.stop)
+        clock._g = clock._Global()
+
+    def test_una_consola_que_falla(self):
+        sistema = io.StringIO()
+        with contextlib.redirect_stderr(unittest.mock.Mock(write=unittest.mock.Mock(side_effect=RuntimeError("cerrada")))), \
+                unittest.mock.patch.object(sys, "__stderr__", sistema):
+            self.assertEqual(clock.mode(), clock.REAL)
+            clock.now_ns()
+        self.assertEqual(sistema.getvalue(), "[agmen] ⚠ AGMEN_CLOCK='simm' no existe (usa real, sim o replay): uso el reloj real "
+                                             "(sys.stderr falló: RuntimeError('cerrada'))\n")
+
+    def test_ctrl_c_no_lo_pierde(self):
+        """Un Ctrl+C donde Python lo atiende: al volver de una llamada y al entrar a una función. (Adentro de print(), ya escrito el
+        renglón y sin anotarse, sí lo repite: es mejor que perderlo.)"""
+        donde = {}
+        for f in (clock.mode, clock._ensure_configured_locked, clock._tell):
+            ins = list(dis.get_instructions(f))
+            donde[f.__code__] = {y.offset for x, y in zip(ins, ins[1:]) if x.opname.startswith(("CALL", "RESUME"))}
+
+        def interrumpe(cual: int) -> bool:
+            van = 0
+
+            def traza(marco, evento, _):
+                nonlocal van
+                if marco.f_code not in donde:
+                    return None
+                nuevo = not marco.f_trace_opcodes
+                marco.f_trace_opcodes = True                    # en cada evento: Python 3.13 lo olvida
+                if nuevo and sys.version_info[:2] == (3, 12):   # no le hace caso hasta el siguiente settrace
+                    sys.settrace(traza)
+                if evento == "opcode" and marco.f_lasti in donde[marco.f_code]:
+                    van += 1
+                    if van == cual:
+                        raise KeyboardInterrupt
+                return traza
+            clock._g, err, antes = clock._Global(), io.StringIO(), sys.gettrace()
+            with contextlib.redirect_stderr(err):
+                sys.settrace(traza)
+                try:
+                    clock.mode()
+                    cayo = False
+                except KeyboardInterrupt:
+                    cayo = True
+                finally:
+                    sys.settrace(antes)
+                self.assertFalse(clock._g.lock.locked(), cual)
+                clock.mode(), clock.mode()
+            self.assertEqual(err.getvalue().count("AGMEN_CLOCK='simm'"), 1, cual)
+            return cayo
+        cual = 1
+        while interrumpe(cual):
+            cual += 1
+        self.assertGreater(cual, 5)
 
 
 _MS = 1_000_000

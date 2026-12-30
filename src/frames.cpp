@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <charconv>
 #include <cstdlib>
 #include <mutex>
 #include <set>
@@ -74,6 +75,11 @@ using detail::steady_now_ns;   // el tiempo real, que no se detiene
 constexpr std::int64_t kMs = 1'000'000;
 constexpr std::int64_t kSilentNs = 1500 * kMs;       // sin nada de un topic (o de /frames) más que esto: nadie lo publica
 constexpr std::int64_t kIdleNs = 100 * kMs;          // cada cuánto se revisa todo aunque no llegue nada
+constexpr std::int64_t kAskNs = 4000 * kMs;          // cada cuánto se le pregunta al hub por los relojes (como en relojes.py)
+constexpr std::int64_t kClockLifeNs = 10'000 * kMs;  // si el hub calla más que esto, ya no se sabe
+constexpr std::int64_t kBetweenNs = 3'000 * kMs;     // lo que puede envejecer una medición en el hub (RELOJ_ENTRE_RED_S)
+constexpr std::int64_t kErrMaxNs = 2'000 * kMs;      // un ± mayor no es creíble
+constexpr std::size_t kMachinesMax = 256;            // computadoras que se recuerdan
 constexpr std::int64_t kPausedNs = 20 * kMs;         // con mensajes guardados y el reloj en pausa, cada cuánto se mira
 constexpr std::int64_t kSteppedNs = 2 * kMs;         // lo mismo, con un simulador que avanza paso a paso
 constexpr std::int64_t kWakeAgainNs = 50 * kMs;      // si un aviso al grupo se perdió, se repite
@@ -230,6 +236,98 @@ private:
     std::map<std::uint64_t, std::int64_t> next_;  // publicador → cuándo se le puede revisar otro
 };
 
+/// La diferencia de reloj de cada computadora, por su IP, preguntada al hub sin esperar nunca: DelHub en relojes.py, con las
+/// mismas reglas. De la respuesta solo cuentan las líneas `maq`, enteras en cualquiera de sus partes: no hace falta juntarlas,
+/// y una respuesta que se pierde se vuelve a pedir. Una medición no caduca aquí por su edad: vale mientras el hub conteste y
+/// siga teniendo una (allá se explica).
+class HubClocks {
+public:
+    HubClocks()
+        : hub_(net::Address::resolve(reachable(hub::hub_address()))), hub_text_(hub_.to_string()),
+          socket_(net::UdpSocket::bind(hub_text_.starts_with("127.0.0.1:") ? "127.0.0.1:0" : "0.0.0.0:0")), buffer_(65536) {}
+
+    void ask() {
+        const std::string query = hub::line("query", {});
+        try {
+            (void)socket_.send_to({reinterpret_cast<const std::uint8_t*>(query.data()), query.size()}, hub_);
+        } catch (const net::NetError&) {   // no hay hub ahora: la siguiente vez
+        }
+    }
+
+    [[nodiscard]] std::intptr_t handle() const { return socket_.native_handle(); }
+
+    void read(std::int64_t now) {
+        for (int i = 0; i < 64; ++i) {
+            const auto got = socket_.recv_from(buffer_, milliseconds(0));
+            if (!got) return;
+            if (got->from != hub_text_) continue;
+            std::string_view rest(reinterpret_cast<const char*>(buffer_.data()), got->size);
+            while (!rest.empty()) {
+                const std::string_view one = rest.substr(0, rest.find('\n'));
+                rest.remove_prefix(std::min(rest.size(), one.size() + 1));
+                if (one.starts_with("agmen-hub/1 maq ")) machine(one, now);
+            }
+        }
+    }
+
+    /// Por IP, de lo que el hub dijo en los últimos kClockLifeNs.
+    [[nodiscard]] std::map<std::string, MachineClock, std::less<>> clocks(std::int64_t now) {
+        std::erase_if(seen_, [&](const auto& kv) { return now - kv.second.at > kClockLifeNs; });
+        std::map<std::string, MachineClock, std::less<>> out;
+        for (const auto& [ip, s] : seen_) out[ip] = s.clock;
+        return out;
+    }
+
+private:
+    struct Seen {
+        MachineClock clock;
+        std::int64_t at = 0;     // cuándo lo dijo el hub
+    };
+
+    /// Un hub en 0.0.0.0 contesta desde 127.0.0.1.
+    static std::string reachable(std::string address) {
+        return address.starts_with("0.0.0.0:") ? "127.0.0.1" + address.substr(7) : address;
+    }
+
+    static std::optional<std::int64_t> integer(const std::string& s) {
+        std::int64_t v = 0;
+        const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), v);
+        return error == std::errc() && end == s.data() + s.size() ? std::optional(v) : std::nullopt;
+    }
+
+    void machine(std::string_view one, std::int64_t now) {
+        try {
+            const auto lines = hub::parse({reinterpret_cast<const std::uint8_t*>(one.data()), one.size()});
+            if (lines.empty()) return;
+            const std::string name = lines[0].get("name"), ip = lines[0].get("ip");
+            if (name.empty() || ip.empty() || (!seen_.contains(ip) && seen_.size() >= kMachinesMax)) return;
+            Seen s{{name, std::nullopt, 0, std::nullopt}, now};
+            const auto ahead = integer(lines[0].get("reloj")), err = integer(lines[0].get("err"));
+            const std::string age = lines[0].get("edad");   // "0.4"; sin strtod, que depende del idioma del programa
+            const auto dot = std::min(age.find('.'), age.size());
+            const auto whole = integer(age.substr(0, dot)), tenths = integer(age.substr(std::min(dot + 1, age.size()), 1));
+            std::optional<std::int64_t> old;   // hace cuánto se midió (ns)
+            if (whole && *whole >= 0 && *whole <= kSec) old = *whole * kSec + tenths.value_or(0) * (kSec / 10);
+            const auto before = seen_.find(ip);
+            if (ahead && *ahead != std::numeric_limits<std::int64_t>::min() && err && *err >= 0 && *err <= kErrMaxNs) {
+                s.clock.ahead = sane(*ahead), s.clock.err = *err;
+                if (old) s.clock.at = now - *old;
+            } else if (before != seen_.end() && lines[0].get("sin") == "vieja" && old && *old <= kClockLifeNs + kBetweenNs) {
+                s.clock = before->second.clock;   // la que se eligió cumplió 10 s antes de que llegara la siguiente
+                s.clock.name = name;
+            }
+            seen_[ip] = std::move(s);
+        } catch (const std::invalid_argument&) {   // una línea mal escrita: no se sabe
+        }
+    }
+
+    const net::Address hub_;
+    const std::string hub_text_;
+    net::UdpSocket socket_;
+    std::vector<std::uint8_t> buffer_;
+    std::map<std::string, Seen> seen_;
+};
+
 /// Un topic que mueve marcos, escuchado.
 struct Sub {
     std::unique_ptr<SubscriberCore> core;   // nullptr si no se pudo
@@ -261,21 +359,30 @@ struct Live {
     explicit Live(Node& n)
         : node(n),
           who(n.name()),
-          buffer(kHistoryNs, [this](const std::string& key, const std::string& what) { say_once(key, what); },
+          buffer(kHistoryNs, [this](const std::string& key, const std::string& what) { say(key, what); },
                  [this] {
                      topics_changed = true;
                      poke();
-                 }),
+                 }, false, true),
           bell(net::UdpSocket::bind("127.0.0.1:0")),
           bell_address(net::Address::resolve("127.0.0.1:" + std::to_string(bell.local_port()))),
           tree(std::make_unique<TreeFeed>([this](const std::string& what) { say_once(what, what); })) {
         buffer.set_clock(static_cast<int>(clock::domain()));
     }
 
+    /// Los avisos de Buffer. El de que se empieza a escuchar /tf sale en una consulta, que puede ser la de un Frames::on con su
+    /// candado: lo dice el hilo de Frames antes de escucharlo, para que quien recibe los avisos pueda pedir las cuentas.
+    void say(const std::string& key, const std::string& what) {
+        if (key != kTfNotice) return say_once(key, what);
+        std::lock_guard lock(told_mu);
+        opened_tf = what;
+    }
+
+    /// Desde que empieza close() no se dice ninguno más: los que faltaban se tiran.
     void say_once(const std::string& key, const std::string& what) {
         {
             std::lock_guard lock(told_mu);
-            if (!told.first(key)) return;
+            if (closed || !told.first(key)) return;
         }
         log::write("[" + who + "] " + what);
     }
@@ -348,7 +455,7 @@ struct Live {
     [[nodiscard]] FrameResult result(const On& o, const Waiting<OnMessage>::Held& held) {
         std::string source;
         if (auto why = source_of(o, held.item, source)) return std::move(*why);
-        return buffer.lookup(source, o.target, held.at, now(), steady_now_ns());
+        return buffer.lookup(source, o.target, held.at, now(), steady_now_ns(), clock::mono_ns());
     }
 
     /// En qué marco está medido el mensaje. Si no se sabe, o si es de otro reloj, por qué.
@@ -418,9 +525,18 @@ struct Live {
                     for (const auto& o : all_ons()) listen_early(*o);
                 }
                 const bool changed = topics_changed.exchange(false);
-                if (changed) listen();
+                if (changed) {
+                    std::string what;
+                    {
+                        std::lock_guard lock(told_mu);
+                        what.swap(opened_tf);
+                    }
+                    if (!what.empty()) say_once(kTfNotice, what);
+                    listen();
+                }
                 const bool more = read_topics(ready, everything);
                 if (everything || changed) notes(now - started);
+                if (everything || (hub_clocks && any_of(ready, {hub_clocks->handle()}))) look_at_clocks(now);
                 serve();
                 ready = wait(more || topics_changed ? 0 : patience());
             } catch (const std::exception& e) {
@@ -442,6 +558,7 @@ struct Live {
         for (const auto& [topic, sub] : subs) {
             if (sub.core) add(sub.core->native_handles());
         }
+        if (hub_clocks) handles.push_back(hub_clocks->handle());   // su lista puede venir en muchas partes: se lee como llega
         const std::unique_ptr<bool[]> flags(new bool[handles.size()]());
         (void)net::wait_readable(handles, milliseconds((timeout + kMs - 1) / kMs), std::span<bool>(flags.get(), handles.size()));
         if (flags[0]) {
@@ -476,8 +593,8 @@ struct Live {
 
     void trouble(const std::string& topic, const std::string& problem) {
         buffer.set_note(topic, "error", problem);
-        say_once(topic + "\n" + problem,
-                 "⚠ no puedo escuchar " + topic + ", de donde sale " + buffer.moves(topic) + ": " + problem);
+        say_once(topic + "\n" + problem, "⚠ no puedo escuchar " + topic +
+                                             (topic == kTfTopic ? "" : ", de donde sale " + buffer.moves(topic)) + ": " + problem);
     }
 
     /// Lee lo que llegó. true si quedó más.
@@ -500,6 +617,7 @@ struct Live {
                 }
             }
             more = more || n == kBurst;
+            if (topic == kTfTopic) continue;   // ahí la nota dice si ya se esperó lo suficiente
             if (const std::string note = buffer.note(topic); (note == "new" || note == "nobody") && !sub.core->announced().empty()) {
                 buffer.set_note(topic, "silent");
             }
@@ -524,6 +642,7 @@ struct Live {
         }
         const wire::Envelope& env = s.envelope;
         const std::int64_t now = clock::mono_ns(), real = steady_now_ns();
+        const Arrival from{std::string_view(s.from).substr(0, s.from.rfind(':')), wire::wall_ns()};
         const int its_clock = static_cast<int>(env.clock);
         // Un paquete con varias filas: vale la última (todas, el mismo t_data).
         const auto last = [&](std::string_view name, std::size_t size) {
@@ -533,15 +652,22 @@ struct Live {
             }
             return all.subspan(all.size() - size);
         };
-        const auto is = [&](std::uint64_t pose_id) { return *count == 0 && env.schema_id == pose_id; };
+        const bool tf = topic == kTfTopic;
+        const auto is = [&](std::uint64_t pose_id) { return *count == 0 && !tf && env.schema_id == pose_id; };
         const auto add = [&](const msgs::Vector3& translation, const msgs::Quaternion& rotation) {
-            buffer.add(topic, env.t_data, its_clock, env.source_id, translation, rotation, now, real);
+            buffer.add(topic, env.t_data, its_clock, env.source_id, translation, rotation, now, real, from);
         };
-        if (*count != 0 && env.schema_id == sub.state_id) {
+        if (tf && env.schema_id == wire::schema_id_v<msgs::FrameTransforms>) {
+            if (const std::size_t size = s.payload.view().size(); size > kTfBytesMax) {
+                throw wire::WireError(wire::WireError::Kind::BadPayloadSize,
+                                      "mide " + std::to_string(size) + " bytes y el máximo es " + std::to_string(kTfBytesMax));
+            }
+            buffer.add_tf(env.t_data, its_clock, env.source_id, msgs::FrameTransforms::decode_payload(s.payload.view()).transforms, now, real, from);
+        } else if (*count != 0 && env.schema_id == sub.state_id) {
             const wire::ByteView row = last("JointState", 12 * *count);
             std::vector<double> positions(*count);
             for (std::size_t i = 0; i < *count; ++i) positions[i] = static_cast<double>(wire::get_f32(row, 4 * i));
-            buffer.add(topic, env.t_data, its_clock, env.source_id, positions, now, real);
+            buffer.add(topic, env.t_data, its_clock, env.source_id, positions, now, real, from);
         } else if (is(wire::schema_id_v<msgs::Odometry>)) {
             const auto m = msgs::Odometry::decode_payload(last("Odometry", wire::compact_size_v<msgs::Odometry>));
             add(m.pose.position, m.pose.orientation);
@@ -552,7 +678,7 @@ struct Live {
             const auto m = msgs::Transform::decode_payload(last("Transform", wire::compact_size_v<msgs::Transform>));
             add(m.translation, m.rotation);
         } else {
-            buffer.wrong_type(topic, type_name(sub, env.schema_id, needs(*count)), env.source_id, now, real);
+            buffer.wrong_type(topic, type_name(sub, env.schema_id, needs(topic, *count)), env.source_id, now, real);
         }
     }
 
@@ -567,13 +693,28 @@ struct Live {
         return wanted.find(name) != std::string::npos ? name + " con otra forma" : name;
     }
 
-    /// Pasado un rato sin nada, "acabo de empezar" pasa a "nadie publica".
+    /// Pasado un rato sin nada, "acabo de empezar" pasa a "nadie publica". En /tf, un nombre que no ha llegado ya no se espera,
+    /// aunque lleguen otros.
     void notes(std::int64_t age) {
         if (age > kSilentNs && buffer.tree_note() == "new") buffer.set_tree_note("nobody");
         const std::int64_t now = steady_now_ns();
         for (const auto& [topic, sub] : subs) {
             if (now - sub.since > kSilentNs && buffer.note(topic) == "new") buffer.set_note(topic, "nobody");
         }
+    }
+
+    /// La diferencia de reloj con las computadoras de donde llegan marcos: la mide agmen run y la sabe el hub (RFC 0011 §3.6).
+    /// Si todo es de aquí, o el reloj no es el real, no se le pregunta.
+    void look_at_clocks(std::int64_t now) {
+        if (clock::domain() == wire::Clock::Real && buffer.from_elsewhere()) {
+            if (!hub_clocks) hub_clocks.emplace();
+            if (now >= ask_at) {
+                ask_at = now + kAskNs;
+                hub_clocks->ask();
+            }
+        }
+        if (hub_clocks) hub_clocks->read(now);
+        buffer.set_clocks(hub_clocks ? hub_clocks->clocks(now) : std::map<std::string, MachineClock, std::less<>>{}, now);
     }
 
     /// Cuánto esperar (ns): hasta que al más viejo de los guardados se le acabe el tiempo, o kIdleNs.
@@ -616,7 +757,7 @@ struct Live {
             at = held.at;
             if (const auto why = source_of(o, held.item, source)) return !Access::waits(*why);
         }
-        return buffer.decided(source, o.target, at);
+        return buffer.decided(source, o.target, at, clock::mono_ns());
     }
 
     void close() {
@@ -659,6 +800,7 @@ struct Live {
     std::atomic<bool> closed{false}, stop{false}, topics_changed{false};
     std::mutex told_mu;
     Told told{256};
+    std::string opened_tf;   // el aviso de que se empieza a escuchar /tf, si falta decirlo
     Buffer buffer;
     net::UdpSocket bell;                 // se manda a sí mismo: así despierta al hilo quien le habla
     const net::Address bell_address;
@@ -671,6 +813,8 @@ struct Live {
     // Solo del hilo de Frames:
     std::unique_ptr<TreeFeed> tree;
     std::map<std::string, Sub> subs;
+    std::optional<HubClocks> hub_clocks;   // solo si llega algo de otra computadora
+    std::int64_t ask_at = 0;               // cuándo se le vuelve a preguntar
 };
 
 }  // namespace frames
@@ -696,12 +840,12 @@ FrameResult Frames::lookup(const FrameQuery& q) const {
             throw std::invalid_argument("lookup necesita .at: el instante en ns (ej. s.envelope.t_data), o agmen::LATEST para lo "
                                         "último que haya");
         }
-        return live_->buffer.lookup(q.source, q.target, *q.at, frames::Live::now(), real);
+        return live_->buffer.lookup(q.source, q.target, *q.at, frames::Live::now(), real, clock::mono_ns());
     }
     if (q.at || !q.source_time || !q.target_time || q.fixed.empty()) {
         throw std::invalid_argument("lookup con dos instantes lleva .source_time, .target_time y .fixed (los tres, y sin .at)");
     }
-    return live_->buffer.lookup_two(q.source, *q.source_time, q.target, *q.target_time, q.fixed, frames::Live::now(), real);
+    return live_->buffer.lookup_two(q.source, *q.source_time, q.target, *q.target_time, q.fixed, frames::Live::now(), real, clock::mono_ns());
 }
 
 void Frames::subscribe(const std::string& topic, const TypeInfo& type, bool stamped, const FrameOnOptions& options,

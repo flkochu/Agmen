@@ -17,7 +17,6 @@ namespace agmen::frames {
 
 namespace {
 
-constexpr std::size_t kListMax = 2000;    // marcos, grupos o topics de un árbol, como mucho (§5.2)
 constexpr std::size_t kProblemsMax = 12;  // cuántos problemas se dicen, como mucho
 
 using Count = std::map<std::string_view, int>;

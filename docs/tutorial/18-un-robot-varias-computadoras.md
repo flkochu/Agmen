@@ -754,7 +754,7 @@ coincide es la hora de cada computadora.
 
 ### Qué ves
 
-Agmen mide la diferencia cada 2 segundos, y la ves en tres lugares.
+Agmen mide la diferencia cada 2 segundos, y la ves en cuatro lugares.
 
 **En `agmen node list`**, debajo de la tabla de nodos. Sale solo cuando hay otra
 computadora en modo red (con el robot de este capítulo, cuando `agmen run` la
@@ -803,6 +803,10 @@ Si Agmen sabe que el robot es Windows, pone primero `w32tm /resync`. Cuando el r
 baja de 8 ms, `agmen run` lo dice con una línea `✓ el reloj de robot ya coincide con
 el de esta computadora: +1.2 ms (±0.6 ms)`. Mientras siga mal, te lo recuerda cada 10
 minutos, con `⚠ sigue igual:`.
+
+**En la consola de un nodo que pregunta por marcos** con `agmen.frames`, si los datos que usa vienen
+de la otra computadora y la diferencia pasa de 10 ms. El aviso dice qué topic es, y cada respuesta
+lo trae en `r.clock_warning`. Lo explica el [capítulo 22](22-consultar-marcos.md), sección 9.
 
 ### Qué hacer
 

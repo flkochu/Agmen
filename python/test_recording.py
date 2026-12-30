@@ -544,6 +544,24 @@ class TestCerrar(unittest.TestCase):
                 self.assertEqual(close_quoting(r), "")
                 self.assertFalse(r._mapped)
 
+    def test_el_recolector_pasa_una_sola_vez(self):
+        """Con millones de objetos detiene al programa casi medio segundo: no en cada close(), aunque tu programa siga usando algo."""
+        r = _mcap.Reader(self.path)
+        m = next(r.messages())
+        with mock.patch.object(_mcap.gc, "collect", side_effect=gc.collect) as recoge:
+            self.assertIn("sigue abierta", close_quoting(r))
+            self.assertEqual(recoge.call_count, 1)
+            for _ in range(3):
+                self.assertEqual(close_quoting(r), "")
+            self.assertTrue(r._mapped)
+            del m                                 # y ya sin nadie, se suelta
+            r.close()
+        self.assertFalse(r._mapped)
+        self.assertEqual(recoge.call_count, 1)
+        with mock.patch.object(_mcap.gc, "collect") as recoge:
+            self.assertEqual(close_quoting(_mcap.Reader(self.path)), "")
+        recoge.assert_not_called()                # sin nada que lo retenga, no hace falta
+
     def test_paquete_cortado_no_culpa_al_programa(self):
         """wire.parse (y decode_payload) reciben las vistas del archivo: al salir por su error, sus marcos (de
         agmen.wire, de Agmen) también se sueltan. Sin aviso y sin mapear, aunque el error siga vivo."""

@@ -203,6 +203,23 @@ void check_answer(const std::string& where, const agmen::FrameResult& r, const j
 }
 
 /// Un caso; los motivos que salieron, en `reasons`.
+/// Los marcos de un paso con "tf". Con "fill": n, cada uno se repite n veces con otro nombre: '#' es 0, 1, 2…
+std::vector<agmen::msgs::FrameTransform> transforms(const json::Value& p, std::int64_t more) {
+    std::vector<agmen::msgs::FrameTransform> out;
+    for (const auto& x : p["tf"].items) {
+        const std::string& name = x.items[0].text;
+        const std::int64_t t = ns(x.items[2]);
+        const auto v = numbers(x.items[3]);
+        const std::int64_t fill = maybe_ns(p.find("fill")).value_or(1);
+        for (std::int64_t i = 0; i < fill; ++i) {
+            std::string child = name;
+            if (const auto at = child.find('#'); at != std::string::npos) child.replace(at, 1, std::to_string(i));
+            out.push_back({t == 0 ? 0 : t + more, x.items[1].text, child, vector3(v), quaternion(v, 3)});
+        }
+    }
+    return out;
+}
+
 void run(const json::Value& c, double tolerance, std::set<std::string>& reasons) {
     using Waiting = fr::Waiting<int>;
     const bool recorded = c["grabacion"].truth;
@@ -212,7 +229,7 @@ void run(const json::Value& c, double tolerance, std::set<std::string>& reasons)
                  [&](const std::string& key, const std::string& text) {
                      if (keys.insert(key).second) said.push_back(text);
                  },
-                 {}, recorded);
+                 {}, recorded, c.has("tf"));
     b.set_clock(static_cast<int>(c["clock"].number));
     std::optional<Waiting> waiting;
     std::size_t i = 0;
@@ -236,15 +253,27 @@ void run(const json::Value& c, double tolerance, std::set<std::string>& reasons)
             const std::int64_t every = maybe_ns(p.find("every")).value_or(0), repeat = maybe_ns(p.find("repeat")).value_or(1);
             const int clock = static_cast<int>(p["clock"].number);
             const auto source = static_cast<std::uint64_t>(p["source"].number);
-            const auto values = numbers(p.has("pose") ? p["pose"] : p["position"]);
+            const auto values = p.has("tf") ? std::vector<double>() : numbers(p.has("pose") ? p["pose"] : p["position"]);
             for (std::int64_t k = 0; k < repeat; ++k) {
                 const std::int64_t more = k * every;
-                if (p.has("pose")) {
-                    b.add(p["sample"].text, t + more, clock, source, vector3(values), quaternion(values, 3), now + more, real + more);
+                const auto wall = maybe_ns(p.find("wall"));
+                const std::string host = p.has("host") ? p["host"].text : "";
+                const fr::Arrival from{host, wall ? std::optional(*wall + more) : std::nullopt};
+                if (p.has("tf")) {
+                    b.add_tf(t + more, clock, source, transforms(p, more), now + more, real + more, from);
+                } else if (p.has("pose")) {
+                    b.add(p["sample"].text, t + more, clock, source, vector3(values), quaternion(values, 3), now + more, real + more, from);
                 } else {
-                    b.add(p["sample"].text, t + more, clock, source, values, now + more, real + more);
+                    b.add(p["sample"].text, t + more, clock, source, values, now + more, real + more, from);
                 }
             }
+        } else if (p.has("clocks")) {
+            std::map<std::string, fr::MachineClock, std::less<>> clocks;
+            for (const auto& [ip, v] : p["clocks"].fields) {
+                clocks[ip] = {v.items[0].text, maybe_ns(&v.items[1]), ns(v.items[2]),
+                              v.items.size() > 3 ? maybe_ns(&v.items[3]) : std::nullopt};
+            }
+            b.set_clocks(std::move(clocks), ns(p["real"]));
         } else if (p.has("on")) {
             const json::Value& on = p["on"];
             waiting.emplace(ns(on["max_wait"]), static_cast<std::size_t>(on["queue"].number), [&b, &on](const Waiting::Held& held) {
@@ -281,6 +310,7 @@ void run(const json::Value& c, double tolerance, std::set<std::string>& reasons)
         } else {
             const auto r = ask(b, p["lookup"]);
             reasons.insert(std::string(r.reason));
+            equal(where + " (clock_warning)", std::string(r.clock_warning), p.has("clock_warning") ? p["clock_warning"].text : "");
             check_answer(where, r, p, tolerance);
         }
     }

@@ -35,6 +35,9 @@ inline constexpr std::int64_t kHistoryNs = 10 * kSec;        // cuánto se guard
 inline constexpr std::int64_t kRestartNs = 1 * kSec;         // retroceder más que esto es un reinicio (§3.9)
 inline constexpr std::int64_t kTreeSilenceNs = 2'500'000'000;   // cuánto puede callar quien publica /frames
 inline constexpr std::int64_t kForeverNs = 5'000'000'000'000'000'000;   // 158 años: con sane(), la suma cabe en 64 bits
+inline constexpr std::string_view kTfTopic = "/tf";
+inline constexpr const char* kTfNotice = "tf\nescucho";   // la clave del único aviso que sale en una consulta, y no al recibir
+inline constexpr std::size_t kTfSamples = 100'000;           // tope de muestras entre todos los marcos de /tf (unos 8 MB)
 inline constexpr std::string_view kPublishTree = "arranca con agmen run, o corre agmen frame publish robot.toml";
 
 /// Los tiempos vienen de la red y del usuario: se acotan (de 1843 a 2096) para que ninguna resta se salga de 64 bits.
@@ -47,12 +50,34 @@ inline constexpr std::string_view kPublishTree = "arranca con agmen run, o corre
 struct Access {
     [[nodiscard]] static bool waits(const FrameResult& r) { return r.waits_; }
     static void waits(FrameResult& r, bool value) { r.waits_ = value; }
+    static void warning(FrameResult& r, std::shared_ptr<const std::string> text) {
+        r.warning_ = std::move(text);
+        r.clock_warning = r.warning_ ? std::string_view(*r.warning_) : std::string_view();
+    }
 };
+
+/// El reloj de otra computadora: cómo se llama, y su diferencia con el de aquí (vacía: sin medir) ± err, en ns.
+struct MachineClock {
+    std::string name;
+    std::optional<std::int64_t> ahead;
+    std::int64_t err = 0;
+    std::optional<std::int64_t> at = {};   // cuándo se midió (tiempo real, como `real` en add); vacía: no se sabe
+};
+
+/// De dónde llegó una muestra: su IP ("" = no se sabe), y la hora de esta computadora al llegar, para comparar con su t_data
+/// (vacía: no se compara).
+struct Arrival {
+    std::string_view host{};
+    std::optional<std::int64_t> wall{};
+};
+
+/// ¿Es de aquí mismo (o no se sabe de dónde)?
+[[nodiscard]] inline bool is_here(std::string_view host) { return host.empty() || host == "127.0.0.1"; }
 
 /// Un resultado falso. `reason` tiene que vivir siempre (un texto fijo): FrameResult::reason no es dueño del suyo.
 [[nodiscard]] FrameResult failed(std::string_view reason, std::string text, bool waits = false);
-/// Qué va en un topic que mueve marcos: `count` articulaciones, o una pose.
-[[nodiscard]] std::string needs(std::size_t count);
+/// Qué va en un topic que mueve marcos: `count` articulaciones, o una pose; en /tf, varias con su nombre.
+[[nodiscard]] std::string needs(std::string_view topic, std::size_t count);
 /// "real", "de simulación", "de reproducción"
 [[nodiscard]] std::string_view clock_name(int clock);
 /// El texto sin "Usa @frames.on…": para quien ya está ahí.
@@ -156,20 +181,26 @@ private:
 class History {
 public:
     /// `width`: 7 números si es una pose, 1 si es una articulación. `keep`: cuántos ns se guardan (vacío = todo). `shift`:
-    /// en qué lugar de su bloque empieza; con uno distinto por articulación, no piden memoria todas a la vez.
-    History(std::size_t width, std::optional<std::int64_t> keep, std::size_t shift = 0)
-        : width_(width), keep_(keep), shift_(shift % kBlock), head_(shift_), spare_(block()) {}
+    /// en qué lugar de su bloque empieza; con uno distinto por articulación, no piden memoria todas a la vez. `bits`: caben
+    /// 2^bits en un bloque.
+    History(std::size_t width, std::optional<std::int64_t> keep, std::size_t shift = 0, std::size_t bits = 8)
+        : width_(width), bits_(bits), mask_((std::size_t{1} << bits) - 1), keep_(keep), shift_(shift & mask_), head_(shift_),
+          spare_(block()) {}
 
     void clear();
+    /// Se queda con las últimas `most`.
+    void shrink(std::size_t most);
     /// Lo que siga es de otro: en vivo se vacía; en una grabación, queda una marca.
     void new_owner();
     /// `t` nunca es menor que el último (lo cuida Buffer).
     void add(std::int64_t t, const double* value, std::uint64_t order);
 
     [[nodiscard]] std::size_t size() const { return count_; }
-    [[nodiscard]] std::int64_t time(std::size_t i) const { return in(i).times[(head_ + i) % kBlock]; }
-    [[nodiscard]] std::uint64_t order(std::size_t i) const { return in(i).orders[(head_ + i) % kBlock]; }
-    [[nodiscard]] const double* value(std::size_t i) const { return in(i).values.get() + (head_ + i) % kBlock * width_; }
+    [[nodiscard]] std::int64_t time(std::size_t i) const { return in(i).times[(head_ + i) & mask_]; }
+    [[nodiscard]] std::uint64_t order(std::size_t i) const { return in(i).orders[(head_ + i) & mask_]; }
+    [[nodiscard]] const double* value(std::size_t i) const { return in(i).values.get() + ((head_ + i) & mask_) * width_; }
+    /// La hora de lo último que se tiró por no caber, y no por viejo (vacía: nada).
+    [[nodiscard]] std::optional<std::int64_t> lost() const { return lost_; }
     [[nodiscard]] std::size_t width() const { return width_; }
     /// La primera, desde `from`, con time > t; y con order >= order.
     [[nodiscard]] std::size_t after(std::int64_t t, std::size_t from) const;
@@ -178,23 +209,24 @@ public:
     [[nodiscard]] bool breaks_between(std::int64_t before, std::int64_t after) const;
 
 private:
-    static constexpr std::size_t kBlock = 256;
     struct Block {
-        std::array<std::int64_t, kBlock> times;
-        std::array<std::uint64_t, kBlock> orders;
+        std::unique_ptr<std::int64_t[]> times;
+        std::unique_ptr<std::uint64_t[]> orders;
         std::unique_ptr<double[]> values;
     };
 
-    [[nodiscard]] std::unique_ptr<Block> block() const;
-    [[nodiscard]] std::size_t where(std::size_t i) const { return (head_ + i) / kBlock % blocks_.size(); }
-    [[nodiscard]] const Block& in(std::size_t i) const { return *blocks_[where(i)]; }
+    [[nodiscard]] Block block() const;
+    void pop();
+    [[nodiscard]] std::size_t where(std::size_t i) const { return ((head_ + i) >> bits_) & (blocks_.size() - 1); }
+    [[nodiscard]] const Block& in(std::size_t i) const { return blocks_[where(i)]; }
 
-    std::size_t width_;
+    std::size_t width_, bits_, mask_;
     std::optional<std::int64_t> keep_;
     std::size_t shift_;
     std::size_t head_, count_ = 0;                  // la primera: en qué lugar está
-    std::vector<std::unique_ptr<Block>> blocks_;    // en anillo; los que no se usan, vacíos
-    std::unique_ptr<Block> spare_;                  // el siguiente, ya listo
+    std::vector<Block> blocks_;                     // en anillo, y siempre una potencia de 2; los que no se usan, vacíos
+    Block spare_;                                   // el siguiente, ya listo
+    std::optional<std::int64_t> lost_;
     std::vector<std::int64_t> breaks_;              // la hora de la primera muestra de cada dueño nuevo
 };
 
@@ -222,9 +254,14 @@ struct Track {
     [[nodiscard]] bool same(const Track& o) const;
 };
 
-/// Un topic que se escucha, y sus cuentas. `topic`, `count`, `tracks` y `by_name` no cambian; lo demás, con el candado.
+/// Un topic que se escucha, y sus cuentas. O un marco de los que llegan por /tf (`name`): cada uno va por su lado, y si cambia de
+/// padre se hace otro. Lo de aquí hasta `sources` no cambia; lo demás, con el candado.
 struct Feed {
-    std::string topic;
+    std::string topic, name;      // name: el marco, si es uno de /tf ("" = un topic)
+    std::string key;              // el topic, y el marco: para buscarlo en `ahead`
+    std::unique_ptr<const msgs::Frame> own;          // de /tf: su marco…
+    std::string was_parent;                          // …de quién colgaba antes ("" = de nadie más)…
+    std::int64_t parent_since = 0;                   // …y desde qué hora cuelga del de ahora
     std::size_t count = 0;        // cuántas articulaciones trae su JointState (0: es una pose)
     std::vector<Track> tracks;
     std::unordered_map<std::string_view, const Track*> by_name;
@@ -237,11 +274,31 @@ struct Feed {
     Owner owner;
     std::uint64_t restarted = 0;  // el orden de llegada de la muestra con la que volvió a empezar (0: nunca)
     std::uint64_t began = 0;      // el de la primera de todas
-    std::set<std::string> ahead;  // los topics que entonces ya iban por una hora de más de kRestartNs después
+    using Keys = std::set<std::string, std::less<>>;
+    std::shared_ptr<const Keys> ahead;   // los demás (su `key`) que entonces ya iban por una hora de más de kRestartNs después
     std::uint64_t received = 0, used = 0;
     std::map<std::string, std::uint64_t> discarded;
+    std::string host;             // de qué IP llega lo del dueño ("" = no se sabe)
+    /// Las muestras que llegan antes de su t_data: por cuánto y cuándo (tiempo real) la última; y de la racha, sin una sola que
+    /// llegue bien, cuándo empezó, por cuánto la que más, y si los relojes se midieron en medio, y coincidían.
+    struct Early {
+        std::int64_t by = 0, at = 0, since = 0, most = 0;
+        bool sure = false;
+    } early;
+    bool streak = false;          // ¿la última llegó antes de su t_data?
+    std::int64_t skew = 0, skew_err = 0;             // cuánto difiere el reloj de donde viene, y ±…
+    std::string skew_who;         // …y de quién es ("" = no se sabe, o es de aquí)
+    std::string_view skew_cause;  // "reloj", "nodo", o "" si no se sabe cuál de los dos
+    std::shared_ptr<const std::string> warning;      // …y lo que dirán las consultas (vacío = nada)
+    std::uint64_t born = 0;       // de /tf: en qué lugar apareció…
+    std::int64_t seen = 0, good = 0;                 // …cuándo llegó lo último de su dueño (reloj de Agmen), y lo último que entró…
+    std::vector<std::int64_t> turns;                 // …y cuándo cambió de padre, las últimas veces
 
     [[nodiscard]] std::string moves() const;
+    /// Cómo se dice en un texto.
+    [[nodiscard]] std::string what() const;
+    /// Lo que se sabe del otro, sin sus muestras.
+    void carry(Feed& was);
     /// Sigue donde iba el del árbol anterior. `next`: el orden de lo que llegue desde ahora.
     void follow(Feed& was, std::uint64_t next);
 };
@@ -251,9 +308,10 @@ public:
     using Say = std::function<void(const std::string& key, const std::string& text)>;
 
     /// `keep`: cuánto historial (vacío = todo: una grabación). `say`: a dónde van los avisos, uno por clave.
-    /// `on_topics`: se llama cuando una consulta pide topics nuevos. Los dos se llaman sin el candado.
+    /// `on_topics`: se llama cuando una consulta pide topics nuevos. Los dos se llaman sin el candado. `tf`: ¿quien lo usa
+    /// escucha /tf si topics() lo pide? Si no, un marco que no está en /frames es UNKNOWN_FRAME.
     explicit Buffer(std::optional<std::int64_t> keep = kHistoryNs, Say say = {}, std::function<void()> on_topics = {},
-                    bool recorded = false);
+                    bool recorded = false, bool tf = false);
 
     void set_clock(int clock);
     /// Sin árbol: "new", "nobody", o el motivo en palabras.
@@ -282,23 +340,35 @@ public:
     /// Una muestra. `t`: su t_data; `now`: la hora de aquí a la que llegó; `real`: lo mismo en tiempo real, que no se
     /// detiene. true si entró.
     bool add(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, const msgs::Vector3& translation,
-             const msgs::Quaternion& rotation, std::int64_t now, std::int64_t real);
+             const msgs::Quaternion& rotation, std::int64_t now, std::int64_t real, const Arrival& from = {});
     bool add(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, std::span<const double> positions,
-             std::int64_t now, std::int64_t real);
+             std::int64_t now, std::int64_t real, const Arrival& from = {});
+    /// Lo que llega por /tf: varios marcos, y cada uno trae su hora. `t`: la de su mensaje. true si entró alguno.
+    bool add_tf(std::int64_t t, int clock, std::uint64_t source, std::span<const msgs::FrameTransform> transforms,
+                std::int64_t now, std::int64_t real, const Arrival& from = {});
+    /// Lo que se sabe del reloj de cada computadora, por su IP. Se llama cada rato, aunque no haya nada nuevo: también caduca
+    /// lo que se vio en las muestras.
+    void set_clocks(std::map<std::string, MachineClock, std::less<>> clocks, std::int64_t real);
+    /// ¿Llega algo de otra computadora?
+    [[nodiscard]] bool from_elsewhere() const;
+    ~Buffer();
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
     /// Llegó un mensaje de otro tipo, `name`.
     void wrong_type(std::string_view topic, const std::string& name, std::optional<std::uint64_t> source,
                     std::int64_t now, std::int64_t real);
     /// Llegó un mensaje que no se pudo leer.
     void unreadable(std::string_view topic, const std::string& problem);
 
-    /// `now`: la hora de Agmen, para la edad y los textos; vacía si no se sabe. `real`: el tiempo real, como en add.
+    /// `now`: la hora de Agmen, para la edad y los textos; vacía si no se sabe. `real`: el tiempo real, como en add. `mono`: la
+    /// hora que va como `now` en add, para saber qué marcos de /tf ya no llegan (vacía: no se olvidan).
     [[nodiscard]] FrameResult lookup(std::string_view source, std::string_view target, Instant at,
-                                     std::optional<std::int64_t> now, std::int64_t real);
+                                     std::optional<std::int64_t> now, std::int64_t real, std::optional<std::int64_t> mono = {});
     [[nodiscard]] FrameResult lookup_two(std::string_view source, Instant source_at, std::string_view target,
                                          Instant target_at, std::string_view fixed, std::optional<std::int64_t> now,
-                                         std::int64_t real);
+                                         std::int64_t real, std::optional<std::int64_t> mono = {});
     /// ¿Se contestaría algo ya decidido (sirva o no)? false = conviene esperar.
-    [[nodiscard]] bool decided(std::string_view source, std::string_view target, Instant at);
+    [[nodiscard]] bool decided(std::string_view source, std::string_view target, Instant at, std::optional<std::int64_t> mono = {});
 
 private:
     struct Plan;
@@ -307,11 +377,44 @@ private:
     struct Leg;
     struct Why;
     struct Notices;
+    struct Tf;
+    struct Chain;
     using Failure = std::pair<std::string_view, std::string>;   // motivo, texto
+
+    /// El sobre de un mensaje, y cómo llegó.
+    struct Header {
+        std::int64_t t;
+        int clock;
+        std::uint64_t source;
+        std::int64_t now, real;
+        const Arrival& from;
+    };
 
     template <class Put>
     bool take(std::string_view topic, std::int64_t t, int clock, std::uint64_t source, bool joints, std::int64_t now,
-              std::int64_t real, Put put);
+              std::int64_t real, const Arrival& from, Put put);
+    // Lo que sigue, hasta discard, con el candado.
+    /// ¿Entra lo de la hora `t`? Es lo mismo para un topic y para un marco de /tf.
+    bool enter(Feed& feed, std::int64_t t, const Header& h, Notices& notices);
+    [[nodiscard]] std::vector<Feed*> everyone() const;
+    [[nodiscard]] std::shared_ptr<const Feed::Keys> who_is_ahead(std::int64_t t);
+    void count(Feed& feed, const char* why, std::uint64_t n = 1);
+    bool add_one(const msgs::FrameTransform& x, const Header& h, Notices& notices);
+    [[nodiscard]] std::shared_ptr<Feed> new_parent(const std::shared_ptr<Feed>& was, const std::string& parent, std::int64_t t,
+                                                   std::int64_t now, Notices& notices);
+    bool full(std::size_t n, Notices& notices);
+    void shrink();
+    void sweep(std::int64_t now);
+    void forget(const std::string& name);
+    [[nodiscard]] bool late(std::int64_t at, std::optional<std::int64_t> mono) const;
+    [[nodiscard]] std::vector<std::string> tf_names() const;
+    template <class Text>
+    void notice(const Feed& feed, const char* why, Notices& notices, Text text);
+    template <class Text>
+    void tell(const char* why, const std::string& name, Notices& notices, Text text);
+    // Los relojes, con el candado.
+    [[nodiscard]] const MachineClock* measured(const std::string& host) const;
+    void judge(Feed& feed, std::int64_t real, Notices& notices);
     [[nodiscard]] Feed* find(std::string_view topic) const;
     bool mine(Feed& feed, std::uint64_t source, std::int64_t now, std::int64_t real, bool back, Notices& notices);
     template <class Text>
@@ -321,12 +424,24 @@ private:
 
     // Sin el candado: el camino, y sus topics.
     [[nodiscard]] static Draft draft(const State& state, const Pair& pair);
+    [[nodiscard]] static Draft draft(const Path& path);
     [[nodiscard]] std::unique_ptr<Feed> new_feed(const State& state, const std::string& topic) const;
+    /// Empieza a escuchar los topics que falten. true si faltaba alguno.
+    bool listen(State& state, const std::vector<std::string>& topics);
     /// Con el candado, si `state` ya se usa: el camino queda listo.
     static void link(State& state, const Pair& pair, Draft& draft);
 
+    // Los caminos con marcos de /tf. Con el candado: el que ya se tiene, si sigue siendo ese; y hasta dónde llega uno.
+    [[nodiscard]] std::shared_ptr<const Plan> named_plan(State& state, std::string_view source, std::string_view target,
+                                                         std::optional<std::int64_t> mono);
+    [[nodiscard]] Chain chain(const State& state, const std::string& name, std::optional<std::int64_t> mono);
+    /// Sin el candado: arma uno. false si no se puede, con el motivo en `why`.
+    [[nodiscard]] bool prepare(const std::shared_ptr<State>& state, const Pair& pair, std::optional<std::int64_t> mono, Why& why);
+    [[nodiscard]] static Failure broken(const State& state, const Chain& chain, const std::vector<std::string>& names);
+
     /// Con el candado: ¿se puede contestar? Si no, por qué. Si falta un camino, lo arma (sin el candado) y vuelve.
-    [[nodiscard]] bool ask(std::span<Leg> legs, std::optional<std::int64_t> now, std::int64_t real, Why& why);
+    [[nodiscard]] bool ask(std::span<Leg> legs, std::optional<std::int64_t> now, std::int64_t real, std::optional<std::int64_t> mono,
+                           Why& why);
     [[nodiscard]] bool locate(std::span<Leg> legs, std::optional<std::int64_t> now, std::int64_t real, Why& why) const;
     [[nodiscard]] bool locate_leg(Leg& leg, std::optional<std::int64_t> now, std::int64_t real, Why& why) const;
     // Lo que sigue, sin el candado.
@@ -348,6 +463,21 @@ private:
     std::shared_ptr<State> state_;
     std::set<Pair> pairs_;   // los caminos que alguien consultó
     std::uint64_t order_ = 0;                        // cuántas muestras han llegado, de todos los topics
+    std::map<std::string, MachineClock, std::less<>> clocks_;   // IP → el reloj de esa computadora
+    std::set<std::string, std::less<>> skewed_;      // las IP con el reloj mal, según esa medida
+    struct Known { MachineClock clock; std::int64_t at = 0; };
+    std::map<std::string, Known, std::less<>> known_;   // IP → su última medida que alcanzó para saber, y hasta cuándo se repitió
+    /// De las IP que siguen mal, qué causas ya se dijeron, y con cuánto ±.
+    std::map<std::string, std::map<std::string_view, std::array<std::int64_t, 2>>, std::less<>> warned_;
+    std::map<std::string, std::int64_t, std::less<>> said_;   // IP → cuándo se dijo algo de ella
+    std::uint64_t warnings_ = 0;                     // cuántos de esos avisos van
+    std::optional<std::int64_t> newest_;             // ningún topic va por una hora de después de esta
+    struct {
+        std::uint64_t order = 0;
+        std::int64_t t = 0;
+        std::shared_ptr<const Feed::Keys> keys;
+    } ahead_;                                        // lo último que contestó who_is_ahead, y de qué
+    const std::unique_ptr<Tf> tf_;                   // vacío: no se escucha /tf
     Told told_{1024};                                // no se vuelve a armar el texto de lo ya dicho
 };
 

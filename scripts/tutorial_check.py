@@ -5,6 +5,7 @@ Corre en el CI: si un cambio rompe el tutorial, el CI falla.
     python scripts/tutorial_check.py
 """
 
+import contextlib
 import importlib.util
 import os
 import re
@@ -1091,6 +1092,9 @@ class Cap22(Capitulo):
         "AGMEN_CLOCK=sim python examples/tutorial/preguntas.py",
         f"agmen run {ROBOT} --play examples/tutorial/grabaciones/agmen-FECHA_HORA.mcap"
         " --skip odometria --skip vision --skip seguir",
+        f"agmen run {ROBOT}",
+        "python examples/tutorial/donde_etiqueta.py",
+        "python examples/tutorial/etiquetas.py",
     )
     _TAPAS = (
         (r"\bt = \d+\.\d+ s", "t = T s"),
@@ -1101,6 +1105,7 @@ class Cap22(Capitulo):
         (r"(con LATEST: x = |robot de ahora: x = )\d+\.\d{3} m", r"\1X m"),
         (r"entregados \d+ de \d+ · ", "entregados N de M · "),
         (r"\bcorrió \d+ veces", "corrió N veces"),
+        (r"\bde hace \d+\.\d s$", "de hace E s"),
         (r"(?m)^\d+ mensajes con pose", "N mensajes con pose"),
         # (qué motivos salen al arrancar cambia; que sean de verdad motivos de arranque, no)
         (r"\{(('(NO_TREE|NO_DATA|NOT_YET|TOO_OLD|QUEUE_FULL)': \d+)(, |(?=\})))*\}", "{…}"),
@@ -1121,7 +1126,7 @@ class Cap22(Capitulo):
 
     def tapa(self, texto: str) -> str:
         for patron, cambio in self._TAPAS:
-            texto = re.sub(patron, cambio, texto)
+            texto = re.sub(patron, cambio, texto, flags=re.M)
         return "\n".join(re.sub(r"\s+│ ", " │ ", t.rstrip()) for t in texto.strip().splitlines())
 
     @staticmethod
@@ -1156,6 +1161,12 @@ class Cap22(Capitulo):
             debe(3 < s < 15, f"/odom calló unos 5 s, y dice {s}")
         for (n,) in numeros(r"corrió (\d+) veces"):
             debe(150 <= n <= 205, f"el control corre 50 veces por segundo, 4 s, y dice {n:.0f}")
+        edades = [e for (e,) in numeros(r"etiqueta_7 en odom: .* de hace (\d+\.\d) s$")]
+        if edades:
+            crece = [e for e in edades if e > 0.4]          # (sin detector: de segundo en segundo, hasta que se olvida)
+            debe(edades[0] <= 0.4 and bool(crece) and edades[-len(crece):] == crece and crece[0] <= 1.4
+                 and 8.5 <= crece[-1] <= 10.3 and all(0.7 <= b - a <= 1.3 for a, b in zip(crece, crece[1:])),
+                 f"las edades de la etiqueta son {edades}: con detector, 0.1 o 0.2 s; sin él, crecen 1 s por línea hasta casi 10")
         for n, motivos in re.findall(r"(?m)^(\d+) mensajes con pose\. Sin pose: (\{.*\})", texto):
             debe(50 <= int(n) <= 1000 and suma(motivos) <= 40, f"{n} mensajes con pose y {suma(motivos)} sin ella, en unos 10 s")
         imu = re.findall(r"entregados (\d+) de (\d+) · tirados (\{.*\})", texto)
@@ -1210,7 +1221,7 @@ class Cap22(Capitulo):
                           "\n".join(f"  el {i + 1}: el capítulo dice {a!r}\n         y aquí {b!r}" for i, (a, b) in enumerate(
                               zip([*reales, *[None] * 20], [*self.COMANDOS, *[None] * 20])) if a != b))
         ejemplos = ROOT / "examples" / "tutorial"
-        for nombre in ("donde_caja.py", "imu_en_odom.py", "seguir.py", "donde_caja.cpp"):
+        for nombre in ("donde_caja.py", "imu_en_odom.py", "seguir.py", "donde_caja.cpp", "etiquetas.py", "donde_etiqueta.py"):
             ok &= self.reporta(f"el {nombre} del capítulo es examples/tutorial/{nombre}",
                                self.bloque(nombre).texto == (ejemplos / nombre).read_text(encoding="utf-8"),
                                "  no son iguales: copia uno en el otro")
@@ -1261,7 +1272,33 @@ class Cap22(Capitulo):
         """Sección 4: la IMU con @frames.on."""
         salida = self.corre_robot(self.COMANDOS[3], lambda s: s.count("aceleración en odom") >= 3, 60)
         self.mismas("imu_en_odom.py con --sim: lo que tira es del arranque (sección 4)", "ver-imu", "aceleración en odom", salida, 3)
-        self.mismas("... y avisa una vez (sección 4)", "ver-imu-aviso", r"^imu_en_odom.*TOO_OLD: ", salida)
+
+        # Si /odom llega antes que la IMU no se tira nada, y eso cambia de una corrida a otra. Aquí se provoca: odometria.py
+        # espera a que imu_en_odom ya haya tirado algo (sin /odom no caben más de 8). Lo que guarda es de antes que /odom.
+        carpeta, archivo = (self.work / self.ROBOT).parent, "examples/tutorial/odometria_al_final.toml"
+        ya, toml = carpeta / "ya", (self.work / self.ROBOT).read_text(encoding="utf-8")
+        cambiado = toml.replace('"python odometria.py"', '"python odometria_al_final.py"')
+        self.reporta("robot_consulta.toml corre odometria.py", cambiado != toml, "  esta prueba la retrasa, y ya no sabe cómo")
+        (self.work / archivo).write_text(cambiado, encoding="utf-8")
+        (carpeta / "odometria_al_final.py").write_text(
+            "import pathlib, runpy, time\n"
+            "aqui = pathlib.Path(__file__).parent\n"
+            "while not (aqui / 'ya').exists():\n"
+            "    time.sleep(0.02)\n"
+            "runpy.run_path(str(aqui / 'odometria.py'), run_name='__main__')\n", encoding="utf-8")
+
+        def listo(s: str) -> bool:
+            if re.search(r"(?m)^imu_en_odom.*QUEUE_FULL: ", s):
+                ya.touch()
+            return "aceleración en odom" in s
+
+        salida = self.corre_robot(self.COMANDOS[3].replace(self.ROBOT, archivo), listo, 60)
+        self.mismas("... si /odom llega al final, tira los de antes y avisa (sección 4)", "ver-imu-aviso",
+                    r"^imu_en_odom.*TOO_OLD: ", salida)
+        cuentas = re.findall(r"(?m)^imu_en_odom.*tirados \{.*'TOO_OLD': (\d+)", salida)
+        avisos = len(re.findall(r"(?m)^imu_en_odom.*TOO_OLD: ", salida))
+        self.reporta("... una sola vez, y los cuenta (sección 4)", avisos == 1 and bool(cuentas) and 1 <= int(cuentas[0]) <= 12,
+                     f"  {avisos} avisos; tirados por TOO_OLD: {cuentas or 'ninguno'}, y caben 8 (y alguno que va llegando)", salida)
 
     def compila(self) -> Path | None:
         """Sección 7: el proyecto del capítulo, con la carpeta de Agmen en su lugar (una ruta, en vez de una copia)."""
@@ -1269,7 +1306,8 @@ class Cap22(Capitulo):
             falta = bool(os.environ.get("CI"))
             self.ok &= not falta
             print(f"{'FALLA' if falta else 'SALTA'} capítulo 22: la sección 7 necesita cmake")
-            self.bloque("CMakeLists.txt"), self.bloque("ver-cpp")
+            for nombre in ("CMakeLists.txt", "ver-cpp", "parte-etiqueta-pregunta", "parte-etiqueta-publica"):
+                self.bloque(nombre)
             return None
         proyecto = self.work / "mi_robot"
         proyecto.mkdir()
@@ -1277,6 +1315,16 @@ class Cap22(Capitulo):
         cmake, n = re.subn(r"add_subdirectory\(agmen\)", lambda m: f'add_subdirectory("{ROOT.as_posix()}" agmen)',
                            self.bloque("CMakeLists.txt").texto)
         (proyecto / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        # La sección 10: donde_caja.cpp con cada fragmento en su lugar. Se compilan junto con él.
+        antes, resto = self.bloque("donde_caja.cpp").texto.split("    int cuenta = 0;\n")
+        despues = resto.split('    }, {.target = "odom"});\n')[1]
+        pregunta = self.bloque("parte-etiqueta-pregunta").texto
+        publica = (self.bloque("parte-etiqueta-publica").texto
+                   + "    node.every(std::chrono::milliseconds(50), [&] { publica(node.now(), 2.0); });\n")
+        for nombre, cuerpo in (("pregunta_etiqueta", pregunta), ("publica_etiqueta", publica)):
+            (proyecto / f"{nombre}.cpp").write_text(antes + cuerpo + despues, encoding="utf-8")
+            with (proyecto / "CMakeLists.txt").open("a", encoding="utf-8") as f:
+                f.write(f"add_executable({nombre} {nombre}.cpp)\ntarget_link_libraries({nombre} PRIVATE agmen::frames)\n")
         for linea in self.COMANDOS[6].splitlines():
             r, parcial = correr([*linea.split(), *(["2"] if linea.endswith("--parallel") else [])], 900, cwd=proyecto,
                                 env=self.env)
@@ -1290,27 +1338,40 @@ class Cap22(Capitulo):
         self.reporta("donde_caja.cpp compila con el CMakeLists.txt del capítulo (sección 7)", exe.exists(), f"  no está {exe.name}")
         return exe if exe.exists() else None
 
-    def en_cpp(self, exe: Path, env: dict) -> str:
-        """./build/donde_caja hasta que diga tres veces dónde está la caja, y Ctrl+C."""
+    @contextlib.contextmanager
+    def terminal(self, cmd: list[str], cwd: Path, env: dict):
+        """Otra terminal con un comando que no termina solo: `dijo(patron, n, tope)` espera a que salga n veces y devuelve lo
+        que ha salido. Al salir del with se detiene como Ctrl+C."""
         grupo = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
-        proc = subprocess.Popen([str(exe)], cwd=exe.parent.parent, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **grupo)
         lineas: list[str] = []
         lector = threading.Thread(target=lambda: lineas.extend(proc.stdout), daemon=True)
         lector.start()
-        fin = time.monotonic() + 20
-        while time.monotonic() < fin and proc.poll() is None and "".join(lineas).count("en odom") < 3:
-            time.sleep(0.1)
-        if proc.poll() is None:
-            proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+
+        def dijo(patron: str, n: int = 1, tope: float = 20) -> str:
+            fin = time.monotonic() + tope
+            while time.monotonic() < fin and proc.poll() is None and len(re.findall(patron, "".join(lineas))) < n:
+                time.sleep(0.05)
+            return "".join(lineas)
+
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            self.reporta("donde_caja (C++) no se detuvo con Ctrl+C: lo maté", False)
-        lector.join(5)
-        return "".join(lineas)
+            yield dijo
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.reporta(f"{Path(cmd[-1]).name} no se detuvo con Ctrl+C: lo maté", False)
+            lector.join(5)
+
+    def en_cpp(self, exe: Path, env: dict) -> str:
+        """./build/donde_caja (o el de la etiqueta) hasta que diga tres veces dónde está, y Ctrl+C."""
+        with self.terminal([str(exe)], exe.parent.parent, env) as dijo:
+            return dijo("en odom", 3)
 
     def panel(self, nodo: str, accion: str) -> None:
         """El botón ■ o ▶ de un nodo en el panel."""
@@ -1326,11 +1387,17 @@ class Cap22(Capitulo):
         """Secciones 5 a 7: preguntas.py sin robot y con él, el robot sin /odom, y donde_caja.cpp."""
         env = {**self.env, "AGMEN_HUB": f"127.0.0.1:{puerto_libre()}"}
         self.igual("preguntas.py sin robot (sección 5)", "ver-sin-robot", self.python("sección 5", self.COMANDOS[4], env))
-        exe = self.compila()                               # (antes de arrancar el robot: que no pase la primera caja)
+        exe = self.exe = self.compila()                    # (antes de arrancar el robot: que no pase la primera caja)
         vistos: dict[str, str] = {}
 
         def otra_terminal(env: dict) -> None:
             vistos["preguntas"] = self.python("sección 5", self.COMANDOS[4], env)
+            (self.work / "con_relojes.py").write_text(
+                "import time\nfrom agmen import Node\nfrom agmen.frames import LATEST, Frames\n"
+                "nodo = Node('con_relojes')\nframes = Frames(nodo)\n"
+                "while not frames.lookup(source='robot', target='odom', at=LATEST):\n    time.sleep(0.05)\n"
+                + self.bloque("parte-relojes").texto + "nodo.close()\n", encoding="utf-8")
+            vistos["relojes"] = self.python("sección 9, r.clock_warning", "python con_relojes.py", env)
             self.panel("odometria", "stop")
             time.sleep(5)
             self.panel("odometria", "start")
@@ -1340,6 +1407,8 @@ class Cap22(Capitulo):
 
         salida = self.corre_robot(self.COMANDOS[5], lambda s: "│ avanzo" in s, 40, otra_terminal)
         self.igual("preguntas.py con el robot corriendo (sección 5)", "ver-preguntas", vistos.get("preguntas", ""))
+        self.reporta("r.clock_warning no dice nada en una sola computadora (sección 9)",
+                     vistos.get("relojes", "").startswith("estoy en x = "), "", vistos.get("relojes", ""))
         desde = salida.find("agmen ", max(0, salida.find("panel web: stop") - 20))
         crudo = salida[desde:].split("deteniendo todos los nodos")[0]
         despues = self.tapa(crudo)
@@ -1376,6 +1445,78 @@ class Cap22(Capitulo):
         salida = self.corre_robot(con_nombre[12], lambda s: s.count("en odom: x = ") >= 3, 40)
         self.mismas("agmen run --play: contesta lo mismo (sección 9)", "ver-run", "^donde_caja.* x = ", salida, 3)
 
+    def relojes(self) -> None:
+        """Sección 9: los dos avisos. Aquí no hay dos computadoras: al historial se le dice lo que midió agmen run y de dónde
+        llega /odom, con los números del bloque, y se compara lo que avisa."""
+        from agmen import msgs, wire
+        from agmen.frames_buffer import LATEST, Buffer
+        from agmen.relojes import Reloj
+
+        medido, antes = self.bloque("ver-relojes").texto, self.bloque("ver-relojes-antes").texto
+        m = re.search(r"va ([\d.]+) ms adelantado .*\(±([\d.]+) ms\)", medido)
+        a = re.search(r"llega ([\d.]+) ms antes .* Viene de ([\d.]+):", antes)
+        if not (m and a):
+            self.reporta("los avisos de relojes (sección 9)", False, "  no encuentro sus números")
+            return
+        dif, err, adelanto = (round(float(x) * 1e6) for x in (*m.groups(), a[1]))
+        self.reporta("... sus números son posibles, y el texto los repite igual (sección 9)", abs(dif - 30_000_000) <= 500_000
+                     and err <= 1_000_000 and 0 <= dif - adelanto <= 5_000_000
+                     and f"**`{m[1]} ms adelantado (±{m[2]} ms)`**" in CAP22.read_text(encoding="utf-8"),
+                     "  el reloj iba 30 ms adelantado, y lo que tarda el mensaje se resta")
+        arbol = msgs.FrameTree(robot="r", profile="real", version=1, joints=[], topics=[], frames=[
+            msgs.Frame(name="odom", kind=msgs.FrameKind.FIXED),
+            msgs.Frame(name="robot", parent="odom", kind=msgs.FrameKind.TOPIC, topic="/odom")])
+        for que, clocks, bloque in (("medido por agmen run", {a[2]: Reloj("robot", dif, err)}, medido),
+                                    ("antes de medir", {}, antes)):
+            dicho: list[str] = []
+            b, ya = Buffer(say=lambda _, texto, dicho=dicho: dicho.append(texto)), time.monotonic_ns()
+            b.set_tree(arbol)
+            b.lookup("robot", "odom", LATEST)               # (el historial escucha solo lo que se le pide)
+            pared = time.time_ns()                          # llega ahora. Sin medida, la hora que trae es de más adelante
+            b.add("/odom", pared + (0 if clocks else adelanto), wire.CLOCK_REAL, 1, msgs.Pose(), ya, ya, a[2], pared)
+            b.set_clocks(clocks, ya)
+            self.reporta(f"el aviso de relojes, {que} (sección 9)", [f"[pregunta] {t}" for t in dicho] == bloque.splitlines(),
+                         f"  sale {dicho}")
+
+    def etiqueta(self) -> None:
+        """Sección 10: un marco que llega por /tf. Las tres terminales, en el orden del capítulo, y los fragmentos de C++."""
+        vistos: dict[str, str] = {}
+        dentro = [[sys.executable, *self.COMANDOS[i].split()[1:]] for i in (14, 15)]
+
+        def otras_terminales(env: dict) -> None:
+            with self.terminal(dentro[0], self.work, env) as pregunta:
+                pregunta("UNKNOWN_FRAME: ")
+                with self.terminal(dentro[1], self.work, env):
+                    pregunta("en odom: x = ", 4)
+                    if self.exe is not None:
+                        vistos["cpp"] = self.en_cpp(self.exe.with_name(self.exe.name.replace("donde_caja", "pregunta_etiqueta")), env)
+                vistos["pregunta"] = pregunta("hace más de 10 s", 1, 15)
+                if self.exe is not None:                   # la etiqueta olvidada vuelve, ahora de un nodo en C++
+                    publica = self.exe.with_name(self.exe.name.replace("donde_caja", "publica_etiqueta"))
+                    with self.terminal([str(publica)], self.work, env):
+                        antes = len(vistos["pregunta"])
+                        cuantas = vistos["pregunta"].count("en odom: x = ")
+                        vistos["vuelve"] = pregunta("en odom: x = ", cuantas + 2)[antes:]
+
+        self.corre_robot(self.COMANDOS[13], lambda s: s.count("en odom: x = ") >= 1, 40, otras_terminales)
+
+        def sin_repetir(texto: str) -> list[str]:
+            lineas = self.tapa(texto).splitlines()
+            return [t for i, t in enumerate(lineas) if (i == 0 or t != lineas[i - 1]) and not t.startswith("NO_TREE: ")]
+
+        salida, b = vistos.get("pregunta", ""), self.bloque("ver-etiqueta")
+        raro = self.rangos("ver-etiqueta", salida)
+        igual = sin_repetir(b.texto) == sin_repetir(salida)
+        self.reporta("donde_etiqueta.py, sin detector, con él y otra vez sin él (sección 10)", igual and not raro,
+                     raro if igual else f"  {self.rel}:{b.linea} el bloque 'ver-etiqueta' no es lo que salió", salida)
+        if self.exe is not None:
+            suyas = [t for t in b.lineas if t.startswith("etiqueta_7 en odom: ")]
+            cpp = [t for t in vistos.get("cpp", "").splitlines() if "en odom: " in t]
+            self.reporta("la misma pregunta en C++ (sección 10)", len(cpp) >= 3 and {self.tapa(t) for t in cpp}
+                         == {self.tapa(t) for t in suyas}, "", vistos.get("cpp", ""))
+            self.reporta("el fragmento de C++ que publica: la etiqueta olvidada vuelve (sección 10)",
+                         vistos.get("vuelve", "").count("etiqueta_7 en odom: x = ") >= 2, "", vistos.get("vuelve", ""))
+
 
 def run_consultar() -> bool:
     """Capítulo 22 (RFC 0013 §3.8): agmen.frames, <agmen/frames.hpp> y @frames.on."""
@@ -1395,10 +1536,12 @@ def run_consultar() -> bool:
             print("FALLA capítulo 22: robot_consulta.toml corre 'python odometria.py' y no hay ningún 'python' en el PATH")
             return False
         cap.hold()
+        cap.relojes()
         cap.sin_simulacion()
         cap.simulacion()
         cap.errores()
         cap.grabacion()
+        cap.etiqueta()
         cap.reporta("cada bloque marcado se revisa", cap.usados == set(cap.b),
                     f"  sin revisar: {', '.join(sorted(set(cap.b) - cap.usados))}")
         print(f"     capítulo 22: {time.monotonic() - t0:.1f} s en total")

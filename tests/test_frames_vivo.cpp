@@ -72,16 +72,26 @@ struct Simple {
 };
 static_assert(!agmen::frames::HasFrameId<Simple> && !agmen::frames::HasTimestamp<Simple>);
 
-/// Un hub de mentira: a cada publicador le dice a quién mandarle.
+void set_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());   // vacía: la quita
+#else
+    if (value.empty()) {
+        unsetenv(name);
+    } else {
+        setenv(name, value.c_str(), 1);
+    }
+#endif
+}
+
+/// Un hub de mentira: a cada publicador le dice a quién mandarle. En modo red, con `peers` (IP de otras computadoras) y `clocks`
+/// (las líneas maq de su respuesta a query); esta es entonces 127.0.0.3.
 class FakeHub {
 public:
-    FakeHub() : sock_(agmen::net::UdpSocket::bind("127.0.0.1:0")) {
-        const std::string addr = "127.0.0.1:" + std::to_string(sock_.local_port());
-#ifdef _WIN32
-        _putenv_s("AGMEN_HUB", addr.c_str());
-#else
-        setenv("AGMEN_HUB", addr.c_str(), 1);
-#endif
+    explicit FakeHub(std::string peers = {}, std::string clocks = {})
+        : peers_(std::move(peers)), clocks_(std::move(clocks)), here_(peers_.empty() ? "127.0.0.1:" : "127.0.0.3:"),
+          sock_(agmen::net::UdpSocket::bind("127.0.0.1:0")), stranger_(agmen::net::UdpSocket::bind("127.0.0.1:0")) {
+        set_env("AGMEN_HUB", "127.0.0.1:" + std::to_string(sock_.local_port()));
         thread_ = std::thread([this] { loop(); });
     }
     ~FakeHub() {
@@ -93,11 +103,24 @@ public:
         return std::any_of(subs_.begin(), subs_.end(), [&](const auto& s) { return s.second.get("topic") == topic; });
     }
 
+    /// Manda un paquete desde otra computadora, `from`.
+    void send_from(agmen::net::UdpSocket& from, const std::string& topic, const wire::Bytes& packet) {
+        std::lock_guard lock(mu_);
+        for (const auto& [id, s] : subs_) {
+            if (s.get("topic") == topic) (void)from.send_to(packet, agmen::net::Address::resolve(here_ + s.get("port")));
+        }
+    }
+    int asked() const { return asked_; }
+    void set_clocks(std::string clocks) {
+        std::lock_guard lock(mu_);
+        clocks_ = std::move(clocks);
+    }
+
     /// Manda un paquete tal cual a quien escuche `topic`.
     void send(const std::string& topic, const wire::Bytes& packet) {
         std::lock_guard lock(mu_);
         for (const auto& [id, s] : subs_) {
-            if (s.get("topic") == topic) (void)sock_.send_to(packet, agmen::net::Address::resolve("127.0.0.1:" + s.get("port")));
+            if (s.get("topic") == topic) (void)sock_.send_to(packet, agmen::net::Address::resolve(here_ + s.get("port")));
         }
     }
 
@@ -115,26 +138,38 @@ private:
                 } else if (l.op == "sub") {
                     std::lock_guard lock(mu_);
                     subs_.insert_or_assign(l.get("id"), l);
-                    reply = hub::line("ok", {{"id", l.get("id")}});
+                    reply = peers_.empty() ? hub::line("ok", {{"id", l.get("id")}}) : hub::line("ok", {{"id", l.get("id")}, {"peers", peers_}});
+                } else if (l.op == "query") {
+                    std::lock_guard lock(mu_);
+                    ++asked_;
+                    reply = hub::line("state", {{"version", "0"}}) + "\n" + clocks_;
                 } else if (l.op == "pub") {
                     std::string to, tcp;
                     std::lock_guard lock(mu_);
                     for (const auto& [id, s] : subs_) {
                         if (s.get("topic") != l.get("topic")) continue;
-                        to += (to.empty() ? "" : ",") + ("127.0.0.1:" + s.get("port"));
-                        if (!s.get("tcp").empty()) tcp += (tcp.empty() ? "" : ",") + ("127.0.0.1:" + s.get("tcp"));
+                        to += (to.empty() ? "" : ",") + (here_ + s.get("port"));
+                        if (!s.get("tcp").empty()) tcp += (tcp.empty() ? "" : ",") + (here_ + s.get("tcp"));
                     }
                     reply = hub::line("subs", {{"id", l.get("id")}, {"to", to}, {"tcp", tcp}});
                 }
                 if (reply.empty()) continue;
-                (void)sock_.send_to(wire::ByteView(reinterpret_cast<const std::uint8_t*>(reply.data()), reply.size()),
-                                    agmen::net::Address::resolve(rx->from));
+                const auto answer = [&](agmen::net::UdpSocket& from, const std::string& text) {
+                    (void)from.send_to(wire::ByteView(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()),
+                                       agmen::net::Address::resolve(rx->from));
+                };
+                answer(sock_, reply);
+                if (l.op == "query") answer(stranger_, "agmen-hub/1 maq name=falso ip=127.0.0.2 reloj=99000000 err=1 edad=0.1");
             }
         }
     }
 
-    agmen::net::UdpSocket sock_;
+    const std::string peers_;
+    std::string clocks_;
+    const std::string here_;
+    agmen::net::UdpSocket sock_, stranger_;   // `stranger_`: otro programa de esta computadora, que no es el hub
     std::atomic<bool> stop_{false};
+    std::atomic<int> asked_{0};
     std::mutex mu_;
     std::map<std::string, hub::Line> subs_;
     std::thread thread_;
@@ -396,6 +431,36 @@ void test_who_reads_the_notices() {
     node.spin_for(60s);
     script.join();
     CHECK(dropped == 1 && other == 1);
+    frames.close();
+    agmen::log::set_sink({});
+}
+
+/// Quien recibe el aviso de que se empieza a escuchar /tf también puede pedir las cuentas. Aquí el primero que pregunta por un
+/// marco que no está es frames.on: su topic no dice su marco en /frames, así que no se sabe antes del mensaje.
+void test_who_reads_the_notice_of_tf() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    std::atomic<int> opened{0};
+    agmen::log::set_sink([&](std::string_view line) {
+        const auto s = frames.subscriptions();
+        (void)frames.topics();
+        (void)frames.lookup({.source = "nadie", .target = "odom", .at = LATEST});
+        if (line.find("Desde ahora escucho también /tf") != std::string_view::npos) opened += static_cast<int>(s.size());
+    });
+    frames.on<Foto>("/otra", [](const auto&, const auto&) {}, {.target = "nadie"});
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<Foto> other("/otra");
+    std::thread script([&] {
+        CHECK(until([&] { return opened > 0; }, [&] {
+            (void)tree.publish(robot());
+            (void)other.publish(foto(1, "base", 1), 1);
+        }));
+        node.stop();
+    });
+    node.spin_for(60s);
+    script.join();
+    CHECK(opened == 1);
     frames.close();
     agmen::log::set_sink({});
 }
@@ -669,6 +734,356 @@ m::FrameTree arm() {
     return t;
 }
 
+/// RFC 0013 §3.9: la odometría sale de otra computadora (127.0.0.2) con otra hora, y esta es 127.0.0.3 (AGMEN_NET_IP).
+void test_the_clock_of_another_computer() {
+    set_env("AGMEN_NET_IP", "127.0.0.3");
+    {
+        const auto start = std::chrono::steady_clock::now();
+        Logs logs;
+        FakeHub h("127.0.0.2", "agmen-hub/1 maq name=%ZZ ip=127.0.0.9 reloj=1 err=1\n"
+                               "agmen-hub/1 maq name=robot ip=127.0.0.2 reloj=30000000 err=600000 edad=0.4");
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        auto robot_side = agmen::net::UdpSocket::bind("127.0.0.2:0");
+        FrameResult r;
+        const auto ask = [&](const char* target) { return frames.lookup({.source = "laser", .target = target, .at = LATEST}); };
+        const auto move = [&] {
+            (void)tree.publish(robot());
+            const std::int64_t t = agmen::clock::now_ns();
+            h.send_from(robot_side, "/odom",
+                        wire::encode(odometry(1.0), {.topic_id = wire::topic_id("/odom"), .source_id = 7, .t_data = t, .t_pub = t}));
+        };
+        CHECK(until([&] { return !(r = ask("odom")).clock_warning.empty(); }, move));
+        CHECK(r && r.clock_warning.find("/odom viene de robot, y su reloj va 30.0 ms adelantado") == 0);
+        CHECK(ask("base") && ask("base").clock_warning.empty());   // ese camino no usa nada del robot
+        const FrameResult copy = r;
+        r = {};
+        CHECK(copy.clock_warning.find("/odom viene de robot") == 0);   // el texto vive lo que vive la copia
+        CHECK(until([&] { return logs.count("⚠ /odom viene de robot") > 0; }, move));
+        for (int i = 0; i < 100; ++i) {
+            move();
+            const std::size_t before = allocations_here();
+            const FrameResult again = ask("odom");
+            if (again) CHECK(allocations_here() == before && !again.clock_warning.empty());
+        }
+        CHECK(logs.count("⚠ /odom viene de robot") == 1);
+        std::this_thread::sleep_for(300ms);
+        CHECK(logs.count("falso") == 0 && ask("odom").clock_warning.find("falso") == std::string_view::npos);
+        const auto lived = std::chrono::steady_clock::now() - start;
+        CHECK(h.asked() > 0 && h.asked() <= 1 + lived / 4s);   // cada 4 s, no en cada vuelta
+    }
+    set_env("AGMEN_NET_IP", "");
+}
+
+/// Lo que dice el hub y no alcanza para afirmar nada.
+void test_a_clock_that_is_not_known() {
+    std::string many;
+    for (int i = 0; i < 256; ++i) {
+        many += "agmen-hub/1 maq name=m ip=10.0.0." + std::to_string(i) + " reloj=1 err=1 edad=0.1\n";
+    }
+    const std::string robot_is = "agmen-hub/1 maq name=robot ip=127.0.0.2 ";
+    set_env("AGMEN_NET_IP", "127.0.0.3");
+    for (const std::string& clocks : {robot_is + "sin=vieja edad=10.5",   // sin otra de antes
+                                      robot_is + "reloj=30000000 err=-600000 edad=0.4", robot_is + "sin=anterior",
+                                      many + robot_is + "reloj=30000000 err=600000 edad=0.4"}) {   // ya son 256
+        Logs logs;
+        FakeHub h("127.0.0.2", clocks);
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        auto robot_side = agmen::net::UdpSocket::bind("127.0.0.2:0");
+        FrameResult r;
+        const auto move = [&] {
+            (void)tree.publish(robot());
+            const std::int64_t t = agmen::clock::now_ns();
+            h.send_from(robot_side, "/odom",
+                        wire::encode(odometry(1.0), {.topic_id = wire::topic_id("/odom"), .source_id = 7, .t_data = t, .t_pub = t}));
+            r = frames.lookup({.source = "laser", .target = "odom", .at = LATEST});
+        };
+        CHECK(until([&] { return r && h.asked() > 0; }, move));
+        for (int i = 0; i < 60; ++i, std::this_thread::sleep_for(5ms)) move();
+        CHECK(r && r.clock_warning.empty());
+        CHECK(logs.count("adelantado") == 0);
+    }
+    set_env("AGMEN_NET_IP", "");
+}
+
+/// La medición llega con cualquier edad: vale mientras el hub siga teniendo una. Y de quién es la culpa, dentro de frames.on.
+void test_when_a_clock_is_known() {
+    set_env("AGMEN_NET_IP", "127.0.0.3");
+    const std::string robot_is = "agmen-hub/1 maq name=robot ip=127.0.0.2 ";
+    for (const std::int64_t node_adds : {std::int64_t{0}, std::int64_t{50'000'000}}) {
+        Logs logs;
+        FakeHub h("127.0.0.2", robot_is + (node_adds == 0 ? "reloj=-30000000 err=600000 edad=9.9" : "reloj=0 err=600000 edad=9.9"));
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        agmen::Publisher<Foto> laser("/laser");
+        auto robot_side = agmen::net::UdpSocket::bind("127.0.0.2:0");
+        std::mutex mu;
+        std::vector<std::string> seen;   // el aviso de cada mensaje
+        frames.on<Foto>("/laser", [&](const auto&, const FrameResult& r) {
+            std::lock_guard lock(mu);
+            seen.emplace_back(r.clock_warning);
+        }, {.target = "odom"});
+        const auto last = [&] {
+            std::lock_guard lock(mu);
+            return seen.empty() ? std::string() : seen.back();
+        };
+        const auto move = [&] {
+            (void)tree.publish(robot());
+            const std::int64_t t = agmen::clock::now_ns(), said = t + node_adds;
+            h.send_from(robot_side, "/odom",
+                        wire::encode(odometry(1.0), {.topic_id = wire::topic_id("/odom"), .source_id = 7, .t_data = said, .t_pub = t}));
+            (void)laser.publish(Foto{}, t);
+            (void)node.spin_for(5ms);
+        };
+        if (node_adds == 0) {
+            CHECK(until([&] { return last().find("30.0 ms atrasado") != std::string::npos; }, move));
+            const auto from = [&] {
+                std::lock_guard lock(mu);
+                return seen.size();
+            }();
+            h.set_clocks("agmen-hub/1 maq name=go2 ip=127.0.0.2 sin=vieja edad=12.9");
+            CHECK(until([&] { return h.asked() == 2; }, move));
+            for (int i = 0; i < 50; ++i) move();
+            CHECK(last().find("/odom viene de go2, y su reloj va 30.0 ms atrasado") == 0);
+            {
+                std::lock_guard lock(mu);
+                CHECK(seen.size() > from + 100);
+                CHECK(std::none_of(seen.begin() + static_cast<std::ptrdiff_t>(from), seen.end(), [](const auto& x) { return x.empty(); }));
+            }
+            h.set_clocks(robot_is + "sin=vieja edad=13.1");
+            CHECK(until([&] { return last().empty(); }, move));
+            CHECK(h.asked() == 3 && logs.count("⚠ /odom viene de robot") == 1);
+        } else {
+            const auto the_node = [&] { return last().find("su reloj sí coincide con el de aquí") != std::string::npos; };
+            CHECK(until([&] { return h.asked() == 2; }, move));
+            for (int i = 0; i < 200; ++i) move();   // se midió antes de que empezara a llegar así: no prueba nada
+            CHECK(!the_node());
+            h.set_clocks(robot_is + "reloj=0 err=600000 edad=1.0");
+            CHECK(until(the_node, move));
+            CHECK(h.asked() == 3);
+            std::lock_guard lock(mu);
+            CHECK(std::count_if(seen.begin(), seen.end(), [](const auto& x) { return x.find("Viene de robot: su reloj va") != x.npos; }) > 50);
+            CHECK(logs.count("⚠ /odom llega ") == 1);   // el otro toca a los 30 s. (Cuánto dice: 50 ms, menos lo que tardó en llegar)
+        }
+    }
+    set_env("AGMEN_NET_IP", "");
+}
+
+/// Sin modo red: una muestra que llega antes de su hora. Y si todo es de aquí, al hub no se le pregunta nada.
+void test_a_time_in_the_future() {
+    for (const std::int64_t ahead : {std::int64_t{0}, std::int64_t{2'000'000'000}}) {
+        Logs logs;
+        FakeHub h;
+        agmen::Node node("lazo");
+        Frames frames(node);
+        agmen::Publisher<m::FrameTree> tree("/frames");
+        agmen::Publisher<m::Odometry> odom("/odom");
+        FrameResult r;
+        CHECK(until([&] { return static_cast<bool>(r = frames.lookup({.source = "laser", .target = "odom", .at = LATEST})); }, [&] {
+            (void)tree.publish(robot());
+            (void)odom.publish(odometry(1.0), agmen::clock::now_ns() + ahead);
+        }));
+        std::this_thread::sleep_for(200ms);
+        CHECK((r.clock_warning.find("Lo publica un nodo de esta computadora") != std::string_view::npos) == (ahead != 0));
+        CHECK(logs.count("⚠ /odom llega") == (ahead != 0 ? 1U : 0U));
+        CHECK(h.asked() == 0);
+    }
+}
+
+m::FrameTransform in_tf(const std::string& child, const std::string& parent, m::Vector3 xyz, std::int64_t t) {
+    m::FrameTransform x;
+    x.child_frame_id = child, x.parent_frame_id = parent, x.timestamp = t, x.translation = xyz, x.rotation.w = 1.0;
+    return x;
+}
+
+/// Un mensaje deja tres avisos en cola, y quien recibe el primero cierra: los otros dos ya no salen.
+void test_no_notices_after_close() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::FrameTransforms> tf("/tf");
+    std::atomic<int> said{0};
+    std::atomic<bool> closed{false};
+    agmen::log::set_sink([&](std::string_view line) {
+        if (line.find("no sirve") == std::string_view::npos) return;
+        ++said;
+        frames.close();
+        closed = true;
+    });
+    m::FrameTransforms msg;
+    for (const char* name : {"a", "b", "c"}) {
+        msg.transforms.push_back(in_tf(name, "odom", {}, agmen::clock::now_ns()));
+        msg.transforms.back().rotation = {0.0, 0.0, 0.0, 0.0};
+    }
+    CHECK(until([&] { return closed.load(); }, [&] {
+        if (!closed) {
+            (void)tree.publish(robot());
+            try {
+                (void)frames.lookup({.source = "a", .target = "odom", .at = LATEST});
+            } catch (const std::logic_error&) {   // se acaba de cerrar
+            }
+            (void)tf.publish(msg, agmen::clock::now_ns());
+        }
+    }));
+    frames.close();
+    std::this_thread::sleep_for(300ms);
+    CHECK(said == 1);
+    agmen::log::set_sink({});
+}
+
+/// Lo típico: una cámara en el robot, que avanza, y un detector a 10 Hz que tarda 60 ms en encontrar una etiqueta que no se mueve.
+/// A la mitad se reinicia. La etiqueta siempre sale donde está.
+void test_a_tag_detector() {
+    Logs logs;
+    FakeHub h;
+    agmen::Node node("lazo");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::Odometry> odom("/odom");
+    agmen::Publisher<Foto> laser("/laser");
+    const auto ask = [&](std::string_view source) { return frames.lookup({.source = source, .target = "odom", .at = LATEST}); };
+    CHECK(until([&] { return ask("laser").reason != "NO_TREE"; }, [&] { (void)tree.publish(robot()); }));
+    std::this_thread::sleep_for(300ms);
+    CHECK(!h.listened("/tf") && frames.topics().size() == 1);   // quien no lo pide, no lo escucha
+    const FrameResult lost = ask("tag");
+    CHECK(lost.reason == "NO_DATA" && lost.text.find("Acabo de empezar a escuchar /tf") != std::string::npos);
+    CHECK(until([&] { return h.listened("/tf"); }));
+    CHECK(until([&] { return ask("lasr").reason == "UNKNOWN_FRAME"; }));
+    CHECK(ask("lasr").text.find("ni llega por /tf. ¿Quisiste decir 'laser'?") != std::string::npos);
+
+    std::vector<std::pair<std::int64_t, double>> seen;   // lo que entrega frames.on: el láser, desde la etiqueta
+    frames.on<Foto>("/laser", [&](const auto& s, const FrameResult& r) { seen.emplace_back(s.envelope.t_data, r.transform->translation.x); },
+                    {.target = "tag"});
+    auto tf = std::make_unique<agmen::Publisher<m::FrameTransforms>>("/tf");
+    const std::int64_t t0 = agmen::clock::now_ns();
+    const auto where = [&](std::int64_t t) { return 0.8 * static_cast<double>(t - t0) / 1e9; };
+    std::vector<int> answered;
+    double worst = 0.0;
+    int sent = 0;
+    for (int k = 0; k < 300; ++k) {   // 6 s, a 50 Hz
+        const std::int64_t now = t0 + std::int64_t{k} * 20'000'000;
+        while (agmen::clock::now_ns() < now) (void)node.spin_for(1ms);
+        (void)odom.publish(odometry(where(now)), now);
+        if (k == 150) tf.reset();     // de 3.0 a 3.4 s está apagado
+        if (k == 170) {
+            tf = std::make_unique<agmen::Publisher<m::FrameTransforms>>("/tf");
+            CHECK(until([&] { return tf->subscribers() > 0; }));
+        }
+        if (tf && k % 5 == 3) {
+            const std::int64_t t = now - 60'000'000;
+            m::FrameTransforms msg;
+            msg.transforms = {in_tf("tag", "laser", {3.0 - where(t) - 0.5, 1.0, 0.0}, t)};
+            (void)tf->publish(msg, now);
+            (void)laser.publish(Foto{}, t);
+            ++sent;
+        }
+        if (const FrameResult r = ask("tag")) {
+            answered.push_back(k);
+            worst = std::max(worst, std::abs(r.transform->translation.x - 3.0));
+        }
+    }
+    (void)node.spin_for(300ms);
+    CHECK(!answered.empty() && answered.front() < 60 && answered.back() == 299);
+    for (int k = answered.front(); k < 300; ++k) {
+        CHECK(std::find(answered.begin(), answered.end(), k) != answered.end() || (k >= 150 && k < 260));
+    }
+    CHECK(worst < 0.01);
+    CHECK(static_cast<int>(seen.size()) > sent - 20);
+    for (const auto& [t, x] : seen) CHECK(std::abs(x - (where(t) + 0.5 - 3.0)) < 0.01);
+    CHECK(logs.count("Desde ahora escucho también /tf") == 1);
+
+    m::FrameTransforms many;
+    for (int i = 0; i < 14'000; ++i) many.transforms.push_back(in_tf("m" + std::to_string(i), "odom", {}, agmen::clock::now_ns()));
+    (void)tf->publish(many);
+    CHECK(until([&] { return logs.count("y el máximo es 1048576") == 1; }));
+    const auto all = frames.topics();
+    const auto it = std::find_if(all.begin(), all.end(), [](const auto& t) { return t.topic == "/tf"; });
+    CHECK(it != all.end() && it->frames == std::vector<std::string>{"tag"} && it->used > 0);
+}
+
+/// Un nombre que no ha llegado se espera 1.5 s desde que se escucha /tf, aunque por ahí ya lleguen otros.
+void test_a_name_is_waited_for() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::FrameTransforms> tf("/tf");
+    const auto why = [&](const char* name) {
+        const FrameResult r = frames.lookup({.source = name, .target = "odom", .at = LATEST});
+        return std::string(r ? "bien" : r.reason);
+    };
+    CHECK(until([&] { return why("tag") == "NO_DATA"; }, [&] { (void)tree.publish(robot()); }));
+    const auto start = std::chrono::steady_clock::now();   // desde aquí, o poco antes, se escucha /tf
+    bool came = false;
+    std::string other;
+    CHECK(until([&] {
+        came = came || why("tag") == "bien";
+        return (other = why("otro")) != "NO_DATA";
+    }, [&] {
+        const std::int64_t t = agmen::clock::now_ns();
+        m::FrameTransforms msg;
+        msg.transforms = {in_tf("tag", "odom", {1.0, 0.0, 0.0}, t)};
+        (void)tf.publish(msg, t);
+    }));
+    CHECK(came);
+    CHECK(other == "UNKNOWN_FRAME");
+    CHECK(std::chrono::steady_clock::now() - start > 1200ms);
+}
+
+/// Un hilo cambia de padre a la etiqueta y trae marcos nuevos sin parar; otros consultan. Nunca sale lo de un padre con lo de otro.
+void test_tf_and_threads() {
+    Logs logs;
+    FakeHub h;
+    agmen::Node node("lazo");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::Odometry> odom("/odom");
+    agmen::Publisher<m::FrameTransforms> tf("/tf");
+    const auto ask = [&](const std::string& source) { return frames.lookup({.source = source, .target = "odom", .at = LATEST}); };
+    const std::int64_t t0 = agmen::clock::now_ns();
+    int k = 0;
+    const auto publish = [&] {
+        const std::int64_t t = t0 + std::int64_t{++k} * 1'000'000;
+        (void)odom.publish(odometry(10.0), t);
+        m::FrameTransforms msg;   // desde odom, tag está en 1; desde base (que está en 10), en 2: o 1, o 12
+        msg.transforms = {k / 7 % 2 == 0 ? in_tf("tag", "odom", {1.0, 0.0, 0.0}, t) : in_tf("tag", "base", {2.0, 0.0, 0.0}, t),
+                          in_tf("mano", "tag", {0.5, 0.0, 0.0}, t), in_tf("otro" + std::to_string(k % 50), "base", {}, t)};
+        (void)tf.publish(msg, t);
+    };
+    CHECK(until([&] { return static_cast<bool>(ask("mano")); }, [&] {
+        if (k % 20 == 0) (void)tree.publish(robot());
+        publish();
+    }));
+    std::atomic<bool> stop{false};
+    std::atomic<int> answers{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 2; ++i) {
+        readers.emplace_back([&, i] {
+            for (int n = 0; !stop; ++n) {
+                const FrameResult r = ask(i == 0 ? "mano" : n % 3 == 0 ? "otro" + std::to_string(n % 50) : "tag");
+                if (!r) continue;
+                const double x = r.transform->translation.x - (i == 0 ? 0.5 : 0.0);
+                CHECK(std::abs(x - 1.0) < 1e-9 || std::abs(x - 12.0) < 1e-9 || (i == 1 && std::abs(x - 10.0) < 1e-9));
+                ++answers;
+            }
+        });
+    }
+    const auto end = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < end) {
+        publish();
+        if (k % 200 == 0) (void)tree.publish(robot());
+        std::this_thread::sleep_for(500us);
+    }
+    stop = true;
+    for (auto& r : readers) r.join();
+    CHECK(answers > 100);
+}
+
 /// Un lazo de control: 13 marcos por la red a 1 kHz, y lookup en el hilo del lazo.
 void test_control_loop() {
     FakeHub h;
@@ -739,6 +1154,7 @@ void test_threads() {
                     continue;
                 }
                 ++answered;
+                if (!r.clock_warning.empty()) CHECK(r.clock_warning.starts_with("/odom ") && r.clock_warning.ends_with(')'));
                 // Todas las articulaciones y la pose van con la misma hora: x nunca mezcla dos
                 const double x = static_cast<double>(t) / 1e9;
                 if (i < 2) CHECK(std::abs(r.transform->translation.x - (x + 0.1 * 12)) < 1e-6);
@@ -758,7 +1174,9 @@ void test_threads() {
     for (int i = 0; i < 4000 || answered < 100; ++i) {
         const std::int64_t t = now + 5'000'000;
         (void)b.add("/estado", t, 0, 1, straight, t, t);
-        (void)b.add("/odom", t, 0, 1, {static_cast<double>(t) / 1e9, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}, t, t);
+        (void)b.add("/odom", t, 0, 1, {static_cast<double>(t) / 1e9, 0.0, 0.0}, {0.0, 0.0, 0.0, 1.0}, t, t,
+                    {i % 3000 < 1500 ? "10.0.0.2" : "10.0.0.3", t - i % 3 * 10'000'000});
+        if (i % 10 == 0) b.set_clocks({{"10.0.0.2", {"robot", 30'000'000 + i, 600'000}}}, t);
         now = t;
         if (i % 500 == 499) b.set_tree(arm());   // el mismo: el historial sigue
         if (i > 100'000) break;
@@ -778,12 +1196,21 @@ int main(int argc, char** argv) {
     test_on();
     test_what_is_dropped();
     test_who_reads_the_notices();
+    test_who_reads_the_notice_of_tf();
+    test_no_notices_after_close();
     test_wakes_soon();
     test_destroyed_later_in_another_thread();
     test_a_tree_that_never_stops_changing();
     test_the_one_in_use_goes_first();
     test_one_history_per_topic();
     test_who_publishes_the_tree();
+    test_the_clock_of_another_computer();
+    test_a_clock_that_is_not_known();
+    test_when_a_clock_is_known();
+    test_a_time_in_the_future();
+    test_a_tag_detector();
+    test_a_name_is_waited_for();
+    test_tf_and_threads();
     test_control_loop();
     test_threads();
     if (g_failures > 0) {

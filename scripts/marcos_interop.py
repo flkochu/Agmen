@@ -105,6 +105,10 @@ def main() -> int:
 
         esperar("los dos escuchan /odom, /loc, /brazo y /laser", listos)
 
+        # Un nombre que no se conoce es NO_DATA mientras se espera a /tf (1.5 s), y después UNKNOWN_FRAME (RFC 0013 §5.5).
+        esperar("los dos dejan de esperar a /tf", lambda: pregunta("C lasr base LATEST").startswith("R UNKNOWN_FRAME|")
+                and frames.lookup(source="lasr", target="base", at=LATEST).reason == "UNKNOWN_FRAME")
+
         # 3 s de robot, con un hueco de 1.2 s en /odom. t_data es el del plan: los dos reciben lo mismo.
         t0 = clock.now_ns()
         cero = [0.0] * N
