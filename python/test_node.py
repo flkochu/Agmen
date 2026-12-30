@@ -10,6 +10,7 @@ import contextlib
 import dis
 import io
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -284,43 +285,54 @@ class TestSimClock(unittest.TestCase):
         self.assertAlmostEqual(clock.now_ns() / 1e9, time.time(), delta=0.5)
 
 
-@unittest.skipIf(_backend.NATIVE, "con el núcleo de C++ el reloj es src/clock.cpp, no clock.py")
 class TestAvisoDelModo(unittest.TestCase):
     """AGMEN_CLOCK trae un valor que no existe: se avisa una vez, y nunca con el candado tomado."""
 
-    PREGUNTAS = (clock.mode, clock.domain, clock.now_ns, clock.mono_ns, clock.mono_jumps, clock.state,
-                 lambda: clock.wall_until(0), lambda: clock.update(Clock(t=1)))
+    PREGUNTAS = ("mode()", "domain()", "now_ns()", "mono_ns()", "mono_jumps()", "state()", "wall_until(0)",
+                 "update(clock.Clock(t=1))")
+    # Un proceso por pregunta: AGMEN_CLOCK se lee una vez por proceso, y si se cuelga con el GIL no hay hilo que lo diga.
+    GUION = """
+import sys, threading
+from agmen import clock
+dicho = []
+class Consola:
+    def write(self, texto):
+        if "AGMEN_CLOCK" in texto:
+            dicho.append(texto)
+            otro = threading.Thread(target=clock.state, daemon=True)
+            otro.start()
+            otro.join(5)
+            if otro.is_alive():
+                dicho.append("atorado")
+            clock.now_ns(), clock.state()
+        return len(texto)
+    def flush(self):
+        pass
+sys.stderr = Consola()
+clock.%s
+""" + "".join(f"clock.{p}\n" for p in PREGUNTAS) + "print(ascii(dicho))\n"
+
+    def test_quien_lo_recibe_pregunta_la_hora(self):
+        """Un sys.stderr propio que pregunta la hora desde ahí y desde otro hilo: se colgaba para siempre."""
+        env = {**os.environ, "AGMEN_CLOCK": "simm", "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
+        for pregunta in self.PREGUNTAS:
+            with self.subTest(pregunta):
+                r = subprocess.run([sys.executable, "-c", self.GUION % pregunta], env=env, capture_output=True, text=True,
+                                   timeout=60)
+                self.assertEqual(r.stdout.strip(), ascii(["[agmen] ⚠ AGMEN_CLOCK='simm' no existe (usa real, sim o replay): "
+                                                          "uso el reloj real\n"]), r.stderr)
+
+
+# (con el núcleo de C++ el aviso pasa por pubsub._stderr y _core.set_log_sink, que se quedan con cualquier error de la consola)
+@unittest.skipIf(_backend.NATIVE, "en nativo, una consola que falla o un Ctrl+C mientras escribe pierden cualquier aviso")
+class TestAvisoDelModoEnPuro(unittest.TestCase):
+    """El mismo aviso, si la consola falla o llega un Ctrl+C."""
 
     def setUp(self):
         for p in (unittest.mock.patch.dict(os.environ, {"AGMEN_CLOCK": "simm"}), unittest.mock.patch.object(clock, "_g")):
             p.start()
             self.addCleanup(p.stop)
         clock._g = clock._Global()
-
-    def test_quien_lo_recibe_pregunta_la_hora(self):
-        """Un sys.stderr propio que pregunta la hora desde ahí y desde otro hilo: se colgaba para siempre."""
-        for pregunta in self.PREGUNTAS:
-            clock._g, dicho, atorados = clock._Global(), [], []
-
-            def write(texto):
-                if texto:
-                    dicho.append(texto)
-                    otro = threading.Thread(target=clock.state, daemon=True)
-                    otro.start()
-                    otro.join(5)
-                    if otro.is_alive():
-                        atorados.append(texto)
-                    else:
-                        clock.now_ns(), clock.state()
-                return len(texto)
-            with contextlib.redirect_stderr(unittest.mock.Mock(write=write)):
-                h = threading.Thread(target=pregunta, daemon=True)
-                h.start()
-                h.join(10)
-                self.assertFalse(h.is_alive() or atorados)
-                for otra in self.PREGUNTAS:
-                    otra()
-            self.assertEqual(dicho, ["[agmen] ⚠ AGMEN_CLOCK='simm' no existe (usa real, sim o replay): uso el reloj real\n"])
 
     def test_una_consola_que_falla(self):
         sistema = io.StringIO()

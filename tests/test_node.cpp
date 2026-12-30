@@ -34,6 +34,41 @@ int g_failures = 0;
 using namespace std::chrono_literals;
 using agmen::ClockMsg;
 
+/// AGMEN_CLOCK trae un valor que no existe: se avisa una vez, y quien lo recibe puede preguntar la hora (se colgaba).
+void test_unknown_mode_notice() {
+#ifdef _WIN32
+    _putenv_s("AGMEN_CLOCK", "simm");
+#else
+    setenv("AGMEN_CLOCK", "simm", 1);
+#endif
+    std::atomic<int> notices{0};
+    std::atomic<bool> done{false};
+    agmen::log::set_sink([&](std::string_view line) {
+        if (line.find("AGMEN_CLOCK='simm'") != std::string_view::npos) ++notices;
+        (void)agmen::clock::now_ns();
+        (void)agmen::clock::state();
+    });
+    std::thread asks([&] {
+        (void)agmen::clock::now_ns();
+        (void)agmen::clock::state();
+        done = true;
+    });
+    for (int i = 0; i < 1000 && !done; ++i) std::this_thread::sleep_for(10ms);
+    if (!done) {
+        std::fprintf(stderr, "  FALLA %s:%d: el aviso de AGMEN_CLOCK se dijo con el candado del reloj tomado\n", __FILE__, __LINE__);
+        std::_Exit(1);
+    }
+    asks.join();
+    agmen::log::set_sink(nullptr);
+    CHECK(notices == 1);
+    CHECK(agmen::clock::mode() == agmen::clock::Mode::Real);
+#ifdef _WIN32
+    _putenv_s("AGMEN_CLOCK", "");
+#else
+    unsetenv("AGMEN_CLOCK");
+#endif
+}
+
 void test_clock_msg() {
     const ClockMsg m{.t = 123'456'789'000, .speed = 2.5, .paused = true};
     agmen::wire::Bytes out;
@@ -722,6 +757,7 @@ void test_invalid_packets(int udp_port, int tcp_port) {
 int main() {
     agmen::platform::init_console();
     std::puts("test_node");
+    test_unknown_mode_notice();   // la primera: AGMEN_CLOCK se lee una vez por proceso
     test_clock_msg();
     test_latest();
     test_mono_reading_real();

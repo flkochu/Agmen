@@ -67,8 +67,10 @@ Global& g() {
     return *instance;
 }
 
-void ensure_configured_locked(Global& s) {
-    if (s.configured) return;
+/// Lee AGMEN_CLOCK. Lo que devuelve, si no está vacío, es un aviso: se dice ya sin el candado (tell), porque quien lo recibe
+/// (log::set_sink) puede preguntar la hora.
+[[nodiscard]] std::string ensure_configured_locked(Global& s) {
+    if (s.configured) return {};
     s.configured = true;
     const std::string m = platform::env("AGMEN_CLOCK");
     if (m == "sim" || m == "replay") {
@@ -76,8 +78,13 @@ void ensure_configured_locked(Global& s) {
         const std::string src = platform::env("AGMEN_CLOCK_SOURCE");
         s.stepped = !src.empty() && src != "agmen";
     } else if (!m.empty() && m != "real") {
-        log::write("[agmen] ⚠ AGMEN_CLOCK='" + m + "' no existe (usa real, sim o replay): uso el reloj real");
+        return "[agmen] ⚠ AGMEN_CLOCK='" + m + "' no existe (usa real, sim o replay): uso el reloj real";
     }
+    return {};
+}
+
+void tell(const std::string& notice) {
+    if (!notice.empty()) log::write(notice);
 }
 
 void listen_forever() {
@@ -126,11 +133,13 @@ Mode mode() {
     if (const int c = g_mode_cache.load(std::memory_order_acquire); c != 0) return mode_of(c);
     auto& s = g();
     Mode m = Mode::Real;
+    std::string notice;
     {
         std::lock_guard lk(s.mu);
-        ensure_configured_locked(s);
+        notice = ensure_configured_locked(s);
         m = s.mode;
     }
+    tell(notice);
     if (m != Mode::Real) start_listener_if_needed(s);
     g_mode_cache.store(cache_of(m), std::memory_order_release);
     return m;
@@ -179,10 +188,15 @@ std::chrono::nanoseconds wall_until(std::int64_t t) {
 
 State state() {
     auto& s = g();
-    std::lock_guard lk(s.mu);
-    ensure_configured_locked(s);
-    State out = s.st;
-    if (s.mode != Mode::Real) out.t = sim_now_locked(s);
+    std::string notice;
+    State out;
+    {
+        std::lock_guard lk(s.mu);
+        notice = ensure_configured_locked(s);
+        out = s.st;
+        if (s.mode != Mode::Real) out.t = sim_now_locked(s);
+    }
+    tell(notice);
     return out;
 }
 
@@ -205,8 +219,8 @@ void configure(Mode m, bool stepped, bool listen) {
 
 void update(const ClockMsg& m) {
     auto& s = g();
-    std::lock_guard lk(s.mu);
-    ensure_configured_locked(s);
+    std::unique_lock lk(s.mu);
+    const std::string notice = ensure_configured_locked(s);
     // Si el reloj YA estaba en pausa, no corría: lo que avanza este /clock llegó
     // de golpe (el botón *paso*). Corriendo (también al pausar), la diferencia es
     // solo la corrección de la interpolación. No cuentan el primer /clock ni un
@@ -224,6 +238,8 @@ void update(const ClockMsg& m) {
     s.st.paused = m.paused;
     s.st.received = true;
     s.at_wall = steady_ns();
+    lk.unlock();
+    tell(notice);
 }
 
 }  // namespace clock

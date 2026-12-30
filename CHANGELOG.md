@@ -349,6 +349,7 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **El aviso de un `AGMEN_CLOCK` que no existe ya no cuelga al nodo** (Python y C++) si quien lo recibe pregunta la hora.
 - **Una imagen de más de 4 MiB llega al panel.** Antes, un mensaje mayor que la cola de
   cada conexión (4 MiB) se descartaba y el panel solo lo contaba en "mensajes que no se
   mandaron", sin decir por qué. Ahora una imagen de 1080p (6.2 MB) llega, y lo que no cabe
