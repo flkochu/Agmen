@@ -14,6 +14,9 @@ Funciona en Windows y Linux. Requiere haber compilado antes.
 6. Cámara (RFC 0008): una Imagen cruda de 320×240 a 30 fps llega por TCP; un
    navegador a 10 imágenes/s recibe ~10; Foxglove la ve como foxglove.RawImage
    (JSON con base64); y, si hay Playwright, el panel la dibuja en su canvas.
+7. Mensajes grandes (RFC 0013 §3.5): una nube de 100 000 puntos a 10 Hz llega a
+   Foxglove como foxglove.PointCloud, y a un navegador, resumida para el
+   inspector (unos 1.5 kB en vez de 1.2 MB). Se mide la CPU del panel.
 """
 
 import json
@@ -81,6 +84,22 @@ node.spin()
 
 failures = 0
 
+NUBE = """
+import sys, time
+import numpy as np
+import agmen
+from agmen.msgs import PointCloud
+
+pub = agmen.Publisher(PointCloud, "/nube")
+puntos = np.random.default_rng(1).normal(size=(100_000, 3)).astype("f4")
+puntos[:500] = np.nan                     # sin medida
+t = time.monotonic()
+while True:
+    pub.publish(PointCloud.from_array(puntos, frame_id="lidar"))
+    t += 0.1
+    time.sleep(max(0.0, t - time.monotonic()))
+"""
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     global failures
@@ -124,6 +143,76 @@ class Counter(threading.Thread):
 
     def close(self) -> None:
         self.c.close()
+
+
+def nube(procs: list) -> None:
+    """7) Una nube grande: a Foxglove, entera; al navegador, resumida."""
+    sizes, summaries, packets = [], [], []
+    fox = ws.connect(f"ws://{HTTP}/ws", protocols=["foxglove.websocket.v1"])
+    fox.max_message = 1 << 24
+    types = {}
+
+    def fox_loop() -> None:
+        while (m := fox.recv()) is not None:
+            if isinstance(m, bytes):
+                sizes.append((time.monotonic(), len(m)))
+            elif (j := json.loads(m)).get("op") == "advertise":
+                for ch in j["channels"]:
+                    if ch["topic"] == "/nube":
+                        types[ch["topic"]] = ch["schemaName"]
+                        fox.send_text(json.dumps({"op": "subscribe", "subscriptions": [{"id": 1, "channelId": ch["id"]}]}))
+
+    nav = ws.connect(f"ws://{HTTP}/ws", protocols=["agmen.ws.v1"])
+    nav.send_text(json.dumps({"op": "subscribe", "topic": "/nube", "max_hz": 30, "summary": True}))
+
+    def nav_loop() -> None:
+        while (m := nav.recv()) is not None:
+            if isinstance(m, bytes):
+                packets.append(len(m))
+            elif '"op": "summary"' in m:
+                summaries.append((time.monotonic(), m))
+
+    for c, loop in ((fox, fox_loop), (nav, nav_loop)):
+        c.sock.settimeout(None)
+        threading.Thread(target=loop, daemon=True).start()
+    procs.append(subprocess.Popen([sys.executable, "-c", NUBE], env=ENV))
+    end = time.monotonic() + 20
+    while (not sizes or not summaries) and time.monotonic() < end:
+        time.sleep(0.05)
+    cpu0, t0 = state()["cpu_s"], time.monotonic()
+    time.sleep(4)
+    cpu1, t1 = state()["cpu_s"], time.monotonic()
+    hz = lambda xs: sum(t0 <= t <= t1 for t, _ in xs) / (t1 - t0)       # noqa: E731
+    check("Foxglove: una nube de 100 000 puntos llega como foxglove.PointCloud a ~10 por segundo",
+          types.get("/nube") == "foxglove.PointCloud" and 6 <= hz(sizes) <= 12 and sizes[-1][1] > 1_600_000,
+          f"{types} {hz(sizes):.1f}/s {sizes[-1:]}")
+    last = json.loads(summaries[-1][1]) if summaries else {"lines": []}
+    text = {name: value for _, name, value in last["lines"]}
+    check("inspector: al navegador le llega el resumen de la nube, y no sus megas",
+          text.get("puntos") == "100 000 de 12 bytes" and text.get("con posición") == "99 500" and "FLOAT32" in text.get("x", "")
+          and 3 <= hz(summaries) <= 6 and len(summaries[-1][1]) < 3000 and max(packets, default=0) < 1000,
+          f"{hz(summaries):.1f}/s {last} {packets[:3]}")
+    print(f"      costo de la nube en el panel (Foxglove a {hz(sizes):.0f} Hz y el inspector a {hz(summaries):.0f}): "
+          f"{100 * (cpu1 - cpu0) / (t1 - t0):.0f}% de un núcleo.")
+    for c in (fox, nav):
+        c.close()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("      (sin Playwright: se salta el inspector en el navegador)")
+        return
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        pg = browser.new_page()
+        pg.goto(f"http://{HTTP}/", wait_until="load")
+        chip = pg.locator("#topicchips .chip", has_text="/nube")
+        chip.wait_for(timeout=15000)
+        if "focus" not in (chip.get_attribute("class") or ""):
+            chip.click()
+        pg.wait_for_function("document.querySelector('#insp').innerText.includes('con posición')", timeout=15000)
+        text = pg.inner_text("#insp")
+        browser.close()
+    check("navegador: el inspector enseña el resumen de la nube", "100 000 de 12 bytes" in text and "FLOAT32" in text, text[:600])
 
 
 def main() -> None:
@@ -212,7 +301,7 @@ def main() -> None:
         try:
             import numpy  # noqa: F401
         except ImportError:
-            print("      (sin NumPy: se salta la prueba de la cámara)")
+            print("      (sin NumPy: se saltan las pruebas de la cámara y de la nube)")
         else:
             cam_slow = Counter("/camara", 10)
             cam_full = Counter("/camara", 0)
@@ -298,6 +387,7 @@ def main() -> None:
                 check("navegador: la tarjeta Cámara dibuja la imagen (verde al centro, rojo en la esquina) a ~10 por segundo",
                       px[0][:3] == [0, 255, 0] and px[1][:3] == [200, 0, 0] and "320×240 bgr8" in meta
                       and 6 <= float(fps.split()[0] or 0) <= 14, f"{px} {meta} {fps}")
+            nube(procs)
     finally:
         for p in procs:
             if p.poll() is None:

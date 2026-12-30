@@ -302,6 +302,7 @@ examples/tutorial/grabaciones/agmen-2026-11-13_22-39-24.mcap  (126.2 MB, 38.0 s)
   /mux/ruedas  MuxEstado     38        1.0/s
   sin pérdidas
   adjuntos: robot.toml
+  no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: agmen info --reparar examples/tutorial/grabaciones/agmen-2026-11-13_22-39-24.mcap
 ```
 
 Dos cosas para notar:

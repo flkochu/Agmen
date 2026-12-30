@@ -1479,6 +1479,9 @@ class RelojDeMentira:
     def monotonic(self) -> float:
         return self.ahora
 
+    def monotonic_ns(self) -> int:
+        return round(self.ahora * 1e9)
+
     def pasa(self, segundos: float) -> None:
         self.ahora += max(segundos, 0.001)
         if self.paron is not None and self.ahora >= self.paron[0]:
@@ -1903,7 +1906,8 @@ class TestComandos(ConHub):
         self.assertEqual(len(dicho), frames_cmd.NOTICES_MAX + 1)
         self.assertIn("ya no digo más", dicho[-1])
 
-    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5):
+    def eco_de_mentira(self, frames, segundos: float = 5.0, paron=None, calma: float = 0.5, tope: float = 60.0,
+                       revisa: float = 0.05):
         """Un FrameEcho de "a" vista desde "r" con el reloj de RelojDeMentira. Devuelve (lo que mostró, [(cuándo, lo que
         avisó)])."""
         odom = [(0.02 * i, msgs.Pose()) for i in range(int(segundos / 0.02))]
@@ -1911,16 +1915,17 @@ class TestComandos(ConHub):
         out, say = [], []
         with mock.patch.object(frames_cmd, "time", reloj), mock.patch.object(frames_cmd, "select", reloj), \
                 mock.patch.object(pubsub, "RawSubscriber", reloj.suscriptor), \
-                mock.patch.object(frames_cmd, "TREE_PERIOD_S", 0.05), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma):
+                mock.patch.object(frames_cmd, "TREE_PERIOD_S", revisa), mock.patch.object(frames_cmd, "CHANGE_SAY_S", calma), \
+                mock.patch.object(frames_cmd, "CHANGE_SAY_MAX_S", tope):
             eco = frames_cmd.FrameEcho("a", "r", 0, out.append, lambda x: say.append((round(reloj.ahora, 1), x)))
             self.assertEqual(eco.run(reloj), 0)
         return out, say
 
     @staticmethod
-    def cambios(desde: float, hasta: float, cada: float = 0.01):
-        """[(cuándo, árbol)]: un /frames que cambia sin parar."""
+    def cambios(desde: float, hasta: float, cada: float = 0.01, distintos: int = 10 ** 9):
+        """[(cuándo, árbol)]: un /frames que cambia sin parar; se repite cada `distintos` árboles (o nunca)."""
         base = [F(name="r"), por_topic("m", "/odom", "r")]
-        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i % 5, 0, 0))]))
+        return [(desde + cada * i, msgs.FrameTree(frames=[*base, F(name="a", parent="m", translation=V(i % distintos, 0, 0))]))
                 for i in range(round((hasta - desde) / cada))]
 
     RESUMEN = r"^# el árbol de /frames cambió \d+ veces en \d+ s\. Mira quién lo publica"
@@ -1934,8 +1939,26 @@ class TestComandos(ConHub):
         t0 = say[1][0]
         self.assertLessEqual(t0, 0.2)
         self.assertEqual([round(t - t0, 1) for t, _ in say[1:]], [0.0, 0.5, 1.5, 3.5], say)
+        for (t, x), rato in zip(say[2:], (0.5, 1.0, 2.0), strict=True):          # 100 por segundo, y cada uno cuenta los suyos
+            self.assertAlmostEqual(int(x.split(" cambió ")[1].split()[0]), 100 * rato, delta=15, msg=say)
         self.assertGreater(len(out), 50)                        # y las poses siguen saliendo
         self.assertFalse(any("NO_DATA" in x for _, x in say))
+
+    def test_echo_el_resumen_no_se_espacia_sin_fin(self):
+        self.assertEqual((frames_cmd.CHANGE_SAY_S, frames_cmd.CHANGE_SAY_MAX_S), (5.0, 60.0))
+        _, say = self.eco_de_mentira(self.cambios(0, 7), 7.0, tope=1.5)
+        cuando = [t for t, _ in say[1:]]
+        self.assertEqual([round(b - a, 1) for a, b in zip(cuando, cuando[1:], strict=False)], [0.5, 1.0, 1.5, 1.5, 1.5], say)
+
+    def test_echo_arboles_que_se_repiten(self):
+        """Cada revisión puede encontrar justo el mismo árbol, y no por eso dejó de cambiar."""
+        for distintos, cada in ((5, 0.01), (2, 0.013), (2, 0.025), (2, 0.05)):
+            with self.subTest(distintos=distintos, cada=cada):
+                _, say = self.eco_de_mentira(self.cambios(0, 5, cada, distintos))
+                self.assertEqual(say[1][1], "# cambió el árbol de /frames", say)
+                self.assertEqual([round(t - say[1][0], 1) for t, _ in say[1:]], [0.0, 0.5, 1.5, 3.5], say)
+        _, say = self.eco_de_mentira(self.cambios(0, 30, 0.013, 2), 30.0, calma=5.0, revisa=0.5)       # como de verdad
+        self.assertEqual(len(say), 4, say)                      # el título, el primero, y a los 5 y a los 15 s
 
     def test_echo_parado_no_es_quieto(self):
         """Este proceso se queda parado (la máquina va cargada) y el árbol nunca dejó de cambiar: sigue el resumen."""
@@ -1956,6 +1979,17 @@ class TestComandos(ConHub):
         otra = [(t, x) for t, x in say if t >= 9]
         self.assertEqual(otra[0][1], "# cambió el árbol de /frames", say)
         self.assertLess(otra[0][0], 9.2)
+        self.assertRegex(otra[1][1], self.RESUMEN)
+        self.assertEqual(round(otra[1][0] - otra[0][0], 1), 0.5, say)
+
+    def test_echo_quieto_y_luego_parado(self):
+        """Estuvo quieto 9 s y se vio; después el proceso se para justo cuando vuelve a cambiar, y al seguir ya son muchos
+        cambios: sigue siendo el primero tras un rato quieto."""
+        fijo = self.cambios(0, 1)[-1][1]
+        latidos = [(1.0 + i, fijo) for i in range(9)]
+        _, say = self.eco_de_mentira([*self.cambios(0, 1), *latidos, *self.cambios(10, 12)], 12.0, (9.95, 1.0))
+        otra = [(t, x) for t, x in say if t >= 9.9]
+        self.assertEqual(otra[0][1], "# cambió el árbol de /frames", say)
         self.assertRegex(otra[1][1], self.RESUMEN)
         self.assertEqual(round(otra[1][0] - otra[0][0], 1), 0.5, say)
 
@@ -2010,6 +2044,65 @@ class TestComandos(ConHub):
                                   fm.Rigid((0.0, 0.0, float(J(position=[0.5, 0.1]).position[1]) - 0.2))))
         self.assertIn("xyz ({:9.4f}, {:9.4f}, {:9.4f}) m".format(*t.translation), out)
         self.assertRegex(out, r"edad 0\.\d+ s \(/")
+
+    def test_echo_un_solo_instante(self):
+        """La misma regla que lookup(at=LATEST): /odom avanza 1 m por segundo y las patas llegan 0.5 s tarde; todo el camino se
+        contesta en el último instante de las patas, no lo último de cada uno."""
+        self.publicar()
+        eco, J, t = self.abrir(frames_cmd.FrameEcho("muslo", "odom", 0, (salio := []).append, print)), msgs.JointState[2], 0
+        eco.feed.tree = arbol()
+        eco._use_tree()
+        eco._title = lambda: None
+        for k in range(21):
+            t = clock.now_ns() if not k else t + 100_000_000
+            odo = msgs.Odometry()
+            odo.pose.position.x = k / 10
+            self.assertTrue(eco._take("/odom", wire.encode(odo, k, t, topic="/odom", source_id=1)))
+            if k <= 15:
+                eco._take("/patas/estado", wire.encode(J(position=[0.0, 0.0], velocity=[0.0] * 2, effort=[0.0] * 2), k, t,
+                                                       topic="/patas/estado", source_id=2))
+        self.assertTrue(eco.show())
+        muslo = fm.Tree(arbol()).frames["muslo"].translation.x
+        self.assertIn(f"xyz ({1.5 + muslo:9.4f},", salio[0])
+        self.assertIn("(/patas/estado)", salio[0])
+
+    def test_echo_count_dice_por_que_no_salio(self):
+        """Llega de todos los topics, pero ningún instante lo pueden contestar todos: --count se rinde y dice eso."""
+        self.publicar()
+        eco, J = self.abrir(frames_cmd.FrameEcho("muslo", "odom", 0, print, (dicho := []).append)), msgs.JointState[2]
+        eco.feed.tree = arbol()
+        eco._use_tree()
+        t = clock.now_ns()
+        eco._take("/odom", wire.encode(msgs.Odometry(), 0, t, topic="/odom", source_id=1))
+        eco._take("/patas/estado", wire.encode(J(position=[0.0, 0.0], velocity=[0.0] * 2, effort=[0.0] * 2), 0, t - 5 * 10**9,
+                                               topic="/patas/estado", source_id=2))
+        self.assertEqual(sorted(eco.last), ["/odom", "/patas/estado"])
+        self.assertFalse(eco.show())
+        self.assertIn(dicho[-1].rstrip("."), eco._gave_up([], 1))
+        self.assertNotIn("no deja de cambiar", eco._gave_up([], 1))
+
+    def test_echo_solo_nombra_los_marcos_del_camino(self):
+        """/patas/estado mueve también el pie, que no está entre el muslo y odom."""
+        self.publicar()
+        eco = self.abrir(frames_cmd.FrameEcho("muslo", "odom", 0, print, (dicho := []).append))
+        eco.feed.tree = arbol()
+        eco._use_tree()
+        self.assertEqual(eco.buffer.feed("/patas/estado").moves, "muslo, pie")
+        eco.since = dict.fromkeys(eco.since, float("-inf"))
+        eco._missing()
+        self.assertIn("NO_DATA: nadie publica /patas/estado, de donde sale muslo", dicho)
+        self.assertIn("y de ahí sale muslo. Sin --count", eco._gave_up(["/patas/estado"], 1))
+
+    def test_echo_dos_fuentes(self):
+        self.publicar()
+        self.emitir("/odom", msgs.Odometry, msgs.Odometry(), cada=0.01)
+        time.sleep(0.2)
+        lejos = msgs.Odometry()
+        lejos.pose.position.x = 100.0
+        self.emitir("/odom", msgs.Odometry, lejos, cada=0.01)
+        out, say = self.eco("base_link", "odom", hasta="dos nodos publican /odom")
+        self.assertEqual(len({x.split("·")[0] for x in out}), 1, out)
+        self.assertEqual([x for x in say if "dos nodos" in x and "frames.topics" in x], [])
 
     def test_echo_solo_escucha_el_camino(self):
         self.publicar()

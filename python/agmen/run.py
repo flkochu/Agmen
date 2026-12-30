@@ -1175,7 +1175,7 @@ def load_config(path: str | Path, profile: str | None = None, *, need_nodes: boo
         if "frame" in raw:
             from .frames_config import Places, topic_frame
 
-            places = places or Places(path.name, text, data)
+            places = places or Places(path.name, text, data, str(path))
             frame = topic_frame(raw, i - 1, places)
         topics.append(TopicConfig(raw["name"], str(raw.get("type", "")), bool(raw.get("required", False)),
                                   float(gap) if gap is not None else None, profiles, frame))
@@ -1194,7 +1194,7 @@ def load_config(path: str | Path, profile: str | None = None, *, need_nodes: boo
     if "frame" in data:
         from .frames_config import Places, parse_frames
 
-        places = places or Places(path.name, text, data)
+        places = places or Places(path.name, text, data, str(path))
         frames_all = parse_frames(data, places)
         mentions += [(f"[[frame]] '{f.name}'", f.name, f.profiles) for f in frames_all]
 
@@ -1255,7 +1255,7 @@ def load_config(path: str | Path, profile: str | None = None, *, need_nodes: boo
         # Hay [[frame]], algún [[topic]] con frame o un modelo del robot: el árbol, antes de arrancar (regla 1).
         from .frames_config import Places, check_frames, read_model
 
-        places = places or Places(path.name, text, data)
+        places = places or Places(path.name, text, data, str(path))
         model, source = read_model(robot["model"], base_dir, places) if "model" in robot else ((), None)
         frames, frame_warnings, frame_detail = check_frames(frames_all, profile, known, joints_all, topics, places, model,
                                                             source)
@@ -1735,16 +1735,24 @@ class Node:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
+        read = write = None
         try:
-            self.proc = subprocess.Popen(
-                self._resolve_program(cwd), cwd=cwd, env=env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", bufsize=1, **kwargs)
+            # El tubo se crea aquí, y no con PIPE, para decirle al nodo cuál es (agmen._write_whole_lines)
+            read, write = os.pipe()
+            st = os.fstat(write)
+            env["AGMEN_RUN_OUTPUT"] = f"{st.st_dev}:{st.st_ino}" if os.name != "nt" else "1"
+            self.proc = subprocess.Popen(self._resolve_program(cwd), cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=write,
+                                         stderr=subprocess.STDOUT, **kwargs)
+            self.proc.stdout, read = open(read, encoding="utf-8", errors="replace"), None
         except OSError as e:
             self.exit_code, self.state = None, "falló"   # el estado al final: on_state ve todo lo nuevo
             self._log(f"no se pudo arrancar '{self.cfg.cmd[0]}': {e.strerror or e}. "
                       f"¿Compilaste el proyecto y la ruta es correcta (relativa a robot.toml)?", "error")
             return
+        finally:
+            for fd in (read, write):                   # el de escribir es del nodo: si queda abierto aquí, nunca se acaba
+                if fd is not None:
+                    os.close(fd)
         self._generation += 1
         self.started_at, self.exit_code, self.state = time.time(), None, "corriendo"
         self._log(f"▶ iniciado (pid {self.proc.pid})", "agmen")

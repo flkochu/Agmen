@@ -48,7 +48,8 @@
 
   // ---------------- FNV-1a 64 ----------------
   const FNV_OFFSET = 0xcbf29ce484222325n, FNV_PRIME = 0x100000001b3n, MASK64 = (1n << 64n) - 1n;
-  const utf8 = new TextEncoder(), utf8dec = new TextDecoder("utf-8", { fatal: true });
+  const utf8 = new TextEncoder();
+  const utf8dec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });   // ignoreBOM: un U+FEFF al principio se queda, como en Python
   function fnv1a64(data) {
     const bytes = typeof data === "string" ? utf8.encode(data) : data;
     let h = FNV_OFFSET;

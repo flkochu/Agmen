@@ -59,7 +59,8 @@ class RecordedSample(Sample):
 # Los messages de agmen/msgs.agmen, por nombre. Si agregas uno allá, agrégalo aquí:
 # python/test_msgs_estandar.py falla si falta alguno.
 STANDARD_MESSAGES = ("Imagen", "ImagenComprimida", "MuxEstado", "Pose", "Transform", "Twist", "Odometry", "Imu",
-                     "FrameTree")
+                     "FrameTree", "LaserScan", "PointCloud", "Grid", "PosesInFrame", "FrameTransforms",
+                     "JointTrajectory")
 
 
 def _known_types() -> dict[int, type]:
@@ -321,7 +322,7 @@ class Recording:
 
     @property
     def complete(self) -> bool:
-        """False si al archivo le falta el índice (el grabador no lo cerró): se lee igual."""
+        """False si al archivo le falta el índice (el grabador no lo cerró) o lo trae dañado: se lee igual, completo."""
         return self._r.complete
 
     def _bounds(self) -> tuple[int, int]:
@@ -529,9 +530,16 @@ class Recording:
         """Escribe otro MCAP con los mensajes en JSON, que Foxglove abre directo
         (RFC 0010 §3.6): lo mismo que el puente del panel le manda en vivo (las
         imágenes de agmen.msgs como foxglove.RawImage y foxglove.CompressedImage;
-        con el /frames de la grabación, las poses en su marco, las articulaciones
-        con su nombre y los marcos en /tf, RFC 0013 §3.10). /tf se escribe si se
-        exporta /frames. Lleva los metadatos y los adjuntos de la grabación.
+        LaserScan, PointCloud, Grid y PosesInFrame, con el mismo nombre; con el
+        /frames de la grabación, las poses en su marco, las articulaciones con
+        su nombre y los marcos en /tf, RFC 0013 §3.10). Los marcos de robot.toml
+        se escriben en /tf si se exporta /frames; los que un nodo publicó en
+        /tf, si se exporta /tf. Lleva los metadatos y los adjuntos de la grabación.
+
+        En un LaserScan, un rayo sin eco (infinito) o con una lectura mala (NaN)
+        se escribe como 1e999: es JSON válido y Foxglove lo lee como infinito y
+        no lo dibuja, pero un lector estricto puede rechazarlo. La grabación de
+        Agmen conserva el original. Los avisos salen por stderr.
         Devuelve cuántos mensajes de la grabación escribió (sin contar /tf)."""
         from .panel.foxglove import FRAME_TREE, FRAMES_TOPIC, Exporter
 
@@ -547,7 +555,7 @@ class Recording:
                            lambda text: print(f"[agmen] ⚠ {text}", file=sys.stderr, flush=True))
             for m in self._r.messages(names):
                 exp.message(m.channel.topic, m.log_time, *wire.parse(m.data))
-            exp.flush()
+            exp.finish()
             for name, values in self._r.metadata:
                 w.add_metadata(name, values)
             for a in self._r.attachments:

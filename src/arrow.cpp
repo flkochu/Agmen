@@ -26,7 +26,9 @@ constexpr std::uint8_t kHeaderRecordBatch = 3;
 
 std::size_t align_up(std::size_t n, std::size_t a) { return (n + a - 1) / a * a; }
 
+// Los textos son los de python/agmen/arrow.py: `broken` si los bytes están mal, `bad` si no son lo que se espera.
 [[noreturn]] void bad(const std::string& msg) { throw WireError(WireError::Kind::BadArrow, "arrow: " + msg); }
+[[noreturn]] void broken(const std::string& msg) { throw WireError(WireError::Kind::BadArrow, "arrow mal formado: " + msg); }
 
 template <class T>
 void put(std::uint8_t* at, T v) {
@@ -98,6 +100,14 @@ bool shape_elems(const Shape& shape, std::size_t elem_size, std::uint64_t& out) 
     }
     out = zero ? 0 : nominal / elem_size;
     return true;
+}
+
+/// La pista para quien quería un tensor vacío y no le dio su forma ("" si traía datos).
+std::string empty_hint(const std::vector<std::int32_t>& shape, std::uint32_t ndim) {
+    if (!shape.empty() && std::find(shape.begin(), shape.end(), 0) == shape.end()) return {};
+    std::string zeros;
+    for (std::uint32_t k = 0; k < ndim; ++k) zeros += k == 0 ? "0" : ", 0";
+    return ": para dejarlo vacío, shape = {" + zeros + "}";
 }
 
 const char* prim_label(Prim p) {
@@ -496,7 +506,8 @@ struct Writer {
                     }
                     if (v.shape.size() != n.ndim) {
                         throw SchemaError("'" + w + "' es tensor<" + prim_label(n.prim) + "," + std::to_string(n.ndim) +
-                                          "> y llegó con " + std::to_string(v.shape.size()) + " dimensiones");
+                                          "> y llegó con " + std::to_string(v.shape.size()) + " dimensiones" +
+                                          empty_hint(v.shape, n.ndim));
                     }
                     for (auto d : v.shape) {
                         if (d < 0) throw SchemaError("'" + w + "': forma inválida");
@@ -626,7 +637,7 @@ namespace {
 struct FB {
     ByteView b;
     void need(std::size_t p, std::size_t n) const {
-        if (p > b.size() || n > b.size() - p) bad("los metadatos apuntan fuera del mensaje");
+        if (p > b.size() || n > b.size() - p) broken("los metadatos apuntan fuera del mensaje");
     }
     template <class T>
     T at(std::size_t p) const {
@@ -646,9 +657,9 @@ struct FB {
     Table table(std::size_t pos) const {
         const auto soff = at<std::int32_t>(pos);
         const auto vt = static_cast<std::int64_t>(pos) - soff;
-        if (vt < 0) bad("vtable inválida");
+        if (vt < 0) broken("vtable inválida");
         const auto size = at<std::uint16_t>(static_cast<std::size_t>(vt));
-        if (size < 4 || size % 2 != 0) bad("vtable inválida");
+        if (size < 4 || size % 2 != 0) broken("vtable inválida");
         need(static_cast<std::size_t>(vt), size);
         return {this, static_cast<std::size_t>(vt), size};
     }
@@ -662,13 +673,13 @@ struct Batch {
 };
 
 Batch read_metadata(ByteView payload) {
-    if (payload.size() < 8) bad("el payload mide " + std::to_string(payload.size()) + " bytes");
+    if (payload.size() < 8) broken("el payload mide " + std::to_string(payload.size()) + " bytes");
     if (get<std::uint32_t>(payload.data()) != 0xFFFFFFFFu) {
-        bad("falta la marca de continuación 0xFFFFFFFF (¿formato de Arrow anterior a 0.15?)");
+        broken("falta la marca de continuación 0xFFFFFFFF (¿formato de Arrow anterior a 0.15?)");
     }
     const auto meta_len = get<std::int32_t>(payload.data() + 4);
     if (meta_len <= 0 || static_cast<std::size_t>(meta_len) > payload.size() - 8) {
-        bad("metadatos de " + std::to_string(meta_len) + " bytes en un payload de " + std::to_string(payload.size()));
+        broken("metadatos de " + std::to_string(meta_len) + " bytes en un payload de " + std::to_string(payload.size()));
     }
     const FB fb{payload.subspan(8, static_cast<std::size_t>(meta_len))};
     const std::size_t msg = fb.deref(0);
@@ -676,7 +687,10 @@ Batch read_metadata(ByteView payload) {
     const std::int16_t version = f.field(0) ? fb.at<std::int16_t>(msg + f.field(0)) : 0;
     if (version < 3) bad("versión de metadatos " + std::to_string(version + 1) + " no soportada (se usa V4 o V5)");
     const std::uint8_t htype = f.field(1) ? fb.at<std::uint8_t>(msg + f.field(1)) : 0;
-    if (htype != kHeaderRecordBatch || f.field(2) == 0) bad("se esperaba un RecordBatch");
+    if (htype != kHeaderRecordBatch || f.field(2) == 0) {
+        const char* name = htype == 1 ? "Schema" : htype == 2 ? "DictionaryBatch" : htype == 4 ? "Tensor" : htype == 5 ? "SparseTensor" : nullptr;
+        bad("se esperaba un RecordBatch y llegó un " + (name != nullptr ? std::string(name) : std::to_string(htype)));
+    }
     const std::int64_t body_len = f.field(3) ? fb.at<std::int64_t>(msg + f.field(3)) : 0;
     const std::size_t rb = fb.deref(msg + f.field(2));
     const auto g = fb.table(rb);
@@ -699,11 +713,11 @@ Batch read_metadata(ByteView payload) {
     out.bufs = vec(2);
     const std::size_t body_start = 8 + static_cast<std::size_t>(meta_len);
     if (body_len < 0 || static_cast<std::size_t>(body_len) > payload.size() - body_start) {
-        bad("el cuerpo mide " + std::to_string(body_len) + " bytes y solo llegaron " +
+        broken("el cuerpo mide " + std::to_string(body_len) + " bytes y solo llegaron " +
             std::to_string(payload.size() - body_start));
     }
     out.body = payload.subspan(body_start, static_cast<std::size_t>(body_len));
-    if (out.rows < 0) bad("número de filas inválido");
+    if (out.rows < 0) broken("número de filas inválido");
     return out;
 }
 
@@ -722,34 +736,34 @@ struct Reader {
         if (i_node >= bt.nodes.size()) bad("el RecordBatch tiene menos columnas que el esquema");
         const auto [len, nulls] = bt.nodes[i_node++];
         if (nulls != 0) bad("llegaron valores nulos y los esquemas de Agmen no los tienen");
-        if (len < 0 || static_cast<std::uint64_t>(len) > max_len()) bad("una columna con un largo inválido");
+        if (len < 0 || static_cast<std::uint64_t>(len) > max_len()) broken("una columna con un largo inválido");
         return static_cast<std::size_t>(len);
     }
     void node(std::size_t want) {
         const std::size_t got = node();
-        if (got != want) bad("una columna mide " + std::to_string(got) + " y debía medir " + std::to_string(want));
+        if (got != want) broken("una columna mide " + std::to_string(got) + " y debía medir " + std::to_string(want));
     }
     ByteView buf(std::size_t need = 0) {
         if (i_buf >= bt.bufs.size()) bad("el RecordBatch tiene menos buffers que el esquema");
         const auto [off, len] = bt.bufs[i_buf++];
         if (off < 0 || len < 0 || static_cast<std::uint64_t>(off) > bt.body.size() ||
             static_cast<std::uint64_t>(len) > bt.body.size() - static_cast<std::size_t>(off)) {
-            bad("un buffer se sale del cuerpo");
+            broken("un buffer se sale del cuerpo");
         }
         if (static_cast<std::size_t>(len) < need) {
-            bad("un buffer mide " + std::to_string(len) + " bytes y se necesitan " + std::to_string(need));
+            broken("un buffer mide " + std::to_string(len) + " bytes y se necesitan " + std::to_string(need));
         }
         return bt.body.subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(len));
     }
     std::vector<std::size_t> offsets(std::size_t len) {
-        if (len > bt.body.size()) bad("una columna con un largo inválido");
+        if (len > bt.body.size()) broken("una columna con un largo inválido");
         const ByteView b = buf(4 * (len + 1));
         std::vector<std::size_t> out(len + 1);
         std::int32_t prev = get<std::int32_t>(b.data());
-        if (prev < 0) bad("offsets negativos");
+        if (prev < 0) broken("offsets negativos");
         for (std::size_t j = 0; j <= len; ++j) {
             const auto o = get<std::int32_t>(b.data() + 4 * j);
-            if (o < prev) bad("offsets que van hacia atrás");
+            if (o < prev) broken("offsets que van hacia atrás");
             prev = o;
             out[j] = static_cast<std::size_t>(o);
         }
@@ -785,7 +799,7 @@ struct Reader {
         std::vector<Value> out;
         switch (n.kind) {
             case Codec::Node::Kind::Prim: {
-                if (len > bt.body.size()) bad("una columna con un largo inválido");
+                if (len > bt.body.size()) broken("una columna con un largo inválido");
                 const ByteView d = buf(len * n.size);
                 out.reserve(len);
                 for (std::size_t j = 0; j < len; ++j) out.push_back(scalar(n.prim, d.data() + j * n.size));
@@ -816,7 +830,7 @@ struct Reader {
                     offs = offsets(len);
                 } else {
                     // len·n sin desbordes: no puede pasar del largo máximo de una columna
-                    if (n.n != 0 && len > max_len() / n.n) bad("una columna con un largo inválido");
+                    if (n.n != 0 && len > max_len() / n.n) broken("una columna con un largo inválido");
                     offs.resize(len + 1);
                     for (std::size_t j = 0; j <= len; ++j) offs[j] = j * n.n;
                 }
@@ -899,7 +913,7 @@ std::vector<Value> Codec::decode_rows(ByteView payload) const {
     const Batch bt = read_metadata(payload);
     Reader r{*this, bt};
     const Node& root = nodes_[root_];
-    if (static_cast<std::uint64_t>(bt.rows) > payload.size()) bad("número de filas inválido");
+    if (static_cast<std::uint64_t>(bt.rows) > payload.size()) broken("número de filas inválido");
     const auto rows = static_cast<std::size_t>(bt.rows);
     std::vector<std::vector<Value>> cols;
     for (auto ch : root.children) {

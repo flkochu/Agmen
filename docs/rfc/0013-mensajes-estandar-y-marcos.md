@@ -395,6 +395,7 @@ enum NumericType : u8 {          # foxglove.NumericType
     INT32 = 6
     FLOAT32 = 7
     FLOAT64 = 8
+    FLOAT16 = 9                  # §5.3
 }
 
 struct PackedElementField {         # foxglove.PackedElementField
@@ -717,7 +718,8 @@ if not r:
 - **Guarda 10 s** de cada marco que escucha (como tf2) e **interpola** entre
   las dos muestras que rodean el instante pedido: en línea recta la posición y
   por el camino más corto la rotación (interpolación esférica, *slerp*). Un
-  marco fijo sirve para cualquier instante. **No extrapola.**
+  marco fijo sirve para cualquier instante. **No extrapola**, y tampoco
+  interpola sobre un hueco de más de 1 s ni entre dos publicadores (§5.4).
 - **Marcos lentos**: un marco puede declarar `hold_ms` (§3.6): su última
   muestra sigue valiendo ese tiempo. Es para transformaciones que cambian
   despacio, como `map → odom`, que llega una vez por segundo; sin esto, toda
@@ -737,7 +739,10 @@ if not r:
   responde "dónde está, visto desde el robot de ahora, lo que la cámara vio
   hace 80 ms" (lo que tf2 llama viajar en el tiempo).
 - **Sin red**: `Frames.from_recording(rec)` contesta las mismas consultas
-  sobre un `agmen.Recording`, para exportar datasets (requisito c).
+  sobre un `agmen.Recording`, para exportar datasets (requisito c). Si en la
+  grabación el tiempo vuelve a empezar, pide `segment=` (§5.4).
+- **`r.apply(puntos)` es para puntos**; `r.apply_vector(v)`, para velocidades,
+  fuerzas y normales (solo gira); `r.apply_pose(pose)`, para una `Pose`.
 
 **Nunca falla en silencio.** `r.reason` es uno de estos, con un texto que dice
 qué hacer:
@@ -751,6 +756,7 @@ qué hacer:
 | `UNKNOWN_FRAME` | `'lasr' no está en /frames. ¿Quisiste decir 'laser'?` |
 | `NO_TREE` | `nadie publica /frames: arranca con agmen run, o corre agmen frame publish robot.toml` |
 | `OTHER_CLOCK` | `/odom llega con reloj de simulación y este nodo usa el real` |
+| `QUEUE_FULL` (solo en lo que tira `@frames.on`) | `se juntaron más de 8 mensajes esperando (el más viejo, por NOT_YET): sube queue=` |
 
 ### 3.9 Los problemas conocidos de tf2, uno por uno
 
@@ -763,7 +769,7 @@ qué hacer:
 | **"Message Filter dropping message… for reason 'Unknown'"**, abierto desde 2021; RViz inunda la consola si un `frame_id` no existe | Cada descarte tiene un motivo de la tabla de §3.8, y se cuenta en vez de repetirse |
 | **Un nombre mal escrito solo falla al consultar** | Los marcos se declaran: `agmen run` revisa el árbol antes de arrancar, y un nombre desconocido se sugiere corregido |
 | **Dos fuentes para la misma transformación** se mezclan sin aviso | Un marco, un topic; si hay dos fuentes, `[[mux]]`; si dos se alternan sin mux, se avisa |
-| **El tiempo retrocede** (reiniciar el simulador o la grabación): `TF_OLD_DATA` | El reloj de Agmen nunca va hacia atrás (RFC 0006), así que no sirve de señal. La biblioteca mira los datos: una muestra un poco más vieja que la última (un paquete UDP que llegó en desorden) se descarta y se cuenta; si retrocede **más de 1 s**, es un reinicio: se vacía el historial de ese marco y se dice una vez. Reiniciar un simulador sin reiniciar los nodos sigue teniendo el límite del RFC 0006 (el reloj se frena hasta que el simulador lo alcanza); con `--loop`, `agmen play` ya suma tiempo en cada vuelta (RFC 0010) y no hay salto |
+| **El tiempo retrocede** (reiniciar el simulador o la grabación): `TF_OLD_DATA` | El reloj de Agmen nunca va hacia atrás (RFC 0006), así que no sirve de señal. La biblioteca mira los datos: una muestra un poco más vieja que la última (un paquete UDP que llegó en desorden) se descarta y se cuenta; si retrocede **más de 1 s**, es un reinicio: se vacía el historial de ese marco y se dice una vez. **En los caminos que pasan por él tampoco se usa lo que los otros topics mandaron antes de ese reinicio**; vale en cuanto manden algo nuevo, y los demás caminos no cambian. Mientras tanto es `NO_DATA`, que dice qué topic volvió a empezar y cuál falta, y `@frames.on` lo espera. Un marco que se publica una sola vez se queda así hasta que lo repitan: va fijo, o se publica una vez por segundo (esta regla la eligió el orquestador y Adán puede revertirla; §5.4). Reiniciar un simulador sin reiniciar los nodos sigue teniendo el límite del RFC 0006 (el reloj se frena hasta que el simulador lo alcanza); con `--loop`, `agmen play` ya suma tiempo en cada vuelta (RFC 0010) y no hay salto |
 | **Relojes de dos computadoras** | El `clock` del sobre separa simulación de real (`OTHER_CLOCK`). Entre computadoras, la diferencia se va a medir desde 0.14.0 (RFC 0011 D10): si pasa de unos milisegundos, las consultas lo dicen. Corregirla es del nivel 11 |
 | **Sin incertidumbre** | Tampoco aquí, por ahora (D13) |
 | **Solo árbol** | También aquí, a propósito: un padre por marco, como REP-105 y Rerun. Se revisa al arrancar |
@@ -1080,8 +1086,265 @@ revisión halló marcos falsos sin aviso).**
   al exportar. Se avisa si se alternan, no cuando `agmen run` se reinicia.
 - Las articulaciones salen 30 veces por segundo en total, no por grupo. El tiempo de los
   marcos fijos es el del último `/frames`.
-- Hasta el bloque 5, un topic `/tf` propio no se ofrece aparte ni se mezcla, y el aviso lo
-  dice. `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
+- Un topic `/tf` de otro tipo no se ofrece aparte ni se mezcla, y el aviso lo dice (el de tipo
+  `FrameTransforms` sí va en ese canal, desde el bloque 5). `agmen export --foxglove` escribe `/tf` solo si se pide `/frames`, y dice qué falta.
+
+### 5.3 Lo que quedó por decidir en el bloque 5
+
+Las votó un consejo de tres agentes la noche del 2026-12-29, por delegación de Adán, que
+puede revertirlas. Las dos primeras, y D-a, D-b y D-c, 3 votos de 3.
+
+- **`NumericType` lleva `FLOAT16 = 9`.** Foxglove lo agregó en su SDK 0.32.0 y §3.5 promete
+  sus mismos campos. Agregarlo después de publicar sería peor: el `schema_id` no cambia y un
+  nodo anterior rechazaría la nube completa. NumPy lo lee sin copiar; C++20 no trae un
+  decimal de 16 bits, así que ahí cada quien lo convierte. **Un puente con ROS 2 traduce por
+  nombre, nunca por número**: en su `PointField`, el 9 es `INT64`.
+- **En C++, un `tensor` sin llenar nace con sus dimensiones en cero, como en Python**: lo
+  escribe `agmen gen`. Antes nacía sin forma, y publicar un `JointTrajectory` con solo
+  `positions` lanzaba una excepción. No cambia los bytes ni el `schema_id`. Se descartó que
+  el núcleo aceptara un tensor sin forma: escondería uno que perdió sus datos por error. Hay
+  que volver a generar los `.hpp` que usen `tensor`.
+- **Las ayudas de Python** (`as_array()`, `from_array()`): un láser da solo sus distancias, y
+  los ángulos aparte; una `Grid` de un campo da números, y de varios, campos con nombre; una
+  nube pide al menos dos de x, y, z; un arreglo big-endian se convierte al armar. El láser se
+  copia al leer, salvo con `msgs.types(numpy=True)`.
+- **`LaserScan.points()`** (Python) da los puntos del láser, `(N, 3)` en `f64` y en el marco
+  `frame_id`, con su `pose` ya aplicada: es lo que recibe `r.apply(puntos)` de §3.8. Trae solo
+  los rayos con distancia; con `keep_invalid=True`, los demás quedan en `nan` y el punto k es
+  el del rayo k. Funciona sin NumPy (da una lista) y no cambia el mensaje. La agregó el
+  orquestador a pedido del consejo del bloque 4, porque nadie decía de dónde salían.
+- **`nan`** pasa en puntos, celdas y distancias, porque es normal en un sensor; en el tamaño
+  de una celda o en los ángulos de un láser es un error.
+- **`JointTrajectory` trae `check()`**, igual en C++ y en Python: rechaza formas que no
+  cuadran, tiempos negativos o desordenados, posiciones `nan` o infinitas, y `joints`
+  vacío: sin el grupo, nadie sabe qué motor mueve cada columna. No se llama al decodificar,
+  para que `agmen topic echo` y las grabaciones puedan mostrar un mensaje malo: **quien mueve
+  el robot tiene que llamarlo**.
+- **Los huecos entre campos salen siempre en cero** (D-a) al armar una nube o un mapa desde un
+  arreglo con campos con nombre, aunque el arreglo sea contiguo. NumPy no los limpia al
+  filtrar ni quita de ahí los campos que no se escogieron: se publicaría memoria vieja del
+  proceso. Con huecos se copia; sin huecos, no.
+- **Un arreglo con máscara (`np.ma`) es un error** (D-b), aunque no tape nada: la máscara no
+  viaja y se publicaría justo lo descartado. El error dice con qué llenar: `nan` en distancias
+  y puntos, -1 en mapas, nunca 0. Vale también si el arreglo se pone directo en un campo de un
+  mensaje `arrow`, y en `Imagen.from_array()`, que ya existía (D-c). Un `bool`, un entero, un
+  `time` o un enum con máscara también es un error. Un decimal suelto, o de un mensaje chico
+  (`compact`), sale como `nan`: ya quiere decir "no se mide" (§3.2) y no publica lo tapado.
+- **`Grid.from_occupancy()` pide siempre `occupied=1` o `occupied=100`** (D-d): qué número es
+  "ocupado" en el arreglo. Con 1 trae -1, 0 y 1, y el 1 se publica como 100; con 100 va de -1 a
+  100. Solo enteros, y otro valor es un error: nada se recorta. Sin decirlo, un mapa 0/1 se
+  leería como "1 % ocupado", o sea, libre. Con `occupied=100` y un máximo de 1 sale un aviso,
+  una vez por proceso, nunca un error. Hubo 2 votos por pedirlo solo cuando el máximo es 1 y 1
+  por pedirlo siempre; el orquestador eligió pedirlo siempre, porque los tres señalaron el
+  mismo riesgo (un nodo que truena según los datos) y la función aún no se publica.
+
+**Cómo ve Foxglove los mensajes grandes.** Otro consejo de tres, la misma noche, también por
+delegación de Adán, que puede revertirlo. Miraron el código de Lichtblick, la versión abierta;
+Foxglove real no se pudo verificar. Todo vale igual en vivo y en `agmen export --foxglove`.
+
+- **Un rayo sin eco (infinito) sale como `1e999`** (3 de 3): es JSON válido, `JSON.parse` lo lee
+  como infinito y ese rayo no se dibuja; con `null` se dibujaría a 0 m. Un `nan` sale igual, y
+  un aviso dice cuántos: la grabación conserva el original. **Un lector de JSON estricto puede
+  rechazar ese archivo exportado.** En `intensities` el infinito se pinta con el color máximo:
+  si traen `nan` o infinito, van vacías, con aviso.
+- **Con `nan` o infinito en una pose, en los ángulos o en el tamaño de una celda, el mensaje no
+  se manda** (2 de 3, también `PosesInFrame`). El aviso dice cuántas poses, cuál es la primera
+  y que lo que se ve es el último mensaje bueno. Un cuaternión que no mide 1 cuenta igual: es
+  la regla de `/tf`, y vale en toda pose que sale a Foxglove, también `Pose` y `Odometry`.
+- **Va el `timestamp` del mensaje, aunque sea 0** (3 de 3), con aviso si es 0 y el del sobre no.
+  El aviso de §3.2 (difieren más de 1 ms) sale tras 10 mensajes seguidos así: uno suelto es
+  normal.
+- **`FrameTransforms` fuera de `/tf` va como datos** (3 de 3), sin tipo de Foxglove. El aviso
+  dice que se publique en `/tf`; en `/tf_static`, que se declare como `[[frame]]`.
+- **Sin `/frames`, el `/tf` de Agmen se manda a los 3 s** (3 de 3), con aviso de que no se revisa
+  de qué cuelga. De lo que llegó en esos 3 s se guarda el último de cada marco. Al exportar no
+  hay que esperar.
+- **Las reglas de `/tf` (§3.7) se quedan**, y se dicen: un marco que caduca (Foxglove lo sigue
+  dibujando donde estaba), uno cuyo padre caducó, y dos nodos con el mismo marco. De esos vale
+  el que llegó primero mientras no calle 3 s; un nodo que se reinicia no se avisa. También se
+  dice si un marco cambia de padre a cada rato, aunque sí se manda.
+- **Un `frame_id` vacío, o que no está en `/frames` ni en `/tf`, se avisa** con el nombre más
+  parecido: es la causa más común de "no sale nada". En vivo se esperan 3 s, por si el marco
+  viene en camino. No se revisa si hay un `/tf` y nadie lo mira, ni en las imágenes.
+- **El panel** no ofrece Foxglove para lo que no dibuja (`JointTrajectory`), y en una grabación
+  dice que el resumen solo sale en vivo y menciona `agmen export`.
+- **Cada aviso sale una vez por motivo y topic**, y otra si se arregló y volvió a pasar tras 60 s.
+  Lo que no se manda suma en "mensajes que no se mandaron" del panel; al exportar, en el
+  aviso final.
+
+Quedan para después: protobuf para láser, nubes y mapas (sin el rodeo de `1e999` ni base64), y
+una captura con la aplicación real de Foxglove.
+
+### 5.4 Lo que quedó por decidir al consultar los marcos (bloque 4)
+
+Lo votó un consejo de tres agentes, por delegación de Adán, que puede revertirlo. Leyeron el
+código y probaron el historial: hallaron poses falsas que salían como buenas, y de ahí vienen
+las tres primeras reglas. Los casos están en `tests/vectors/marcos_consulta.json`, para que
+Python, C++ y JavaScript contesten lo mismo.
+
+**Lo que cambió.**
+
+| Qué | Votos | Por qué |
+|---|---|---|
+| **Un topic que mueve marcos tiene un dueño**: vale el primero que lo publica mientras siga hablando. Lo del otro se tira, se cuenta (`OTHER_SOURCE`) y se avisa. Si el dueño calla más de 3 de sus periodos (al menos 1 s, a lo más 3 s; abajo, con qué reloj), pasa al otro y se vacía el historial. Nunca se interpola entre dos `source_id` | 3 de 3 | Con uno en x = 0 y otro en x = 100 contestaba x = 50, válida y con `age` 0. Y un `/odom` reiniciado que pasa de x = 8 a x = 0 contestaba x = 4 |
+| **No se interpola sobre un hueco** mayor que 1 s, o que el `hold_ms` del marco si es mayor: `NO_DATA`, con el hueco en el texto. `@frames.on` no lo espera. La muestra anterior sí vale hasta su `hold_ms` (`r.held`): la misma pregunta contesta lo mismo en vivo, más tarde y en una grabación | lo propuso un votante; lo aceptó el orquestador | Si `/odom` callaba 5 s y pasaba de x = 0 a x = 10, contestaba x = 5 |
+| **Una grabación donde el tiempo vuelve a empezar** es un error que dice los tramos y pide `segment=`. Cada tramo va con su árbol | 2 de 3 | Un mismo instante pasa dos veces, y contestaba con el tramo equivocado sin decirlo |
+| Lo que `@frames.on` tira por cola llena lleva su propio motivo, `QUEUE_FULL`. `queue=8` se queda | lo propuso un votante; lo aceptó el orquestador | Se arregla subiendo `queue`, no esperando más |
+| `agmen frame echo` sigue la regla de `LATEST` | 3 de 3 | Mostraba lo último de cada topic: una pose hecha con instantes distintos |
+| `r.apply_pose(pose)` y `r.apply_vector(v)`; un arreglo N×2 dice "agrega z = 0" | 2 de 3 | Pasar una velocidad por `apply` le suma la distancia entre los marcos, y no se nota |
+
+**Si un topic vuelve a empezar, lo viejo de los otros no se junta con lo nuevo.** La eligió el
+orquestador, no se votó, y Adán puede revertirla. Con `/odom` y `/loc` en el camino, si la hora de
+`/odom` retrocedía (se reinició el simulador, o alguien ajustó la hora de esa computadora), se
+vaciaba solo lo suyo: la consulta unía el `/odom` nuevo con el `/loc` de la corrida anterior, y
+daba una pose falsa con `age` 0. Ahora:
+
+- En los caminos que pasan por `/odom`, de los demás topics solo vale lo que **llegó** después de
+  ese reinicio. Se compara el orden de llegada, no el `t_data`. Repetir un mensaje cuenta como
+  algo nuevo, aunque traiga el mismo `t_data`.
+- Los caminos que no pasan por `/odom` no cambian: un sensor con la hora loca no borra a los demás.
+- Mientras falte algo es `NO_DATA`, que dice qué topic volvió a empezar, cuál falta y qué hacer.
+  `@frames.on` lo espera.
+- Si todos vuelven a empezar, vale lo que llegó desde el último que lo hizo: se tarda, a lo más, un
+  periodo del más lento. Dos topics que se publican una sola vez tienen que repetirse los dos.
+- También cuenta si `/odom` vuelve con otro `source_id` y una hora de más de 1 s antes.
+- Y si `/odom` se consulta por primera vez justo después: no se le vio retroceder, pero lo primero
+  que trae es de más de 1 s antes que lo último de `/loc`. Cuesta que, si `/odom` llega siempre con
+  más de 1 s de retraso, la primera consulta espere a que `/loc` mande algo nuevo.
+- En una grabación no se usa: los tramos ya separan las corridas.
+- **Límite de las corridas cortas, también en vivo.** Un topic se nota que volvió a empezar solo si
+  retrocede más de 1 s. Si la corrida anterior duró menos que eso más un periodo del topic, puede
+  parecer desorden: lo nuevo se tira (`OUT_OF_ORDER`, con aviso) hasta que alcanza la hora vieja.
+  Mientras tanto lo viejo sigue valiendo, y puede mezclarse con lo nuevo de otro topic. Simulado:
+  con corridas de 0.9 s pasa hasta en 1 de cada 4 consultas; con las de 1.1 s, en 1 de cada 40 si
+  los dos topics son de 10 Hz, y ya no si uno es de 50 Hz; con las de 1.3 s, en ninguna. El rato es
+  cerca de 1 s **del simulador**, más lo que tarde el cambio de dueño: a ×1 hasta 2 s, y a ×0.1 se
+  alarga en tiempo real (hasta 7 s en la simulación). Bajar ese segundo confundiría un paquete atrasado con un reinicio.
+
+**Reiniciar el simulador con los nodos vivos.** También lo eligió quien lo escribió, por encargo del
+orquestador; Adán puede revertirlo. Al reiniciarlo, el reloj de Agmen se detiene hasta que el
+simulador alcanza la hora anterior (RFC 0006). Con ese reloj, el `/odom` de la corrida vieja
+"seguía hablando" todo ese tiempo: se tiraba el nuevo y se contestaba el viejo con `age` 0. Ahora
+el silencio del dueño se mide con dos relojes, el de Agmen y el real (`time.monotonic`):
+
+| Quién más publica | Cuándo toma el lugar | Mientras tanto |
+|---|---|---|
+| Uno que sigue la hora | Cuando el dueño pasó su plazo **en los dos relojes**. Por eso una pausa o la cámara lenta no son un silencio | Vale lo del dueño |
+| Uno con una hora de más de 1 s antes: puede ser el simulador reiniciado, o un intruso con la hora mal | Cuando el dueño pasó su plazo en tiempo real y el otro lleva hablando más de 3 periodos del dueño (al menos 0.2 s) | Vale lo del dueño hasta que calla 1.5 periodos (al menos 0.1 s). Desde ahí, `NO_DATA`: no se sabe cuál de los dos sigue |
+
+- *Descartado: que el que viene con una hora de antes tome el lugar sin esperar.* Un intruso se lo
+  robaría a un dueño vivo con un solo mensaje. *Y esperar sin decir nada* contestaría la pose vieja
+  hasta 3 s. Dudar cuesta no contestar cerca de 1 s después de reiniciar un simulador de 10 Hz o
+  más, y hasta unos 5 s con uno de 1 Hz.
+- Lo de "3 periodos hablando" es por las pausas: al salir de una, el dueño parece callado y el otro
+  puede hablar primero. Probado con pausas de 1 a 60 s, a ×0.1, ×1 y ×10, con topics de 1 y 50 Hz y
+  un segundo nodo con la misma hora o con 5 s menos: ningún cambio de dueño.
+- *Lo que queda:* si el simulador vuelve antes de que se note (1.5 periodos, o 0.1 s), en ese rato
+  todavía vale lo viejo. Y si lo nuevo se publica una sola vez, se queda en `NO_DATA`: hay que
+  repetirlo.
+- Al grabar pasa lo mismo: el `log_time` se detiene. Como en una grabación sí se ve lo que sigue, si
+  el dueño no vuelve a aparecer y el otro trae una hora de más de 1 s antes, ahí puede empezar otro
+  tramo. Se le pide lo mismo que en vivo: que desde ahí hable más que el plazo del dueño y más de 3
+  de sus periodos. Si no, un intruso atrasado partía la grabación con solo ser el último en hablar.
+  A un topic lento le basta con que otro ya haya vuelto a empezar, en los 5 s de antes. Una última
+  corrida más corta que eso no sale como tramo: lo suyo se tira y se cuenta (`OTHER_SOURCE`).
+- "Dejó de llegar" se dice solo si de verdad no llega, en tiempo real. Si llega, pero con una hora
+  de antes que la del nodo, el texto dice eso.
+
+*Un caso se queda sin contestar.* Un localizador que publica una sola vez, o solo cuando el robot
+se mueve, con `hold_ms` grande: si `/odom` retrocede, `map → base_link` contesta `NO_DATA` hasta
+que lo publique otra vez. Se arregla declarándolo como marco fijo, o repitiéndolo, por ejemplo una
+vez por segundo; el texto lo dice. *Descartado:* que lo viejo vuelva a valer pasados unos
+segundos. Siempre contestaría, pero otra vez con la pose falsa: el mensaje no trae con qué saber
+si lo viejo sigue siendo cierto. Es mejor no contestar.
+
+**Lo que se quedó como estaba: 3 votos de 3 en todo, salvo donde se dice.**
+
+- La función de `@frames.on` se despierta en su grupo con un datagrama local, para no cambiar
+  `Node`. En las cuentas del nodo sale como `AgmenInterno`.
+- `r.age` va del instante pedido (con `LATEST`, ahora) al dato más viejo que se usó: 0 si se
+  interpoló, `nan` si no se pudo contestar.
+- `LATEST` es un solo instante para todo el camino: el último que todos sus topics pueden
+  contestar, contando `hold_ms`.
+- De dos muestras con el mismo `t_data` vale la segunda.
+- Los 10 s se cuentan desde la última muestra de cada topic, con un tope de 20 000 por marco.
+- Al escuchar un topic se guarda el historial de todas sus articulaciones.
+- El `frame_id` del mensaje gana al `frame` de `robot.toml`, y su `timestamp`, a `t_data`. Si
+  no coinciden se avisa una vez y se cuentan (`frames.subscriptions()`).
+- `@frames.on` espera solo con `NO_TREE`, `NO_DATA` y `NOT_YET`; lo demás se tira enseguida.
+  Si su tiempo ya venció pero la transformación ya está, el mensaje se entrega.
+- `r.apply` devuelve lo mismo que recibe, y los arreglos en `float64`.
+- Con varios árboles en una grabación (o en un tramo) vale el último para todo, y el aviso dice
+  qué cambió (2 de 3; el tercero pedía que lo anterior a ese árbol fallara).
+- Un topic sin `frame`, con mensajes sin `frame_id`, da `UNKNOWN_FRAME`.
+
+**Detalles que eligió quien lo escribió y aceptó el orquestador; no se votaron.**
+
+- El dueño puede callar 3 veces su periodo (la mediana de los 8 últimos: una pausa no la cambia),
+  entre 1 s y 3 s; 3 s mientras no se conoce. No depende de `hold_ms`: con `hold_ms = 30000`, un
+  nodo reiniciado se ignoraba 30 s. Se mide con la hora en que llegan los mensajes (la de Agmen y la
+  real, arriba), no con su `t_data`: dos relojes desfasados no parecen un silencio. Medido con dos
+  nodos a la vez, 20 horas simuladas por caso: un `map → odom` de 1 Hz no cambia de dueño con 10 %
+  de temblor y 1 % de pérdida; con 5 % de pérdida, 0.8 veces por hora. Uno de 0.5 Hz sí cambia si
+  pierde un mensaje: 5 veces por hora.
+- Un nodo que se reinicia antes de ese plazo todavía no es el dueño, y se tira lo suyo hasta que
+  se cumple. Desde la mitad del plazo se avisa una vez, y el motivo de la consulta lo dice.
+- Lo que manda otro nodo no cambia lo que se sabe del dueño, aunque llegue con otro reloj o con
+  otro tipo: se cuenta y se avisa. Antes, un solo mensaje así volvía `OTHER_CLOCK` las consultas
+  y `@frames.on` tiraba mensajes buenos.
+- Con dos instantes, si la edad de uno no se sabe (`nan`), la del resultado tampoco.
+- Al cerrar, los mensajes que esperaban en `@frames.on` se cuentan con el motivo que tenían.
+- Unas posiciones tan grandes que la cuenta da infinito contestan `NO_DATA`.
+- En una grabación, un cambio de dueño no borra lo anterior: solo no se unen los dos lados.
+- Los tramos se cuentan desde 1. Uno empieza donde el `t_data` de `/frames`, o de un topic que
+  mueve marcos, retrocede más de 1 s: basta con que retroceda uno. Se leen en el orden en que se
+  grabaron: al reiniciarse una simulación, el `log_time` también vuelve a empezar.
+- **Límite de los tramos cortos.** Un topic lento se entera después: tiene 5 s para volver a empezar
+  sin abrir otro tramo. Pero si las corridas duran menos de unos 3 s (1 s más uno o dos periodos),
+  uno de 1 Hz puede no retroceder más de 1 s, y lo suyo de una corrida queda en el tramo de otra. En
+  6000 grabaciones simuladas pasó en un tercio de las que tenían corridas de menos de 3 s, y en
+  ninguna de las que las tenían más largas.
+- **Un `/frames` con un `kind` o un `joint_type` que no existe se rechaza entero**, con un aviso, y
+  sigue valiendo el anterior; igual en Python, C++ y JavaScript. Lo eligió el orquestador, no se
+  votó, y Adán puede revertirlo. Es un árbol de otra versión de Agmen: usar solo los marcos que sí
+  se entienden daría media imagen, que engaña más que ninguna.
+- **Límite de los nombres que no se ven.** Qué carácter "no se ve" depende de la versión de Unicode
+  de cada quien (la de Python, la del navegador, la de las tablas
+  de C++): uno recién agregado puede valer en uno y no en otro.
+
+**En C++ (`<agmen/frames.hpp>`).** Contesta lo mismo que Python, con los mismos motivos y textos.
+Donde el lenguaje obligaba a algo distinto lo eligió quien lo escribió; no se votó:
+
+| Qué | Por qué |
+|---|---|
+| Es otra biblioteca de CMake, `agmen::frames` | El núcleo no carga con los marcos (regla 2, D12) |
+| Las consultas van en un solo struct con nombres: `frames.lookup({.source = "laser", .target = "odom", .at = t})`, y las de dos instantes, en el mismo | C++ no tiene argumentos con nombre |
+| Si falta `.at`, o alguno de los tres de dos instantes, lanza `std::invalid_argument` al correr | Es lo que hace Python. Con dos structs fallaría al compilar, pero serían dos nombres más |
+| `r.reason` es texto (`std::string_view`), no un `enum` | Los mismos nombres que en Python; y `NO_DATA` ya es un macro de Windows |
+| `r.transform` es un `std::optional`: vacío si no se pudo contestar | El `None` de Python |
+| Un instante es un entero (ns) o `agmen::LATEST`; uno con decimales no compila | En Python es un error al correr |
+| `frames.on<M>(topic, fn, {.target = "odom", .max_wait = 200ms, .queue = 8, .group = grupo})` | Las opciones van como en `node.subscribe`; con nombre, en ese orden. `.max_wait = nanoseconds::max()` es esperar siempre |
+| `lookup` no reserva memoria si puede contestar, salvo la primera vez de cada camino y de cada hilo. Si no puede, sí: arma el texto. Lo que tarda (armar un camino, un árbol nuevo) va fuera del candado, y el historial crece sin copiar lo que ya tenía | Para usarla en un lazo de control |
+| Los marcos que salen del mismo topic comparten su historial | Con 1999 marcos en un topic de 1 kHz, guardar uno por marco eran 2.2 GB |
+| Un tiempo de más de 126 años (±4·10¹⁸ ns) se recorta | Restar dos así se desborda en C++ |
+| No recalcula `FrameTree.version`: para saber si el árbol cambió, compara los marcos | Python usa SHA-256, y sería otra pieza solo para eso |
+| No tiene `Frames.from_recording` | Es para sacar datos de una grabación, y eso se hace en Python |
+| Los avisos dicen `@frames.on`, como en Python | Un solo texto por aviso |
+| Las letras parecidas y las que no se ven salen de unas tablas hechas con Python (`scripts/generar_unicode.py`) | C++ no trae Unicode |
+
+- **`TypeInfo::any`** (en `pubsub.hpp`): recibir un topic sin saber su tipo, que solo usa esta
+  biblioteca. Va apagado de fábrica, no es parte de la API, y `Subscriber`, `Publisher` y `Node` no
+  cambian. La otra opción era repetir en la biblioteca el código que recibe y revisa los paquetes.
+  Lo eligió el orquestador; Adán puede revertirlo.
+- Un paquete mal hecho en un topic que mueve marcos se cuenta (`BAD_SAMPLE`), se avisa una vez y se
+  sigue escuchando; igual en los dos.
+- Python y C++ contestan los mismos casos (`marcos_consulta.json`, `marcos_arbol.json`), y
+  `scripts/marcos_interop.py` los pone a consultar a la vez.
+
+**Para después.**
+
+- `max_age=` en `lookup`, para rechazar un `LATEST` demasiado viejo.
+- Una espera con tope para scripts, que no tienen `node.spin()`.
 
 ## 6. Las partes difíciles
 
@@ -1124,7 +1387,9 @@ Python y JavaScript donde aplique) y la revisión ciega.
    cuentas y los mismos vectores de prueba (`agmen.frames` en Python,
    `<agmen/frames.hpp>` en C++ y el módulo de JavaScript del panel): historial, interpolación,
    motivos, `hold_ms`, `@frames.on`, marcos por articulación, `/tf`,
-   `Frames.from_recording`.
+   `Frames.from_recording`. (Dos partes van después, en su propio cambio: los marcos
+   de `/tf`, porque su mensaje, `FrameTransforms`, llega con el bloque 5, y el aviso de
+   relojes de dos computadoras de §3.9. Lo ordenó así el orquestador; Adán puede cambiarlo.)
 5. **Mensajes grandes**: `LaserScan`, `PointCloud`, `Grid`, `PosesInFrame`,
    `FrameTransforms` y `JointTrajectory`; `as_array()` y `from_array()`;
    el inspector del panel; Foxglove.

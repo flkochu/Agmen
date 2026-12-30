@@ -92,6 +92,7 @@ panel) o `foxglove.websocket.v1` (§5.3). Implementación: `python/agmen/ws.py`
 |---|---|
 | `{"op":"subscribe","topic":"/imu","max_hz":100}` | Recibir ese topic (`"*"` = todos). `max_hz`: lo más rápido que lo quieres; `0` = todo |
 | `{"op":"unsubscribe","topic":"/imu"}` | Dejar de recibirlo |
+| `{"op":"subscribe","topic":"/laser","max_hz":5,"summary":true}` | Lo mismo, y `summary: true` pide un **resumen** de cada mensaje grande (§5.2, bloque 5 de RFC 0013). Sin `summary` (o `false`), un mensaje grande llega con sus bytes |
 | `{"op":"teleop","left":0.5,"right":0.5}` | Manejar (`[web.teleop]`): se recorta a `max_speed` y a ~60 comandos/s |
 | `{"op":"node","name":"motor","action":"restart"}` | `start` / `stop` / `restart` un nodo (con `agmen run`) |
 
@@ -104,6 +105,9 @@ panel) o `foxglove.websocket.v1` (§5.3). Implementación: `python/agmen/ws.py`
 | `{"op":"logs","lines":[…]}` | Cada 0.1 s si hay líneas nuevas (al conectar, las últimas 300) |
 | `{"op":"error","msg":"…"}` | Una operación inválida, con el porqué |
 | **binario** | **Un paquete de Agmen sin modificar** (sobre de 64 B + payload), igual que llegó por UDP |
+| `{"op":"summary","topic":"/laser","type":"LaserScan","schema":"…","seq":"12","source":"0x…","t_data":"…","bytes":1096,"lines":[[0,"timestamp","9"],…]}` | Un mensaje grande de un topic suscrito con `summary: true`. `lines` son triples `[nivel, nombre, texto]` para el inspector; un problema para leerlo sale como `[0, "⚠", "…"]`. `seq`, `t_data` y `source` van como texto (son números de 64 bits, que JavaScript no guarda exactos) |
+| `{"op":"error","topic":"/camara","msg":"…"}` | Una red que no alcanza para un topic grande. `topic` dice cuál. Ese topic deja de mandarse y se vuelve a probar después de una pausa que dice el `msg`. Sin `topic`, es un error general: por ejemplo, un mensaje de más de 64 MiB que no se manda |
+| `{"op":"state", …, "late_ms":35, "bridge":{…,"dropped":0}}` | `late_ms` (desde bloque 5): cuánto tarda en llegarle al navegador lo que se le manda, en ms. `bridge.dropped` cuenta los mensajes que no se mandaron (no dieron tiempo, no cabían o Foxglove no puede usarlos) |
 
 Reglas:
 
@@ -112,6 +116,15 @@ Reglas:
   desde el primer mensaje sin conocer el tipo de antemano.
 - **Submuestreo por cliente y por emisor:** con `max_hz = 100`, de un topic a
   1 kHz llega 1 de cada 10. Cada pestaña pide lo suyo.
+- **Lo chico pasa primero** (bloque 5): un mensaje grande espera aparte y no ocupa la cola de lo
+  chico. De un topic grande que la red no alcanza llega solo el más nuevo (`key`), y dos topics
+  grandes van por turnos. Lo chico pasa antes que lo grande que espera, pero no puede adelantar a
+  lo que ya va saliendo. Entre todas las conexiones, lo que espera tiene un tope de 128 MiB.
+- **Hay que contestar los pings** (bloque 5): un mensaje es grande desde 64 KiB. El panel
+  manda un ping antes y otro después de cada uno, y con eso mide la red. A un cliente que no
+  contesta cada ping con un pong que lleve los mismos bytes (RFC 6455 §5.5.3) no se le
+  mandan mensajes grandes, y se le dice con un `error` (en Foxglove, con un `status`). Los
+  navegadores y las librerías de WebSocket contestan solos.
 - **Mandar nunca bloquea** (regla 12): cada conexión tiene su cola acotada
   (4 MiB). Si un celular con mala señal no da abasto, se descartan *datos*
   (se cuentan en `state.bridge.dropped`) y nunca se frena al puente ni a los
@@ -131,6 +144,20 @@ solo para ellos**, el puente convierte a JSON:
 | El esquema en texto | Un JSON Schema generado de él (`schema.Layout.json_schema()`) |
 | Un mensaje | `messageData` (opcode 1) con el JSON del mensaje y `t_data` como timestamp |
 
+- Mensajes grandes (bloque 5, RFC 0013 §3.5): `LaserScan`, `PointCloud`, `Grid` y
+  `PosesInFrame` salen con su esquema oficial de Foxglove (`foxglove.LaserScan`…), y
+  `FrameTransforms` en `/tf` (`foxglove.FrameTransforms`). Un tensor sale como `{"shape":
+  [...], "data": [...]}`; un `nan` o un infinito, como `null`, salvo en los `ranges` de un
+  láser: un rayo sin eco (`+inf`) y una lectura mala (`nan`) salen como `1e999`, y uno
+  demasiado cerca (`-inf`), como `-1e999` (un lector de JSON estricto puede rechazarlos).
+  Foxglove no dibuja ninguno de los tres (RFC 0013 §5.3): que no se vea nada no quiere decir
+  que esté libre. Solo las lecturas malas dan un aviso. `JointTrajectory` sale como datos,
+  con el JSON de siempre y sin dibujo: Foxglove no tiene un tipo para ella. No se manda, y
+  el aviso dice por qué, un mensaje con `nan` o infinito en una pose, en los ángulos o en el
+  tamaño de una celda, con un cuaternión que no mide 1, con datos que no cuadran con sus
+  medidas, o que pasa de 64 MiB en JSON. Un láser con `nan` o infinito en `intensities` se
+  manda sin intensidades. En vivo, un `PosesInFrame` de más de 5000 poses no se manda (la
+  grabación y `agmen export` las llevan todas).
 - `serverInfo` sin capacidades: no se publica desde Foxglove todavía.
 - Se prueba en el CI con el **cliente oficial** `@foxglove/ws-protocol`
   (`scripts/foxglove_check.py`).

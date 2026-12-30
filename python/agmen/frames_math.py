@@ -1,5 +1,5 @@
 """agmen.frames_math — las cuentas de los marcos de referencia (RFC 0013 §3.6 a §3.8). Funciones puras: ni red, ni
-hilos, ni reloj. Lo usan `agmen frame` y, después, la biblioteca de marcos.
+hilos, ni reloj. Lo usan `agmen frame` y la biblioteca de marcos (agmen.frames).
 
 Convenciones (§3.2): metros y radianes, ejes de mano derecha, y una rotación es (x, y, z, w), con w al final.
 
@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import difflib
 import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import NamedTuple
 
 FIXED, TOPIC, JOINT = 0, 1, 2                    # FrameKind (agmen/msgs.agmen)
@@ -53,6 +55,9 @@ class BadSample(ValueError):
 
 def unit(v: Sequence[float]) -> tuple:
     """El mismo vector (o cuaternión), con longitud 1. BadSample si es cero o no es finito."""
+    length = math.hypot(*v)
+    if 1e-100 < length < 1e100:                              # lo de siempre
+        return tuple([x / length for x in v])
     top = max(abs(x) for x in v)
     if not (0.0 < top < math.inf) or any(x != x for x in v):      # (max() con un NaN puede callarlo)
         raise BadSample(f"{tuple(v)} no se puede llevar a longitud 1")
@@ -109,6 +114,35 @@ def apply(t: Rigid, point: Sequence[float]) -> Vector:
     return (t.translation[0] + x, t.translation[1] + y, t.translation[2] + z)
 
 
+def slerp(a: Rotation, b: Rotation, u: float) -> Rotation:
+    """El giro que está a `u` (0 a 1) del camino más corto de `a` a `b`, a velocidad constante (§3.8). `q` y `−q` son la
+    misma rotación: si vienen con signos contrarios, se le cambia a `b`. A media vuelta exacta hay dos caminos igual de
+    cortos: va por el de los signos que traen."""
+    if sum(x * y for x, y in zip(a, b)) < 0.0:
+        b = (-b[0], -b[1], -b[2], -b[3])
+    # El ángulo sale de la suma y la resta, no de un arco coseno: así no pierde cifras con dos giros casi iguales.
+    angle = 2.0 * math.atan2(math.hypot(*(y - x for x, y in zip(a, b))), math.hypot(*(y + x for x, y in zip(a, b))))
+    s = math.sin(angle)
+    if s < 1e-12:                                            # el mismo giro
+        return a
+    ka, kb = math.sin((1.0 - u) * angle) / s, math.sin(u * angle) / s
+    return unit([ka * x + kb * y for x, y in zip(a, b)])
+
+
+def interpolate(a: Rigid | float, b: Rigid | float, u: float) -> Rigid | float:
+    """Lo que hay a `u` (0 a 1) entre dos muestras: en línea recta la posición y por el camino más corto el giro. Entre
+    dos posiciones de una articulación, en línea recta: una rueda no se "envuelve" (§3.2)."""
+    if not isinstance(a, tuple):
+        return _line(a, b, u)
+    (ax, ay, az), (bx, by, bz) = a.translation, b.translation
+    return Rigid((_line(ax, bx, u), _line(ay, by, u), _line(az, bz, u)), slerp(a.rotation, b.rotation, u))
+
+
+def _line(a: float, b: float, u: float) -> float:
+    d = b - a
+    return a + d * u if math.isfinite(d) else a * (1.0 - u) + b * u          # la resta de dos muy grandes no cabe
+
+
 def rpy_deg(q: Rotation) -> Vector:
     """Alabeo, cabeceo y guiñada en grados: lo contrario de rpy_deg de robot.toml (§3.2, Rz · Ry · Rx). Con el cabeceo
     en ±90° hay muchas respuestas (alabeo y guiñada giran sobre lo mismo): da la que tiene alabeo 0."""
@@ -149,21 +183,39 @@ def joint_motion(joint_type: int, axis: Sequence[float], position: float) -> Rig
     """Lo que mueve una articulación: un giro de `position` rad sobre `axis`, o un deslizamiento de `position` m."""
     if not math.isfinite(position):
         raise BadSample(f"su posición es {position}")
+    return _motion(joint_type, unit(axis), position)
+
+
+def _motion(joint_type: int, axis: Vector, position: float) -> Rigid:
+    """joint_motion, con un eje que ya mide 1."""
+    x, y, z = axis
     if joint_type == PRISMATIC:
-        x, y, z = unit(axis)
         return Rigid((x * position, y * position, z * position))
-    return Rigid(rotation=about(axis, position))
+    s = math.sin(position / 2)
+    return Rigid(rotation=(x * s, y * s, z * s, math.cos(position / 2)))
 
 
 def parent_from_frame(frame, moved: Rigid | float | None = None) -> Rigid:
     """Un marco (`Frame` de /frames) visto desde su padre. `moved`: la pose que llegó por su topic, o la posición de su
     articulación. Primero la parte fija y después el movimiento de la articulación (§3.6)."""
+    return _parent_from(frame)(moved)
+
+
+def _parent_from(frame):
+    """La función moved → parent_from_frame(frame, moved), con lo fijo ya revisado y calculado: se usa en cada consulta."""
     if frame.kind == TOPIC:
-        return moved
+        return lambda moved: moved
     fixed = rigid(frame.translation, frame.rotation)
-    if frame.kind == JOINT:
-        return compose(fixed, joint_motion(frame.joint_type, (frame.axis.x, frame.axis.y, frame.axis.z), moved))
-    return fixed
+    if frame.kind != JOINT:
+        return lambda moved: fixed
+    joint_type, axis = frame.joint_type, unit((frame.axis.x, frame.axis.y, frame.axis.z))
+
+    def joint(position):
+        if not math.isfinite(position):
+            raise BadSample(f"su posición es {position}")
+        return compose(fixed, _motion(joint_type, axis, position))
+
+    return joint
 
 
 # --- El árbol ---------------------------------------------------------------------------------------------------
@@ -171,7 +223,11 @@ def parent_from_frame(frame, moved: Rigid | float | None = None) -> Rigid:
 def similar(name: str, options) -> str | None:
     """El nombre más parecido a `name`, o None."""
     options = list(options)
-    same = next((o for o in options if o.casefold() == name.casefold()), None)
+
+    def plain(text: str) -> str:                             # sin mayúsculas, y cada tilde junto con su letra
+        return unicodedata.normalize("NFC", text).casefold()
+
+    same = next((o for o in options if plain(o) == plain(name)), None)
     if same is not None:
         return same
     close = difflib.get_close_matches(name, options, n=1)
@@ -213,6 +269,11 @@ class Path:
     def frames(self) -> tuple:
         return self.up + self.down
 
+    @cached_property
+    def _steps(self) -> tuple:
+        """`up` y `down`, como (nombre, su función _parent_from)."""
+        return tuple([(f.name, _parent_from(f)) for f in frames] for frames in (self.up, self.down))
+
     @property
     def moving(self) -> tuple:
         """Los marcos del camino que se mueven: por un topic o por una articulación."""
@@ -231,13 +292,14 @@ class Path:
     def resolve(self, moved: Mapping[str, Rigid | float]) -> Rigid:
         """destino ← origen: el origen visto desde el destino, y lo que lleva los puntos del origen al destino.
         `moved`: por cada marco de `moving`, su nombre → la pose de su topic o la posición de su articulación."""
-        def climb(frames) -> Rigid:
+        def climb(steps) -> Rigid:
             total = IDENTITY
-            for f in frames:
-                total = compose(parent_from_frame(f, moved.get(f.name)), total)
+            for name, parent_from in steps:
+                total = compose(parent_from(moved.get(name)), total)
             return total
 
-        t = compose(inverse(climb(self.down)), climb(self.up))
+        up, down = self._steps
+        t = compose(inverse(climb(down)), climb(up)) if down else climb(up)
         return Rigid(t.translation, unit(t.rotation))        # miles de productos: que siga midiendo 1
 
 
@@ -255,9 +317,11 @@ class Tree:
         """El `Frame` con ese nombre. FrameError UNKNOWN_FRAME, con el más parecido, si no está."""
         frame = self.frames.get(name)
         if frame is None:
+            from .frames_config import _meant                # dice con códigos los nombres que se ven iguales
+
             near = similar(name, self.frames)
             raise FrameError("UNKNOWN_FRAME", f"'{_show(name)}' no está en /frames. " + (
-                f"¿Quisiste decir '{_show(near)}'?" if near is not None else
+                _meant(name, near) if near is not None else
                 f"Marcos: {_some(self.frames)}" if self.frames else "Ese árbol no tiene ningún marco"))
         return frame
 

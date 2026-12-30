@@ -330,6 +330,15 @@ def _short(value) -> str:
     return text if len(text) <= 40 else text[:39] + "…"
 
 
+def _has_mask(v) -> bool:
+    """¿Es un arreglo con máscara (np.ma), o trae alguno dentro? NumPy la pierde sin avisar al copiarlo a otro arreglo,
+    y al motor le llegaría justo lo que se descartó.
+
+    Lo que le cuesta a fill() con 12 articulaciones, en una PC: menos de 1 µs con arreglos; con listas, unos 15 µs si
+    algo del programa cargó numpy.ma, y si no, menos de 1 µs."""
+    return schema.mask_depth(v) is not None
+
+
 def _fallback(key: str, value, n: int, where: str) -> tuple[float, ...] | None:
     """Las ganancias del driver: None, un número ≥ 0 para todas o una lista con uno por articulación."""
     if value is None:
@@ -354,6 +363,8 @@ def _fallback(key: str, value, n: int, where: str) -> tuple[float, ...] | None:
             raise bad(f"{label} = {x:g} no cabe en un f32 (máximo {_F32_MAX:g})")
         return struct.unpack("<f", struct.pack("<f", x))[0] + 0.0       # como queda en el comando; -0.0 es 0.0
 
+    if _has_mask(value):
+        raise bad("trae una máscara (np.ma), y una ganancia no puede faltar")
     if isinstance(value, (str, bytes, bytearray, dict, set, frozenset)) or not hasattr(value, "__len__") \
             or getattr(value, "shape", None) == ():
         return (number(value, key),) * n
@@ -376,7 +387,8 @@ class JointGains:
 
     def fill(self, cmd):
         """Un JointCommand nuevo, de la misma clase que `cmd`, con cada NaN de kp y kd cambiado por la ganancia de
-        esa articulación. Lo demás queda igual (un NaN en position quiere decir "sin objetivo de posición")."""
+        esa articulación. Lo demás queda igual (un NaN en position quiere decir "sin objetivo de posición"). Un campo
+        con máscara (np.ma) es un GainsError: lo que no se manda va en NaN."""
         n = len(self.kp)
         cls = type(cmd)
 
@@ -397,6 +409,11 @@ class JointGains:
             own = getattr(self, name) if name in _GAIN_KEYS else None
             # Se revisa aquí: los campos se pueden cambiar después de crear el mensaje, y crear uno solo mira el largo.
             array = np is not None and isinstance(v, np.ndarray)
+            if _has_mask(v):
+                from . import arrow
+
+                raise GainsError(f"fill: '{name}': " + arrow.mask_text(
+                    f"En un comando, lo que no se manda va en nan: {arrow.fill_nan(v)}"))
             if isinstance(v, (str, bytes, bytearray, dict, set, frozenset)) or not hasattr(v, "__len__") \
                     or (array and (v.ndim != 1 or v.dtype.kind not in "fiubO")):
                 got = f"un arreglo de {v.dtype} de forma {v.shape}" if array else _short(v)

@@ -9,7 +9,7 @@
     agmen topic list|info|echo|hz      ver los topics por dentro
     agmen frame list|echo|publish      los marcos de referencia (RFC 0013)
     agmen record [TOPIC...]    graba topics en un .mcap (RFC 0010)
-    agmen info ARCHIVO.mcap    resume una grabación (--reparar si quedó cortada)
+    agmen info ARCHIVO.mcap    resume una grabación (--reparar: copia lo que se puede leer)
     agmen play ARCHIVO.mcap    la reproduce con su tiempo original
     agmen export ARCHIVO.mcap  --parquet CARPETA (para entrenar) o --foxglove SALIDA.mcap (/tf pide /frames)
     agmen node list            los nodos registrados
@@ -26,7 +26,7 @@ import sys
 import threading
 
 from . import _backend
-from ._shell import shell_command
+from ._shell import option, shell_command
 from ._signals import SLICE_S, StopEvent
 from ._version import __version__
 
@@ -431,7 +431,7 @@ def _run(args) -> int:
     # valiendo la 3b (decidido, §8-9): una computadora perdida no deja arrancar nada y agmen run sale con 1.
     for name, link in remotes.items():
         source = keys[name][1]
-        if not link.keep_trying(hint=lambda code, name=name, source=source: _key_hint(name, source, code), pending=True):
+        if not link.keep_trying(hint=lambda code, link=link, source=source: _key_hint(link, source, code), pending=True):
             stop.set()   # ya se había perdido: on_lost lo cuenta (y agmen run sale con 1, como en la 3b)
     # La que se perdió entre keep_trying y aquí también cuenta como "antes de arrancar" (§9, §12): hasta go() una
     # pérdida solo se anota (sin "reintento…"); go() la cuenta, y desde go() hasta start_all no queda nada en medio.
@@ -509,9 +509,9 @@ def _other_options(args) -> list[str]:
     out = []
     for name in ("profile", "http"):
         if (value := getattr(args, name)) is not None:
-            out += [f"--{name}", value]
+            out += option(f"--{name}", value)
     for node in args.skip:
-        out += ["--skip", node]
+        out += option("--skip", node)
     return out + [f"--{name.replace('_', '-')}" for name in ("record", "no_web", "no_browser", "red", "no_net_check")
                   if getattr(args, name) is True]
 
@@ -571,16 +571,20 @@ def _links_for(config, places: dict, archivo: str) -> tuple[dict, dict]:
     return links, keys
 
 
-def _key_hint(name: str, source: str, code: str) -> str:
+def _forget_command(link) -> str:
+    return shell_command("agmen", "run", link.toml_hint, *option("--forget-key", link.name))
+
+
+def _key_hint(link, source: str, code: str) -> str:
     """El "qué hacer" de una clave rechazada, según de dónde salió (keys.toml, la variable o escrita)."""
     if code != "clave":
         return ""
     return {"guardada": f". La clave guardada ya no sirve (¿alguien corrió agmen agent --new-key?): "
-                        f"bórrala con agmen run --forget-key {name} y vuelve a correr agmen run "
+                        f"bórrala con {_forget_command(link)} y vuelve a correr agmen run "
                         f"(te pide la nueva)",
             "variable": ". Pon en AGMEN_AGENT_KEY la que muestra agmen agent al arrancar",
             "escrita": ". Vuelve a correr agmen run y escribe la que muestra agmen agent al arrancar, "
-                       f"en la terminal de {name}"}[source]
+                       f"en la terminal de {link.name}"}[source]
 
 
 def _bridge_for(launcher, remotes: dict, modo: str = ""):
@@ -629,8 +633,7 @@ def _connect(launcher, config, remotes: dict, keys: dict, clock: str, lost: list
             def keep(link=link, key=key, source=source):
                 if source == "escrita":   # solo tras una conexión aceptada (la clave probó ser buena)
                     save_client_key(link.address, key)
-                    launcher.say(f"guardé la clave de {link.name} en tu usuario (agmen run --forget-key {link.name} "
-                                 f"la borra)")
+                    launcher.say(f"guardé la clave de {link.name} en tu usuario ({_forget_command(link)} la borra)")
 
             launcher.say(f"conectando con {name} ({link.shown})…")
             link.on_lost = on_lost   # ANTES de open(): una pérdida justo después de abrir no se olvida
@@ -641,7 +644,7 @@ def _connect(launcher, config, remotes: dict, keys: dict, clock: str, lost: list
             except AgentError as e:
                 if lost:   # otra se perdió mientras esta preparaba la sesión: ya recibió adios; cmd_run sale con 1
                     break
-                text = str(e) + _key_hint(name, source, getattr(e, "code", ""))
+                text = str(e) + _key_hint(link, source, getattr(e, "code", ""))
                 for other in opened:
                     other.close()
                 return text
@@ -686,7 +689,7 @@ def _connect(launcher, config, remotes: dict, keys: dict, clock: str, lost: list
                         break
                     for other in opened:
                         other.close()
-                    return str(e) + _key_hint(link.name, keys[link.name][1], getattr(e, "code", ""))
+                    return str(e) + _key_hint(link, keys[link.name][1], getattr(e, "code", ""))
     except BaseException:   # Ctrl+C mientras se conecta (o el before de un agente): adios a todas
         for link in remotes.values():
             link.close()
@@ -1127,8 +1130,25 @@ def cmd_mux(args) -> int:
     return mux_main(args)
 
 
+class _Parser(argparse.ArgumentParser):
+    """Los topics (o archivos) pueden ir después de una opción: agmen export vuelta1.mcap --parquet datos/ /imu.
+
+    argparse los rechaza ("unrecognized arguments") en Python 3.12.3, el de Ubuntu 24.04, y en otros; y en todos, si ya
+    había uno antes de la opción. (parse_intermixed_args no acepta subcomandos.)"""
+
+    def parse_known_args(self, args=None, namespace=None):
+        namespace, extra = super().parse_known_args(args, namespace)
+        for a in self._actions:
+            if not a.option_strings and a.nargs in ("*", "+"):
+                more = [x for x in extra if not x.startswith("-")]
+                if more:
+                    setattr(namespace, a.dest, [*(getattr(namespace, a.dest, None) or []), *more])
+                    extra = [x for x in extra if x.startswith("-")]      # una opción que no existe sigue siendo error
+        return namespace, extra
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="agmen", description="Agmen: el sistema nervioso para robótica, IA e IoT")
+    ap = _Parser(prog="agmen", description="Agmen: el sistema nervioso para robótica, IA e IoT")
     ap.add_argument("--version", action="version", version=_backend.describe())
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="comando")
 

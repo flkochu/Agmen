@@ -4,7 +4,8 @@
     agmen record -o vuelta1.mcap /camara /imu    solo esos dos
     agmen record --split 1GiB                    un archivo nuevo cada 1 GiB (o --split 10min)
     agmen info vuelta1.mcap                      duración, topics, cuántos mensajes y cuántos se perdieron
-    agmen info --reparar vuelta1.mcap            le devuelve el índice a una grabación cortada
+    agmen info --reparar vuelta1.mcap            revisa una grabación entera; si está cortada o dañada, copia
+                                                 lo que se puede leer en otro archivo (nunca toca el original)
 
 El grabador es un **suscriptor más**: el hub lo trata como a cualquier otro
 (como al panel) y ningún nodo se entera. Recibe por memoria compartida cuando
@@ -20,13 +21,14 @@ puede (RFC 0009): de la memoria de la cámara al archivo hay una sola copia.
   `seq` (lo que se perdió antes de llegar: la red, o un publicador que le
   descartó mensajes a un suscriptor lento) se cuentan igual.
 - Escribe en chunks de ~1 s (D9): si el grabador se cae, se pierde como mucho
-  el último segundo, y `agmen info --reparar` le devuelve el índice.
+  el último segundo, y `agmen info --reparar` saca una copia con su índice.
 """
 
 from __future__ import annotations
 
 import collections
 import datetime
+import errno
 import os
 import re
 import select
@@ -181,6 +183,8 @@ class Recorder:
         self.split_bytes, self.split_seconds = parse_split(split)
         self.compression = compression or None
         if self.compression:
+            if self.compression not in ("zstd", "lz4"):
+                raise ValueError(f"compresión '{self.compression}': usa zstd, lz4 o ninguna")
             _mcap._need(self.compression)          # que falte el paquete se dice antes de empezar
         self.queue_bytes = int(queue_bytes) if queue_bytes else default_queue_bytes()
         self.chunk_seconds, self.chunk_size = chunk_seconds, chunk_size
@@ -671,7 +675,8 @@ def describe(path: str) -> dict:
     with _mcap.Reader(path) as r:
         counts: dict[int, int] = {}
         t0 = t1 = None
-        if r.complete and r.statistics:
+        only_index = bool(r.complete and r.statistics)
+        if only_index:
             counts = dict(r.statistics["channel_message_counts"])
             if r.statistics["message_count"]:
                 t0, t1 = r.statistics["message_start_time"], r.statistics["message_end_time"]
@@ -681,6 +686,7 @@ def describe(path: str) -> dict:
                 t0 = m.log_time if t0 is None else min(t0, m.log_time)
                 t1 = m.log_time if t1 is None else max(t1, m.log_time)
             m = None                  # el último mensaje es una vista del archivo: que no impida soltarlo al cerrar
+        bad = r.bad_header() if r.complete else None
         meta = dict(r.metadata)
         topics = []
         for c in sorted(r.channels.values(), key=lambda c: c.topic):
@@ -688,11 +694,93 @@ def describe(path: str) -> dict:
             topics.append({"topic": c.topic, "type": s.name if s else "?", "messages": counts.get(c.id, 0),
                            "encoding": c.message_encoding, "schema": s.data.decode(errors="replace") if s else ""})
         return {"path": path, "size": os.path.getsize(path), "profile": r.profile, "library": r.library,
-                "complete": r.complete, "truncated": r.truncated, "start": t0, "end": t1,
+                "complete": r.complete, "only_index": only_index, "truncated": r.truncated, "damaged": r.damaged,
+                "summary_damaged": r.summary_damaged, "start": t0, "end": t1,
                 "seconds": (t1 - t0) / 1e9 if t0 is not None else 0.0, "topics": topics,
                 "recording": meta.get("agmen.grabacion", {}), "lost": meta.get("agmen.perdidos", {}),
                 "clocks": meta.get("agmen.relojes", {}),
-                "attachments": [a.name for a in r.attachments]}
+                "attachments": [a.name for a in r.attachments],
+                "bad": None if bad is None else _mcap.when(bad.message_start_time, t0 or 0)}
+
+
+def _still_recording(path: str, size: int) -> bool:
+    """¿Se sigue grabando? Si creció desde que se leyó. El grabador escribe cada ~1 s: si lo último es muy reciente, espera."""
+    for _ in range(25):
+        st = os.stat(path)
+        if st.st_size != size:
+            return True
+        if time.time() - st.st_mtime > 2.5:
+            break
+        time.sleep(0.1)
+    return False
+
+
+def _system_error(path: str, e: OSError) -> str:
+    folder = os.path.dirname(os.path.abspath(path))
+    if e.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "se llenó el disco: la copia mide más o menos lo mismo que la grabación. Libera espacio, o pásala a otro disco y repítelo ahí"
+    if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return ("no tengo permiso para leerla" if e.filename == path else
+                f"no tengo permiso para escribir en {folder}, donde va la copia. Pasa la grabación a una carpeta tuya y repítelo ahí")
+    if e.errno == errno.EFBIG:
+        return f"el disco de {folder} no admite un archivo tan grande (¿es FAT32? Ahí, hasta 4 GB). Pasa la grabación a otro disco y repítelo ahí"
+    return f"error del sistema al leerla o al escribir la copia en {folder}: {e.strerror or e}"
+
+
+def _repair(path: str) -> tuple[int, str]:
+    """agmen info --reparar: (código, qué archivo resumir). 0 = todo lo que había se lee."""
+    got = None
+    try:
+        got = _mcap.repair(path)
+        out, growing = got["output"], bool(got["output"]) and _still_recording(path, got["size"])
+    except KeyboardInterrupt:
+        ready = f". La copia ya estaba lista, en {got['output']}" if got and got["output"] else ""
+        print(f"\n[agmen] cancelado (Ctrl+C); no toqué {path}{ready}", file=sys.stderr)
+        return 130, path
+    except (_mcap.McapError, OSError) as e:
+        why = _system_error(path, e) if isinstance(e, OSError) else e
+        notes = "".join(f"\n  {n}" for n in getattr(e, "__notes__", []))
+        print(f"[agmen] ✗ {path}: {why}\n  No toqué la grabación{notes}", file=sys.stderr)
+        return 1, path
+
+    def count(k: int) -> str:
+        return "1 mensaje" if k == 1 else f"{k} mensajes"
+
+    n = count(got["messages"])
+    if out is None:
+        print(f"[agmen] ✓ {path} está bien: leí {n} y su índice, y no hay nada que reparar")
+        return 0, path
+
+    def hole(a, b) -> str:
+        return (f"desde {_mcap.when(a, got['start'])}" if a is not None else "desde el principio") + \
+               (f" hasta {_mcap.when(b, got['start'])}" if b is not None else " hasta el final") + \
+               (" (el reloj volvió a empezar)" if None not in (a, b) and b < a else "")
+
+    says = []
+    if got["missing"]:
+        more = f", y {len(got['missing']) - 5} partes más" if len(got["missing"]) > 5 else ""
+        size = size_text(got["unread"]) if got["unread"] >= 1000 else f"{got['unread']} bytes"
+        says.append(f"sin leer: {'; '.join(hole(*h) for h in got['missing'][:5])}{more} ({size})")
+        if got["loose"] and got["missing"][-1][1] is None:
+            says.append("es un archivo sin bloques, de otra herramienta: no busqué después de la parte dañada")
+    if got["orphans"]:
+        says.append(f"no copié {count(got['orphans'])} más: lo que dice de qué topic son está en la parte dañada")
+    if got["messages"] < (got["expected"] or 0):
+        says.append(f"su índice dice que había {count(got['expected'])}")
+    if not got["whole"]:
+        says.append("si tienes otra copia de la grabación, úsala: ahí puede estar lo que falta")
+    if got["others"]:
+        says.append(f"trae datos de otra herramienta, que Agmen no copia ({got['others']} registro{'' if got['others'] == 1 else 's'})")
+    if growing:
+        says.append("el archivo creció mientras lo leía: parece que se sigue grabando. La copia tiene lo que había hasta "
+                    "ahora; repítelo cuando termine de grabar")
+    else:
+        says.append(f"no toqué {path}: bórrala tú, si quieres, cuando compruebes la nueva")
+    code = 0 if got["whole"] and not growing else 1
+    head = f"✓ copié {n} de {path}, con su índice, en {out}" if got["whole"] else \
+        f"⚠ no se puede leer todo {path}. Copié {n} en {out}"
+    print("\n  ".join([f"[agmen] {head}", *says]), file=sys.stderr if code else sys.stdout)
+    return code, out
 
 
 def cmd_info(args) -> int:
@@ -703,18 +791,13 @@ def cmd_info(args) -> int:
         print(f"[agmen] ✗ no existe {path}", file=sys.stderr)
         return 1
     if args.reparar:
-        tmp = path + ".reparando"
-        try:
-            got = _mcap.repair(path, tmp)
-        except _mcap.McapError as e:
-            print(f"[agmen] ✗ {path}: {e}", file=sys.stderr)
-            return 1
-        os.replace(tmp, path)
-        print(f"[agmen] ✓ {path}: índice reescrito; {got['messages']} mensajes")
+        code, path = _repair(path)
+        if code:
+            return code
     try:
         d = describe(path)
-    except _mcap.McapError as e:
-        print(f"[agmen] ✗ {path}: {e}", file=sys.stderr)
+    except (_mcap.McapError, OSError) as e:
+        print(f"[agmen] ✗ {path}: {_system_error(path, e) if isinstance(e, OSError) else e}", file=sys.stderr)
         return 1
     rec = d["recording"]
     print(f"{d['path']}  ({size_text(d['size'])}, {d['seconds']:.1f} s)")
@@ -747,9 +830,15 @@ def cmd_info(args) -> int:
         print("  sin pérdidas")
     if d["attachments"]:
         print(f"  adjuntos: {', '.join(d['attachments'])}")
-    if not d["complete"]:
-        print(f"  ⚠ le falta el índice (el grabador no cerró el archivo). Se lee igual; para "
-              f"arreglarlo: {shell_command('agmen', 'info', '--reparar', path)}")
+    if d["bad"]:
+        print(f"  ⚠ tiene una parte dañada desde {d['bad']}. Para rescatar lo demás en otro archivo, sin tocar este: "
+              f"{shell_command('agmen', 'info', '--reparar', path)}")
+    elif d["only_index"] and not args.reparar:
+        print(f"  no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: "
+              f"{shell_command('agmen', 'info', '--reparar', path)}")
+    if not d["complete"] and not d["summary_damaged"] and not d["damaged"]:        # lo dañado ya lo dijo el lector
+        print(f"  ⚠ le falta el índice: se sigue grabando, o el grabador no cerró el archivo. Se lee igual; si ya no se está "
+              f"grabando, para arreglarlo en una copia: {shell_command('agmen', 'info', '--reparar', path)}")
     return 0
 
 
@@ -806,5 +895,6 @@ def add_parsers(sub) -> None:
     p = sub.add_parser("info", help="qué tiene una grabación .mcap: duración, topics, mensajes y pérdidas")
     p.add_argument("archivo")
     p.add_argument("--reparar", action="store_true",
-                   help="le vuelve a escribir el índice a una grabación que quedó cortada")
+                   help="la lee entera para revisarla; si quedó cortada o tiene una parte dañada, copia lo que se puede leer, con su "
+                        "índice, en otro archivo al lado. Nunca toca el original")
     p.set_defaults(func=cmd_info)

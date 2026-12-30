@@ -7,3 +7,6 @@ __pycache__/
 # agmen._core compilado en el repositorio (CMake lo deja aquí)
 python/agmen/_core*.so
 python/agmen/_core*.pyd
+
+# Las grabaciones de quien sigue el tutorial (agmen run --record)
+/examples/tutorial/grabaciones/

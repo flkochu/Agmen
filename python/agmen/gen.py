@@ -16,7 +16,7 @@ import types
 from pathlib import Path
 
 from . import idl, schema
-from ._shell import shell_command
+from ._shell import option, shell_command
 from ._version import __version__
 from .idl import AgmenFile, EnumDef, FieldDef, StructDef
 
@@ -121,8 +121,10 @@ class _Cpp:
 
     def default(self, fd: FieldDef) -> str:
         """Inicializador del miembro: ' = …', '{…}' o '{}' (cero)."""
-        if fd.kind in ("struct", "bytes", "tensor"):
-            return "{}"            # los valores por defecto del struct; bytes y tensor empiezan vacíos
+        if fd.kind == "tensor":    # vacío, con su forma (N ceros, como en Python): se puede publicar sin llenarlo
+            return "{{" + ", ".join("0" * fd.type.tensor[1]) + "}, {}}"
+        if fd.kind in ("struct", "bytes"):
+            return "{}"            # los valores por defecto del struct; bytes empieza vacío
         dims = fd.type.dims
         if fd.kind == "string":
             return f" = {_cpp_string(fd.default)}" if fd.default and not dims else "{}"
@@ -227,7 +229,7 @@ class _Cpp:
     def _numeric(fd: FieldDef) -> bool:
         return fd.kind == "prim" and fd.prim != "bool"
 
-    def to_value(self, fd: FieldDef, expr: str, dims: list) -> str:
+    def to_value(self, fd: FieldDef, expr: str, dims: list, depth: int = 0) -> str:
         """Expresión agmen::arrow::Value de `expr` (un campo o parte de él)."""
         V = "agmen::arrow::Value"
         if not dims:
@@ -251,8 +253,9 @@ class _Cpp:
             t = _CPP_PRIM[fd.prim]
             span = f"std::span<const {t}>({expr})" if dims == [None] else f"agmen::arrow::flat({expr})"
             return f"{V}::raw<{t}>({span})"
-        inner = self.to_value(fd, "_e", dims[1:])
-        return f"agmen::arrow::list_of({expr}, [&](const auto& _e) {{ return {inner}; }})"
+        e = f"_e{depth}" if depth else "_e"           # otro nombre por nivel: con -Wshadow, repetirlo no compila
+        inner = self.to_value(fd, e, dims[1:], depth + 1)
+        return f"agmen::arrow::list_of({expr}, [&](const auto& {e}) {{ return {inner}; }})"
 
     def from_value(self, fd: FieldDef, x: str, target: str, dims: list, depth: int = 0) -> list[str]:
         """Sentencias que dejan en `target` el valor `x` (un agmen::arrow::Value)."""
@@ -744,6 +747,7 @@ def main(args) -> int:
     ensure_utf8_output()
     cpp_dir = Path(args.cpp) if args.cpp else None
     py_dir = Path(args.python) if args.python else None
+    where = [*(option("--cpp", args.cpp) if args.cpp else ()), *(option("--python", args.python) if args.python else ())]
     status = 0
     for name in args.archivos:
         try:
@@ -758,7 +762,7 @@ def main(args) -> int:
             old = path.read_text(encoding="utf-8") if path.is_file() else None
             if args.check_files:
                 if old != text:
-                    print(f"desactualizado: {path} (corre {shell_command('agmen', 'gen', name)} para regenerarlo)",
+                    print(f"desactualizado: {path} (corre {shell_command('agmen', 'gen', name, *where)} para regenerarlo)",
                           file=sys.stderr)
                     status = 1
                 continue

@@ -1,0 +1,19 @@
+{
+ "Imagen": "0x693be29050ec5d1b",
+ "ImagenComprimida": "0xaa4de10b3019dd92",
+ "MuxEstado": "0x3697f7c84d120900",
+ "Vector2": "0x6cae9353134a06a2",
+ "Vector3": "0xd64275d3d1813e80",
+ "Quaternion": "0xcbf10272848be93c",
+ "Pose": "0x0ddd001323c61ac4",
+ "Transform": "0x6d70abe3cd89424f",
+ "Twist": "0xd20d1470e78f60ac",
+ "Odometry": "0x284dc2a8b388e10f",
+ "Vector3f": "0x4c945c57313f4359",
+ "Quaternionf": "0xc346ef76df6b0c9c",
+ "Imu": "0xb656f8a397bcbc97",
+ "Frame": "0x669b49ef11016a5b",
+ "JointGroup": "0x11091de9b5c03916",
+ "TopicFrame": "0x6a4b0a0892073694",
+ "FrameTree": "0xd97346b4541ac88e"
+}
