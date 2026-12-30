@@ -15,6 +15,7 @@ import signal
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 SLICE_S = 0.1   # cada cuánto mira quien espera si llegó una señal
 GRACE_S = 1.0   # otra señal antes de esto, desde la primera, no mata al nodo
@@ -214,7 +215,7 @@ class SpinSignals:
 
 
 _active: list[SpinSignals] = []         # los que tienen algún manejador puesto
-_to_put_back: list[SpinSignals] = []    # los que esperan al hilo principal
+_to_put_back: list = []                 # los que esperan al hilo principal
 _c = None                               # la biblioteca de C que usa Python (con su signal()), con ctypes
 _pending = None                         # la función para Py_AddPendingCall: vive siempre, C guarda su dirección
 _warned = False
@@ -241,7 +242,7 @@ def _load_c() -> bool:
     return True
 
 
-def _put_back_soon(s: SpinSignals) -> None:
+def _put_back_soon(s) -> None:
     """Le pide al hilo principal que reponga la tabla de `signal`: lo hace entre dos instrucciones, en cuanto pueda."""
     import ctypes
 
@@ -267,6 +268,7 @@ def _put_back_now(_arg) -> int:
 
 def _after_fork() -> None:
     _to_put_back.clear()
+    _native.clear()
     for s in reversed(_active[:]):
         s._in_child()
 
@@ -293,23 +295,110 @@ def _die(signum: int) -> None:
     signal.raise_signal(signum)
 
 
+def _os_handler(sig: int):
+    """La función que tiene puesta el sistema (la tabla de `signal` no lo sabe). Solo pregunta."""
+    if os.name == "nt":
+        return _c.signal(sig, 2)            # SIG_GET
+    import ctypes
+
+    now = ctypes.create_string_buffer(1024)     # de sobra para struct sigaction, que empieza con la función
+    _c.sigaction(sig, None, now)
+    return ctypes.c_void_p.from_buffer(now).value
+
+
+# --- el núcleo nativo ---
+class NativeSpin:
+    """Lo que le toca a Python mientras gira un nodo del núcleo de C++, que pone sus manejadores (SignalScope,
+    src/node.cpp) debajo de la tabla de `signal`: ahí seguiría default_int_handler, y asyncio.run() entiende que nadie
+    atiende Ctrl+C, pone el suyo y al terminar deja el normal de Python en lugar del de Agmen. Por eso mientras tanto la
+    tabla dice _relay, que hace lo mismo que el normal. Si el programa puso su manejador, no se toca nada."""
+
+    def __init__(self, stop) -> None:
+        self._stop = stop
+        self._main = False
+        self._closing: SpinSignals | None = None    # si Python se tragó un Ctrl+C: de ahí en adelante, estas reglas
+        self._spinning = False                      # para _put_back_now
+
+    def install(self) -> None:
+        global _python_handler
+        self._main = threading.current_thread() is threading.main_thread()
+        _native.append(self)
+        if self._main:
+            for s in [s for s in _active if not s._spinning]:   # de un spin() que cerró closing(): si repusiera los
+                s._put_back()                                   # suyos con este girando, quitaría los de C++
+        # Con otro spin() girando no: signal.signal() quitaría el manejador de C++.
+        if self._main and len(_native) == 1 and _load_c():
+            current = signal.getsignal(signal.SIGINT)
+            if current is signal.default_int_handler:
+                signal.signal(signal.SIGINT, _relay)
+            if _python_handler is None and current in (signal.default_int_handler, _relay):
+                _python_handler = _os_handler(signal.SIGINT)
+
+    def restore(self) -> None:
+        global _last
+        if self not in _native:
+            return
+        _native.remove(self)
+        if self._closing is not None:
+            self._closing.restore()
+        if _native or _c is None or signal.getsignal(signal.SIGINT) is not _relay:
+            return
+        _last = self
+        grace = _os_handler(signal.SIGINT) != _python_handler   # sigue el de C++: signal.signal() lo quitaría
+        if self._main and not grace:
+            self._put_back()
+        else:
+            try:
+                _thread.start_new_thread(self._put_back_later, (GRACE_S if grace else 0,))
+            except (RuntimeError, MemoryError):
+                pass                        # se queda _relay, que hace lo mismo que el normal
+
+    def _put_back_later(self, wait: float) -> None:
+        time.sleep(wait)
+        _put_back_soon(self)
+
+    def _put_back(self) -> None:
+        if _last is self and not _native and _lost is None and signal.getsignal(signal.SIGINT) is _relay:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def closing(self) -> SpinSignals:
+        """Python se tragó un Ctrl+C con este nodo girando: C++ no lo vio, así que lo cierran las reglas de Python."""
+        if self._closing is None:
+            self._closing = SpinSignals(SimpleNamespace(ask=lambda: [n._stop() for n in _native[:]]))
+            self._closing.install()
+        return self._closing
+
+
+_native: list[NativeSpin] = []      # los que giran ahora, en cualquier hilo
+_last: NativeSpin | None = None     # el último que terminó
+_python_handler = None              # el manejador de C de Python
+
+
 # --- un Ctrl+C que Python se traga ---
-# Si Ctrl+C cae dentro de un __del__ o de la función de un weakref (los de importlib, al cargar un módulo, p. ej.),
-# KeyboardInterrupt no puede salir de ahí: Python imprime "Exception ignored in..." y sigue, y el nodo se queda girando.
-# Aquí se vuelve a mandar en cuanto el hilo principal sale. Cuenta como la misma señal, no como la segunda: si mientras
-# llega otra de verdad, esa la entrega y ya no se manda; y si empezó un spin(), para él es la primera.
-_lost = False       # hay uno perdido, y un hilo que lo va a mandar
+# Si KeyboardInterrupt sale de un __del__ o de la función de un weakref (los de importlib, al cargar un módulo, p. ej.),
+# Python imprime "Exception ignored in..." y sigue, y el nodo se quedaría girando.
+#
+# Con spin() girando, se cierra el nodo como con cualquier Ctrl+C, y no se manda nada. Si no, un hilo lo vuelve a mandar
+# UNA vez, en cuanto el hilo principal sale de ahí; si también se pierde, se avisa. Cuenta como la misma señal: si llega
+# otra de verdad, o empieza un spin(), se entrega en ese momento y el hilo ya no manda nada. Así no puede caer en la
+# orden de detener.
+_WAITING, _SENT = "el hilo aún no lo manda", "mandado, y el hilo principal aún no lo atiende"
+_lost: str | None = None
 
 
 def _relay(signum, frame) -> None:
-    """Toma el lugar de default_int_handler desde que se perdió uno hasta que se entrega."""
+    """default_int_handler, pero sabe si hay uno perdido por entregar."""
     global _lost
     if _in_hook(frame):
-        return              # KeyboardInterrupt se perdería otra vez: lo manda el hilo cuando el gancho termine
-    _lost = False
+        if _lost is _SENT:
+            _send_later()   # no se entregó: KeyboardInterrupt se perdería aquí
+        return
+    again, _lost = _lost is _SENT, None
     if signal.getsignal(signum) is _relay:
         signal.signal(signum, signal.default_int_handler)
-    raise KeyboardInterrupt
+    e = KeyboardInterrupt()
+    e._agmen_again = again
+    raise e
 
 
 def _in_hook(frame) -> bool:
@@ -320,42 +409,84 @@ def _in_hook(frame) -> bool:
     return False
 
 
-def _send_again(main: int) -> None:
+def _send_later() -> None:
     global _lost
-    while True:
+    if _lost is not _WAITING:
+        _lost = _WAITING
+        try:
+            _thread.start_new_thread(_send, (threading.main_thread().ident,))
+        except (RuntimeError, MemoryError):
+            _lost = None
+            raise
+
+
+def _send(main: int) -> None:
+    global _lost
+    time.sleep(0.01)
+    while _in_hook(sys._current_frames().get(main)):
         time.sleep(0.01)
-        if not _lost:
-            return                  # ya lo entregó otro Ctrl+C de verdad
-        _lost = False               # antes de mirar: si el gancho empieza justo después, arranca otro hilo
-        if not _in_hook(sys._current_frames().get(main)):
-            break
-        _lost = True
-    if hasattr(signal, "pthread_kill"):
-        signal.pthread_kill(main, signal.SIGINT)    # al hilo principal: despierta su sleep() o su lectura
-    else:
-        signal.raise_signal(signal.SIGINT)          # Windows: ahí Python lo despierta con un evento
+    # Al hilo principal, para que despierte su sleep() o su lectura. En Windows lo despierta un evento de Python.
+    send, args = ((signal.pthread_kill, (main, signal.SIGINT)) if hasattr(signal, "pthread_kill")
+                  else (signal.raise_signal, (signal.SIGINT,)))
+    sent = _SENT if signal.getsignal(signal.SIGINT) is _relay else None     # None: el programa ya puso el suyo
+    if _lost is _WAITING:       # desde aquí hasta mandarla no hay dónde soltar el GIL: nadie más la entrega en medio
+        _lost = sent
+        send(*args)
+
+
+def deliver_lost() -> None:
+    """Al empezar spin(): si hay un Ctrl+C perdido, se entrega ahora, como si hubiera llegado en esa línea."""
+    global _lost
+    if _lost is None or threading.current_thread() is not threading.main_thread():
+        return
+    if _lost is _WAITING:
+        _lost = None
+        signal.raise_signal(signal.SIGINT)
+    end = time.monotonic() + 1
+    while _lost is _SENT and time.monotonic() < end:
+        time.sleep(0.001)       # está por llegar: lanza aquí
+
+
+def _close_spin() -> bool:
+    """Cierra el nodo que gira en el hilo principal, como si su manejador hubiera recibido el Ctrl+C."""
+    s = next((s for s in reversed(_active) if s._spinning), None)
+    if s is None:
+        n = next((n for n in reversed(_native) if n._main), None)
+        if n is None:
+            return False
+        s = n.closing()
+    if s._expired and signal.SIGINT in s._seen:
+        _die(signal.SIGINT)     # el segundo, ya cumplido el plazo
+    signal.signal(signal.SIGINT, s._on_signal)
+    s._on_signal(signal.SIGINT, None)
+    return True
 
 
 def _on_unraisable(u, /, _previous=sys.unraisablehook, _finalizing=sys.is_finalizing) -> None:
-    global _lost
     ours = u.exc_type is KeyboardInterrupt
+    again = ours and getattr(u.exc_value, "_agmen_again", False)
     while True:
         try:
             # Si el programa (o agmen run) tiene su propio manejador, el KeyboardInterrupt es suyo: no se toca.
             if (not ours or _finalizing() or _thread.get_ident() != threading.main_thread().ident
                     or signal.getsignal(signal.SIGINT) not in (signal.default_int_handler, _relay)):
                 return _previous(u)
+            if _close_spin():
+                return None
+            if again:
+                _previous(u)
+                os.write(2, "[agmen] ⚠ Ctrl+C se perdió dos veces: cayó donde Python no deja salir a KeyboardInterrupt "
+                            "(arriba dice dónde). El programa sigue corriendo: vuelve a pulsar Ctrl+C, o usa "
+                            f"kill {os.getpid()}\n".encode())
+                return None
             signal.signal(signal.SIGINT, _relay)
-            if not _lost:
-                _lost = True
-                _thread.start_new_thread(_send_again, (_thread.get_ident(),))
+            _send_later()
             return None
         except KeyboardInterrupt:       # llegó otro aquí dentro, y también se perdería
             if signal.getsignal(signal.SIGINT) not in (signal.default_int_handler, _relay):
                 raise
-            ours = True
+            ours, again = True, False
         except (ValueError, RuntimeError):      # un subintérprete, o ya no se pueden crear hilos: que se vea
-            _lost = False
             return _previous(u)
 
 

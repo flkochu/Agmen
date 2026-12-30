@@ -455,6 +455,46 @@ CASOS_SEGUNDA = {
         nodo.every(0.005, lambda: (asyncio.run(algo()), di("listo"), descansa(0.5), trabado()))
         nodo.spin()
         """,
+    # Lo usa una vez y sigue girando: Ctrl+C lo cierra como siempre, y la orden de detener, que también usa asyncio, sale.
+    "aio_una_vez": """
+        import asyncio
+        async def orden(s):
+            await asyncio.sleep(s)
+        veces = []
+        def paso():
+            veces.append(1)
+            if len(veces) == 1:
+                asyncio.run(orden(0))
+            if len(veces) == 5:
+                di("listo")
+        nodo.every(0.005, paso)
+        nodo.spin()
+        di("orden")
+        asyncio.run(orden(1.3))
+        di("detenido")
+        """,
+    # Algo deja el manejador normal de Python con el nodo girando, y el Ctrl+C se pierde en un __del__.
+    "perdido": """
+        class Del:
+            def __del__(self):
+                signal.raise_signal(signal.SIGINT)
+        def pierde():
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            Del()
+            if caso == "perdido_c":
+                trabado()
+            if caso == "perdido_dos":       # pasado 1 s se pierde otro: es el segundo, y mata
+                descansa(1.3)
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                Del()
+                time.sleep(30)
+        gira(nodo, pierde)
+        di("orden")
+        descansa(1.5)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        di("detenido")
+        """,
     # Pasado el segundo, la tabla de Python dice lo mismo que antes de spin(), y asyncio.run() atiende Ctrl+C.
     "tabla": """
         import asyncio
@@ -625,7 +665,10 @@ class SegundaSenal:
         return p
 
     def dice(self, p, que: str) -> None:
+        limite = threading.Timer(60, self.hijos.mata, [p])  # si llena stderr, ni su faulthandler lo puede terminar
+        limite.start()
         linea = p.stdout.readline().strip()
+        limite.cancel()
         if linea != que:
             self.hijos.mata(p)
             self.fail(f"esperaba '{que}' y dijo '{linea}':\n{p.stderr.read()}")
@@ -647,7 +690,7 @@ class SegundaSenal:
         return "\n".join([salida, *(li for li in lineas if not li.startswith("[diario]")),
                           *sorted(self.hijos.diario + [li for li in lineas if li.startswith("[diario]")])])
 
-    def dos_seguidas(self, caso: str, espera: float) -> None:
+    def dos_seguidas(self, caso: str, espera: float) -> str:
         for _ in range(20):
             p = self.lanza(caso)
             self.dice(p, "listo")
@@ -657,8 +700,9 @@ class SegundaSenal:
             time.sleep(max(0.0, t0 + espera - time.monotonic()))
             self.hijos.manda(p, self.SENAL)
             if time.monotonic() - t0 <= espera + 0.05:    # si salió más tarde, no prueba lo que dice: otra vez
-                self.assertNotIn("Traceback", self.termina(p, 0, True))
-                return
+                error = self.termina(p, 0, True)
+                self.assertNotIn("Traceback", error)
+                return error
             self.hijos.mata(p)
         self.fail("la máquina está demasiado cargada para mandar las señales a tiempo")
 
@@ -722,9 +766,29 @@ class SegundaSenal:
         self.trabado("trabado_c")
 
     def test_trabado_tras_usar_asyncio(self):
-        if self.NUCLEO == "native":
-            self.skipTest("en el nativo, asyncio.run() en una función del nodo quita el SIGINT de Agmen (pendiente)")
         self.trabado("asyncio_c")
+
+    def test_cierra_tras_usar_asyncio(self):
+        """La segunda, antes de 1 s, tampoco cancela una orden de detener que usa asyncio.run()."""
+        self.assertNotIn("KeyboardInterrupt", self.dos_seguidas("aio_una_vez", 0.5))
+
+    @unittest.skipUnless(os.name == "posix", "SIGINT a otro proceso: solo POSIX")
+    def test_perdido_mientras_gira_cierra_como_uno_normal(self):
+        p = self.lanza("perdido")
+        self.dice(p, "listo")
+        self.dice(p, "orden")
+        time.sleep(0.5)
+        self.hijos.manda(p, signal.SIGINT)
+        self.assertNotIn("KeyboardInterrupt", self.termina(p, 0, True))
+        p = self.lanza("perdido_dos")
+        self.dice(p, "listo")
+        self.termina(p, -signal.SIGINT, False)
+        p = self.lanza("perdido_c")             # y si se traba, una pasado 1 s lo mata
+        self.dice(p, "listo")
+        time.sleep(1.3)
+        self.assertIsNone(p.poll())
+        self.hijos.manda(p, signal.SIGINT)
+        self.termina(p, -signal.SIGINT, False)
 
     def test_trabado_en_c_sin_soltar_el_gil(self):
         if self.NUCLEO == "pure":
@@ -847,6 +911,30 @@ class SegundaSenal:
             print("motores en cero", flush=True)
         """, signal.SIGINT)
         self.assertIn("motores en cero", salida)
+
+    @unittest.skipUnless(os.name == "posix", "SIGINT a agmen run: solo POSIX")
+    def test_agmen_run_cierra_un_nodo_que_uso_asyncio(self):
+        """En el nativo el Ctrl+C se perdía sin fin, y a los 3 s, con el SIGTERM, cortaba la orden de detener."""
+        salida = self.agmen_run("""
+            import asyncio, time, agmen
+            async def nada():
+                pass
+            veces = []
+            def paso():
+                veces.append(1)
+                if len(veces) == 1:
+                    asyncio.run(nada())
+                if len(veces) == 20:
+                    print("listo", flush=True)
+            nodo = agmen.Node("aio")
+            nodo.every(0.01, paso)
+            nodo.spin()
+            for _ in range(30):
+                time.sleep(0.01)
+            print("motores en cero", flush=True)
+        """, signal.SIGINT)
+        self.assertIn("motores en cero", salida)
+        self.assertNotIn("KeyboardInterrupt", salida)
 
     @unittest.skipUnless(os.name == "posix", "systemd: solo Linux")
     def test_systemd_manda_sigterm_a_todos(self):
@@ -1031,18 +1119,105 @@ class CtrlCTragado:
         self.assertNotIn("Exception ignored", r.stderr)
 
     def test_antes_de_spin(self):
-        """Lo que pasó en el CI de ARM64: cae al cargar, y el nodo se quedaba girando."""
+        """Lo que pasó en el CI de ARM64: cae al cargar, y el nodo se quedaba girando. Llega como si hubiera caído en la
+        línea de spin(), y no otra vez en la orden de detener."""
         for como in ("con_del", "con_weakref"):
-            with self.subTest(como=como):
-                self.sin_ruido(self.corre_tragado(f"""
-                    nodo = agmen.Node("prueba")
-                    {como}()
-                    nodo.spin()             # le llega ya girando: es la primera y cierra en orden
+            for antes in (0, 0.0101, 0.05):     # antes, junto con, y después de que el hilo la mande
+                with self.subTest(como=como, antes=antes):
+                    self.sin_ruido(self.corre_tragado(f"""
+                        nodo = agmen.Node("prueba")
+                        nodo.every(0.001, nodo.stop)
+                        try:
+                            {como}()
+                            time.sleep({antes})     # no un while: en 3.13 su KeyboardInterrupt se escapa del try
+                            nodo.spin()
+                            raise SystemExit("no llegó")
+                        except KeyboardInterrupt:
+                            limpio()
+                    """))
+
+    def test_el_reenvio_tambien_se_pierde(self):
+        """Uno por cada Ctrl+C, y si se pierde se avisa: nunca sin fin, ni en silencio."""
+        r = self.corre_tragado("""
+            class Lento:
+                def __del__(self):
                     fin = time.monotonic() + 0.3
                     while time.monotonic() < fin:
-                        time.sleep(0.01)    # la orden de detener
-                    print("detenido")
-                """))
+                        pass
+            mandados = []
+            real = getattr(signal, "pthread_kill", None)
+            if real:
+                signal.pthread_kill = lambda *a: (mandados.append(1), real(*a))
+            con_del()
+            Lento()             # aquí cae el reenvío
+            time.sleep(0.3)     # y ya no llega ninguno
+            assert len(mandados) == (1 if real else 0), mandados
+            limpio()
+            try:                # el siguiente Ctrl+C de verdad es otro: tiene su reenvío
+                con_del()
+                time.sleep(60)
+            except KeyboardInterrupt:
+                print("llegó")
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("llegó", r.stdout)
+        self.assertEqual(r.stderr.count("Ctrl+C se perdió dos veces"), 1, r.stderr)
+        self.assertIn("__del__", r.stderr)      # dice dónde
+
+    def test_el_manejador_de_ctrl_c_del_programa_no_se_pisa(self):
+        """Ni el que tenía antes de spin(), ni el que pone mientras gira."""
+        self.sin_ruido(self.corre_tragado("""
+            mio, suyo = (lambda s, f: None), (lambda s, f: None)
+            uno, otro = agmen.Node("uno"), agmen.Node("otro")
+            uno.spin_for(0.02)
+            limpio(0)
+            otro.every(0.01, lambda: (signal.signal(signal.SIGINT, suyo), otro.stop()))
+            otro.spin()
+            assert signal.getsignal(signal.SIGINT) is suyo
+            signal.signal(signal.SIGINT, mio)
+            uno.spin_for(0.02)
+            assert signal.getsignal(signal.SIGINT) is mio
+        """))
+
+    def test_otro_spin_pegado_a_uno_que_cerro_ctrl_c(self):
+        """Lo mismo, con uno que cerró por un Ctrl+C normal: el siguiente cierra en orden, sin KeyboardInterrupt."""
+        self.sin_ruido(self.corre_tragado("""
+            uno, otro = agmen.Node("uno"), agmen.Node("otro")
+            uno.every(0.01, lambda: signal.raise_signal(signal.SIGINT))
+            uno.spin()
+            t = time.monotonic()
+            otro.every(0.01, lambda: time.monotonic() - t > 1.3 and signal.raise_signal(signal.SIGINT))
+            otro.spin()
+        """))
+
+    def test_spin_espera_al_que_ya_se_mando(self):
+        self.sin_ruido(self.corre_tragado("""
+            signal.signal(signal.SIGINT, _signals._relay)
+            _signals._lost = _signals._SENT             # el hilo acaba de mandarlo, y aún no llega
+            threading.Timer(0.1, signal.raise_signal, [signal.SIGINT]).start()
+            nodo = agmen.Node("prueba")
+            try:
+                nodo.spin_for(0.01)
+                raise SystemExit("empezó sin esperarlo")
+            except KeyboardInterrupt:
+                limpio()
+        """))
+
+    @unittest.skipUnless(os.name == "posix", "pthread_kill")
+    def test_otro_spin_pegado_a_uno_que_cerro_un_perdido(self):
+        """Al cumplirse el segundo del primero no se quitan los manejadores del que ya gira."""
+        self.sin_ruido(self.corre_tragado("""
+            uno, otro = agmen.Node("uno"), agmen.Node("otro")
+            uno.every(0.01, lambda: (signal.signal(signal.SIGINT, signal.default_int_handler), con_del()))
+            uno.spin()
+            t = time.monotonic()
+            def paso():
+                if time.monotonic() - t > 1.3:
+                    signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+            otro.every(0.01, paso)
+            otro.spin()
+            print("detenido")
+        """))
 
     def test_durante_spin(self):
         for como in ("con_del", "con_weakref"):
