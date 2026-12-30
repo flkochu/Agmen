@@ -840,6 +840,9 @@ diferencias sale el aviso. Pero mira qué contesta la consulta:
 
 Por eso `seguir.py` usa `abs(r.age)`: una edad negativa tampoco es de fiar.
 
+Con el reloj de la otra computadora adelantado, al empezar también puede salir `TOO_OLD`, con el texto
+`empecé a escucharlo después`. La causa de verdad la dice `r.clock_warning`.
+
 **Qué hacer:**
 
 1. **Pon en hora las dos computadoras.** En Linux o Raspberry Pi, con `chrony`; en Windows, con
