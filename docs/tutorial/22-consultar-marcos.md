@@ -1,6 +1,6 @@
 # Capítulo 22 — Consultar los marcos: ¿dónde estaba eso cuando lo vi?
 
-*Disponible desde Agmen 0.15.0 (en desarrollo) · ⏱ 45 minutos*
+*Disponible desde Agmen 0.15.0 (en desarrollo) · ⏱ 1 hora*
 
 En el [capítulo 20](20-marcos.md) declaraste los marcos de tu robot y los viste con
 `agmen frame echo`. Ahora tus propios nodos van a hacer esa pregunta, desde Python y desde C++.
@@ -450,9 +450,9 @@ Qué hacer en cada caso:
 | `r.reason` | Qué pasó | Qué hacer |
 |---|---|---|
 | `NO_TREE` | No ha llegado `/frames` | Al arrancar, espera un segundo. Si sigue, arranca con `agmen run` |
-| `UNKNOWN_FRAME` | Ese marco no existe | Corrige el nombre. `agmen frame list` te los muestra |
+| `UNKNOWN_FRAME` | Ese marco no está en `robot.toml`, ni llega por `/tf` (sección 10) | Corrige el nombre: `agmen frame list` muestra los de `robot.toml`. Si es de `/tf`, revisa el nodo que lo publica |
 | `NO_PATH` | Los dos marcos existen, pero nada los une | Une los dos árboles en `robot.toml`, o pregunta por otro marco |
-| `NO_DATA` | No hay datos que sirvan. Por ejemplo: nadie publica el topic, apenas empiezas a escucharlo, o hubo un hueco de más de 1 s | Lee `r.text`: dice cuál es |
+| `NO_DATA` | No hay datos que sirvan. Por ejemplo: nadie publica el topic, apenas empiezas a escucharlo, o hubo un hueco de más de 1 s. Un nombre mal escrito también empieza así: a los 1.5 s ya dice `UNKNOWN_FRAME` | Lee `r.text`: dice cuál es |
 | `NOT_YET` | Pides un instante más nuevo que el último dato | Usa `@frames.on`, o pregunta por la hora de tu dato y no por la de ahora |
 | `TOO_OLD` | Pides algo de hace más de 10 s, o de antes de que tu nodo empezara a escuchar | Procesa más rápido. Al arrancar es normal |
 | `OTHER_CLOCK` | El topic trae la hora de la simulación y tu nodo usa la real, o al revés | Arranca el nodo con `agmen run` (sección 9) |
@@ -739,7 +739,7 @@ Medido en una computadora de 4 núcleos a 2.1 GHz con Linux, preguntando de `cam
 
 En la tuya cambia. Es tiempo de la pregunta, no de `r.apply`.
 
-### Simulación, reproducción y varias computadoras
+### Simulación y reproducción
 
 **Simulación.** Los mismos nodos sirven sin cambiar nada: con `--sim`, `agmen run` les da a todos
 el reloj de la simulación. Si la pones en pausa, `max_wait` y `r.age` se detienen con ella.
@@ -786,27 +786,283 @@ agmen run examples/tutorial/robot_consulta.toml --play examples/tutorial/grabaci
 un nodo que mueve motores, se movería con las órdenes de ayer, y Agmen no avisa. Ponle
 `profile = "real"` en su `[[node]]` (así no arranca con `--play`) o quítalo con `--skip`.
 
-**Varias computadoras.** Aquí ten cuidado. Cada computadora pone su propia hora, y Agmen **no
-corrige** la diferencia. Lo probamos con un `/odom` de reloj corrido:
+### Varias computadoras: el aviso de relojes
 
-- **30 ms de diferencia**: la pose sale corrida lo que el robot avanza en 30 ms, y la consulta
-  **no avisa**.
-- **2 s atrasado**: contesta `NOT_YET`, y el texto dice que `los relojes no coinciden`.
-- **2 s adelantado**: la pregunta por una hora contesta una pose equivocada, con `r.age` en 0, y
-  **no avisa**. Con `LATEST`, `r.age` sale negativa. Por eso `seguir.py` usa `abs(r.age)`.
+Cada computadora pone su propia hora. Si la Raspberry Pi del robot va 30 ms adelantada, su `/odom`
+dice "esto lo medí a las 12:00:00.030" cuando en tu laptop son las 12:00:00.000. Preguntas por un
+instante, y te contesta con dónde estaba el robot en **otro**.
 
-Qué hacer: corre el nodo que pregunta en la misma computadora que publica los datos. Si no se
-puede, revisa la diferencia que mide `agmen run` ([capítulo 18](18-un-robot-varias-computadoras.md),
-sección 12).
+Agmen **no corrige** esa diferencia, y no sabe cuál de los dos relojes está bien. Pero **te avisa**
+cuando pasa de 10 ms. En la consola de tu nodo sale esto (es una sola línea):
 
-## 10. En el navegador
+<!-- tutorial_check: ver-relojes -->
+```
+[pregunta] ⚠ /odom viene de robot, y su reloj va 30.0 ms adelantado respecto al de esta computadora (±0.2 ms): las poses que salen de /odom no son del instante que dicen. No se sabe cuál de los dos relojes está mal: revisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)
+```
+
+Léelo por partes:
+
+- **`/odom viene de robot`**: qué topic, y de qué computadora (el `name` de su `[[machine]]`).
+- **`30.0 ms adelantado (±0.2 ms)`**: cuánto difieren los relojes, y qué tan segura es la medida.
+  La hace `agmen run` ([capítulo 18](18-un-robot-varias-computadoras.md), sección 12).
+- **`las poses … no son del instante que dicen`**: Agmen contesta de todos modos, pero la pose y
+  `r.age` pueden estar mal.
+
+La consola no lo repite en cada consulta. Para saberlo en tu código, cada respuesta lo trae en
+**`r.clock_warning`**: un texto, o `""` si no hay nada que decir. En C++ se llama igual:
+
+<!-- tutorial_check: parte-relojes -->
+```python
+r = frames.lookup(source="robot", target="odom", at=LATEST)
+if r and not r.clock_warning:
+    print(f"estoy en x = {r.transform.translation.x:.3f} m, y nadie se ha quejado de los relojes")
+```
+
+A veces, sobre todo al arrancar, sale antes otro texto:
+
+<!-- tutorial_check: ver-relojes-antes -->
+```
+[pregunta] ⚠ /odom llega 29.3 ms antes de la hora que trae, y nada se mide antes de que pase: las poses que salen de /odom no son del instante que dicen. Viene de 10.77.0.2: su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. Primero revisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)
+```
+
+Es que todavía no mide los relojes, pero ya notó algo imposible: un dato que llega antes de
+haberse medido. Si el dato es de un nodo de **esta** computadora, no es el reloj: ese nodo pone mal
+su `t_data`, y el texto lo dice.
+
+Lo probamos con dos computadoras y la hora de una corrida a propósito. Con cualquiera de estas
+diferencias sale el aviso. Pero mira qué contesta la consulta:
+
+| El reloj del robot va | Preguntar por hace 0.1 s | Con `LATEST` |
+|---|---|---|
+| 30 ms adelantado | Una pose, corrida lo que el robot avanza en 30 ms | Una pose, con `r.age` 30 ms más chica |
+| 2 s adelantado | Una pose equivocada, con `r.age` en 0 | `r.age` negativa: casi −2 s |
+| 2 s atrasado | `NOT_YET`: el texto dice que los relojes no coinciden | `r.age` de más de 2 s |
+
+Por eso `seguir.py` usa `abs(r.age)`: una edad negativa tampoco es de fiar.
+
+**Qué hacer:**
+
+1. **Pon en hora las dos computadoras.** En Linux o Raspberry Pi, con `chrony`; en Windows, con
+   `w32tm /resync`. El capítulo 18 dice cómo. Cuando ya coinciden,
+   `r.clock_warning` vuelve a `""` en menos de medio minuto.
+2. **Pregunta donde nacen los datos.** Si el nodo que pregunta corre en la misma computadora que
+   publica, no hay dos relojes que comparar.
+
+Que **no** salga un aviso no prueba que los relojes estén bien. Con 10 ms o menos no dice nada. Si
+el robot va atrasado, solo se sabe cuando `agmen run` ya midió. Y en simulación o reproducción no
+aplica: todos usan el mismo reloj.
+
+## 10. Marcos que no están en `robot.toml`: `/tf`
+
+Hasta aquí, todos los marcos estaban escritos en `robot.toml`. Pero hay cosas que no conoces de
+antemano. Por ejemplo, las **etiquetas**: cuadros impresos, como los AprilTag, que una cámara
+reconoce y sabe a qué distancia están. ¿Cuáles va a ver tu robot? No lo sabes hasta que las ve.
+
+Para eso está el topic `/tf`. El detector publica ahí un `FrameTransforms`: una lista de marcos,
+cada uno con su nombre, su padre y su hora. Los demás nodos preguntan por ese nombre, **igual que
+por cualquier otro**. No hay que declarar nada.
+
+### El detector
+
+Es de mentira, así que no necesitas cámara. La etiqueta 7 está en una pared, en x = 30 m:
+
+<!-- tutorial_check: etiquetas.py -->
+```python
+# etiquetas.py — un detector de etiquetas de mentira (capítulo 22). La etiqueta 7 está pegada en una
+# pared, y este nodo publica en /tf dónde la ve la cámara. Como uno de verdad, tarda 100 ms.
+from collections import deque
+
+from agmen import Node
+from agmen.msgs import FrameTransform, FrameTransforms, Odometry, Vector3
+
+PARED = 30.0       # la etiqueta está en x = 30 m de odom, y no se mueve
+CAMARA_X = 0.105   # la cámara va 10.5 cm adelante del centro del robot
+
+nodo = Node("etiquetas")
+tf = nodo.publisher(FrameTransforms, "/tf")
+fotos = deque()    # (hora de la foto, a qué distancia estaba la pared)
+
+
+@nodo.on(Odometry, "/odom")
+def foto(s):
+    fotos.append((s.envelope.t_data, PARED - s.message.pose.position.x - CAMARA_X))
+    if len(fotos) > 2:                               # /odom llega cada 50 ms: dos después son 100 ms
+        hora, distancia = fotos.popleft()
+        if distancia > 0:                            # si ya la pasó, no la ve, y no publica nada
+            tf.publish(FrameTransforms(transforms=[FrameTransform(
+                timestamp=hora,                      # la hora de la FOTO
+                parent_frame_id="camara_optical",    # quién la ve
+                child_frame_id="etiqueta_7",         # el marco nuevo: no está en robot.toml
+                translation=Vector3(z=distancia))]))
+
+
+nodo.spin()
+```
+
+Fíjate en los tres datos del marco:
+
+- **`child_frame_id`** es el nombre nuevo. Es el que vas a usar en `lookup`.
+- **`parent_frame_id`** es desde dónde se midió. Tiene que ser un marco de `robot.toml`, o uno de
+  `/tf` que cuelgue de él. Si no, la respuesta es `NO_PATH`.
+- **`timestamp`** es la hora de la **foto**. Lo hicimos mal a propósito, con `nodo.now()`, y la
+  etiqueta salió en x = 30.010 en vez de 30.000: el centímetro que el robot avanzó en 100 ms.
+
+### El que pregunta
+
+<!-- tutorial_check: donde_etiqueta.py -->
+```python
+# donde_etiqueta.py — ¿dónde está la etiqueta que ve la cámara? (capítulo 22)
+from agmen import Node
+from agmen.frames import LATEST, Frames
+
+nodo = Node("donde_etiqueta")
+frames = Frames(nodo)
+
+
+@nodo.every(1.0)
+def pregunta():
+    r = frames.lookup(source="etiqueta_7", target="odom", at=LATEST)
+    if r:
+        print(f"etiqueta_7 en odom: x = {r.transform.translation.x:.3f} m, de hace {r.age:.1f} s")
+    else:
+        print(f"{r.reason}: {r.text}")
+
+
+nodo.spin()
+```
+
+### Pruébalo
+
+Son tres terminales. En la primera, detén lo que tengas corriendo y arranca el robot:
+
+```bash
+agmen run examples/tutorial/robot_consulta.toml
+```
+
+En la segunda, el que pregunta. Todavía no hay detector, y es a propósito:
+
+```bash
+python examples/tutorial/donde_etiqueta.py
+```
+
+Espera unos 4 segundos. En la tercera, arranca el detector:
+
+```bash
+python examples/tutorial/etiquetas.py
+```
+
+Déjalo unos 5 segundos y detén **solo el detector**, con Ctrl+C. Sigue mirando la segunda terminal
+otros 12 segundos. Salida real; quitamos algunas de las líneas que se repiten:
+
+<!-- tutorial_check: ver-etiqueta -->
+```
+[donde_etiqueta] 'etiqueta_7' no está en /frames. Desde ahora escucho también /tf, por si llega por ahí
+NO_DATA: 'etiqueta_7' no está en /frames. Acabo de empezar a escuchar /tf, por si llega por ahí. Pregunta otra vez en un momento, o usa @frames.on, que espera
+NO_DATA: 'etiqueta_7' no está en /frames. Acabo de empezar a escuchar /tf, por si llega por ahí. Pregunta otra vez en un momento, o usa @frames.on, que espera
+UNKNOWN_FRAME: 'etiqueta_7' no está en /frames ni llega por /tf. Marcos: world, rueda_izq, rueda_der, camara, camara_optical, imu, map, odom y 1 más
+NO_DATA: acabo de empezar a escuchar /odom, de donde sale robot, y todavía no llega nada. Pregunta otra vez en un momento, o usa @frames.on, que espera
+etiqueta_7 en odom: x = 30.000 m, de hace 0.1 s
+etiqueta_7 en odom: x = 30.000 m, de hace 0.1 s
+etiqueta_7 en odom: x = 30.000 m, de hace 0.1 s
+etiqueta_7 en odom: x = 30.000 m, de hace 1.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 2.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 3.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 4.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 5.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 6.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 7.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 8.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 9.0 s
+etiqueta_7 en odom: x = 30.000 m, de hace 10.0 s
+UNKNOWN_FRAME: 'etiqueta_7' no está en /frames, y hace más de 10 s que no llega por /tf: quien lo publica dejó de verlo, o se detuvo
+```
+
+Qué pasó, de arriba abajo:
+
+1. `etiqueta_7` no está en `robot.toml`. Tu nodo empieza a escuchar `/tf`, y lo dice una vez.
+2. Durante 1.5 segundos contesta `NO_DATA`: a lo mejor la etiqueta está por llegar. Después ya
+   dice `UNKNOWN_FRAME`.
+3. Llega la etiqueta. Cuelga de la cámara, y la cámara va en el robot, así que ahora también hace
+   falta `/odom`. Tarda un momento en empezar a llegar.
+4. Contesta. La etiqueta no se mueve: siempre x = 30.000.
+5. Sin detector, `LATEST` sigue contestando la última vez que se vio, y `r.age` crece.
+6. A los 10 segundos sin noticias, la etiqueta se olvida.
+
+(Si `etiqueta_7` nunca aparece, quizá el robot lleva más de 5 minutos andando y ya la pasó. Vuelve
+a arrancarlo).
+
+### Lo que vas a notar
+
+- **Un nombre mal escrito tarda en notarse.** Durante 1.5 s dice `NO_DATA`, y después
+  `UNKNOWN_FRAME`. Pero si se parece a uno que ya existe, te lo sugiere desde antes: `¿Quisiste decir
+  'etiqueta_7'?`.
+- **Lo de `robot.toml` manda siempre.** Si por `/tf` llega un marco llamado `camara`, no se usa: vale
+  el que declaraste, y sale un aviso. Ponle otro nombre.
+- **Un marco, un dueño.** Si dos detectores publican `etiqueta_7`, vale el primero que llegó, y
+  sale un aviso. Dales nombres distintos, como `etiqueta_7_frontal` y `etiqueta_7_trasera`.
+- **A los 10 s de no llegar, se olvida.** Si vuelve a llegar, vuelve a existir. Para una etiqueta que
+  se mueve, 10 s es mucho: revisa `r.age` antes de usarla.
+- **Vale el `timestamp` de cada marco**, no la hora a la que llegó el mensaje. Si lo dejas en 0, se
+  usa la hora del mensaje, con un aviso. Si es de más de 1 s después de la hora a la que se mandó,
+  ese dato se tira, con otro aviso.
+- **Tu primera imagen puede tirarse.** Con `@frames.on`, si llega un mensaje medido desde una
+  etiqueta que nadie ha anunciado, se tira con `UNKNOWN_FRAME`. Solo la espera si tu nodo acaba de
+  empezar a escuchar `/tf` (1.5 s): si esperara siempre, un nombre mal escrito tardaría en notarse.
+  Si tu detector publica las dos cosas, que mande primero el marco. Aun así, los primeros mensajes
+  se pueden perder; los que siguen ya pasan.
+
+¿Y por qué no mandar todo por `/tf`? Porque quien escucha `/tf` recibe **todos** los marcos que van
+ahí, aunque pregunte por uno. Y `agmen run` no puede revisar un nombre que no conoce. Si sabes que
+un marco va a existir, decláralo con `[[frame]]`.
+
+En una grabación hecha con `--record` también quedan los marcos de `/tf`, y
+`Frames.from_recording` los contesta igual.
+
+### En C++
+
+Es la misma pregunta. En el `donde_caja.cpp` de la sección 7, quita `int cuenta = 0;` y todo el
+`frames.on(…)`, y pon esto en su lugar:
+
+<!-- tutorial_check: parte-etiqueta-pregunta -->
+```cpp
+    node.every(std::chrono::seconds(1), [&] {
+        const auto r = frames.lookup({.source = "etiqueta_7", .target = "odom", .at = agmen::LATEST});
+        if (r) {
+            std::printf("etiqueta_7 en odom: x = %.3f m, de hace %.1f s\n", r.transform->translation.x, r.age);
+        } else {
+            std::printf("%s: %s\n", std::string(r.reason).c_str(), r.text.c_str());
+        }
+        std::fflush(stdout);
+    });
+```
+
+Y si tu detector es el que está en C++, publica así. `hora` es la de la foto, en nanosegundos, y
+`distancia` va en metros:
+
+<!-- tutorial_check: parte-etiqueta-publica -->
+```cpp
+    auto tf = node.publisher<agmen::msgs::FrameTransforms>("/tf");   // una sola vez, al principio
+
+    const auto publica = [&](std::int64_t hora, double distancia) {
+        agmen::msgs::FrameTransform marco;
+        marco.timestamp = hora;
+        marco.parent_frame_id = "camara_optical";
+        marco.child_frame_id = "etiqueta_7";
+        marco.translation.z = distancia;
+        agmen::msgs::FrameTransforms mensaje;
+        mensaje.transforms.push_back(marco);
+        tf.publish(mensaje);
+    };
+```
+
+## 11. En el navegador
 
 Las mismas cuentas existen en JavaScript, en `frames.js`. El panel ya lo sirve en
 `http://127.0.0.1:8080/frames.js`, pero **todavía no lo usa**: no vas a ver nada nuevo en él. Si
 haces tu propia página, el principio del archivo explica cómo usarlo. Ahí se pregunta `if (r.ok)`,
 y las horas van en `BigInt`.
 
-## 11. Si vienes de ROS 2
+## 12. Si vienes de ROS 2
 
 | tf2 | Agmen |
 |---|---|
@@ -817,7 +1073,7 @@ y las horas van en `BigInt`.
 | `tf2_ros::MessageFilter` | `@frames.on` |
 | Excepciones (`LookupException`, `ExtrapolationException`…) | Una respuesta falsa, con `r.reason` y `r.text` |
 | `StaticTransformBroadcaster` y `/tf_static` | `[[frame]]` fijo en `robot.toml`, o el modelo |
-| `TransformBroadcaster` y `/tf` | Tu nodo publica `Odometry`, `Pose` o `Transform` en su propio topic, y `[[frame]] topic` dice cuál |
+| `TransformBroadcaster` y `/tf` | Si conoces el marco: tu nodo publica `Odometry`, `Pose` o `Transform` en su propio topic, y `[[frame]] topic` dice cuál. Si no lo conoces de antemano: `FrameTransforms` en `/tf` |
 | `tf2_echo odom robot` | `agmen frame echo robot odom`: ⚠ el orden es al revés |
 | `view_frames` | `agmen frame list` |
 
@@ -827,12 +1083,14 @@ dos interpolan, ninguno extrapola, y en los dos cada marco tiene un solo padre.
 En qué es distinto:
 
 - En tf2, las transformaciones que se mueven van juntas en `/tf`, y quien escucha las recibe
-  todas. En Agmen cada marco sale de su topic, y tu nodo escucha solo los de su camino.
-- En Agmen los marcos se declaran antes. `agmen run` revisa el árbol al arrancar.
+  todas. En Agmen cada marco declarado sale de su topic, y tu nodo escucha solo los de su camino.
+  El `/tf` de Agmen es para los demás, y ahí sí se reciben todos.
+- En Agmen los marcos que conoces se declaran antes, y `agmen run` revisa el árbol al arrancar.
+- En Agmen un marco de `/tf` se olvida a los 10 s de no llegar, y no puede llamarse como uno de
+  `robot.toml`.
 - `lookup` de Agmen no tiene `timeout`: nunca espera. Para esperar está `@frames.on`.
 
-Lo que tf2 tiene y Agmen todavía no: marcos que aparecen sobre la marcha, sin declararlos, y
-escoger cuánto historial guardar. Y si necesitas conectar los dos, todavía no hay un puente con ROS 2.
+Lo que tf2 tiene y Agmen todavía no: escoger cuánto historial guardar. Y si necesitas conectar los dos, todavía no hay un puente con ROS 2.
 
 ## Lo que aprendiste
 
@@ -841,6 +1099,8 @@ escoger cuánto historial guardar. Y si necesitas conectar los dos, todavía no 
 - Puntos con `apply`, velocidades con `apply_vector`, poses con `apply_pose`.
 - Si no se sabe, Agmen dice por qué. No inventa una pose.
 - Sin pose, o con una vieja, el robot se detiene. Con `LATEST`, revisa `r.age`.
+- Un marco que no conoces de antemano va por `/tf`, con la hora a la que se midió.
+- Si `r.clock_warning` dice algo, los relojes no coinciden: pon en hora las dos computadoras.
 - Quien mueve los motores tiene que frenar por su cuenta en cuanto dejan de llegar órdenes.
 
-El diseño y sus porqués están en el [RFC 0013](../rfc/0013-mensajes-estandar-y-marcos.md), §3.8 y §5.4.
+El diseño y sus porqués están en el [RFC 0013](../rfc/0013-mensajes-estandar-y-marcos.md), §3.8, §5.4 y §5.5.

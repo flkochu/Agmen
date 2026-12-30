@@ -15,11 +15,11 @@ aviso de hub anterior (con el capítulo 19
 del tutorial). Del bloque 3 están hechos los marcos en `robot.toml`, `/frames`, `/tf` en
 Foxglove, `agmen frame` y `[robot] model` (con el capítulo 20 del tutorial). Del bloque 4
 están hechas las consultas de marcos en el tiempo, en Python, C++ y JavaScript (con el
-capítulo 22 del tutorial). Del bloque 5 están hechos los mensajes grandes (láser, nube, mapa,
+capítulo 22 del tutorial), también de los marcos que llegan por `/tf`, y el aviso cuando los
+relojes de dos computadoras no coinciden. Del bloque 5 están hechos los mensajes grandes (láser, nube, mapa,
 camino y trayectoria), su resumen en el panel y su camino a Foxglove, con el capítulo 21 del
 tutorial. Faltan los
-bloques 6 y 7 y, del bloque 4, consultar los marcos que llegan por `/tf` y avisar cuando los
-relojes de dos computadoras no coinciden. El mapeo de los mensajes chicos a Foxglove
+bloques 6 y 7. El mapeo de los mensajes chicos a Foxglove
 pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos contra
 1) la noche del 2026-11-16, por delegación de Adán, que puede revertirlo.
 
@@ -100,9 +100,21 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   aparte: solo la lleva el nodo que la pide. No trae `from_recording`.
 - **Lo mismo en JavaScript**: `frames.js`, que el panel sirve en `/frames.js`. El panel todavía
   no lo usa.
+- **Preguntar por un marco que no está en `robot.toml`** (RFC 0013 §5.5, bloque 4): por ejemplo,
+  una etiqueta que ve la cámara. Quien la detecta publica un `FrameTransforms` en `/tf`, y los demás
+  usan `lookup` y `@frames.on` como con cualquier marco. En Python, C++, `frames.js` y
+  `Frames.from_recording`. Lo de `robot.toml` manda siempre; un marco de `/tf` tiene un solo dueño,
+  y se olvida a los 10 s de no llegar. Un nombre que no existe contesta `NO_DATA` durante 1.5 s, y
+  después `UNKNOWN_FRAME`. Límite: un mensaje medido desde una etiqueta que todavía no se anuncia se
+  tira.
+- **Las consultas avisan cuando los relojes no coinciden** (RFC 0013 §3.9, bloque 4). Si un topic del
+  camino viene de una computadora cuya hora difiere en más de 10 ms, o llega antes de la hora que
+  trae, sale un aviso y `r.clock_warning` lo dice en cada respuesta. No corrige la pose. Solo con el
+  reloj real.
 - **`scripts/marcos_interop.py`**, en el CI: Python y C++ hacen las mismas preguntas en vivo.
 - **Capítulo 22 del tutorial** (`docs/tutorial/22-consultar-marcos.md`), con el robot
-  `examples/tutorial/robot_consulta.toml` y sus nodos. `tutorial_check` corre sus comandos,
+  `examples/tutorial/robot_consulta.toml` y sus nodos, y un detector de etiquetas de mentira
+  (`etiquetas.py` y `donde_etiqueta.py`). `tutorial_check` corre sus comandos,
   compila su ejemplo de C++ y compara las salidas.
 - **Marcos de referencia en `robot.toml`** (RFC 0013 §3.6, bloque 3). `[[frame]]` declara
   cada marco con `name` y, salvo la raíz, `parent`. Un marco es fijo (`xyz` con `rpy_deg`,
