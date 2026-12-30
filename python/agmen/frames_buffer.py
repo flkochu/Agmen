@@ -747,11 +747,9 @@ class Buffer:
 
     def _still(self, plan: _Plan, mono: int | None) -> bool:
         """¿Sigue siendo ese el camino?"""
-        if plan.version != self._tf.version:
+        if plan.version != self._tf.version or any(self._late(feed.seen, mono) for feed in plan.named):
             return False
         for feed in plan.named:
-            if self._late(feed.seen, mono):
-                return False
             if self._late(feed.good, mono) and len(feed.tracks[0].history):      # sigue llegando, pero nada que sirva
                 with self._lock:
                     self._tf.total -= len(feed.tracks[0].history)

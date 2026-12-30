@@ -1711,6 +1711,11 @@ def los_de_tf():
         c.tf(s(i), ("tag", "odom", [math.nan] + pose(0)[1:]))
     yield c.pide("tag", "odom", s(1), s(11.1), reason="NO_DATA", starts="lo que llega por /tf, de donde sale tag, no sirve")
 
+    # Preguntar por un camino que ya no está no tira lo de los demás marcos
+    c = caso("sin servir, junto a uno que ya no llega").tf(s(1), ("tag", "odom", pose(2)), ("otra", "odom", pose(3))).pide("tag", "otra", s(1), s(2))
+    c.tf(s(5), ("tag", "odom", [math.nan] + pose(0)[1:])).pide("tag", "otra", s(1), s(12), reason="UNKNOWN_FRAME", starts="'otra' no está")
+    yield c.pide("tag", "odom", s(1), translation=[2.0, 0.0, 0.0], rotation=[0.0, 0.0, 0.0, 1.0], age=0.0, held=False)
+
     # Cambia de padre: nunca se interpola entre los dos
     c = caso("cambia de padre", ("tag", "map"), ("laser", "map")).paso(note="silent", topic="/tf")
     c.muestra("/localizacion", s(1), pose(0.5)).muestra("/localizacion", s(2), pose(1)).muestra("/odom", s(1), pose(0)).muestra("/odom", s(2), pose(9))

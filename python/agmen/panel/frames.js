@@ -1214,9 +1214,8 @@
     /** ¿Sigue siendo ese el camino? */
     _still(plan, now) {
       const tf = this._tf;
-      if (plan.version !== tf.version) return false;
+      if (plan.version !== tf.version || plan.named.some((feed) => this._late(feed.seen, now))) return false;
       for (const feed of plan.named) {
-        if (this._late(feed.seen, now)) return false;
         const { history } = feed.tracks[0];
         if (history.length && this._late(feed.good, now)) {  // sigue llegando, pero nada que sirva
           tf.total -= history.length;

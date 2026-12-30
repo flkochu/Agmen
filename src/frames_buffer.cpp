@@ -679,6 +679,8 @@ std::shared_ptr<const Buffer::Plan> Buffer::named_plan(State& state, std::string
             if (now == tf_->frames.end() || now->second != f) return nullptr;
         }
         if (late(f->seen, mono)) return nullptr;
+    }
+    for (const auto& f : plan.named) {
         if (History& h = f->sources[0]->history; h.size() > 0 && late(f->good, mono)) {   // sigue llegando, pero nada que sirva
             tf_->total -= h.size();
             h.clear();
