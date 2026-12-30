@@ -37,7 +37,7 @@ import weakref
 from dataclasses import dataclass
 
 from . import _backend, _tcp, clock, wire
-from ._signals import NativeSpin, SpinSignals, StopEvent, deliver_lost
+from ._signals import SpinSignals, StopEvent
 from . import hubproto as hp
 from .pubsub import (
     Publisher,
@@ -391,7 +391,6 @@ class _PureNode:
         end = None if duration is None else time.monotonic_ns() + round(duration * 1e9)
         signals = SpinSignals(self._stop)
         try:
-            deliver_lost()
             signals.install()
             with _FineTimers():
                 threads = [threading.Thread(target=self._run_group, args=(g, False, end),
@@ -749,14 +748,10 @@ class _NativeNode:
             raise RuntimeError("Node.spin: ya está corriendo")
         self._running = True
         self._error = None
-        signals = NativeSpin(self._core.stop)
         try:
-            deliver_lost()
-            signals.install()
             self._core.spin(seconds)
         finally:
             self._running = False
-            signals.restore()
         if self._error is not None:
             err, self._error = self._error, None
             raise err

@@ -146,13 +146,14 @@ por si una función tuya falla.
 - **Pasado 1 segundo, otro Ctrl+C sí mata al nodo**, para que puedas cerrar uno
   trabado. Por eso la orden debe ser corta: si tarda más de 1 segundo, ese
   Ctrl+C la puede cortar.
-- **Si no se cierra con nada.** Pasa en Python puro (`agmen --version` lo dice)
-  cuando el nodo se queda trabado dentro de una biblioteca, por ejemplo la de una
-  cámara. Con `agmen run` no tienes que hacer nada: si un nodo no cierra en unos
+- **Si no se cierra con nada.** Pasa cuando el programa se queda trabado dentro de
+  una biblioteca, por ejemplo la de una cámara: en Python puro (`agmen --version`
+  lo dice), siempre; con el núcleo de C++, solo si se traba en lo que va después
+  de `spin()`. Con `agmen run` no tienes que hacer nada: si un nodo no cierra en unos
   5 segundos, lo mata. Si lo corriste a mano, mátalo desde otra terminal con
   `kill -9` y su número de proceso (lo da `pgrep -f mi_nodo.py`), o en Windows
-  desde el Administrador de tareas. Con el núcleo de C++ no hace falta: Ctrl+C sí
-  puede con él ([capítulo 13](13-python-rapido-y-numpy.md)).
+  desde el Administrador de tareas. El núcleo de C++ se explica en el
+  [capítulo 13](13-python-rapido-y-numpy.md).
 
 ⚠ Un nodo que muere así ya no manda la orden de detener. Por eso el nodo que
 mueve los motores también debe frenar solo cuando dejan de llegarle comandos,
