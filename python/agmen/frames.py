@@ -724,6 +724,8 @@ class _RecordedFrames(Frames):
                     pass
             except _mcap.McapError as e:
                 why = str(e)
+        if r.damaged and why.startswith("se cortó"):
+            why = "tiene una parte dañada"
         until = self._until(r.chunks)
         self._say_once("cortada", f"⚠ no se puede leer {os.path.basename(self._rec.path)} completa ({why}). " +
                        (f"{until}, y contesto solo con eso" if until else "Hasta ahí no trae ningún mensaje"))
@@ -771,11 +773,8 @@ class _RecordedFrames(Frames):
                     if rec[0] == _mcap.OP_MESSAGE and rec[1] in wanted:
                         yield wanted[rec[1]], rec[3], rec[5]
             except _mcap.McapError as e:
-                _mcap._clear_own_frames(e.__traceback__)       # va dentro del otro error, y guarda vistas del archivo
                 until = self._until([c for c in r.chunks if c.start < info.start])
-                raise _mcap.McapError(f"{os.path.basename(self._rec.path)} está dañada: {e}. {until or 'No se lee nada'}, y no "
-                                      f"contesto con una parte. Cópiala otra vez de donde la grabaste; si ahí está igual, lo "
-                                      f"que falta se perdió") from None
+                raise r._damaged_chunk(info, e, f"{until or 'No se lee nada'}, y no contesto con una parte. ") from None
 
     def _read_trees(self) -> tuple[list, str]:
         """[(qué mensaje de /frames es, su árbol, su reloj)] del tramo, uno por cada cambio; y por qué no se pudo leer alguno."""

@@ -11,6 +11,8 @@
 """
 
 import json
+import subprocess
+import shutil
 import socket
 import statistics
 import struct
@@ -1609,6 +1611,31 @@ class TestGrabaciones(unittest.TestCase):
         self.assertEqual((status, body), (200, raw))
         self.assertEqual(self.get("/api/recording/chunk?start=3")[0], 404)
         self.assertEqual(self.get("/api/recording/chunk?start=x")[0], 400)
+
+    def test_un_chunk_danado_dice_que_hacer(self):
+        from agmen import _mcap
+
+        with _mcap.Reader(self.path) as r:
+            c = r.chunks[1]
+        with open(self.path, "r+b") as f:
+            f.seek(c.start + c.length - 20)
+            f.write(bytes(8))
+        status, body, _ = self.get(f"/api/recording/chunk?start={c.start}")
+        self.assertEqual(status, 400)
+        self.assertIs(json.loads(body)["damaged"], True)
+        self.assertIn("el chunk ", json.loads(body)["error"])
+        self.assertNotIn(self.path, body.decode(), "mcap.js ya dice qué archivo")
+        if shutil.which("node") is None:
+            return
+        script = """
+            const M = require(process.argv[1]), [, , base, size] = process.argv;
+            const src = M.urlSource(base + "/api/recording", Number(size), "vuelta.mcap", base + "/api/recording/chunk");
+            M.open(src).then((r) => r.allMessages()).then(() => console.log("la leyó"), (e) => console.log(e.message));"""
+        js = Path(_mcap.__file__).parent / "panel" / "mcap.js"
+        r = subprocess.run(["node", "-e", script, str(js), self.base, str(len(self.data))], capture_output=True, text=True,
+                           encoding="utf-8", timeout=30)
+        self.assertRegex(r.stdout.strip(), r"^vuelta\.mcap tiene una parte dañada desde 0\.0 s: (?!.*tiene una parte)[^/]*\. Para rescatar lo "
+                         r"demás en otro archivo, sin tocar este: agmen info --reparar vuelta\.mcap$", r.stderr)
 
     def test_grabar_sin_agmen_run_lo_dice(self):
         req = urllib.request.Request(self.base + "/api/record", data=b'{"action": "start"}', method="POST",

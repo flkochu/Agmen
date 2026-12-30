@@ -322,7 +322,7 @@ class Recording:
 
     @property
     def complete(self) -> bool:
-        """False si al archivo le falta el índice (el grabador no lo cerró): se lee igual."""
+        """False si al archivo le falta el índice (el grabador no lo cerró) o lo trae dañado: se lee igual, completo."""
         return self._r.complete
 
     def _bounds(self) -> tuple[int, int]:

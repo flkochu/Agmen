@@ -312,6 +312,7 @@ prueba el control bajó de 199 veces a 16, porque los dos se turnan en el mismo 
 
 💡 **Función lenta: ponle `queue=1`.** Con `queue=8` atendería mensajes cada vez más viejos,
 porque llegan más rápido de lo que piensa. Con `queue=1` siempre toma el más reciente.
+Al arrancar puede salir un aviso de `QUEUE_FULL` que dice "sube queue=": aquí no le hagas caso.
 
 ### Cuando de verdad hay que esperar: la IMU
 
@@ -369,20 +370,25 @@ imu_en_odom │ aceleración en odom: z = 9.8 m/s² · entregados 560 de 597 · 
 ```
 
 Mira los `tirados`. **Son del arranque**, cuando todavía no llegaba `/frames` ni `/odom`, y ya no
-suben. Los pocos que faltan para completar la cuenta están guardados, esperando. Agmen cuenta todo
-lo que tira, y avisa una vez por motivo. Este es uno de esos avisos, también real:
+suben. Los pocos que faltan para completar la cuenta están guardados, esperando. Agmen avisa una vez
+por motivo. Este es uno de esos avisos, también real:
 
 <!-- tutorial_check: ver-imu-aviso -->
 ```
 imu_en_odom │ [imu_en_odom] ⚠ @frames.on('/imu', target='odom') tiró un mensaje. TOO_OLD: pediste t = 1.276 s y lo primero que tengo de /odom es de 1.357 s: empecé a escucharlo después. Al arrancar es normal perder los primeros. Los que sigan se cuentan sin repetirlo (frames.subscriptions())
 ```
 
+💡 **Hay dos cuentas.** `frames.subscriptions()` cuenta lo que `@frames.on` alcanzó a tomar. Si tu
+función es lenta, muchos mensajes ni llegan ahí: los reemplaza uno más nuevo antes. Esos están en
+`nodo.subscriptions()`, en `replaced`. En una corrida de `caja_lenta.py`, `frames` contó 13 mensajes
+recibidos, y el nodo, 86, con 72 reemplazados.
+
 **¿Cuánto poner en `queue`?** Entre dos `/odom` pasan 50 ms, y en ese rato llegan 5 mensajes de
-la IMU. Tienen que caber todos: con 8 sobra. Probamos con `queue=2`, y se tiró cerca de la mitad
-durante toda la corrida, por `QUEUE_FULL`.
+la IMU. Tienen que caber todos: con 8 sobra. Probamos con `queue=2`, y en cada corrida se
+tiró entre un tercio y la mitad, de principio a fin, por `QUEUE_FULL`.
 
 **¿Y en `max_wait`?** Más que el tiempo entre dos `/odom`. Probamos con `max_wait=0.02`
-(20 ms, menos que los 50 ms), y también se tiró cerca de la mitad, por `NOT_YET`.
+(20 ms, menos que los 50 ms), y también se tiró entre un tercio y la mitad, por `NOT_YET`.
 
 ⚠ En esta simulación, `/odom` sigue siendo de mentira: no sale de la física de MuJoCo. Sirve para
 practicar, no para comparar las dos posiciones.
@@ -444,7 +450,7 @@ Qué hacer en cada caso:
 | `NO_TREE` | No ha llegado `/frames` | Al arrancar, espera un segundo. Si sigue, arranca con `agmen run` |
 | `UNKNOWN_FRAME` | Ese marco no existe | Corrige el nombre. `agmen frame list` te los muestra |
 | `NO_PATH` | Los dos marcos existen, pero nada los une | Une los dos árboles en `robot.toml`, o pregunta por otro marco |
-| `NO_DATA` | No hay datos que sirvan: nadie publica el topic, apenas empiezas a escucharlo, o hubo un hueco de más de 1 s | Lee `r.text`: dice cuál de los tres es |
+| `NO_DATA` | No hay datos que sirvan. Por ejemplo: nadie publica el topic, apenas empiezas a escucharlo, o hubo un hueco de más de 1 s | Lee `r.text`: dice cuál es |
 | `NOT_YET` | Pides un instante más nuevo que el último dato | Usa `@frames.on`, o pregunta por la hora de tu dato y no por la de ahora |
 | `TOO_OLD` | Pides algo de hace más de 10 s, o de antes de que tu nodo empezara a escuchar | Procesa más rápido. Al arrancar es normal |
 | `OTHER_CLOCK` | El topic trae la hora de la simulación y tu nodo usa la real, o al revés | Arranca el nodo con `agmen run` (sección 9) |
@@ -523,6 +529,10 @@ estuvo.
 
 💡 Este robot vuelve a avanzar solo en cuanto recupera su pose. Si en el tuyo eso puede lastimar a
 alguien, haz que espere a que una persona le dé permiso.
+
+⚠ **Esto no basta si se cae `seguir`.** Su última orden fue avanzar, y ya nadie manda el 0. Quien
+mueve los motores tiene que frenar por su cuenta en cuanto dejan de llegar órdenes, como el
+`motor` del [capítulo 2](02-tu-primer-nodo.md), que frena si pasa medio segundo sin ninguna.
 
 ## 7. Lo mismo en C++
 
@@ -609,7 +619,8 @@ Lo que cambia frente a Python:
 
 - Las opciones van entre llaves, con su nombre y **en este orden**: `{.source, .source_time,
   .target, .target_time, .fixed, .at}` en `lookup`, y `{.target, .max_wait, .queue, .group}` en `on`.
-- `max_wait` es una duración: `200ms`, no `0.2`.
+- `max_wait` es una duración: `200ms`, no `0.2`. Para escribirla así hace falta
+  `using namespace std::chrono_literals;`.
 - `r.transform` es un `std::optional`: vacío si no hay respuesta.
 - Si falta `.at`, `lookup` lanza `std::invalid_argument` al correr.
 - Declara `Frames` **después** del nodo.
@@ -645,7 +656,9 @@ for s in rec.messages("/caja"):
         xs.append(r.apply(s.message.position).x)
     else:
         sin_pose[r.reason] = sin_pose.get(r.reason, 0) + 1
-print(f"{len(xs)} mensajes con pose: la caja está entre x = {min(xs):.3f} y {max(xs):.3f} m. Sin pose: {sin_pose}")
+print(f"{len(xs)} mensajes con pose. Sin pose: {sin_pose}")
+if xs:
+    print(f"la caja está entre x = {min(xs):.3f} y {max(xs):.3f} m")
 ```
 
 Córrelo con el nombre de tu grabación:
@@ -656,7 +669,8 @@ python caja_grabada.py examples/tutorial/grabaciones/agmen-FECHA_HORA.mcap
 
 <!-- tutorial_check: ver-grabada -->
 ```
-147 mensajes con pose: la caja está entre x = 10.000 y 10.000 m. Sin pose: {'TOO_OLD': 2}
+147 mensajes con pose. Sin pose: {'TOO_OLD': 2}
+la caja está entre x = 10.000 y 10.000 m
 ```
 
 Los que quedan sin pose son del principio: la grabación tiene esas fotos, pero su `/odom` empieza
@@ -666,6 +680,10 @@ Aquí no hay límite de 10 segundos: usa todo lo grabado. Tampoco hay `@frames.o
 nada que esperar. Y si en la grabación el tiempo vuelve a empezar (reiniciaste la simulación
 mientras grababas), Agmen no escoge por ti: da un error que dice qué tramos hay, y pide uno con
 `Frames.from_recording(rec, segment=1)`.
+
+**Si la grabación no está completa**, también te lo dice. Si le falta el final (se fue la luz, o
+todavía se está grabando), avisa hasta qué hora se lee bien y contesta solo con eso. Si la parte
+que necesita está dañada, no contesta con el resto: da un error que dice hasta dónde se lee bien.
 
 ## 9. Los límites
 
@@ -740,6 +758,9 @@ y en la otra terminal corre `python examples/tutorial/preguntas.py`:
   OTHER_CLOCK: /odom llega con reloj de simulación y este nodo usa el real. Con agmen run, todos los nodos usan el mismo
 ```
 
+(Arriba sale también un aviso que empieza con `[preguntas] ⚠ /odom llega con reloj de simulación`.
+Dice lo mismo).
+
 Lo más fácil es ponerlo en `robot.toml` como un `[[node]]`. Si lo quieres a mano, dale el reloj de
 la simulación:
 
@@ -758,6 +779,10 @@ viene grabado:
 ```bash
 agmen run examples/tutorial/robot_consulta.toml --play examples/tutorial/grabaciones/agmen-FECHA_HORA.mcap --skip odometria --skip vision --skip seguir
 ```
+
+⚠ **La grabación también trae `/cmd`, y `--play` lo vuelve a publicar.** Si a tu robot le agregaste
+un nodo que mueve motores, se movería con las órdenes de ayer, y Agmen no avisa. Ponle
+`profile = "real"` en su `[[node]]` (así no arranca con `--play`) o quítalo con `--skip`.
 
 **Varias computadoras.** Aquí ten cuidado. Cada computadora pone su propia hora, y Agmen **no
 corrige** la diferencia. Lo probamos con un `/odom` de reloj corrido:
@@ -791,11 +816,11 @@ y las horas van en `BigInt`.
 | Excepciones (`LookupException`, `ExtrapolationException`…) | Una respuesta falsa, con `r.reason` y `r.text` |
 | `StaticTransformBroadcaster` y `/tf_static` | `[[frame]]` fijo en `robot.toml`, o el modelo |
 | `TransformBroadcaster` y `/tf` | Tu nodo publica `Odometry`, `Pose` o `Transform` en su propio topic, y `[[frame]] topic` dice cuál |
-| `tf2_echo` | `agmen frame echo` |
+| `tf2_echo odom robot` | `agmen frame echo robot odom`: ⚠ el orden es al revés |
 | `view_frames` | `agmen frame list` |
 
-En qué se parecen: los dos guardan 10 s si no dices otra cosa, los dos interpolan, ninguno
-extrapola, y en los dos cada marco tiene un solo padre.
+En qué se parecen: los dos guardan 10 s (en tf2 se puede cambiar; en Agmen, todavía no), los
+dos interpolan, ninguno extrapola, y en los dos cada marco tiene un solo padre.
 
 En qué es distinto:
 
@@ -804,8 +829,8 @@ En qué es distinto:
 - En Agmen los marcos se declaran antes. `agmen run` revisa el árbol al arrancar.
 - `lookup` de Agmen no tiene `timeout`: nunca espera. Para esperar está `@frames.on`.
 
-Lo que tf2 tiene y Agmen todavía no: marcos que aparecen sobre la marcha, sin declararlos. Y si
-necesitas conectar los dos, todavía no hay un puente con ROS 2.
+Lo que tf2 tiene y Agmen todavía no: marcos que aparecen sobre la marcha, sin declararlos, y
+escoger cuánto historial guardar. Y si necesitas conectar los dos, todavía no hay un puente con ROS 2.
 
 ## Lo que aprendiste
 
@@ -814,5 +839,6 @@ necesitas conectar los dos, todavía no hay un puente con ROS 2.
 - Puntos con `apply`, velocidades con `apply_vector`, poses con `apply_pose`.
 - Si no se sabe, Agmen dice por qué. No inventa una pose.
 - Sin pose, o con una vieja, el robot se detiene. Con `LATEST`, revisa `r.age`.
+- Quien mueve los motores tiene que frenar por su cuenta en cuanto dejan de llegar órdenes.
 
 El diseño y sus porqués están en el [RFC 0013](../rfc/0013-mensajes-estandar-y-marcos.md), §3.8 y §5.4.

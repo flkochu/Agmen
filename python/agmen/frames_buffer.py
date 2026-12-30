@@ -589,7 +589,7 @@ class Buffer:
             if self._tf is not None:
                 for topic in self._tf.topics:
                     self._listen(new, old, topic)
-                for name in [n for n in self._tf.frames if n in new.tree.frames]:
+                for name in self._tf.frames.keys() & new.tree.frames.keys():
                     self._forget(name)                   # ahora lo dice /frames
                     self._tf.gone.pop(name)
             self._state = new
@@ -597,13 +597,15 @@ class Buffer:
 
     def keep_only(self, topics: set[str]) -> None:
         """Olvida los demás topics y los caminos que los usan: la consulta que los necesite los pide otra vez, desde cero."""
+        if (state := self._state) is None:
+            return
+        # Sin el candado: en Python 3.12 y 3.13, un Ctrl+C dentro de un filtro (el `if` de estos dos) no pasa por el final
+        # del `with`, y el candado se queda tomado para siempre. Aquí nadie más cambia el árbol: es de una grabación.
+        feeds = {topic: f for topic, f in state.feeds.items() if topic in topics}
+        plans = {pair: p for pair, p in state.plans.items() if all(f.topic in topics for f in p.feeds)}
         with self._lock:
-            if (state := self._state) is None:
-                return
-            state.feeds = {topic: f for topic, f in state.feeds.items() if topic in topics}
-            state.plans = {pair: p for pair, p in state.plans.items() if all(f.topic in topics for f in p.feeds)}
-            self._pairs &= state.plans.keys()
-            state.named = {}
+            state.feeds, state.plans, state.named = feeds, plans, {}
+            self._pairs &= plans.keys()
             if self._tf is not None:
                 self._tf.topics &= topics
                 if TF_TOPIC not in topics:

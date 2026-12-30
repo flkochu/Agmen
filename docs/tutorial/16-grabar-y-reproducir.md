@@ -83,6 +83,7 @@ examples/tutorial/grabaciones/agmen-2026-11-13_22-40-16.mcap  (487 kB, 27.7 s)
   /mux/ruedas   MuxEstado     29        1.0/s
   sin pérdidas
   adjuntos: robot.toml
+  no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: agmen info --reparar examples/tutorial/grabaciones/agmen-2026-11-13_22-40-16.mcap
 ```
 
 - El archivo es **MCAP**, el formato de grabaciones de ROS 2 y de Foxglove,
@@ -95,7 +96,17 @@ examples/tutorial/grabaciones/agmen-2026-11-13_22-40-16.mcap  (487 kB, 27.7 s)
   se leen igual.
 - Si el grabador se cayó a la mitad (un corte de luz), se pierde como mucho el
   último segundo y el archivo se lee igual. `agmen info` te dice que le falta
-  el índice y `agmen info --reparar` se lo vuelve a escribir.
+  el índice (o que se sigue grabando).
+- **Para revisar o arreglar una grabación, `agmen info --reparar vuelta1.mcap`.** La lee
+  entera y **nunca toca tu archivo**. Si está bien, te lo dice. Si no, copia al lado todo lo
+  que se puede leer, también lo que va después de una parte dañada:
+  `vuelta1-reparada.mcap` si se leyó todo lo que había, o `vuelta1-rescatada.mcap` si algo
+  no se pudo leer, y te dice de qué hora a qué hora. En un archivo de otra herramienta que no use
+  bloques, después de un mensaje con el largo dañado ya no busca nada más, y te lo dice. Borra la original tú, cuando
+  compruebes la copia.
+- Sin `--reparar`, `agmen info` no lee los datos: puede no ver una parte dañada. Si `agmen
+  play`, `agmen export`, el panel o tu programa llegan a ella, el error dice desde qué hora y
+  cómo rescatar lo demás.
 
 ## 3. Reprodúcela
 

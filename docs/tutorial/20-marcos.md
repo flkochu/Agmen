@@ -660,6 +660,9 @@ El aviso de `/camara` no es un problema: el propio aviso dice que ese `[[topic]]
 perfil `sim`, y la reproducción usa el perfil `replay`. Por eso está en la grabación y no
 en el árbol de hoy.
 
+Si MuJoCo puede dibujar en tu computadora, la grabación trae también las imágenes de
+`/camara`, y el hub avisa que ese topic no está declarado en `robot.toml`. Es por lo mismo.
+
 Lo que **no** se puede hacer: reproducir una grabación en la que las articulaciones
 iban en otro orden. Como los números de `/ruedas/estado` son posiciones, cada número
 le llegaría a otra rueda. Si cambias el orden de `names` en `robot.toml` y reproduces,

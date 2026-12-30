@@ -93,7 +93,9 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   cuenta (`frames.subscriptions()`) y se avisa una vez por motivo.
 - **`Frames.from_recording(rec)`**: las mismas consultas sobre una grabación, con todo su
   historial. Si el tiempo vuelve a empezar dentro de la grabación, pide decir qué tramo
-  (`segment=`).
+  (`segment=`). Si a la grabación le falta el final, avisa hasta qué hora se lee bien y contesta
+  solo con eso. Si la parte que necesita está dañada, no contesta con el resto: es un error que
+  dice hasta dónde se lee bien.
 - **Lo mismo en C++**: `<agmen/frames.hpp>`, con la biblioteca de CMake `agmen::frames`. Es
   aparte: solo la lleva el nodo que la pide. No trae `from_recording`.
 - **Lo mismo en JavaScript**: `frames.js`, que el panel sirve en `/frames.js`. El panel todavía
@@ -247,6 +249,18 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **`agmen info --reparar` ya no modifica tu grabación: escribe una copia al lado.** Antes
+  reemplazaba el archivo. Ahora la lee entera:
+  - Si está bien y con su índice, lo dice y no crea nada: sirve también para revisarla.
+  - Si se leyó todo lo que había, la copia es `vuelta1-reparada.mcap` y termina con código 0.
+  - Si algo no se pudo leer, es `vuelta1-rescatada.mcap`, con lo que va antes y después. Dice de
+    qué hora a qué hora falta y termina con código 1. En un archivo sin bloques (los hay de otras
+    herramientas), después de un mensaje con el largo dañado ya no se busca nada, y lo dice.
+  - Si el archivo se sigue grabando, lo dice y termina con código 1.
+  - Nunca pisa otro archivo (`-2`, `-3`…). La copia ocupa más o menos lo mismo que la original:
+    bórrala tú cuando compruebes la copia. Si tienes un script que usa `--reparar`, cambia el
+    nombre del archivo que abre después.
+- **`agmen info` dice que solo leyó el índice, no los datos**, y qué correr para revisarlos completos.
 - **`Imagen.from_array()` ya no trunca el `timestamp`**: un decimal (`timestamp=1.5`) es
   error y dice que son nanosegundos enteros (`agmen.clock.now_ns()`). Antes se guardaba como
   `1`.
@@ -352,6 +366,43 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   Windows, si una parte lleva comillas dobles, Agmen dice que no puede dar el comando entero.
 - **El panel ya no borra un U+FEFF (un carácter que no se ve) al principio de un texto** de un
   mensaje. Ahora lo conserva, igual que Python.
+- **Con `agmen run`, dos avisos de un nodo que salen a la vez ya no quedan pegados en una línea.**
+  Antes, si dos hilos escribían al mismo tiempo, salía el texto de los dos junto y luego una línea
+  vacía. Ahora cada línea sale en una sola escritura, en Python y en C++. Todavía se pueden mezclar
+  las líneas de más de 4096 bytes, el último renglón de un `print` de varios renglones, y en Python
+  lo que se imprime antes de importar `agmen` o en un nodo que no lo importa. En Windows, tampoco
+  quedan protegidos los procesos que lance el nodo; y si un nodo que no importa `agmen` lanza con su
+  propio tubo un Python que sí, lo que ese imprima sin salto de línea sale más tarde; si además espera
+  una respuesta por su entrada, puede no salir nunca. Qué hacer: `print("> ", end="", flush=True)`. En Python,
+  un texto sin salto de línea al final (`print(x, end="")`) sale con el siguiente salto, con
+  `flush=True` o al terminar; si el nodo muere de golpe (`os._exit`, una señal), se pierde.
+- **Cerrar una grabación ya no avisa "la grabación sigue abierta" si tu programa ya no usa nada de
+  ella.** Podía pasar, muy de vez en cuando, si algo que ya nadie usaba seguía en la memoria de
+  Python (visto con Python 3.12.16). Ahora se suelta eso primero.
+- **`agmen export vuelta1.mcap --parquet datos/ /imu` ya no da "unrecognized arguments"** en Python
+  3.12.3, el de Ubuntu 24.04. En `agmen export`, `play`, `record` y `gen`, los topics (o los archivos)
+  pueden ir antes o después de las opciones, en cualquier versión de Python.
+- **Una grabación con el índice del final dañado ya no contesta mal sin avisar.** Antes, un
+  índice con un número cambiado podía saltarse bloques enteros, y faltaban mensajes o topics sin
+  que nadie lo dijera. Ahora Agmen comprueba ese índice. Si está dañado, no lo usa: lee el archivo
+  de principio a fin y lo avisa una vez, también en el panel ("⚠ índice dañado"). En ese caso,
+  `Recording.complete` es `False`.
+- **`agmen info --reparar` ya no puede borrar mensajes buenos.** Antes escribía encima de la
+  grabación aunque no la hubiera podido leer entera, y terminaba con "✓ índice reescrito": a una
+  comprimida con zstd, sin el paquete `zstandard`, le quitaba todos los mensajes; a una con un
+  bloque dañado en medio, todo lo que iba después; y a una que se seguía grabando, todo lo que
+  llegaba desde entonces. Ahora no toca el archivo (mira "Cambiado").
+- **Una parte dañada ya dice qué archivo, desde qué hora y qué hacer.** Antes, `agmen play`,
+  `agmen export`, `agmen run --play`, `Recording`, `Frames` y el panel decían solo "el chunk está
+  dañado (CRC)".
+- **Abrir una grabación comprimida sin su paquete ya da siempre el error que dice cuál
+  instalar.** Antes, si además estaba cortada, parecía que no traía mensajes.
+- **Una grabación sin índice y con una parte dañada ya lo avisa al abrirla**, con `agmen play`,
+  `agmen run --play`, `agmen export`, `agmen web`, `Recording` y en el panel: hasta qué hora se
+  lee y cómo rescatar lo demás. Antes se detenían ahí sin decir nada.
+- **Un hueco de ceros en una grabación (se fue la luz) ya no se lee como un bloque vacío.** Si
+  empezaba en el encabezado de un bloque, sus mensajes faltaban sin que nadie lo dijera; ahora
+  ese bloque está dañado, también en el panel.
 - **Un `robot.toml` con BOM** (lo guarda así el Bloc de notas de Windows) ya carga. Antes
   decía `no es TOML válido`.
 - **Un `robot.toml` guardado en UTF-16** dice cómo guardarlo en UTF-8. Antes salía

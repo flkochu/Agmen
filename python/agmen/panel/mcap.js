@@ -13,7 +13,9 @@
 //
 // Chunks sin comprimir o con lz4. Los de zstd los descomprime `agmen web` (el
 // navegador no trae zstd). Sin el índice (el grabador se cayó) se lee todo de
-// principio a fin, hasta el último chunk completo, como agmen info.
+// principio a fin, hasta el último chunk completo, como agmen info. Lo mismo si
+// el índice está dañado (su CRC no coincide): `damaged` lo dice. Y `broken`, si
+// se paró en una parte dañada y no solo le falta el final (como Reader.damaged en Python).
 //
 // Sin dependencias. Funciona en el navegador (global `AgmenMcap`) y en Node (require).
 (function (root, factory) {
@@ -30,10 +32,12 @@
   const FOOTER_LEN = 1 + 8 + 20;              // opcode, largo, summary_start, summary_offset_start, crc
   const CACHE_BYTES = 192 * 1024 * 1024;      // chunks ya leídos que se guardan (los más recientes)
   const MAX_SUMMARY = 64 * 1024 * 1024;       // un resumen de verdad mide KB (unos 100 bytes por chunk)
+  const PIECE = 1024 * 1024;                  // de cuánto en cuánto se busca en una parte dañada
   const MAX_CHUNK = 2 ** 31 - 1;              // lo más que se aparta para un chunk descomprimido
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });   // (un U+FEFF al principio se queda, como en Python)
 
   class McapError extends Error {}
+  class CannotDecompress extends McapError {}   // al archivo no le pasa nada: falta quien lo descomprima. No es un final cortado
 
   // ---------------- leer registros ----------------
   class Cursor {
@@ -86,8 +90,8 @@
     }
     return t;
   })();
-  function crc32(b) {
-    let c = 0xffffffff;
+  function crc32(b, before = 0) {                // before: el CRC de lo que va antes, para seguirlo
+    let c = (before ^ 0xffffffff) >>> 0;
     for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8);
     return (c ^ 0xffffffff) >>> 0;
   }
@@ -169,10 +173,21 @@
       },
       decompress: chunkUrl ? async (chunk) => {
         const r = await fetch(`${chunkUrl}?start=${chunk.start}`, { credentials: "same-origin" });
-        if (r.status !== 200) throw new McapError(`el panel no pudo descomprimir el chunk (HTTP ${r.status})`);
+        if (r.status === 404) throw new McapError("el panel no pudo leer ese chunk: está dañado");
+        if (r.status !== 200) {
+          let why = `HTTP ${r.status}`, damaged = false;
+          try { const got = await r.json(); why = got.error || why; damaged = got.damaged; } catch (e) { /* sin explicación: queda el número */ }
+          throw damaged ? new McapError(why) : new CannotDecompress(`el panel no pudo descomprimir la grabación: ${why}`);
+        }
         return new Uint8Array(await r.arrayBuffer());
       } : null,
     };
+  }
+
+  /** Dónde termina el bloque que empieza en `i`, según el largo de sus datos (Infinity si no se entiende). */
+  function chunkEnd(b, i) {
+    const c = new Cursor(b, i + 9 + 28);
+    try { c.str(); const n = Number(c.u64()); return c.pos + n; } catch (e) { return Infinity; }
   }
 
   // ---------------- la grabación ----------------
@@ -188,6 +203,8 @@
       this.metadata = [];           // [{ name, values }]
       this.complete = false;        // ¿trae el resumen (índice)?
       this.truncated = false;       // ¿se cortó a la mitad?
+      this.broken = false;          // ¿se paró en una parte dañada? (no solo le falta el final)
+      this.damaged = false;         // ¿el resumen está dañado? Entonces no se usa: se lee todo
       this._cache = new Map(); this._cacheBytes = 0;
     }
     get start() { return this.statistics ? this.statistics.messageStartTime : 0n; }
@@ -210,26 +227,34 @@
       const h = new Cursor(head, hc.pos, hc.pos + hlen);
       this.profile = h.str(); this.library = h.str();
       this._dataStart = hc.pos + hlen;
-      let summaryStart = 0;
+      let summaryStart = 0, crc = 0, foot = null;
       if (size >= this._dataStart + FOOTER_LEN + MAGIC.length) {
         const tail = await this.source.read(size - FOOTER_LEN - MAGIC.length, FOOTER_LEN + MAGIC.length);
         if (MAGIC.every((x, i) => tail[FOOTER_LEN + i] === x) && tail[0] === OP.FOOTER) {
           const f = new Cursor(tail, 1);
-          if (f.num() === 20) summaryStart = f.num();
+          if (f.num() === 20) {
+            const from = f.u64();                                   // dañado puede ser cualquier número: no es un error
+            summaryStart = from > BigInt(size) ? size : Number(from);
+            f.u64(); crc = f.u32(); foot = tail.subarray(0, FOOTER_LEN - 4);
+          }
         }
       }
       const summaryEnd = size - FOOTER_LEN - MAGIC.length;
-      if (summaryStart >= this._dataStart && summaryStart < summaryEnd && summaryEnd - summaryStart <= MAX_SUMMARY) {
-        await this._readSummary(summaryStart, summaryEnd);
-      } else {
-        await this._scan();
+      const inside = summaryStart >= this._dataStart && summaryStart < summaryEnd;
+      let summary = null;
+      if (inside && summaryEnd - summaryStart <= MAX_SUMMARY) summary = await this.source.read(summaryStart, summaryEnd - summaryStart);
+      // El CRC cubre el resumen y el pie, hasta antes de él mismo. 0 = quien lo escribió no lo calculó.
+      if (crc && summaryStart && (summary ? crc32(foot, crc32(summary)) !== crc : !inside)) {
+        this.damaged = true; summary = null;
       }
+      if (summary) await this._readSummary(summary);
+      else await this._scan();
       this.chunks.sort((a, b) => (a.messageStartTime < b.messageStartTime ? -1 : a.messageStartTime > b.messageStartTime ? 1 : 0));
       return this;
     }
 
-    async _readSummary(from, to) {
-      const b = await this.source.read(from, to - from), c = new Cursor(b);
+    async _readSummary(b) {
+      const c = new Cursor(b);
       const metaAt = [];
       while (c.pos + 9 <= c.end) {
         const op = c.u8(), n = c.num(), end = c.pos + n;
@@ -240,7 +265,7 @@
         else if (op === OP.CHUNK_INDEX) {
           const messageStartTime = r.u64(), messageEndTime = r.u64(), start = r.num(), length = r.num();
           if (start < this._dataStart || length < 9 || start + length > this.size) {
-            throw new McapError("el índice apunta fuera del archivo: está dañado (agmen info --reparar lo arregla)");
+            throw new McapError("el índice apunta fuera del archivo: está dañado (agmen info --reparar saca una copia con su índice)");
           }
           const skip = r.u32();                // message_index_offsets
           r.need(skip); r.pos += skip;
@@ -273,13 +298,21 @@
       const size = this.size;
       while (pos + 9 <= size) {
         const h = await this.source.read(pos, Math.min(9 + 64, size - pos));
-        const c = new Cursor(h), op = c.u8(), n = c.num();
-        if (pos + 9 + n > size) { this.truncated = true; break; }      // cortado a la mitad
+        const c = new Cursor(h), op = c.u8(), n = Number(c.u64());
+        if (pos + 9 + n > size) { await this._stop(pos, op, n); break; }      // cortado a la mitad
+        if ((op === OP.DATA_END && n === 4) || (op === OP.FOOTER && n === 20)) break;
+        if (op === 0 || op === OP.DATA_END || op === OP.FOOTER) { await this._stop(pos, op, n); break; }   // ceros, o dañado
         if (op === OP.CHUNK) {
-          const messageStartTime = c.u64(), messageEndTime = c.u64();
-          c.u64(); c.u32();
-          const chunk = { start: pos, length: 9 + n, messageStartTime, messageEndTime, compression: c.str() };
-          try { await this._chunkMessages(chunk); } catch (e) { this.truncated = true; break; }   // dañado: hasta aquí
+          let chunk;
+          try {
+            const messageStartTime = c.u64(), messageEndTime = c.u64();
+            c.u64(); c.u32();
+            chunk = { start: pos, length: 9 + n, messageStartTime, messageEndTime, compression: c.str() };
+            await this._chunkMessages(chunk);
+          } catch (e) {
+            if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
+            await this._stop(pos, op, n); break;                         // dañado: hasta aquí
+          }
           this.chunks.push(chunk);
         } else if (op === OP.SCHEMA || op === OP.CHANNEL || op === OP.METADATA) {
           const b = await this.source.read(pos + 9, n), r = new Cursor(b);
@@ -288,17 +321,52 @@
           else this.metadata.push({ name: r.str(), values: r.strmap() });
         } else if (op === OP.MESSAGE) {
           throw new McapError("mensajes fuera de chunks: el panel solo abre grabaciones con chunks (como las de agmen record)");
-        } else if (op === OP.DATA_END || op === OP.FOOTER) break;
+        }
         pos += 9 + n;
       }
       await this._countFromChunks();
+    }
+
+    /** No se pudo leer lo que hay en `pos`. ¿Es solo un final sin terminar, o hay algo dañado? Las reglas de _is_unfinished (Python). */
+    async _stop(pos, op, n) {
+      this.truncated = true;
+      const size = this.size, left = size - pos;
+      const tail = await this.source.read(size - MAGIC.length, MAGIC.length);
+      if (MAGIC.every((x, i) => tail[i] === x) || await this._chunkAfter(pos + 1)) { this.broken = true; return; }
+      if (pos + 9 + n <= size) {                 // cabe entero, y no se puede leer: solo se perdonan los ceros hasta el final
+        this.broken = op !== 0;
+        for (let p = pos; p < size && !this.broken; p += PIECE) {
+          this.broken = (await this.source.read(p, Math.min(PIECE, size - p))).some((x) => x !== 0);
+        }
+      } else if (op !== OP.CHUNK || left < 9 + 28 + 4 + 4 + 8) this.broken = op < OP.HEADER || op > OP.DATA_END;
+      else {                                     // dice dos veces cuánto mide: si no coinciden, está dañado
+        const end = chunkEnd(await this.source.read(pos, Math.min(left, 256)), 0);
+        this.broken = end <= left || end > 9 + n;
+      }
+    }
+
+    /** ¿Hay un bloque que se pueda leer desde `from`? Se busca byte por byte (solo se llama si algo no se pudo leer). */
+    async _chunkAfter(from) {
+      for (let p = from; p < this.size; p += PIECE) {
+        const b = await this.source.read(p, Math.min(PIECE + 64, this.size - p));
+        const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+        for (let i = b.indexOf(OP.CHUNK); i >= 0 && i < PIECE; i = b.indexOf(OP.CHUNK, i + 1)) {
+          if (i + 9 + 28 + 4 > b.length) break;
+          const length = 9 + Number(v.getBigUint64(i + 1, true));
+          if (v.getUint32(i + 37, true) > 4 || p + i + length > this.size || !(chunkEnd(b, i) <= i + length)) continue;
+          try { await this._records({ start: p + i, length }); return true; } catch (e) {
+            if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
+          }
+        }
+      }
+      return false;
     }
 
     async _countFromChunks() {
       const counts = new Map();
       let total = 0, t0 = null, t1 = null;
       for (const ch of this.chunks) {
-        for (const m of await this._chunkMessages(ch)) {
+        for (const m of await this._readChunk(ch)) {
           counts.set(m.channelId, (counts.get(m.channelId) || 0) + 1); total++;
           if (t0 === null || m.logTime < t0) t0 = m.logTime;
           if (t1 === null || m.logTime > t1) t1 = m.logTime;
@@ -311,9 +379,14 @@
     async _records(chunk) {
       const raw = await this.source.read(chunk.start, chunk.length), c = new Cursor(raw);
       if (c.u8() !== OP.CHUNK) throw new McapError("el índice apunta a algo que no es un chunk");
-      c.num(); c.u64(); c.u64();
+      const length = c.num();
+      c.need(length); c.end = c.pos + length;
+      c.u64(); c.u64();
       const size = c.num(), crc = c.u32(), comp = c.str(), n = c.num();
       let rec = c.take(n);
+      // Un hueco de ceros desde medio encabezado parecería un bloque vacío y sano. Que solo sobren bytes está bien: MCAP deja
+      // agregarle campos al final de un registro.
+      if (n === 0 && c.pos !== c.end) throw new McapError("el chunk está dañado: sus datos no miden lo que mide el registro");
       if (size > MAX_CHUNK) throw new McapError("el chunk dice medir más de 2 GiB: está dañado");
       if (comp === "lz4") {
         if (size > n * 255 + 1024) throw new McapError("lz4: el chunk dice medir más de lo que cabe: está dañado");
@@ -321,11 +394,13 @@
       }
       else if (comp === "zstd") {
         if (!this.source.decompress) {
-          throw new McapError("la grabación está comprimida con zstd y el navegador no la sabe abrir. Ábrela con " +
+          throw new CannotDecompress("la grabación está comprimida con zstd y el navegador no la sabe abrir. Ábrela con " +
                               "'agmen web archivo.mcap', que la descomprime (o grábala sin --compress, o con lz4)");
         }
         rec = await this.source.decompress(chunk);
-      } else if (comp !== "") throw new McapError(`compresión '${comp}' desconocida`);
+      } else if (comp !== "") {
+        throw new McapError(`la grabación está dañada: un bloque dice usar la compresión ${JSON.stringify(comp.slice(0, 20))}, y solo hay zstd y lz4`);
+      }
       if (rec.length !== size) throw new McapError("el chunk no mide lo que dice");
       if (crc && comp !== "zstd" && crc32(rec) !== crc) throw new McapError("el chunk está dañado (CRC)");
       return rec;
@@ -357,12 +432,23 @@
       return msgs;
     }
 
+    /** _chunkMessages, y si el bloque está dañado dice qué archivo, desde qué hora y qué hacer (como _damaged_chunk en Python). */
+    async _readChunk(chunk) {
+      try { return await this._chunkMessages(chunk); } catch (e) {
+        if (!(e instanceof McapError) || e instanceof CannotDecompress) throw e;
+        const first = this.chunks.reduce((t, c) => (c.messageStartTime < t ? c.messageStartTime : t), chunk.messageStartTime);
+        const file = /^[\w.-]+$/.test(this.name) ? this.name : this.name ? `"${this.name}"` : "ARCHIVO";
+        throw new McapError(`${this.name || "la grabación"} tiene una parte dañada desde ${(Number(chunk.messageStartTime - first) / 1e9).toFixed(1)} s: ` +
+                            `${e.message}. Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar ${file}`);
+      }
+    }
+
     /** Los mensajes con t0 <= log_time < t1 (BigInt, ns), de los canales `ids` (Set; null = todos), en orden. */
     async messagesBetween(t0, t1, ids = null) {
       const out = [];
       for (const ch of this.chunks) {
         if (ch.messageEndTime < t0 || ch.messageStartTime >= t1) continue;
-        for (const m of await this._chunkMessages(ch)) {
+        for (const m of await this._readChunk(ch)) {
           if (m.logTime >= t0 && m.logTime < t1 && (!ids || ids.has(m.channelId))) out.push(m);
         }
       }

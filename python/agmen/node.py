@@ -572,8 +572,9 @@ class _PureNode:
                    f"Ponlo en otro grupo: node.group(\"lento\"), o en otro nodo si es Python puro (GIL)")
         elif g.slow_label == t.label:
             why = f"{pad}Tu función tardó {g.slow_ns / 1e6:.1f} ms y el periodo es {format_ns(t.period)}{unit}."
+        # Los renglones y su salto en una sola escritura: lo de otro hilo no queda en medio
         print(f"[{self.name}] ⚠ {t.label}: {t.win_skipped} ciclos saltados en el último segundo "
-              f"(peor atraso {t.win_worst_late / 1e6:.1f} ms, {where}).{why}", file=sys.stderr, flush=True)
+              f"(peor atraso {t.win_worst_late / 1e6:.1f} ms, {where}).{why}\n", end="", file=sys.stderr, flush=True)
 
     def _send_stats(self) -> None:
         """Cuentas al hub (agmen node list, panel). Si no hay hub, no pasa nada."""

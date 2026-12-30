@@ -503,6 +503,47 @@ class TestCerrar(unittest.TestCase):
                 del it, error, got
                 self.assertEqual(close_quoting(src), "")
 
+    def test_lo_que_ya_nadie_usa_no_avisa(self):
+        """Una vista en objetos que nadie usa, y que el recolector aún no soltó: close() cierra, sin culpar al programa."""
+        def gen():
+            try:
+                raise RuntimeError("guardado")
+            except RuntimeError as e:
+                capturado = e
+            yield capturado
+
+        def abandona():
+            """Un generador a medias, en un ciclo: solo lo suelta el recolector."""
+            g = gen()
+            error = next(g)
+            with contextlib.suppress(RuntimeError):
+                raise error
+
+        class Lector(_mcap.Reader):
+            def _attachment(self, c):
+                a = super()._attachment(c)
+                gc.collect()                      # el recolector pasa justo aquí: en 3.12.16, el generador se queda con `a`
+                return a
+
+        def un_ciclo():
+            r = _mcap.Reader(self.path)
+            guarda = [next(r.messages())]
+            guarda.append(guarda)
+            return r
+
+        def el_generador():
+            abandona()
+            return Lector(self.path)
+
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        for abre in (un_ciclo, el_generador):
+            with self.subTest(abre.__name__):
+                r = abre()
+                self.assertEqual(close_quoting(r), "")
+                self.assertFalse(r._mapped)
+
     def test_paquete_cortado_no_culpa_al_programa(self):
         """wire.parse (y decode_payload) reciben las vistas del archivo: al salir por su error, sus marcos (de
         agmen.wire, de Agmen) también se sueltan. Sin aviso y sin mapear, aunque el error siga vivo."""
@@ -530,44 +571,33 @@ class TestCerrar(unittest.TestCase):
                 self.assertIn(mapped(self.path), (False, None))
         os.remove(self.path)
 
-    def test_reparar_sobre_si_misma_se_rechaza_antes_de_abrir(self):
-        """repair(x, x) truncaría la grabación que está leyendo (mapeada: en Linux, Bus error)."""
-        size = os.path.getsize(self.path)
-        for out in (self.path, os.path.join(os.path.dirname(self.path), ".", "vuelta.mcap")):
-            with self.assertRaisesRegex(ValueError, "la salida es la misma grabación.*da otra ruta"):
-                _mcap.repair(self.path, out)
-        self.assertEqual(os.path.getsize(self.path), size, "no la tocó")
-        self.assertIn(opened(self.path), (False, None))
-
-    def test_reparar_deja_nota_si_no_puede_borrar_la_salida(self):
+    def test_reparar_dice_si_no_puede_borrar_lo_que_dejo_a_medias(self):
         damage_chunk(self.path, 2)
-        out = os.path.join(os.path.dirname(self.path), "reparada.mcap")
+        out = os.path.join(os.path.dirname(self.path), "vuelta-a-medias.mcap")
         error = None
-        with mock.patch.object(_mcap.os, "remove", side_effect=PermissionError("en uso")):
+        with mock.patch.object(_mcap.os, "remove", side_effect=PermissionError("en uso")), \
+                mock.patch.object(_mcap, "_check_copy", side_effect=_mcap.McapError("no salió igual")):
             try:
-                _mcap.repair(self.path, out)
+                _mcap.repair(self.path)
             except _mcap.McapError as e:
                 error = e
-        self.assertIn("CRC", str(error))
         notes = getattr(error, "__notes__", [])
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn(out, notes[0])
-        self.assertIn("quedó a medias", notes[0])
+        self.assertIn(f"{out} quedó a medias", notes[0])
         self.assertIn("bórralo", notes[0])
         os.remove(out)
 
-    def test_reparar_un_chunk_danado_suelta_los_dos_archivos(self):
+    def test_reparar_con_un_error_suelta_los_dos_archivos(self):
         damage_chunk(self.path, 2)
-        out = os.path.join(os.path.dirname(self.path), "reparada.mcap")
         err, error = io.StringIO(), None
-        with contextlib.redirect_stderr(err):
+        with contextlib.redirect_stderr(err), mock.patch.object(_mcap.Writer, "add_metadata", side_effect=OSError("disco")):
             try:
-                _mcap.repair(self.path, out)
-            except _mcap.McapError as e:
+                _mcap.repair(self.path)
+            except OSError as e:
                 error = e                     # con su traceback todavía vivo (assertRaises lo limpiaría)
-        self.assertIn("CRC", str(error))
+        self.assertIn("disco", str(error))
         self.assertEqual(err.getvalue(), "")
-        self.assertFalse(os.path.exists(out), "la salida a medias se borra (no sirve)")
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["vuelta.mcap"], "la copia a medias se borra (no sirve)")
         self.assertIn(mapped(self.path), (False, None))
         self.assertIn(opened(self.path), (False, None))
         os.remove(self.path)
@@ -789,6 +819,19 @@ class TestComando(RecordingCase):
         self.assertIn(f"imu.parquet: {N + 1} filas (ImuSample)", r.stdout)
         self.assertIn(f"estado.parquet: {N} filas (Estado)", r.stdout)
         self.assertEqual(sorted(os.listdir(out)), ["imu.parquet", "robot"])
+
+    def test_los_topics_en_cualquier_lugar(self):
+        """Antes o después de las opciones, en cualquier versión de Python (argparse no siempre lo acepta)."""
+        for antes, despues in ((["/imu", "/robot/estado"], []), (["/imu"], ["/robot/estado"]), ([], ["/imu", "/robot/estado"])):
+            with self.subTest(antes=antes, despues=despues):
+                out = os.path.join(self.dir, f"fox{len(antes)}.mcap")
+                r = self.agmen("export", self.path, *antes, "--foxglove", out, *despues)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with _mcap.Reader(out) as m:
+                    self.assertEqual({c.topic for c in m.channels.values()}, {"/imu", "/robot/estado"})
+        r = self.agmen("export", self.path, "--no-existe", "--foxglove", "x.mcap", "/imu")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unrecognized arguments: --no-existe", r.stderr)
 
     def test_foxglove(self):
         out = os.path.join(self.dir, "fox.mcap")

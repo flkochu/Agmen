@@ -380,13 +380,13 @@ process.stdout.write(JSON.stringify(out));
 MCAP_SCRIPT = r"""
 const M = require(process.argv[2]), A = require(process.argv[3]), fs = require("fs");
 const files = JSON.parse(fs.readFileSync(0, "utf8"));
-const piecewise = (b) => ({ name: "", size: b.length, reads: 0,
+const piecewise = (b, name) => ({ name, size: b.length, reads: 0,
   read(pos, n) { this.reads++; if (n > 4 * 1024 * 1024) throw new Error("lectura enorme"); return Promise.resolve(b.subarray(pos, pos + n)); } });
 (async () => {
   const out = [];
   for (const f of files) {
     try {
-      const src = piecewise(fs.readFileSync(f));
+      const src = piecewise(fs.readFileSync(f), f.split(/[\\/]/).pop());
       const r = await M.open(src);
       const msgs = await r.allMessages();
       const topics = {};
@@ -398,7 +398,7 @@ const piecewise = (b) => ({ name: "", size: b.length, reads: 0,
         const L = new A.Layout(new TextDecoder().decode(sch.data)), env = A.parseEnvelope(first.data);
         decoded = { seq: Number(env.seq), rows: L.decodeRows(env.payload) };
       }
-      out.push({ complete: r.complete, truncated: r.truncated, profile: r.profile, library: r.library, topics,
+      out.push({ complete: r.complete, truncated: r.truncated, broken: r.broken, damaged: r.damaged, profile: r.profile, library: r.library, topics,
                  count: r.statistics.messageCount, start: r.start.toString(), end: r.end.toString(),
                  meta: Object.fromEntries(r.metadata.map((m) => [m.name, m.values])), decoded,
                  msgs: msgs.map((m) => [r.channels.get(m.channelId).topic, m.logTime.toString(), m.publishTime.toString(),
@@ -432,7 +432,7 @@ class TestMcapJs(unittest.TestCase):
         with _mcap.Reader(str(path)) as r:
             msgs = [[m.channel.topic, str(m.log_time), str(m.publish_time), m.sequence, bytes(m.data).hex()]
                     for m in r.messages()]
-            return {"complete": r.complete, "truncated": r.truncated, "msgs": msgs, "meta": dict(r.metadata)}
+            return {"complete": r.complete, "truncated": r.truncated, "broken": r.damaged, "msgs": msgs, "meta": dict(r.metadata)}
 
     def test_el_vector(self):
         got = self._run([MCAP_VECTOR])[0]
@@ -482,6 +482,119 @@ class TestMcapJs(unittest.TestCase):
                     self.assertEqual(g["msgs"], exp["msgs"])
                     self.assertEqual(g["complete"], exp["complete"])
 
+    def test_indice_danado(self):
+        """Un bit cambiado en el resumen o en el pie: no se usa, se lee todo y sale lo mismo que de la sana, como en Python. Con
+        CRC 0 (quien lo escribió no lo calculó) se acepta."""
+        import random
+
+        data = MCAP_VECTOR.read_bytes()
+        pie = len(data) - 8 - 29
+        inicio = int.from_bytes(data[pie + 9:pie + 17], "little")
+        rng = random.Random(4)
+        with tempfile.TemporaryDirectory() as d:
+            paths = [MCAP_VECTOR, Path(d) / "sin-crc.mcap"]
+            paths[1].write_bytes(data[:pie + 25] + bytes(4) + data[-8:])
+            for k in [*range(pie + 9, pie + 29), *rng.sample(range(inicio, pie), 150)]:
+                bad = bytearray(data)
+                bad[k] ^= 1 << rng.randrange(8)
+                paths.append(Path(d) / f"byte-{k}.mcap")
+                paths[-1].write_bytes(bytes(bad))
+            sana, sin_crc, *malas = self._run(paths)
+        self.assertEqual((sana["damaged"], sana["complete"]), (False, True))
+        self.assertEqual(sin_crc, sana)
+        for p, g in zip(paths[2:], malas, strict=True):
+            with self.subTest(p.name):
+                self.assertEqual(g, {**sana, "damaged": True, "complete": False})
+
+    def test_ceros_desde_medio_encabezado(self):
+        """Parecía un bloque vacío y sano. Con el índice es un error; sin él, se lee hasta ahí, como en Python."""
+        import contextlib
+        import io
+
+        from agmen import _mcap
+
+        data = bytearray(MCAP_VECTOR.read_bytes())
+        with _mcap.Reader(bytes(data)) as r:
+            segundo = sorted(c.start for c in r.chunks)[1]
+        data[segundo + 25:segundo + 120] = bytes(95)
+        with tempfile.TemporaryDirectory() as d:
+            con, sin = Path(d) / "con.mcap", Path(d) / "sin.mcap"
+            con.write_bytes(data)
+            sin.write_bytes(data[:-10])
+            got = self._run([con, sin])
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                exp = self._python(sin)
+        self.assertIn("tiene una parte dañada", err.getvalue())
+        self.assertRegex(got[0]["error"], r"con\.mcap tiene una parte dañada desde \d+\.\d s: .*sus datos no miden lo que mide el registro\. "
+                                          r"Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar con\.mcap$")
+        self.assertTrue(exp["truncated"])
+        self.assertEqual((got[1]["msgs"], got[1]["truncated"], got[1]["complete"]), (exp["msgs"], True, False))
+
+    def test_campos_de_mas_y_huecos_como_python(self):
+        """Un bloque con campos nuevos al final (MCAP lo permite) se lee sin aviso; y con un hueco de ceros de 512 bytes, un bit
+        cambiado o el final cortado, lee lo mismo que Python y dice igual si hay una parte dañada. Nunca faltan mensajes callados."""
+        import contextlib
+        import io
+
+        from agmen import _mcap
+
+        rng = random.Random(8)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "v.mcap"
+            with _mcap.Writer(str(p), profile="agmen", chunk_size=1500) as w:
+                c = w.add_channel("/x", "agmen", w.add_schema("X", "agmen", b"agmen/1 X{f32 x}"))
+                for i in range(80):
+                    w.add_message(c, i + 1, i + 1, i, rng.randbytes(120))
+            data = p.read_bytes()
+            fin = struct.unpack_from("<Q", data, len(data) - 28)[0]
+            with _mcap.Reader(data) as r:
+                bloques = [(c.start, c.length) for c in r.chunks]
+            inicio, largo = bloques[3]
+            mas = b"\x05\0\0\0campo"
+            casos = [data[:inicio + 1] + struct.pack("<Q", largo - 9 + len(mas)) + data[inicio + 9:inicio + largo] + mas + data[inicio + largo:fin],
+                     data[:fin], data[:bloques[-1][0] + 100], data[:bloques[-1][0]] + bytes(3000)]
+            sanos = len(casos)
+            # Dañadas al final, sin ningún bloque bueno después: el largo del último bloque, el de su índice (y el del resumen, para
+            # que no se use), y ceros con algo detrás
+            ultimo, mide = bloques[-1]
+            for b, donde in ((data[:ultimo + mide], ultimo + 5), (data[:-10] + bytes([data[-10] ^ 1]) + data[-9:], ultimo + mide + 5)):
+                casos.append(b[:donde] + b"\1" + b[donde + 1:])
+            casos.append(data[:ultimo] + bytes(100) + b"x" * 50)
+            rotos = len(casos)
+            for k, donde in enumerate([*range(60, fin - 512, 97), *range(inicio, inicio + 60), *(rng.randrange(60, fin) for _ in range(150))]):
+                bad = bytearray(data)
+                if donde < fin - 512 and k < fin // 97 + 40:
+                    bad[donde:donde + 512] = bytes(512)
+                else:
+                    bad[donde] ^= 1 << rng.randrange(8)
+                casos += [bytes(bad), bytes(bad[:rng.choice((fin, bloques[-1][0] + 100))])]
+            paths = [Path(d) / f"{k}.mcap" for k in range(len(casos))]
+            for x, b in zip(paths, casos, strict=True):
+                x.write_bytes(b)
+            exp = []
+            for x in paths:
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        exp.append(self._python(x))
+                except _mcap.McapError as e:
+                    exp.append({"error": str(e)})
+            got = self._run(paths)
+        self.assertEqual([(len(g["msgs"]), g["broken"]) for g in got[:2]], [(80, False)] * 2)
+        self.assertEqual([g["broken"] for g in got[:sanos]], [False] * sanos)
+        self.assertEqual([g["broken"] for g in got[sanos:rotos]], [True] * 3)
+        vistos = set()
+        for k, (g, e) in enumerate(zip(got, exp, strict=True)):
+            with self.subTest(k):
+                self.assertEqual("error" in g, "error" in e, (g.get("error"), e.get("error")))
+                if "error" not in g:
+                    self.assertEqual((len(g["msgs"]), g["truncated"], g["broken"]), (len(e["msgs"]), e["truncated"], e["broken"]))
+                    # sin orden: las horas del encabezado de un bloque no llevan CRC, y con ellas se ordenan los bloques
+                    self.assertEqual(sorted(g["msgs"]), sorted(e["msgs"]))
+                    vistos.add((g["complete"], g["broken"]))
+                    if k >= sanos and g["complete"]:
+                        self.assertEqual(len(g["msgs"]), 80)
+        self.assertEqual(vistos, {(True, False), (False, False), (False, True)})
+
     def test_danado_solo_da_mcaperror(self):
         import random
 
@@ -518,8 +631,29 @@ class TestMcapJs(unittest.TestCase):
             c = w.add_channel("/imu", "agmen", w.add_schema("ImuSample", "agmen", wire.ImuSample.SCHEMA_TEXT.encode()))
             w.add_message(c, 1, 1, 0, wire.encode(wire.ImuSample((1, 2, 3), (4, 5, 6)), 0, topic="/imu"))
             w.close()
-            got = self._run([p])[0]
-        self.assertIn("agmen web", got["error"])
+            data = p.read_bytes()
+            sin_indice = Path(d) / "s.mcap"          # no es "se cortó": falta quien la descomprima
+            sin_indice.write_bytes(data[:-10])
+            got = self._run([p, sin_indice])
+        for g in got:
+            self.assertIn("agmen web", g["error"])
+
+    def test_un_chunk_que_el_panel_no_pudo_dar(self):
+        """zstd: lo descomprime el panel. Un daño se dice tal cual; que falte zstandard no es un daño."""
+        script = r"""
+            const M = require(process.argv[1]);
+            (async () => {
+              const out = [];
+              for (const body of [{ error: "tiene una parte dañada", damaged: true }, { error: "falta zstandard", damaged: false }]) {
+                globalThis.fetch = async () => ({ status: 400, json: async () => body });
+                try { await M.urlSource("/r", 1, "r", "/c").decompress({ start: 3 }); } catch (e) { out.push([e.constructor.name, e.message]); }
+              }
+              process.stdout.write(JSON.stringify(out));
+            })();"""
+        r = subprocess.run(["node", "-e", script, str(MCAP_JS)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [["McapError", "tiene una parte dañada"],
+                                                ["CannotDecompress", "el panel no pudo descomprimir la grabación: falta zstandard"]])
 
 
 # Corre los pasos de marcos_consulta.json (su formato está en generar_marcos.py) y devuelve lo que contestó cada uno. No
