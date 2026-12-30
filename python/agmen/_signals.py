@@ -12,6 +12,7 @@ from __future__ import annotations
 import _thread
 import os
 import signal
+import sys
 import threading
 import time
 
@@ -106,6 +107,8 @@ class SpinSignals:
                 old = signal.signal(sig, self._on_signal)
             except (ValueError, OSError):
                 continue
+            if old is _relay:
+                old = signal.default_int_handler
             left = getattr(old, "__self__", None)
             if isinstance(left, SpinSignals) and not left._spinning:
                 old = left._old[sig]        # se quedó de un spin() anterior: el de verdad es el que guardó
@@ -288,3 +291,72 @@ def _die(signum: int) -> None:
         ctypes.WinDLL("kernel32").ExitProcess(ctypes.c_uint(0xC000013A))   # Ctrl+C, Ctrl+Break (raise() daría 3)
     signal.signal(signum, signal.SIG_DFL)
     signal.raise_signal(signum)
+
+
+# --- un Ctrl+C que Python se traga ---
+# Si Ctrl+C cae dentro de un __del__ o de la función de un weakref (los de importlib, al cargar un módulo, p. ej.),
+# KeyboardInterrupt no puede salir de ahí: Python imprime "Exception ignored in..." y sigue, y el nodo se queda girando.
+# Aquí se vuelve a mandar en cuanto el hilo principal sale. Cuenta como la misma señal, no como la segunda: si mientras
+# llega otra de verdad, esa la entrega y ya no se manda; y si empezó un spin(), para él es la primera.
+_lost = False       # hay uno perdido, y un hilo que lo va a mandar
+
+
+def _relay(signum, frame) -> None:
+    """Toma el lugar de default_int_handler desde que se perdió uno hasta que se entrega."""
+    global _lost
+    if _in_hook(frame):
+        return              # KeyboardInterrupt se perdería otra vez: lo manda el hilo cuando el gancho termine
+    _lost = False
+    if signal.getsignal(signum) is _relay:
+        signal.signal(signum, signal.default_int_handler)
+    raise KeyboardInterrupt
+
+
+def _in_hook(frame) -> bool:
+    while frame is not None:
+        if frame.f_code is _on_unraisable.__code__:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _send_again(main: int) -> None:
+    global _lost
+    while True:
+        time.sleep(0.01)
+        if not _lost:
+            return                  # ya lo entregó otro Ctrl+C de verdad
+        _lost = False               # antes de mirar: si el gancho empieza justo después, arranca otro hilo
+        if not _in_hook(sys._current_frames().get(main)):
+            break
+        _lost = True
+    if hasattr(signal, "pthread_kill"):
+        signal.pthread_kill(main, signal.SIGINT)    # al hilo principal: despierta su sleep() o su lectura
+    else:
+        signal.raise_signal(signal.SIGINT)          # Windows: ahí Python lo despierta con un evento
+
+
+def _on_unraisable(u, /, _previous=sys.unraisablehook, _finalizing=sys.is_finalizing) -> None:
+    global _lost
+    ours = u.exc_type is KeyboardInterrupt
+    while True:
+        try:
+            # Si el programa (o agmen run) tiene su propio manejador, el KeyboardInterrupt es suyo: no se toca.
+            if (not ours or _finalizing() or _thread.get_ident() != threading.main_thread().ident
+                    or signal.getsignal(signal.SIGINT) not in (signal.default_int_handler, _relay)):
+                return _previous(u)
+            signal.signal(signal.SIGINT, _relay)
+            if not _lost:
+                _lost = True
+                _thread.start_new_thread(_send_again, (_thread.get_ident(),))
+            return None
+        except KeyboardInterrupt:       # llegó otro aquí dentro, y también se perdería
+            if signal.getsignal(signal.SIGINT) not in (signal.default_int_handler, _relay):
+                raise
+            ours = True
+        except (ValueError, RuntimeError):      # un subintérprete, o ya no se pueden crear hilos: que se vea
+            _lost = False
+            return _previous(u)
+
+
+sys.unraisablehook = _on_unraisable

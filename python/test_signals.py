@@ -998,6 +998,144 @@ class SegundaSenal:
         """), AGMEN_HUB="127.0.0.1:9", AGMEN_BACKEND=self.NUCLEO))
 
 
+class CtrlCTragado:
+    """Python se traga un KeyboardInterrupt que cae en un __del__ o en la función de un weakref: Agmen lo vuelve a
+    entregar, una sola vez."""
+
+    NUCLEO = ""
+
+    def corre_tragado(self, cuerpo: str, antes: str = "") -> subprocess.CompletedProcess:
+        return self.corre(textwrap.dedent(antes) + textwrap.dedent("""
+            import faulthandler, os, signal, sys, threading, time, weakref
+            faulthandler.dump_traceback_later(20, exit=True)
+            import agmen
+            from agmen import _signals
+            class Del:
+                def __del__(self):
+                    signal.raise_signal(signal.SIGINT)
+            class Vacio:
+                pass
+            def con_del():
+                Del()
+            def con_weakref():
+                x = Vacio()
+                w = weakref.ref(x, lambda _: signal.raise_signal(signal.SIGINT))
+                del x
+            def limpio(espera=0.2):
+                time.sleep(espera)      # no llega otra más
+                assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        """) + textwrap.dedent(cuerpo), AGMEN_HUB="127.0.0.1:9", AGMEN_BACKEND=self.NUCLEO)
+
+    def sin_ruido(self, r) -> None:
+        self.bien(r)
+        self.assertNotIn("Exception ignored", r.stderr)
+
+    def test_antes_de_spin(self):
+        """Lo que pasó en el CI de ARM64: cae al cargar, y el nodo se quedaba girando."""
+        for como in ("con_del", "con_weakref"):
+            with self.subTest(como=como):
+                self.sin_ruido(self.corre_tragado(f"""
+                    nodo = agmen.Node("prueba")
+                    {como}()
+                    nodo.spin()             # le llega ya girando: es la primera y cierra en orden
+                    fin = time.monotonic() + 0.3
+                    while time.monotonic() < fin:
+                        time.sleep(0.01)    # la orden de detener
+                    print("detenido")
+                """))
+
+    def test_durante_spin(self):
+        for como in ("con_del", "con_weakref"):
+            with self.subTest(como=como):
+                self.sin_ruido(self.corre_tragado(f"""
+                    nodo = agmen.Node("prueba")
+                    nodo.every(0.01, {como})
+                    nodo.spin()
+                    time.sleep(0.3)
+                """))
+
+    def test_despierta_al_hilo_principal(self):
+        """Aunque esté dormido, o en una lectura que no llega."""
+        lectura = "os.read(os.pipe()[0], 1)" if os.name == "posix" else "time.sleep(60)"
+        for espera in ("time.sleep(60)", "threading.Event().wait()", lectura):
+            with self.subTest(espera=espera):
+                self.sin_ruido(self.corre_tragado(f"""
+                    t = time.monotonic()
+                    try:
+                        con_del()
+                        {espera}
+                        raise SystemExit("no llegó")
+                    except KeyboardInterrupt:
+                        pass
+                    assert time.monotonic() - t < 5
+                    limpio()
+                """))
+
+    def test_varias_cuentan_como_una(self):
+        """Se pierden varias seguidas (hasta en la entrega): llega un solo KeyboardInterrupt, y la limpieza no se
+        corta. Y si llega una de verdad antes de volver a mandarla, tampoco hay dos."""
+        self.sin_ruido(self.corre_tragado("""
+            for i in range(50):
+                try:
+                    for _ in range(i % 4 + 1):
+                        con_del()
+                    if i % 5 == 0:
+                        signal.raise_signal(signal.SIGINT)
+                    time.sleep(60)
+                    raise SystemExit("no llegó")
+                except KeyboardInterrupt:
+                    limpio(0.03)
+        """))
+
+    def test_lo_demas_va_al_gancho_de_antes(self):
+        r = self.corre_tragado("""
+            class Falla:
+                def __del__(self):
+                    raise ValueError("de siempre")
+            Falla()
+            # en otro hilo no es un Ctrl+C
+            class Lanza:
+                def __del__(self):
+                    raise KeyboardInterrupt("de otro hilo")
+            t = threading.Thread(target=Lanza)
+            t.start()
+            t.join()
+            # con un manejador del programa, su KeyboardInterrupt es suyo
+            veces = []
+            def mio(s, f):
+                veces.append(1)
+                raise KeyboardInterrupt("del programa")
+            signal.signal(signal.SIGINT, mio)
+            con_del()
+            time.sleep(0.2)
+            assert veces == [1] and signal.getsignal(signal.SIGINT) is mio
+            # y si el programa cambia el gancho después, se respeta
+            vistos = []
+            sys.unraisablehook = lambda u: vistos.append(u.exc_type)
+            Falla()
+            assert vistos == [ValueError]
+        """, antes="""
+            import sys
+            anterior = sys.unraisablehook
+            def de_antes(u):
+                print("antes:", u.exc_value)
+                anterior(u)
+            sys.unraisablehook = de_antes
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for que in ("de siempre", "de otro hilo", "del programa"):
+            self.assertIn(f"antes: {que}", r.stdout)
+            self.assertIn(que, r.stderr)
+
+    def test_al_salir_no_estorba(self):
+        r = self.corre_tragado("""
+            import atexit
+            atexit.register(con_del)
+            sys.modules["queda"] = Del()        # este corre con el intérprete ya terminando
+        """)
+        self.assertIn(r.returncode, (0, 130, -signal.SIGINT), r.stderr)
+
+
 @unittest.skipUnless(importlib.util.find_spec("agmen._core"), "no está compilado agmen._core")
 class TestSegundaSenalNativo(SegundaSenal, Base):
     NUCLEO = "native"
@@ -1217,6 +1355,15 @@ class TestAgmenRun(Base):
             self.addCleanup(nodo.proc.stdout.close)
             self.addCleanup(lambda: self.hijos.mata(self.hijos.agrega(nodo.proc)))
             self.assertIsNotNone(nodo.proc.poll(), "el nodo quedó vivo después de cerrar")
+
+
+@unittest.skipUnless(importlib.util.find_spec("agmen._core"), "no está compilado agmen._core")
+class TestCtrlCTragadoNativo(CtrlCTragado, Base):
+    NUCLEO = "native"
+
+
+class TestCtrlCTragadoPuro(CtrlCTragado, Base):
+    NUCLEO = "pure"
 
 
 if __name__ == "__main__":
