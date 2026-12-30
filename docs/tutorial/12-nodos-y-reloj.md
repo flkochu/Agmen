@@ -41,7 +41,8 @@ node.spin();   // hasta Ctrl+C
   recibe al menos 32 mensajes y luego le toca al siguiente temporizador.
 - **`node.spin()`** corre todo hasta Ctrl+C (o hasta que `agmen run` lo
   detenga). Si una de tus funciones lanza una excepción, el nodo se detiene y
-  `spin()` la vuelve a lanzar: nunca falla en silencio.
+  `spin()` la vuelve a lanzar: nunca falla en silencio. Para detener los
+  motores al cerrar, mira el final de la sección 4.
 - Si llega un **paquete mal hecho** (basura, un anuncio inválido, un mensaje
   que no se puede decodificar), el nodo no se detiene: lo descarta, lo cuenta
   (`invalid` en `node.subscriptions()`) y avisa
@@ -123,6 +124,40 @@ funciones en **Python puro** no calculan al mismo tiempo. NumPy, PyTorch y
 `time.sleep` sí sueltan el GIL mientras trabajan. Si tienes un cálculo pesado
 en Python puro, ponlo en **otro nodo** (otro proceso): ahí sí corre en
 paralelo de verdad (capítulo 7).
+
+### Detener los motores al cerrar
+
+`spin()` regresa cuando presionas Ctrl+C. Lo que escribas después es lo último
+que hace tu nodo: ahí va la orden de detener. Si `pub` publica `MotorCommand`:
+
+```python
+try:
+    node.spin()
+finally:                                  # también si una función tuya falla
+    pub.publish(MotorCommand(left=0.0, right=0.0))
+```
+
+En C++ es igual: la orden va después de `node.spin()`, y también en un `catch`
+por si una función tuya falla.
+
+- **Un segundo Ctrl+C antes de 1 segundo no corta esa orden** (desde Agmen
+  0.15.0, en desarrollo). Presionarlo dos veces seguidas ya no deja los motores
+  andando.
+- **Pasado 1 segundo, otro Ctrl+C sí mata al nodo**, para que puedas cerrar uno
+  trabado. Por eso la orden debe ser corta: si tarda más de 1 segundo, ese
+  Ctrl+C la puede cortar.
+- **Si no se cierra con nada.** Pasa cuando el programa se queda trabado dentro de
+  una biblioteca, por ejemplo la de una cámara: en Python puro (`agmen --version`
+  lo dice), siempre; con el núcleo de C++, solo si se traba en lo que va después
+  de `spin()`. Con `agmen run` no tienes que hacer nada: si un nodo no cierra en unos
+  5 segundos, lo mata. Si lo corriste a mano, mátalo desde otra terminal con
+  `kill -9` y su número de proceso (lo da `pgrep -f mi_nodo.py`), o en Windows
+  desde el Administrador de tareas. El núcleo de C++ se explica en el
+  [capítulo 13](13-python-rapido-y-numpy.md).
+
+⚠ Un nodo que muere así ya no manda la orden de detener. Por eso el nodo que
+mueve los motores también debe frenar solo cuando dejan de llegarle comandos,
+como el `motor` del [capítulo 2](02-tu-primer-nodo.md).
 
 ## 5. El reloj de Agmen: simular más rápido, más lento o en pausa
 
@@ -549,7 +584,7 @@ Lo que conviene saber:
 - Después de un `fork`, los objetos heredados son del padre: en el hijo, crea
   los tuyos.
 - `every` para cada ritmo, `subscribe`/`on` para cada mensaje, `spin()` para
-  correrlo todo.
+  correrlo todo. La orden de detener los motores va después de `spin()`.
 - Varios hilos pueden usar el mismo `Publisher` o `Subscriber`. Cada mensaje
   lo recibe un solo hilo, y `close()` despierta a los que esperan.
 - Lo lento va en otro grupo (`node.group`): su propio hilo, y el control no

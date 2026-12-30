@@ -330,6 +330,12 @@ if(AGMEN_BUILD_TESTS)
     agmen_set_warnings(test_node)
     add_test(NAME node COMMAND test_node)
 
+    # Ctrl+C y SIGTERM: la segunda señal solo mata al nodo 1 s después de la primera (con procesos de verdad).
+    add_executable(test_senales tests/test_senales.cpp)
+    target_link_libraries(test_senales PRIVATE agmen::core)
+    agmen_set_warnings(test_senales)
+    add_test(NAME senales COMMAND test_senales)
+
     # Los objetos del núcleo desde varios hilos a la vez (PR "hilos"). Con -DAGMEN_TSAN=ON, ThreadSanitizer
     # dice además si hay carreras de datos.
     add_executable(test_hilos tests/test_hilos.cpp)

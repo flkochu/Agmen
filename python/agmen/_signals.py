@@ -9,10 +9,14 @@ Por eso un manejador de Agmen no toma ningún candado: solo deja dicho que hay q
 
 from __future__ import annotations
 
+import _thread
+import os
+import signal
 import threading
 import time
 
 SLICE_S = 0.1   # cada cuánto mira quien espera si llegó una señal
+GRACE_S = 1.0   # otra señal antes de esto, desde la primera, no mata al nodo
 
 
 class StopEvent(threading.Event):
@@ -45,3 +49,242 @@ class StopEvent(threading.Event):
                 if left <= 0:
                     break
         return self._asked
+
+
+class SpinSignals:
+    """Las señales mientras corre el spin() de un nodo en Python puro. Espejo de SignalScope (src/node.cpp).
+
+    La primera pide cerrar. Cualquier otra antes de GRACE_S desde la primera, la misma o distinta, se ignora: dos Ctrl+C
+    casi juntos (o systemd, que manda SIGTERM a todos mientras agmen run manda SIGINT) no deben saltarse la orden de
+    detener los motores. Desde GRACE_S después, la misma mata al proceso con una sola. La primera de otra distinta, con
+    spin() girando, solo pide cerrar: agmen run manda SIGTERM a los 3 s de SIGINT, y un nodo lento todavía puede cerrar.
+
+    Quien mata no puede ser el manejador: el de Python corre en el hilo principal entre dos instrucciones, y si ese hilo
+    está trabado en una llamada de C no corre. Por eso la primera señal arranca un hilo que duerme hasta cumplir el plazo
+    y se acaba. Al cumplirse, repone la acción por defecto con la signal() de C (la de Python solo se puede llamar desde
+    el hilo principal), y desde ahí mata el sistema.
+
+    La orden de detener suele ir después de spin(). Por eso, si a spin() lo terminó una señal hace menos de GRACE_S, los
+    manejadores se quedan puestos hasta que se cumple. Entonces el hilo repone los que eran la acción por defecto, y le
+    pide al hilo principal que reponga todos en la tabla de `signal` en cuanto pueda (Py_AddPendingCall). Si antes de eso
+    llega otra señal, el manejador se la entrega al que había.
+
+    Límites (los mismos de antes de esta regla; el núcleo de C++ no los tiene: su manejador no espera a Python):
+    - Si el nodo YA estaba trabado en C cuando llegó la primera señal, el manejador no corre y nada la atiende.
+    - Una extensión que no suelta el GIL detiene también al hilo del plazo.
+    - Python no dice a qué hora llegó una señal, solo cuándo la atiende. Si la segunda llega antes del plazo a mitad de
+      una llamada de C que no despierta con señales, y esa llamada acaba después, no se distingue de una que llegó
+      después: con SIGINT se entrega (KeyboardInterrupt); con las demás se ignora, porque de las que llegan después ya
+      se encarga el sistema. En Windows, time.sleep() es una de esas llamadas con Ctrl+Break, aunque no con Ctrl+C."""
+
+    def __init__(self, stop: StopEvent) -> None:
+        self._stop = stop
+        self._old: dict = {}                # señal → el manejador de antes de spin()
+        self._first: float | None = None    # cuándo llegó la primera (reloj monotónico)
+        self._seen: set[int] = set()        # las que ya llegaron con spin() girando
+        self._spinning = False
+        self._expired = False               # se cumplió el plazo
+        self._settled = False               # y el hilo principal ya repuso todo
+        # Sin plazo: la primera señal repone la acción por defecto y la segunda mata, como antes de esta regla. Para un
+        # hijo de fork() (no es el nodo, y el hilo del plazo no existe en él), o si el plazo no se puede medir.
+        self._at_once = False
+
+    def install(self) -> None:
+        """Al empezar spin(). Fuera del hilo principal no hace nada: ahí Python no deja poner manejadores."""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        if not _load_c():
+            self._at_once = True
+            _warn_no_grace("este Python no trae ctypes")
+        self._spinning = True
+        _active.append(self)
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                old = signal.signal(sig, self._on_signal)
+            except (ValueError, OSError):
+                continue
+            left = getattr(old, "__self__", None)
+            if isinstance(left, SpinSignals) and not left._spinning:
+                old = left._old[sig]        # se quedó de un spin() anterior: el de verdad es el que guardó
+            self._old[sig] = old
+
+    def restore(self) -> None:
+        """Al terminar spin()."""
+        if not self._spinning:
+            return
+        self._spinning = False              # antes de mirar _expired: el hilo del plazo los toca al revés
+        grace = (self._first is not None and not self._expired and not self._at_once
+                 and time.monotonic() - self._first < GRACE_S)
+        inner = any(isinstance(getattr(old, "__self__", None), SpinSignals) for old in self._old.values())
+        if not grace or inner:              # inner: hay otro spin() por fuera, y las que sigan son para él
+            self._put_back()
+
+    def _put_back(self) -> None:
+        """Repone los manejadores de antes, en el hilo principal. Los que el programa cambió se respetan."""
+        failed: BaseException | None = None
+        for sig, old in reversed(self._old.items()):
+            for _ in range(2):              # signal.signal() atiende antes las pendientes, y eso puede lanzar
+                current = signal.getsignal(sig)
+                if current != self._on_signal and not (self._at_once and current == signal.SIG_DFL):
+                    break
+                try:
+                    signal.signal(sig, old)
+                    break
+                except BaseException as e:  # noqa: BLE001 — KeyboardInterrupt, p. ej.: se lanza con todo repuesto
+                    failed = failed or e
+        self._settled = True
+        if self in _active:
+            _active.remove(self)
+        if failed is not None:
+            raise failed
+
+    def _on_signal(self, signum, frame) -> None:
+        now = time.monotonic()
+        if self._spinning:
+            self._stop.ask()                # nunca set(): aquí podría colgar el nodo (ver arriba)
+            again = signum in self._seen
+            self._seen.add(signum)          # antes de mirar _expired: el hilo del plazo los toca al revés
+            if self._first is None:
+                self._first = now
+                if not self._at_once:
+                    self._start_grace()
+            if self._at_once:
+                signal.signal(signum, signal.SIG_DFL)
+            elif self._expired and not again:
+                self._default(signum)       # otra distinta, ya cumplido el plazo: su repetición mata
+            # Repetida: si llegó aquí es que llegó antes del plazo (después la atiende el sistema).
+        elif self._first is not None and now - self._first >= GRACE_S:
+            old, ours = self._old[signum], signal.getsignal(signum) == self._on_signal
+            if callable(old):
+                # Si ya no está el nuestro, no se toca: lo repuso _put_back() antes de que esto corriera, o nos llamó un
+                # manejador que puso el programa. Pero la señal se entrega igual.
+                if ours:
+                    signal.signal(signum, old)
+                old(signum, frame)
+            elif ours and old == signal.SIG_DFL and self._settled:      # el programa volvió a poner el nuestro
+                _die(signum)
+            # Si no, llegó antes del plazo y el hilo principal apenas pudo atenderla: se ignora. Aquí `now` no es la hora
+            # en que llegó.
+
+    # --- el plazo ---
+    def _start_grace(self) -> None:
+        # _thread y no threading.Thread: su start() toma candados y espera a otro hilo, y un manejador no puede.
+        try:
+            _thread.start_new_thread(self._after_grace, ())
+        except (RuntimeError, MemoryError) as e:
+            self._at_once = True
+            _warn_no_grace(str(e))
+
+    def _after_grace(self) -> None:
+        while (left := self._first + GRACE_S - time.monotonic()) > 0:
+            time.sleep(left)
+        self._expired = True                # antes de mirar _spinning y _seen
+        for sig, old in list(self._old.items()):
+            if sig in self._seen if self._spinning else not callable(old):
+                self._default(sig)
+        _put_back_soon(self)
+
+    def _default(self, sig: int) -> None:
+        """Pone en el sistema, desde cualquier hilo, la acción por defecto (o SIG_IGN, si era lo de antes de spin()).
+        La tabla de `signal` sigue diciendo que está el nuestro: la corrige después el hilo principal."""
+        spinning, old = self._spinning, self._old.get(sig)
+        if signal.getsignal(sig) != self._on_signal:
+            return
+        before = _c.signal(sig, 1 if old == signal.SIG_IGN and not spinning else None)     # None = SIG_DFL
+        # ¿El programa puso el suyo, o terminó spin(), justo en medio? Se deja lo que había.
+        if signal.getsignal(sig) != self._on_signal or (spinning and not self._spinning and old != signal.SIG_DFL):
+            _c.signal(sig, before)
+            if hasattr(signal, "siginterrupt"):
+                signal.siginterrupt(sig, True)      # la signal() de C reinicia las lecturas; la de Python, no
+
+    def _in_child(self) -> None:
+        self._at_once = True
+        if not self._spinning:
+            self._put_back()
+        else:
+            for sig in self._seen:
+                if signal.getsignal(sig) == self._on_signal:
+                    signal.signal(sig, signal.SIG_DFL)
+
+
+_active: list[SpinSignals] = []         # los que tienen algún manejador puesto
+_to_put_back: list[SpinSignals] = []    # los que esperan al hilo principal
+_c = None                               # la biblioteca de C que usa Python (con su signal()), con ctypes
+_pending = None                         # la función para Py_AddPendingCall: vive siempre, C guarda su dirección
+_warned = False
+
+
+def _load_c() -> bool:
+    """Carga lo de ctypes, en el hilo principal: un manejador no puede importar."""
+    global _c, _pending
+    if _c is not None:
+        return True
+    try:
+        import ctypes
+
+        # PyDLL: sin soltar el GIL, para que nada cambie entre mirar el manejador y cambiarlo.
+        c = ctypes.PyDLL("ucrtbase") if os.name == "nt" else ctypes.PyDLL(None)
+        c.signal.argtypes, c.signal.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_void_p
+        kind = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+        api = ctypes.pythonapi
+        api.Py_AddPendingCall.argtypes = [kind, ctypes.c_void_p]
+        api.PyThreadState_SetAsyncExc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+    except (ImportError, OSError, AttributeError):
+        return False
+    _pending, _c = kind(_put_back_now), c
+    return True
+
+
+def _put_back_soon(s: SpinSignals) -> None:
+    """Le pide al hilo principal que reponga la tabla de `signal`: lo hace entre dos instrucciones, en cuanto pueda."""
+    import ctypes
+
+    _to_put_back.append(s)
+    for _ in range(100):
+        if ctypes.pythonapi.Py_AddPendingCall(_pending, None) == 0:
+            return
+        time.sleep(0.01)    # la cola de Python está llena
+
+
+def _put_back_now(_arg) -> int:
+    while _to_put_back:
+        s = _to_put_back.pop()
+        try:
+            if not s._spinning:     # si sigue girando, lo hace restore()
+                s._put_back()
+        except BaseException as e:  # noqa: BLE001 — aquí ctypes se la tragaría: se lanza al volver
+            import ctypes
+
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(threading.get_ident(), type(e))
+    return 0
+
+
+def _after_fork() -> None:
+    _to_put_back.clear()
+    for s in reversed(_active[:]):
+        s._in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+def _warn_no_grace(why: str) -> None:
+    global _warned
+    if not _warned:
+        _warned = True      # con os.write: también se llama desde el manejador, y print() no se puede volver a entrar
+        os.write(2, f"[agmen] ⚠ no puedo medir el segundo entre dos Ctrl+C ({why}): el segundo mata al nodo aunque "
+                    "llegue en seguida, y puede cortar tu orden de detener los motores\n".encode())
+
+
+def _die(signum: int) -> None:
+    """La acción por defecto de la señal, con el mismo código de salida que da el sistema."""
+    if os.name == "nt" and signum != signal.SIGTERM:
+        import ctypes
+
+        ctypes.WinDLL("kernel32").ExitProcess(ctypes.c_uint(0xC000013A))   # Ctrl+C, Ctrl+Break (raise() daría 3)
+    signal.signal(signum, signal.SIG_DFL)
+    signal.raise_signal(signum)

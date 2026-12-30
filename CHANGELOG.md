@@ -249,6 +249,12 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   una vez por cada quien manda y topic, con qué topic llegó, de dónde y qué hacer.
 
 ### Cambiado
+- **Para matar un nodo trabado, el segundo Ctrl+C tiene que llegar al menos 1 segundo después
+  del primero.** Antes lo mataba en cualquier momento. Vale igual con SIGTERM y con Ctrl+Break, en
+  Python y C++. Si pones tu propio manejador de señales, se respeta. Ctrl+C sigue sin cerrar un
+  programa de Python trabado dentro de una biblioteca en dos casos: en Python puro (sin el núcleo
+  de C++), y en lo que corre después de `spin()`. `agmen run` lo mata solo, a los 5 segundos; a
+  mano, con `kill -9` o el Administrador de tareas.
 - **`agmen info --reparar` ya no modifica tu grabación: escribe una copia al lado.** Antes
   reemplazaba el archivo. Ahora la lee entera:
   - Si está bien y con su índice, lo dice y no crea nada: sirve también para revisarla.
@@ -349,6 +355,10 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   topic, y la reproducción se alarga lo mismo.
 
 ### Corregido
+- **Dos Ctrl+C seguidos ya no dejan los motores andando.** El segundo mataba al nodo antes de que
+  saliera la orden de detener que va después de `spin()`. Ahora, durante 1 segundo desde el
+  primero, ninguna otra señal de cierre la corta, aunque sea distinta (por ejemplo, Ctrl+C y luego
+  SIGTERM). En Python y C++. Con su sección en el capítulo 12 del tutorial.
 - **Una imagen de más de 4 MiB llega al panel.** Antes, un mensaje mayor que la cola de
   cada conexión (4 MiB) se descartaba y el panel solo lo contaba en "mensajes que no se
   mandaron", sin decir por qué. Ahora una imagen de 1080p (6.2 MB) llega, y lo que no cabe
