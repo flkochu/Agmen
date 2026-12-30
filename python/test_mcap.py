@@ -444,13 +444,16 @@ class TestReparar(unittest.TestCase):
     def test_registros_de_otra_herramienta(self):
         """MCAP los permite: no son un daño. No se copian, y se dice."""
         meta = _mcap._str("x") + _mcap._map({"a": "b"})
-        for nombre, registro in (("privado", _mcap._record(0x80, b"hola")),
+        privado = _mcap._record(0x80, b"hola")
+        dentro = _mcap._record(_mcap.OP_CHUNK, struct.pack("<QQQI", 0, 0, len(privado), 0) + _mcap._str("")
+                               + struct.pack("<Q", len(privado)) + privado)
+        for nombre, registro in (("privado", privado), ("privado, dentro de un bloque", dentro),
                                  ("con más campos", _mcap._record(_mcap.OP_METADATA, meta + b"mas"))):
             with self.subTest(nombre):
                 self.graba()
                 self.datos[self.fin - 13:self.fin - 13] = registro       # antes de DataEnd
                 del self.datos[self.fin + len(registro):]
-                self.extra = (TestReparar.extra[0] | ({} if nombre == "privado" else {"x": {"a": "b"}}), ["robot.toml"])
+                self.extra = (TestReparar.extra[0] | ({"x": {"a": "b"}} if nombre == "con más campos" else {}), ["robot.toml"])
                 code, dice = self.info()
                 self.assertEqual(code, 0, dice)
                 self.assertIn("trae datos de otra herramienta, que Agmen no copia (1 registro)", dice)
@@ -648,7 +651,14 @@ class TestReparar(unittest.TestCase):
         self.cortada(0)
         code, dice = self.info()
         self.assertEqual(code, 1)
-        self.assertIn("no pude leer ningún mensaje completo\n  No toqué la grabación", dice)
+        self.assertIn("no encontré ningún bloque de mensajes que se pueda leer", dice)
+        self.assertIn("\n  No toqué la grabación", dice)
+        self.intacta()
+        self.sueltos()                                         # sin bloques, y dañada desde el primer mensaje
+        self.datos[self.puestos[0] + 5] = 1
+        code, dice = self.info()
+        self.assertEqual(code, 1)
+        self.assertIn("si es de otra herramienta y no usa bloques, no busqué después de la parte dañada", dice)
         self.intacta()
 
     def test_si_se_interrumpe_queda_como_estaba(self):
@@ -672,6 +682,8 @@ class TestReparar(unittest.TestCase):
                  ("ctrl+c al ponerle su nombre", mock.patch.object(_mcap.os, "replace", side_effect=KeyboardInterrupt()), 130, "cancelado"),
                  ("en uso", mock.patch.object(_mcap.os, "replace", side_effect=PermissionError(errno.EACCES, "Permission denied")), 1,
                   f"no tengo permiso para escribir en {self.dir}, donde va la copia. Pasa la grabación"),
+                 ("archivo muy grande", falla(OSError(errno.EFBIG, "File too large"), 40), 1,
+                  f"el disco de {self.dir} no admite un archivo tan grande"),
                  ("otro error", mock.patch.object(_mcap.os, "replace", side_effect=OSError(errno.EIO, "I/O")), 1, "error del sistema")]
         for nombre, m, codigo, texto in mocks:
             for dano in (self.indice, lambda: self.bloque(12)):
@@ -686,7 +698,38 @@ class TestReparar(unittest.TestCase):
                     self.assertIn(texto, dice)
                     self.assertRegex(dice, "[Nn]o toqué ")
                     self.assertNotIn("✓", dice)
+                    self.assertNotIn("ya estaba lista", dice)
                     self.intacta()
+
+    def test_ctrl_c_con_la_copia_lista(self):
+        """Mientras mira si el archivo sigue creciendo: la copia ya está completa, y dice dónde."""
+        self.graba()
+        self.indice()
+        with mock.patch.object(record, "_still_recording", side_effect=KeyboardInterrupt()):
+            code, dice = self.info()
+        self.assertEqual(code, 130)
+        self.assertIn(f"cancelado (Ctrl+C); no toqué {self.path}. La copia ya estaba lista, en {self.reparada}", dice)
+        self.intacta("vuelta-reparada.mcap")
+        self.assertEqual(len(self.numeros(self.reparada)[0]), 252)
+
+    def test_el_reloj_volvio_a_empezar(self):
+        """Lo dañado está justo donde se reinició la simulación: la hora de después es menor que la de antes."""
+        with _mcap.Writer(self.path, chunk_size=3000) as w:
+            c = w.add_channel("/imu", "agmen", w.add_schema("X", "agmen", b"agmen/1 X{f32 x}"))
+            for i in range(300):
+                w.add_message(c, i % 150 * 10**7, i, i, bytes(270))
+                if i in (139, 149, 159):
+                    w.flush_chunk()
+        with _mcap.Reader(self.path) as r:
+            for info in r.chunks:
+                if any(m[0] == _mcap.OP_MESSAGE and 140 <= m[2] < 150 for m in r._chunk_records(info)):
+                    inicio = info.start
+                    break
+        self.datos = bytearray(read(self.path))
+        self.datos[inicio + 200] ^= 1
+        code, dice = self.info()
+        self.assertEqual(code, 1)
+        self.assertIn("sin leer: desde 1.4 s hasta 0.0 s (el reloj volvió a empezar) (", dice)
 
     def test_relee_lo_que_escribio(self):
         """Si la copia no trae lo mismo, no se queda."""
@@ -835,6 +878,7 @@ class TestReparar(unittest.TestCase):
                 self.assertEqual(code, 1, dice)
                 self.assertNotIn("✓", dice)
                 self.assertIn(f"sin leer: desde 0.4 s hasta el final ({record.size_text(faltan)})", dice)
+                self.assertIn("es un archivo sin bloques, de otra herramienta: no busqué después de la parte dañada", dice)
                 self.assertEqual("su índice dice que había 252 mensajes" in dice, con_final, dice)
                 self.intacta("vuelta-rescatada.mcap")
                 self.extra = ({}, [])
@@ -896,7 +940,10 @@ class TestReparar(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(f"⚠ tiene una parte dañada desde {self.bloques[12][2][0] / 100:.1f} s. Para rescatar" in dice, dice_algo, dice)
         self.graba()
-        self.assertNotIn("⚠", self.info(reparar=False)[1])
+        dice = self.info(reparar=False)[1]
+        self.assertNotIn("⚠", dice)
+        self.assertIn("no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: agmen info --reparar ", dice)
+        self.assertNotIn("no leí los datos", self.info()[1])       # con --reparar sí los leyó
 
     def test_huecos_de_512_bytes(self):
         """Un sector en ceros en cualquier lugar: si falta algún mensaje, se dice."""

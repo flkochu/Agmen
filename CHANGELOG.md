@@ -254,11 +254,13 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   - Si está bien y con su índice, lo dice y no crea nada: sirve también para revisarla.
   - Si se leyó todo lo que había, la copia es `vuelta1-reparada.mcap` y termina con código 0.
   - Si algo no se pudo leer, es `vuelta1-rescatada.mcap`, con lo que va antes y después. Dice de
-    qué hora a qué hora falta y termina con código 1.
+    qué hora a qué hora falta y termina con código 1. En un archivo sin bloques (los hay de otras
+    herramientas), después de un mensaje con el largo dañado ya no se busca nada, y lo dice.
   - Si el archivo se sigue grabando, lo dice y termina con código 1.
   - Nunca pisa otro archivo (`-2`, `-3`…). La copia ocupa más o menos lo mismo que la original:
     bórrala tú cuando compruebes la copia. Si tienes un script que usa `--reparar`, cambia el
     nombre del archivo que abre después.
+- **`agmen info` dice que solo leyó el índice, no los datos**, y qué correr para revisarlos completos.
 - **`Imagen.from_array()` ya no trunca el `timestamp`**: un decimal (`timestamp=1.5`) es
   error y dice que son nanosegundos enteros (`agmen.clock.now_ns()`). Antes se guardaba como
   `1`.

@@ -894,7 +894,9 @@ class Reader:
                     schemas[r[1].id] = r[1]
                 elif r[0] == OP_CHANNEL:
                     channels[r[1].id] = r[1]
-                elif r[0] == OP_MESSAGE:
+                elif r[0] != OP_MESSAGE:
+                    self.others += 1
+                else:
                     seen[r[1]] = seen.get(r[1], 0) + 1
                     times.append(r[3])
             self.schemas.update(schemas)           # hasta aquí, por si el bloque está dañado
@@ -1037,7 +1039,7 @@ class Reader:
         return raw
 
     def _chunk_records(self, info: ChunkInfo):
-        """(OP_SCHEMA, Schema) | (OP_CHANNEL, Channel) | (OP_MESSAGE, channel_id, seq, log, pub, datos)."""
+        """(OP_SCHEMA, Schema) | (OP_CHANNEL, Channel) | (OP_MESSAGE, channel_id, seq, log, pub, datos) | (otro opcode,)."""
         raw = self._chunk_data(info)
         pos = 0
         while pos < len(raw):
@@ -1056,6 +1058,8 @@ class Reader:
                 yield OP_SCHEMA, self._schema(_Cursor(raw, s, e))
             elif op == OP_CHANNEL:
                 yield OP_CHANNEL, self._channel(_Cursor(raw, s, e))
+            else:
+                yield (op,)                # de otra herramienta
             pos = e
 
     # --- los mensajes ---
@@ -1203,7 +1207,8 @@ def repair(path) -> dict:
     "missing": [(log_time antes, log_time después)] de cada hueco (None = no hay),
     "orphans": mensajes que no se sabe de qué topic son, "expected": cuántos dice el
     índice que había (None = no trae), "others": registros con datos que no se copian,
-    porque son de otra herramienta, "start": log_time del primero, "size": cuánto medía}."""
+    porque son de otra herramienta, "loose": si no usa bloques (entonces no se busca
+    después de una parte dañada), "start": log_time del primero, "size": cuánto medía}."""
     path = os.fspath(path)
     r = Reader(path, salvage=True)
     made = []
@@ -1221,7 +1226,7 @@ def repair(path) -> dict:
         whole = not r.gaps and not orphans and total >= (expected or 0)
         out = {"output": None, "messages": total, "whole": whole, "unread": sum(b - a for a, b in r.gaps), "missing": missing,
                "orphans": orphans, "expected": expected, "others": r.others, "start": min((m[1] for m in marks), default=0),
-               "size": len(r._b)}
+               "size": len(r._b), "loose": bool(r._loose)}
 
         def seen(chunks):
             return sorted((c.start, c.length, c.message_start_time, c.message_end_time) for c in chunks)
@@ -1229,7 +1234,8 @@ def repair(path) -> dict:
         if not (whole and r.complete and expected in (None, total) and not r.wrong_times and seen(r.chunks) == seen(r.indexed)):
             if not total:
                 raise McapError(f"hay {orphans} mensajes completos, pero lo que dice de qué topic son está en la parte dañada"
-                                if orphans else "no pude leer ningún mensaje completo")
+                                if orphans else "no encontré ningún bloque de mensajes que se pueda leer (si es de otra herramienta "
+                                "y no usa bloques, no busqué después de la parte dañada)" if r.gaps else "no trae ningún mensaje")
             with _create_new(path, "a-medias") as f:
                 made.append(f.name)
                 with contextlib.suppress(OSError):         # la verá quien ya veía la original; y se puede borrar

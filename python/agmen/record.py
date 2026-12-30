@@ -721,16 +721,20 @@ def _system_error(path: str, e: OSError) -> str:
     if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
         return ("no tengo permiso para leerla" if e.filename == path else
                 f"no tengo permiso para escribir en {folder}, donde va la copia. Pasa la grabación a una carpeta tuya y repítelo ahí")
+    if e.errno == errno.EFBIG:
+        return f"el disco de {folder} no admite un archivo tan grande (¿es FAT32? Ahí, hasta 4 GB). Pasa la grabación a otro disco y repítelo ahí"
     return f"error del sistema al leerla o al escribir la copia en {folder}: {e.strerror or e}"
 
 
 def _repair(path: str) -> tuple[int, str]:
     """agmen info --reparar: (código, qué archivo resumir). 0 = todo lo que había se lee."""
+    got = None
     try:
         got = _mcap.repair(path)
         out, growing = got["output"], bool(got["output"]) and _still_recording(path, got["size"])
     except KeyboardInterrupt:
-        print(f"\n[agmen] cancelado (Ctrl+C); no toqué {path}", file=sys.stderr)
+        ready = f". La copia ya estaba lista, en {got['output']}" if got and got["output"] else ""
+        print(f"\n[agmen] cancelado (Ctrl+C); no toqué {path}{ready}", file=sys.stderr)
         return 130, path
     except (_mcap.McapError, OSError) as e:
         why = _system_error(path, e) if isinstance(e, OSError) else e
@@ -748,13 +752,16 @@ def _repair(path: str) -> tuple[int, str]:
 
     def hole(a, b) -> str:
         return (f"desde {_mcap.when(a, got['start'])}" if a is not None else "desde el principio") + \
-               (f" hasta {_mcap.when(b, got['start'])}" if b is not None else " hasta el final")
+               (f" hasta {_mcap.when(b, got['start'])}" if b is not None else " hasta el final") + \
+               (" (el reloj volvió a empezar)" if None not in (a, b) and b < a else "")
 
     says = []
     if got["missing"]:
         more = f", y {len(got['missing']) - 5} partes más" if len(got["missing"]) > 5 else ""
         size = size_text(got["unread"]) if got["unread"] >= 1000 else f"{got['unread']} bytes"
         says.append(f"sin leer: {'; '.join(hole(*h) for h in got['missing'][:5])}{more} ({size})")
+        if got["loose"] and got["missing"][-1][1] is None:
+            says.append("es un archivo sin bloques, de otra herramienta: no busqué después de la parte dañada")
     if got["orphans"]:
         says.append(f"no copié {count(got['orphans'])} más: lo que dice de qué topic son está en la parte dañada")
     if got["messages"] < (got["expected"] or 0):
@@ -824,6 +831,9 @@ def cmd_info(args) -> int:
         print(f"  adjuntos: {', '.join(d['attachments'])}")
     if d["bad"]:
         print(f"  ⚠ tiene una parte dañada desde {d['bad']}. Para rescatar lo demás en otro archivo, sin tocar este: "
+              f"{shell_command('agmen', 'info', '--reparar', path)}")
+    elif d["complete"] and not args.reparar:
+        print(f"  no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: "
               f"{shell_command('agmen', 'info', '--reparar', path)}")
     if not d["complete"] and not d["summary_damaged"] and not d["damaged"]:        # lo dañado ya lo dijo el lector
         print(f"  ⚠ le falta el índice: se sigue grabando, o el grabador no cerró el archivo. Se lee igual; si ya no se está "

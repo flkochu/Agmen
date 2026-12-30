@@ -638,6 +638,23 @@ class TestMcapJs(unittest.TestCase):
         for g in got:
             self.assertIn("agmen web", g["error"])
 
+    def test_un_chunk_que_el_panel_no_pudo_dar(self):
+        """zstd: lo descomprime el panel. Un daño se dice tal cual; que falte zstandard no es un daño."""
+        script = r"""
+            const M = require(process.argv[1]);
+            (async () => {
+              const out = [];
+              for (const body of [{ error: "tiene una parte dañada", damaged: true }, { error: "falta zstandard", damaged: false }]) {
+                globalThis.fetch = async () => ({ status: 400, json: async () => body });
+                try { await M.urlSource("/r", 1, "r", "/c").decompress({ start: 3 }); } catch (e) { out.push([e.constructor.name, e.message]); }
+              }
+              process.stdout.write(JSON.stringify(out));
+            })();"""
+        r = subprocess.run(["node", "-e", script, str(MCAP_JS)], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [["McapError", "tiene una parte dañada"],
+                                                ["CannotDecompress", "el panel no pudo descomprimir la grabación: falta zstandard"]])
+
 
 # Corre los pasos de marcos_consulta.json (su formato está en generar_marcos.py) y devuelve lo que contestó cada uno. No
 # compara nada: eso lo hace Python, con las mismas tolerancias que test_frames_consulta.py.

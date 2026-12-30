@@ -1621,6 +1621,7 @@ class TestGrabaciones(unittest.TestCase):
         status, body, _ = self.get(f"/api/recording/chunk?start={c.start}")
         self.assertEqual(status, 400)
         error = json.loads(body)["error"]
+        self.assertIs(json.loads(body)["damaged"], True)
         self.assertIn(f"{self.path} tiene una parte dañada desde 0.0 s: ", error)
         self.assertIn("Para rescatar lo demás en otro archivo, sin tocar este: agmen info --reparar ", error)
 

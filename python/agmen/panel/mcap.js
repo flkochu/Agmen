@@ -175,9 +175,9 @@
         const r = await fetch(`${chunkUrl}?start=${chunk.start}`, { credentials: "same-origin" });
         if (r.status === 404) throw new McapError("el panel no pudo leer ese chunk: está dañado");
         if (r.status !== 200) {
-          let why = `HTTP ${r.status}`;
-          try { why = (await r.json()).error || why; } catch (e) { /* sin explicación: queda el número */ }
-          throw new CannotDecompress(`el panel no pudo descomprimir la grabación: ${why}`);
+          let why = `HTTP ${r.status}`, damaged = false;
+          try { const got = await r.json(); why = got.error || why; damaged = got.damaged; } catch (e) { /* sin explicación: queda el número */ }
+          throw damaged ? new McapError(why) : new CannotDecompress(`el panel no pudo descomprimir la grabación: ${why}`);
         }
         return new Uint8Array(await r.arrayBuffer());
       } : null,

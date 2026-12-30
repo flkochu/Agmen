@@ -856,7 +856,10 @@ class Panel:
                         start = int(parse_qs(urlsplit(self.path).query).get("start", [""])[0])
                         data = panel.recording_chunk(start)
                     except (ValueError, OSError) as e:
-                        self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+                        from .._mcap import McapError, MissingPackage
+
+                        damaged = isinstance(e, McapError) and not isinstance(e, MissingPackage)
+                        self._json({"error": str(e), "damaged": damaged}, HTTPStatus.BAD_REQUEST)
                         return
                     if data is None:
                         self._json({"error": "no hay un chunk en esa posición"}, HTTPStatus.NOT_FOUND)
