@@ -343,8 +343,9 @@ class TestAvisoDelModoEnPuro(unittest.TestCase):
         self.assertEqual(sistema.getvalue(), "[agmen] ⚠ AGMEN_CLOCK='simm' no existe (usa real, sim o replay): uso el reloj real "
                                              "(sys.stderr falló: RuntimeError('cerrada'))\n")
 
-    def test_ctrl_c_no_lo_pierde_ni_lo_repite(self):
-        """Un Ctrl+C donde Python lo atiende: al volver de una llamada y al entrar a una función."""
+    def test_ctrl_c_no_lo_pierde(self):
+        """Un Ctrl+C donde Python lo atiende: al volver de una llamada y al entrar a una función. (Adentro de print(), ya escrito el
+        renglón y sin anotarse, sí lo repite: es mejor que perderlo.)"""
         donde = {}
         for f in (clock.mode, clock._ensure_configured_locked, clock._tell):
             ins = list(dis.get_instructions(f))

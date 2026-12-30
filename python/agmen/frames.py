@@ -239,6 +239,7 @@ class Frames:
     def _setup(self, who: str) -> None:
         self._who = who
         self._closed = False
+        self._quiet = False                                    # close() ya empezó: no se dice ningún aviso más
         self._told: dict = {}
 
     @classmethod
@@ -259,11 +260,12 @@ class Frames:
             raise
 
     def _say_once(self, key, text: str) -> None:
-        """Dice un aviso, una vez por clave. Nunca con un candado tomado: sys.stderr puede ser de tu programa, y consultar."""
+        """Dice un aviso, una vez por clave; ninguno desde que empieza close(). Nunca con un candado tomado: sys.stderr puede
+        ser de tu programa, y consultar."""
         told, line = self._told, f"[{self._who}] {text}\n"
         written: list = []                                     # también es la marca de quién lo dice
         try:
-            if key in told:
+            if self._quiet or key in told:
                 return
             if len(told) >= 256:                               # claves que cambian sin fin no llenan la memoria
                 told.clear()
@@ -452,9 +454,11 @@ class Frames:
 
     # --- cerrar ---
     def close(self) -> None:
-        """Deja de escuchar y termina su hilo. Lo llama node.close()."""
+        """Deja de escuchar y termina su hilo. Lo llama node.close(). Los avisos que faltaban ya no se dicen, y si la consola
+        está atorada con uno, no la espera más de 3 s."""
         if self._closed:
             return
+        self._quiet = True
         for o in self._ons:                                    # los que esperaban ya no se entregan
             for held in o.waiting.drain():
                 o.dropped[self._result(o, held).reason or held.reason] += 1
@@ -463,7 +467,6 @@ class Frames:
         self._poke()
         if self._thread is not threading.current_thread():
             self._thread.join(3.0)
-        self._buffer.notices.send()                            # si un Ctrl+C no dejó decir alguno
         for w in self._wakers.values():
             w.publisher.close()
         self._bell.close()
@@ -693,8 +696,7 @@ class _RecordedFrames(Frames):
         raise RuntimeError("Frames.from_recording no espera mensajes: recorre rec.messages(topic) y usa lookup(at=...)")
 
     def close(self) -> None:
-        self._closed = True
-        self._notices.send()
+        self._quiet = self._closed = True
 
     @staticmethod
     def _now() -> int | None:

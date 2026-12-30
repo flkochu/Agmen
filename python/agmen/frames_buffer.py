@@ -562,7 +562,8 @@ class _Tf:
 class Notices:
     """Avisos que esperan. Mientras se cambia algo, o con un candado tomado, solo se juntan (add); se dicen después (send):
     quien los recibe puede ser de otro (un sys.stderr propio, una consola gráfica), y consultar otra vez desde ahí, o esperar a
-    otro hilo que consulta. Los que un Ctrl+C no dejó decir siguen aquí, y los dice el send() que sigue."""
+    otro hilo que consulta. Una consola lenta sí frena a quien los dice. Los que un Ctrl+C no dejó decir siguen aquí, y los dice
+    el send() que sigue; si cae justo entre que uno sale y se anota, ese se repite (mejor que perderlo)."""
 
     def __init__(self, say) -> None:
         self._say = say                                  # (clave, texto)

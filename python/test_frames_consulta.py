@@ -1583,9 +1583,65 @@ class TestQuienRecibeLosAvisos(EnVivo):
         avisos.send()
         self.assertEqual(pasaron, [0, 1, 2])
 
-    def test_ctrl_c_no_pierde_ni_repite(self):
-        """Un Ctrl+C en cualquier paso: el aviso sale entonces, o en lo que sigue, y una sola vez. (Python lo atiende al volver de una
-        llamada, al entrar a una función y en cada vuelta de un ciclo.)"""
+    def en_cola(self, write):
+        """Un nodo que acaba de recibir en /tf tres poses que no sirven, con una consola que hace `write` con cada aviso."""
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=LATEST).reason == "NO_DATA"))
+        tf = self.abrir(agmen.Publisher(msgs.FrameTransforms, "/tf"))
+        self.assertTrue(esperar(lambda: tf.subscribers))
+        dichos, faltaban, empezo = [], [], threading.Event()
+
+        def escribe(texto):
+            if "no sirve" in texto:
+                dichos.append(texto)
+                faltaban.append(len(frames._buffer.notices._due))
+                empezo.set()
+                write(frames)
+            return len(texto)
+        err = contextlib.redirect_stderr(mock.Mock(write=escribe))
+        err.__enter__()
+        self.addCleanup(lambda: err.__exit__(None, None, None))
+        t = clock.now_ns()
+        tf.publish(msgs.FrameTransforms([msgs.FrameTransform(t, "odom", n, rotation=msgs.Quaternion(w=0.0)) for n in "abc"]), t_data=t)
+        self.assertTrue(empezo.wait(5))
+        self.assertEqual(faltaban, [2])
+        return node, frames, dichos
+
+    def test_cerrar_con_la_consola_tapada(self):
+        """Un tubo lleno que nadie lee: close() no espera más de 3 s, y lo que faltaba decir se tira."""
+        for cual in ("frames", "node"):
+            with self.subTest(cual):
+                destapa = threading.Event()
+                self.addCleanup(destapa.set)
+                node, frames, dichos = self.en_cola(lambda _: destapa.wait(60))
+                cierra, t0 = threading.Thread(target=(frames if cual == "frames" else node).close, daemon=True), time.monotonic()
+                cierra.start()
+                cierra.join(20)
+                self.assertFalse(cierra.is_alive(), "close() espera a la consola")
+                self.assertLess(time.monotonic() - t0, 4.5)
+                destapa.set()
+                frames._thread.join(5)
+                self.assertFalse(frames._thread.is_alive())
+                self.assertEqual(len(dichos), 1, dichos)
+
+    def test_cerrar_con_una_consola_lenta(self):
+        """El aviso que ya se estaba diciendo termina; los demás no empiezan."""
+        _, frames, dichos = self.en_cola(lambda _: time.sleep(0.4))
+        frames.close()
+        self.assertFalse(frames._thread.is_alive())
+        self.assertEqual(len(dichos), 1, dichos)
+
+    def test_cerrar_desde_el_aviso(self):
+        _, frames, dichos = self.en_cola(lambda f: f.close())
+        frames._thread.join(5)
+        self.assertFalse(frames._thread.is_alive())
+        self.assertEqual(len(dichos), 1, dichos)
+
+    def test_ctrl_c_no_pierde_avisos(self):
+        """Un Ctrl+C en cualquier paso de estas funciones: el aviso sale entonces, o en lo que sigue. (Python lo atiende al volver de
+        una llamada, al entrar a una función y en cada vuelta de un ciclo.) Aquí ninguno sale dos veces, pero uno que caiga adentro de
+        print(), ya escrito el renglón y sin anotarse, sí lo repite: es mejor que perderlo."""
         dichos, pasos, donde = [], 0, {}
         for f_ in (fb.Notices.send, fb.Notices.add, fb.Buffer._plan_named, Frames._say_once):
             ins = list(dis.get_instructions(f_))
@@ -1637,7 +1693,7 @@ class TestQuienRecibeLosAvisos(EnVivo):
                 antes_ = f.dicho
                 usar(f, b)
                 with contextlib.redirect_stderr(f.consola):
-                    b.notices.send()                                 # como al cerrar
+                    b.notices.send()                                 # el que sigue
                 dichos.append(sorted(antes_ + f.dicho))
 
         while interrumpe(pasos + 1):

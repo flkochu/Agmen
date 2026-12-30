@@ -378,10 +378,11 @@ struct Live {
         opened_tf = what;
     }
 
+    /// Desde que empieza close() no se dice ninguno más: los que faltaban se tiran.
     void say_once(const std::string& key, const std::string& what) {
         {
             std::lock_guard lock(told_mu);
-            if (!told.first(key)) return;
+            if (closed || !told.first(key)) return;
         }
         log::write("[" + who + "] " + what);
     }

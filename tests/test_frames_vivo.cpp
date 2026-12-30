@@ -900,6 +900,42 @@ m::FrameTransform in_tf(const std::string& child, const std::string& parent, m::
     return x;
 }
 
+/// Un mensaje deja tres avisos en cola, y quien recibe el primero cierra: los otros dos ya no salen.
+void test_no_notices_after_close() {
+    FakeHub h;
+    agmen::Node node("prueba");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::FrameTransforms> tf("/tf");
+    std::atomic<int> said{0};
+    std::atomic<bool> closed{false};
+    agmen::log::set_sink([&](std::string_view line) {
+        if (line.find("no sirve") == std::string_view::npos) return;
+        ++said;
+        frames.close();
+        closed = true;
+    });
+    m::FrameTransforms msg;
+    for (const char* name : {"a", "b", "c"}) {
+        msg.transforms.push_back(in_tf(name, "odom", {}, agmen::clock::now_ns()));
+        msg.transforms.back().rotation = {0.0, 0.0, 0.0, 0.0};
+    }
+    CHECK(until([&] { return closed.load(); }, [&] {
+        if (!closed) {
+            (void)tree.publish(robot());
+            try {
+                (void)frames.lookup({.source = "a", .target = "odom", .at = LATEST});
+            } catch (const std::logic_error&) {   // se acaba de cerrar
+            }
+            (void)tf.publish(msg, agmen::clock::now_ns());
+        }
+    }));
+    frames.close();
+    std::this_thread::sleep_for(300ms);
+    CHECK(said == 1);
+    agmen::log::set_sink({});
+}
+
 /// Lo típico: una cámara en el robot, que avanza, y un detector a 10 Hz que tarda 60 ms en encontrar una etiqueta que no se mueve.
 /// A la mitad se reinicia. La etiqueta siempre sale donde está.
 void test_a_tag_detector() {
@@ -1161,6 +1197,7 @@ int main(int argc, char** argv) {
     test_what_is_dropped();
     test_who_reads_the_notices();
     test_who_reads_the_notice_of_tf();
+    test_no_notices_after_close();
     test_wakes_soon();
     test_destroyed_later_in_another_thread();
     test_a_tree_that_never_stops_changing();
