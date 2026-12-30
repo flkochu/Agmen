@@ -675,7 +675,8 @@ def describe(path: str) -> dict:
     with _mcap.Reader(path) as r:
         counts: dict[int, int] = {}
         t0 = t1 = None
-        if r.complete and r.statistics:
+        only_index = bool(r.complete and r.statistics)
+        if only_index:
             counts = dict(r.statistics["channel_message_counts"])
             if r.statistics["message_count"]:
                 t0, t1 = r.statistics["message_start_time"], r.statistics["message_end_time"]
@@ -693,7 +694,7 @@ def describe(path: str) -> dict:
             topics.append({"topic": c.topic, "type": s.name if s else "?", "messages": counts.get(c.id, 0),
                            "encoding": c.message_encoding, "schema": s.data.decode(errors="replace") if s else ""})
         return {"path": path, "size": os.path.getsize(path), "profile": r.profile, "library": r.library,
-                "complete": r.complete, "truncated": r.truncated, "damaged": r.damaged,
+                "complete": r.complete, "only_index": only_index, "truncated": r.truncated, "damaged": r.damaged,
                 "summary_damaged": r.summary_damaged, "start": t0, "end": t1,
                 "seconds": (t1 - t0) / 1e9 if t0 is not None else 0.0, "topics": topics,
                 "recording": meta.get("agmen.grabacion", {}), "lost": meta.get("agmen.perdidos", {}),
@@ -832,7 +833,7 @@ def cmd_info(args) -> int:
     if d["bad"]:
         print(f"  ⚠ tiene una parte dañada desde {d['bad']}. Para rescatar lo demás en otro archivo, sin tocar este: "
               f"{shell_command('agmen', 'info', '--reparar', path)}")
-    elif d["complete"] and not args.reparar:
+    elif d["only_index"] and not args.reparar:
         print(f"  no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: "
               f"{shell_command('agmen', 'info', '--reparar', path)}")
     if not d["complete"] and not d["summary_damaged"] and not d["damaged"]:        # lo dañado ya lo dijo el lector

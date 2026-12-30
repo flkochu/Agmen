@@ -1130,8 +1130,25 @@ def cmd_mux(args) -> int:
     return mux_main(args)
 
 
+class _Parser(argparse.ArgumentParser):
+    """Los topics (o archivos) pueden ir después de una opción: agmen export vuelta1.mcap --parquet datos/ /imu.
+
+    argparse los rechaza ("unrecognized arguments") en Python 3.12.3, el de Ubuntu 24.04, y en otros; y en todos, si ya
+    había uno antes de la opción. (parse_intermixed_args no acepta subcomandos.)"""
+
+    def parse_known_args(self, args=None, namespace=None):
+        namespace, extra = super().parse_known_args(args, namespace)
+        for a in self._actions:
+            if not a.option_strings and a.nargs in ("*", "+"):
+                more = [x for x in extra if not x.startswith("-")]
+                if more:
+                    setattr(namespace, a.dest, [*(getattr(namespace, a.dest, None) or []), *more])
+                    extra = [x for x in extra if x.startswith("-")]      # una opción que no existe sigue siendo error
+        return namespace, extra
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="agmen", description="Agmen: el sistema nervioso para robótica, IA e IoT")
+    ap = _Parser(prog="agmen", description="Agmen: el sistema nervioso para robótica, IA e IoT")
     ap.add_argument("--version", action="version", version=_backend.describe())
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="comando")
 

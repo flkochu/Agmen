@@ -600,10 +600,7 @@ class Panel:
                 self._rec_reader = _mcap.Reader(self.recording_file)
             for info in self._rec_reader.chunks:
                 if info.start == start:
-                    try:
-                        return bytes(self._rec_reader._chunk_data(info))
-                    except _mcap.McapError as e:
-                        raise self._rec_reader._damaged_chunk(info, e) from None
+                    return bytes(self._rec_reader._chunk_data(info))       # si está dañado, mcap.js dice desde cuándo y qué hacer
         return None
 
     def clock_info(self) -> dict:

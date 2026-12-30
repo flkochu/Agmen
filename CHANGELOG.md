@@ -372,9 +372,13 @@ pasa del bloque 1 al bloque 3 (con los marcos): lo decidió el consejo (2 votos 
   las líneas de más de 4096 bytes, el último renglón de un `print` de varios renglones, y en Python
   lo que se imprime antes de importar `agmen` o en un nodo que no lo importa. En Windows, tampoco
   quedan protegidos los procesos que lance el nodo; y si un nodo que no importa `agmen` lanza con su
-  propio tubo un Python que sí, lo que ese imprima sin salto de línea sale más tarde. En Python,
+  propio tubo un Python que sí, lo que ese imprima sin salto de línea sale más tarde; si además espera
+  una respuesta por su entrada, puede no salir nunca. Qué hacer: `print("> ", end="", flush=True)`. En Python,
   un texto sin salto de línea al final (`print(x, end="")`) sale con el siguiente salto, con
   `flush=True` o al terminar; si el nodo muere de golpe (`os._exit`, una señal), se pierde.
+- **`agmen export vuelta1.mcap --parquet datos/ /imu` ya no da "unrecognized arguments"** en Python
+  3.12.3, el de Ubuntu 24.04. En `agmen export`, `play`, `record` y `gen`, los topics (o los archivos)
+  pueden ir antes o después de las opciones, en cualquier versión de Python.
 - **Una grabación con el índice del final dañado ya no contesta mal sin avisar.** Antes, un
   índice con un número cambiado podía saltarse bloques enteros, y faltaban mensajes o topics sin
   que nadie lo dijera. Ahora Agmen comprueba ese índice. Si está dañado, no lo usa: lee el archivo

@@ -944,6 +944,14 @@ class TestReparar(unittest.TestCase):
         self.assertNotIn("⚠", dice)
         self.assertIn("no leí los datos, solo el índice. Para revisarlos completos, sin tocar el archivo: agmen info --reparar ", dice)
         self.assertNotIn("no leí los datos", self.info()[1])       # con --reparar sí los leyó
+        registro = _mcap._record
+        with mock.patch.object(_mcap, "_record", lambda op, d: b"" if op == _mcap.OP_STATISTICS else registro(op, d)):
+            self.graba()                                           # con índice y sin estadísticas: hay que contarlos
+        dice = self.info(reparar=False)[1]
+        with _mcap.Reader(self.path) as r:
+            self.assertEqual((r.complete, r.statistics), (True, None))
+        self.assertIn("252", dice)
+        self.assertNotIn("no leí los datos", dice)
 
     def test_huecos_de_512_bytes(self):
         """Un sector en ceros en cualquier lugar: si falta algún mensaje, se dice."""

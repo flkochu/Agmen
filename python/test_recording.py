@@ -779,6 +779,19 @@ class TestComando(RecordingCase):
         self.assertIn(f"estado.parquet: {N} filas (Estado)", r.stdout)
         self.assertEqual(sorted(os.listdir(out)), ["imu.parquet", "robot"])
 
+    def test_los_topics_en_cualquier_lugar(self):
+        """Antes o después de las opciones, en cualquier versión de Python (argparse no siempre lo acepta)."""
+        for antes, despues in ((["/imu", "/robot/estado"], []), (["/imu"], ["/robot/estado"]), ([], ["/imu", "/robot/estado"])):
+            with self.subTest(antes=antes, despues=despues):
+                out = os.path.join(self.dir, f"fox{len(antes)}.mcap")
+                r = self.agmen("export", self.path, *antes, "--foxglove", out, *despues)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with _mcap.Reader(out) as m:
+                    self.assertEqual({c.topic for c in m.channels.values()}, {"/imu", "/robot/estado"})
+        r = self.agmen("export", self.path, "--no-existe", "--foxglove", "x.mcap", "/imu")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unrecognized arguments: --no-existe", r.stderr)
+
     def test_foxglove(self):
         out = os.path.join(self.dir, "fox.mcap")
         r = self.agmen("export", self.path, "--foxglove", out)
