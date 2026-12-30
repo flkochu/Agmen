@@ -88,14 +88,22 @@ public:
     /// El camino de `source` a `target`. FrameError: UNKNOWN_FRAME, NO_PATH, o NO_DATA si lo mueve una articulación
     /// sin quien diga dónde está.
     [[nodiscard]] Path path(std::string_view source, std::string_view target) const;
+    /// El camino, si ya se tiene lo que hay de cada uno hasta su raíz (ancestry).
+    [[nodiscard]] Path between(std::string_view source, std::string_view target, std::vector<const msgs::Frame*> ups,
+                               std::vector<const msgs::Frame*> downs) const;
+    [[nodiscard]] bool has(std::string_view name) const { return frames_.contains(name); }
     [[nodiscard]] const msgs::Frame& find(std::string_view name) const;
+    /// El marco, su padre, el padre de su padre... hasta la raíz. FrameError si no llega a una raíz.
+    [[nodiscard]] std::vector<const msgs::Frame*> ancestry(std::string_view name) const;
+    /// De qué topic sale la posición de un marco que se mueve. FrameError si nadie la dice.
+    [[nodiscard]] std::string topic_of(const msgs::Frame& frame) const;
+    /// El marco más parecido a ese nombre, en palabras; "" si ninguno se parece. `others`: más nombres donde buscar.
+    [[nodiscard]] std::string meant(std::string_view name, const std::vector<std::string>& others = {}) const;
+    [[nodiscard]] std::string names() const;
     [[nodiscard]] const Joint* joint(std::string_view name) const;
     [[nodiscard]] const msgs::FrameTree& message() const { return message_; }
 
 private:
-    [[nodiscard]] std::vector<const msgs::Frame*> ancestry(std::string_view name) const;
-    [[nodiscard]] std::string topic_of(const msgs::Frame& frame) const;
-
     msgs::FrameTree message_;
     std::map<std::string_view, const msgs::Frame*> frames_;
     std::map<std::string_view, Joint> joints_;

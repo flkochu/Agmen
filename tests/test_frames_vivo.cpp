@@ -851,6 +851,131 @@ void test_a_time_in_the_future() {
     }
 }
 
+m::FrameTransform in_tf(const std::string& child, const std::string& parent, m::Vector3 xyz, std::int64_t t) {
+    m::FrameTransform x;
+    x.child_frame_id = child, x.parent_frame_id = parent, x.timestamp = t, x.translation = xyz, x.rotation.w = 1.0;
+    return x;
+}
+
+/// Lo típico: una cámara en el robot, que avanza, y un detector a 10 Hz que tarda 60 ms en encontrar una etiqueta que no se mueve.
+/// A la mitad se reinicia. La etiqueta siempre sale donde está.
+void test_a_tag_detector() {
+    Logs logs;
+    FakeHub h;
+    agmen::Node node("lazo");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::Odometry> odom("/odom");
+    agmen::Publisher<Foto> laser("/laser");
+    const auto ask = [&](std::string_view source) { return frames.lookup({.source = source, .target = "odom", .at = LATEST}); };
+    CHECK(until([&] { return ask("laser").reason != "NO_TREE"; }, [&] { (void)tree.publish(robot()); }));
+    std::this_thread::sleep_for(300ms);
+    CHECK(!h.listened("/tf") && frames.topics().size() == 1);   // quien no lo pide, no lo escucha
+    const FrameResult lost = ask("tag");
+    CHECK(lost.reason == "NO_DATA" && lost.text.find("Acabo de empezar a escuchar /tf") != std::string::npos);
+    CHECK(until([&] { return h.listened("/tf"); }));
+    CHECK(until([&] { return ask("lasr").reason == "UNKNOWN_FRAME"; }));
+    CHECK(ask("lasr").text.find("ni llega por /tf. ¿Quisiste decir 'laser'?") != std::string::npos);
+
+    std::vector<std::pair<std::int64_t, double>> seen;   // lo que entrega frames.on: el láser, desde la etiqueta
+    frames.on<Foto>("/laser", [&](const auto& s, const FrameResult& r) { seen.emplace_back(s.envelope.t_data, r.transform->translation.x); },
+                    {.target = "tag"});
+    auto tf = std::make_unique<agmen::Publisher<m::FrameTransforms>>("/tf");
+    const std::int64_t t0 = agmen::clock::now_ns();
+    const auto where = [&](std::int64_t t) { return 0.8 * static_cast<double>(t - t0) / 1e9; };
+    std::vector<int> answered;
+    double worst = 0.0;
+    int sent = 0;
+    for (int k = 0; k < 300; ++k) {   // 6 s, a 50 Hz
+        const std::int64_t now = t0 + std::int64_t{k} * 20'000'000;
+        while (agmen::clock::now_ns() < now) (void)node.spin_for(1ms);
+        (void)odom.publish(odometry(where(now)), now);
+        if (k == 150) tf.reset();     // de 3.0 a 3.4 s está apagado
+        if (k == 170) {
+            tf = std::make_unique<agmen::Publisher<m::FrameTransforms>>("/tf");
+            CHECK(until([&] { return tf->subscribers() > 0; }));
+        }
+        if (tf && k % 5 == 3) {
+            const std::int64_t t = now - 60'000'000;
+            m::FrameTransforms msg;
+            msg.transforms = {in_tf("tag", "laser", {3.0 - where(t) - 0.5, 1.0, 0.0}, t)};
+            (void)tf->publish(msg, now);
+            (void)laser.publish(Foto{}, t);
+            ++sent;
+        }
+        if (const FrameResult r = ask("tag")) {
+            answered.push_back(k);
+            worst = std::max(worst, std::abs(r.transform->translation.x - 3.0));
+        }
+    }
+    (void)node.spin_for(300ms);
+    CHECK(!answered.empty() && answered.front() < 60 && answered.back() == 299);
+    for (int k = answered.front(); k < 300; ++k) {
+        CHECK(std::find(answered.begin(), answered.end(), k) != answered.end() || (k >= 150 && k < 260));
+    }
+    CHECK(worst < 0.01);
+    CHECK(static_cast<int>(seen.size()) > sent - 20);
+    for (const auto& [t, x] : seen) CHECK(std::abs(x - (where(t) + 0.5 - 3.0)) < 0.01);
+    CHECK(logs.count("Desde ahora escucho también /tf") == 1);
+
+    m::FrameTransforms many;
+    for (int i = 0; i < 14'000; ++i) many.transforms.push_back(in_tf("m" + std::to_string(i), "odom", {}, agmen::clock::now_ns()));
+    (void)tf->publish(many);
+    CHECK(until([&] { return logs.count("y el máximo es 1048576") == 1; }));
+    const auto all = frames.topics();
+    const auto it = std::find_if(all.begin(), all.end(), [](const auto& t) { return t.topic == "/tf"; });
+    CHECK(it != all.end() && it->frames == std::vector<std::string>{"tag"} && it->used > 0);
+}
+
+/// Un hilo cambia de padre a la etiqueta y trae marcos nuevos sin parar; otros consultan. Nunca sale lo de un padre con lo de otro.
+void test_tf_and_threads() {
+    Logs logs;
+    FakeHub h;
+    agmen::Node node("lazo");
+    Frames frames(node);
+    agmen::Publisher<m::FrameTree> tree("/frames");
+    agmen::Publisher<m::Odometry> odom("/odom");
+    agmen::Publisher<m::FrameTransforms> tf("/tf");
+    const auto ask = [&](const std::string& source) { return frames.lookup({.source = source, .target = "odom", .at = LATEST}); };
+    const std::int64_t t0 = agmen::clock::now_ns();
+    int k = 0;
+    const auto publish = [&] {
+        const std::int64_t t = t0 + std::int64_t{++k} * 1'000'000;
+        (void)odom.publish(odometry(10.0), t);
+        m::FrameTransforms msg;   // desde odom, tag está en 1; desde base (que está en 10), en 2: o 1, o 12
+        msg.transforms = {k / 7 % 2 == 0 ? in_tf("tag", "odom", {1.0, 0.0, 0.0}, t) : in_tf("tag", "base", {2.0, 0.0, 0.0}, t),
+                          in_tf("mano", "tag", {0.5, 0.0, 0.0}, t), in_tf("otro" + std::to_string(k % 50), "base", {}, t)};
+        (void)tf.publish(msg, t);
+    };
+    CHECK(until([&] { return static_cast<bool>(ask("mano")); }, [&] {
+        if (k % 20 == 0) (void)tree.publish(robot());
+        publish();
+    }));
+    std::atomic<bool> stop{false};
+    std::atomic<int> answers{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 2; ++i) {
+        readers.emplace_back([&, i] {
+            for (int n = 0; !stop; ++n) {
+                const FrameResult r = ask(i == 0 ? "mano" : n % 3 == 0 ? "otro" + std::to_string(n % 50) : "tag");
+                if (!r) continue;
+                const double x = r.transform->translation.x - (i == 0 ? 0.5 : 0.0);
+                CHECK(std::abs(x - 1.0) < 1e-9 || std::abs(x - 12.0) < 1e-9 || (i == 1 && std::abs(x - 10.0) < 1e-9));
+                ++answers;
+            }
+        });
+    }
+    const auto end = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < end) {
+        publish();
+        if (k % 200 == 0) (void)tree.publish(robot());
+        std::this_thread::sleep_for(500us);
+    }
+    stop = true;
+    for (auto& r : readers) r.join();
+    CHECK(answers > 100);
+}
+
 /// Un lazo de control: 13 marcos por la red a 1 kHz, y lookup en el hilo del lazo.
 void test_control_loop() {
     FakeHub h;
@@ -972,6 +1097,8 @@ int main(int argc, char** argv) {
     test_a_clock_that_is_not_known();
     test_when_a_clock_is_known();
     test_a_time_in_the_future();
+    test_a_tag_detector();
+    test_tf_and_threads();
     test_control_loop();
     test_threads();
     if (g_failures > 0) {

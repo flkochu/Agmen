@@ -83,6 +83,21 @@ def estado(valor):
     return msgs.JointState[n](position=[math.nan if x is None else x for x in valor], velocity=[0.0] * n, effort=[0.0] * n)
 
 
+def mensaje(p: dict, mas: int = 0):
+    """El mensaje de un paso "sample" de marcos_consulta.json."""
+    def numeros(valor):
+        return [math.nan if x is None else float(x) for x in valor]
+
+    if "tf" not in p:
+        return pose(numeros(p["pose"])) if "pose" in p else estado(numeros(p["position"])) if p["position"] else None
+    out = []
+    for hijo, padre, t, valor in p["tf"]:
+        x, t = numeros(valor), int(t)
+        out += [msgs.FrameTransform(t and t + mas, padre, hijo.replace("#", str(i)), msgs.Vector3(*x[:3]), msgs.Quaternion(*x[3:]))
+                for i in range(p.get("fill", 1))]
+    return msgs.FrameTransforms(out)
+
+
 def paquete(m, topic: str, t: int, clock: int = 0, source: int = 7) -> bytes:
     return bytes(wire.encode(m, 0, t, t, topic=topic, source_id=source, clock=clock))
 
@@ -129,7 +144,8 @@ class TestVectores(Comparar):
 
     def correr(self, caso, tol) -> set:
         dicho, motivos = {}, set()
-        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"])
+        b = fb.Buffer(keep=None if caso["grabacion"] else fb.HISTORY_NS, say=dicho.setdefault, recorded=caso["grabacion"],
+                      tf=caso.get("tf", False))
         b.clock = caso["clock"]
         for i, p in enumerate(caso["pasos"]):
             donde = f"{caso['nombre']}, paso {i}: {json.dumps(p, ensure_ascii=False)[:300]}"
@@ -143,12 +159,10 @@ class TestVectores(Comparar):
                 b.wrong_type(p["topic"], p["wrong_type"], p.get("source"), int(p.get("now", 0)),
                              int(p["real"]) if "real" in p else None)
             elif "sample" in p:
-                valor = [math.nan if x is None else float(x) for x in p.get("pose", p.get("position"))]
                 now = int(p.get("now", p["t"]))
                 for k in range(p.get("repeat", 1)):
                     mas = k * int(p.get("every", 0))
-                    b.add(p["sample"], int(p["t"]) + mas, p["clock"], p["source"],
-                          pose(valor) if "pose" in p else estado(valor), now + mas, int(p.get("real", now)) + mas,
+                    b.add(p["sample"], int(p["t"]) + mas, p["clock"], p["source"], mensaje(p, mas), now + mas, int(p.get("real", now)) + mas,
                           p.get("host", ""), int(p["wall"]) + mas if "wall" in p else None)
             elif "clocks" in p:
                 b.set_clocks({ip: Reloj(n, None if d is None else int(d), *map(int, mas)) for ip, (n, d, *mas) in p["clocks"].items()},
@@ -761,12 +775,12 @@ class TestEnVivo(EnVivo):
                 p = frames_pub.FramesPublisher(arbol(d), say=lambda t: None).start()
                 self.assertTrue(esperar(lambda: self.err.getvalue().count("no uso el marco 'base_link'") == i + 1), malo)
                 self.assertRegex(self.err.getvalue(), "Tampoco lo que cuelga de él: laser, camara, brazo")
-                self.assertEqual(frames.lookup(source="base_link", target="odom", at=LATEST).reason, "UNKNOWN_FRAME")
                 self.assertIn("acabo de empezar" if i == 0 else "/localizacion",
                               frames.lookup(source="odom", target="map", at=LATEST).text)       # lo demás sigue
+                self.assertTrue(esperar(lambda: frames.lookup(source="base_link", target="odom", at=LATEST).reason == "UNKNOWN_FRAME"))
                 p.close()
                 time.sleep(0.4)
-        self.assertEqual(set(abiertos), {"/localizacion"})
+        self.assertEqual(set(abiertos), {"/localizacion", "/tf"})
         with mock.patch.object(frames._buffer, "set_tree", side_effect=AssertionError("no se aplica")):
             grande = msgs.FrameTree(frames=[msgs.Frame(name=f"m{i}") for i in range(2001)])
             self.assertFalse(fr._set_tree(frames._buffer, grande, frames._say_once))
@@ -1199,6 +1213,129 @@ class TestHoraEnElFuturo(EnVivo):
         self.reloj("sim")
         clock.update(Clock(t=50 * SEC, speed=0.1))      # cámara lenta: los datos pueden ir por delante
         self.assertEqual((self.mover("/odom", 2 * SEC), self.err.getvalue().count("⚠")), ("", 0))
+
+
+def girado(x, y, z, yaw):
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s_, 0, x], [s_, c, 0, y], [0, 0, 1, z], [0, 0, 0, 1.0]])
+
+
+def en_tf(hijo, padre, m, t) -> msgs.FrameTransform:
+    p = pose([*m[:3, 3], *_G.cuaternion(m[:3, :3])])
+    return msgs.FrameTransform(t, padre, hijo, p.position, p.orientation)
+
+
+class TestTf(EnVivo):
+    """Los marcos que no están en /frames y llegan por /tf (RFC 0013 §5.5)."""
+
+    def tf(self):
+        return self.abrir(agmen.Publisher(msgs.FrameTransforms, "/tf"))
+
+    @unittest.skipIf(np is None, "necesita NumPy")
+    def test_el_detector_de_etiquetas(self):
+        """Lo típico: una cámara montada en el robot, que avanza y gira, y un detector a 10 Hz que tarda 60 ms en encontrar una
+        etiqueta que no se mueve. A la mitad se reinicia el detector. La etiqueta siempre sale donde está."""
+        self.publicar_arbol()
+        node, frames = self.nodo()
+        odom, tf, laser = self.abrir(agmen.Publisher(msgs.Odometry, "/odom")), self.tf(), self.abrir(agmen.Publisher(LaserScan, "/laser"))
+        etiqueta, camara, t0 = girado(3, 1, 0.8, 0.4), girado(0, 0, 0.5, 0), clock.now_ns()
+        vistos, sueltas, mandados = [], [], []
+        frames.on(LaserScan, "/laser", lambda s, r: vistos.append((s.message.timestamp, r)), target="tag")
+
+        def robot(t):
+            s_ = (t - t0) / 1e9
+            return girado(0.8 * s_, 0.3 * s_, 0, 1.5 * s_)
+
+        def datos():
+            nonlocal tf
+            cola, ahora = [], t0
+            for k in range(300):                             # 6 s, a 50 Hz
+                ahora = t0 + k * 20_000_000
+                time.sleep(max(0, (ahora - clock.now_ns()) / 1e9))
+                m = robot(ahora)
+                odom.publish(msgs.Odometry(pose=pose([*m[:3, 3], *_G.cuaternion(m[:3, :3])])), t_data=ahora)
+                if k % 5 == 0 and not 150 <= k < 170:        # de 3.0 a 3.4 s está apagado
+                    cola.append((k + 3, en_tf("tag", "camara", np.linalg.inv(m @ camara) @ etiqueta, ahora)))
+                if k == 170:
+                    tf.close()
+                    tf = self.tf()                           # otro proceso: otra fuente
+                    self.assertTrue(esperar(lambda: tf.subscribers))
+                while cola and cola[0][0] <= k:
+                    x = cola.pop(0)[1]
+                    tf.publish(msgs.FrameTransforms([x]), t_data=ahora)
+                    laser.publish(LaserScan(timestamp=x.timestamp), t_data=ahora)
+                    mandados.append(x.timestamp)
+                sueltas.append((k, frames.lookup(source="tag", target="odom", at=LATEST)))
+        self.correr(node, datos)
+
+        def cerca(r, que):
+            lejos = np.linalg.norm(r.apply((0.0, 0.0, 0.0)) - etiqueta[:3, 3])
+            self.assertLess(lejos, 0.01, que)
+        for k, r in sueltas:
+            if r:
+                cerca(r, k)
+        contestan = [k for k, r in sueltas if r]
+        for k, r in sueltas:
+            if r.reason == "TOO_OLD":                        # al empezar: la primera etiqueta es de antes que el primer /odom que oí
+                self.assertTrue(k < contestan[0] and "/odom" in r.text and "empecé a escucharlo después" in r.text, (k, r))
+            elif not r:
+                self.assertIn(r.reason, ("NO_TREE", "NO_DATA"), (k, r))
+        self.assertLess(contestan[0], 50)
+        self.assertEqual([k for k in range(contestan[0], 300) if k not in contestan and not 150 <= k < 260], [])
+        self.assertIn(299, contestan)
+        inversa = np.linalg.inv(etiqueta)
+        for t, r in vistos:                                  # el láser, visto desde la etiqueta, en el instante de la detección
+            debe = inversa @ robot(t) @ girado(0.1, 0, 0.2, 0)
+            np.testing.assert_allclose(r.apply((0.0, 0.0, 0.0)), debe[:3, 3], atol=0.01)
+        self.assertGreater(len(vistos), len(mandados) - 20)
+        s_ = {x.topic: x for x in frames.topics()}["/tf"]
+        self.assertEqual((s_.frames, s_.used + s_.discarded.get("OTHER_SOURCE", 0)), (["tag"], s_.received))
+        self.assertEqual(self.err.getvalue().count("Desde ahora escucho también /tf"), 1, self.err.getvalue())
+
+    def test_quien_no_lo_pide_no_lo_escucha(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="laser", target="map", at=LATEST).reason == "NO_DATA"))
+        time.sleep(0.5)
+        self.assertEqual((self.escuchado() - {"/frames", "/clock"}, {t.topic for t in frames.topics()}),
+                         ({"/odom", "/localizacion"},) * 2)
+        r = frames.lookup(source="lasr", target="map", at=LATEST)
+        self.assertEqual((r.reason, "¿Quisiste decir 'laser'?" in r.text), ("NO_DATA", True), r.text)
+        t0 = time.monotonic()
+        self.assertTrue(esperar(lambda: "/tf" in self.escuchado()))
+        self.assertTrue(esperar(lambda: frames.lookup(source="lasr", target="map", at=LATEST).reason == "UNKNOWN_FRAME"))
+        self.assertTrue(1.0 < time.monotonic() - t0 < 3.5)
+
+    def test_lo_que_no_sirve(self):
+        """Un mensaje de más de 1 MiB se cuenta, se dice, y lo demás sigue."""
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=LATEST).reason == "NO_DATA"))
+        tf = self.tf()
+        self.assertTrue(esperar(lambda: tf.subscribers))
+        t = clock.now_ns()
+        muchos = msgs.FrameTransforms([msgs.FrameTransform(t, "odom", f"m{i}", rotation=msgs.Quaternion(w=1.0)) for i in range(14_000)])
+        self.assertGreater(len(muchos.encode_payload()), 1 << 20)
+        tf.publish(muchos, t_data=t)
+        self.assertTrue(esperar(lambda: "y el máximo es 1048576" in self.err.getvalue()), self.err.getvalue())
+        tf.publish(msgs.FrameTransforms([msgs.FrameTransform(t, "odom", "tag", rotation=msgs.Quaternion(w=1.0))]), t_data=t)
+        self.assertTrue(esperar(lambda: frames.lookup(source="tag", target="odom", at=t)))
+        s_ = frames.topics()[-1]
+        self.assertEqual((s_.topic, s_.frames, s_.used, s_.discarded), ("/tf", ["tag"], 1, {"BAD_SAMPLE": 1}))
+
+    def test_no_se_puede_escuchar(self):
+        self.publicar_arbol()
+        _, frames = self.nodo()
+        crudo = pubsub.RawSubscriber
+
+        def falla(topic):
+            if topic == "/tf":
+                raise OSError("el puerto está ocupado")
+            return crudo(topic)
+        with mock.patch.object(fr, "RawSubscriber", falla):
+            self.assertTrue(esperar(lambda: "el puerto está ocupado" in frames.lookup(source="tag", target="odom", at=LATEST).text))
+        self.assertIn("no puedo escuchar /tf, por donde podría llegar", frames.lookup(source="tag", target="odom", at=LATEST).text)
+        self.assertIn("⚠ no puedo escuchar /tf: el puerto está ocupado", self.err.getvalue())
 
 
 class TestReinicioDelSimulador(EnVivo):
@@ -1655,6 +1792,53 @@ class TestGrabacion(EnVivo):
             b = f.read(1)
             f.seek(-1, os.SEEK_CUR)
             f.write(bytes([b[0] ^ 0xFF]))
+
+    @staticmethod
+    def con_tf(eventos, marcos, desde=0, topic="/tf"):
+        """`eventos`, y después de cada /odom una etiqueta: `marcos(k)` → (hijo, padre, x)."""
+        out, k = [], desde
+        for e in eventos:
+            out.append(e)
+            if e[0] == "/odom" and (que := marcos(k)):
+                hijo, padre, x = que
+                m = msgs.FrameTransform(e[1], padre, hijo, msgs.Vector3(x, 0.0, 0.0), msgs.Quaternion(w=1.0))
+                out.append((topic, e[1], msgs.FrameTransforms([m]), 1))
+            k += e[0] == "/odom"
+        return out
+
+    def test_tf(self):
+        q = dict(source="tag", target="odom")
+        g = self.abrir_grabacion(self.con_tf(self.corrida(), lambda k: ("tag", "base_link", 0.5) if k % 2 == 0 else None))
+        self.assertAlmostEqual(g.lookup(**q, at=SEC).transform.translation.x, 5.5)
+        self.assertAlmostEqual(g.lookup(**q, at=LATEST).transform.translation.x, 18.5)       # a la hora de la última etiqueta
+        self.assertEqual(g.lookup(**q, at=19 * SEC // 5).reason, "NOT_YET")
+        self.assertEqual(g.lookup(source="otra", target="odom", at=SEC).reason, "UNKNOWN_FRAME")
+        # (/localizacion mueve al otro marco: se escucha desde que se pregunta, por si hace falta)
+        self.assertEqual([(t.topic, t.frames, t.used) for t in g.topics()],
+                         [("/localizacion", ["odom"], 20), ("/odom", ["base_link"], 20), ("/tf", ["tag"], 10)])
+        self.assertEqual(self.err.getvalue().count("⚠"), 1, self.err.getvalue())             # solo que la primera trae timestamp = 0
+        g = self.abrir_grabacion(self.corrida())
+        r = g.lookup(**q, at=SEC)
+        self.assertEqual((r.reason, "la grabación no trae /tf" in r.text), ("UNKNOWN_FRAME", True), r.text)
+        # Cambia de padre: vale el último, y lo de antes ya no se sabe
+        g = self.abrir_grabacion(self.con_tf(self.corrida(), lambda k: ("tag", "base_link", 0.5) if k < 10 else ("tag", "laser", 0.5)))
+        self.assertAlmostEqual(g.lookup(**q, at=3 * SEC).transform.translation.x, 15.6)
+        r = g.lookup(**q, at=SEC)
+        self.assertEqual((r.reason, "antes, de 'base_link'" in r.text), ("TOO_OLD", True), r.text)
+        self.assertIn("en la grabación, tag en /tf cambia de padre", self.err.getvalue())
+
+    def test_tf_en_cada_tramo(self):
+        """Las etiquetas de un tramo no se ven en el otro, y /tf no abre ni cierra tramos."""
+        eventos = self.con_tf(self.corrida(), lambda k: ("tag", "base_link", 0.25)) + self.con_tf(
+            self.corrida(15, 50), lambda k: ("tag", "base_link", 0.75) if k != 3 else ("nueva", "base_link", 0.0))
+        rec = self.abrir(agmen.Recording(self.grabar(eventos)))
+        for segment, x0, dx, n in ((1, 0, 0.25, 20), (2, 50, 0.75, 14)):
+            g = Frames.from_recording(rec, segment)
+            for k in (0, 1, 5, 14):
+                self.assertAlmostEqual(g.lookup(source="tag", target="odom", at=k * SEC // 5).transform.translation.x, x0 + k + dx)
+            self.assertEqual({t.topic: t for t in g.topics()}["/tf"].received, n + (segment == 2))
+            r = g.lookup(source="nueva", target="odom", at=3 * SEC // 5)
+            self.assertEqual((r.reason, bool(r)), ("UNKNOWN_FRAME", False) if segment == 1 else ("", True))
 
     def test_una_lectura_a_medias_no_cuenta(self):
         """Ctrl+C, o un error, a mitad de la primera consulta: la siguiente lee otra vez, y contesta como si nada."""

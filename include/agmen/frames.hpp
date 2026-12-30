@@ -28,6 +28,9 @@
 //   sin candados.
 // - Un topic, un dueño: vale el primero que lo publica mientras siga hablando. Nunca se interpola entre dos
 //   publicadores, ni sobre un hueco de más de 1 s (o de hold_ms, si es mayor): eso contesta NO_DATA.
+// - Un marco que no está en /frames se busca en /tf (FrameTransforms), que se escucha desde la primera vez que pides
+//   uno así y ya no se deja. Tiene que colgar, directo o por otros de /tf, de uno de /frames, y se olvida a los 10 s
+//   de no llegar. No le pongas el nombre de uno de /frames: ese es el que vale (RFC 0013 §5.5).
 // - r.apply() es para puntos; r.apply_vector(), para velocidades y normales; r.apply_pose(), para una Pose.
 // - Lo que se tira se cuenta (frames.subscriptions(), frames.topics()) y se dice una vez por motivo.
 //
@@ -35,6 +38,7 @@
 // recibe en guardar una), y si puede contestar no reserva memoria, salvo la primera vez de cada camino y de cada
 // hilo: haz esa antes del lazo. Si no puede, sí: arma el texto. Cuando cambia el árbol, espera además a que se
 // ponga el nuevo: unas decenas de microsegundos con un robot normal, 1 o 2 ms con uno de 2000 topics.
+// Si pides marcos de /tf, también lo que tarde en entrar un mensaje suyo: con 2000 marcos, unos 0.6 ms, y 4 ms la primera vez.
 //
 // Decláralo después del nodo, así se destruye antes. Se puede consultar desde varios hilos.
 #pragma once

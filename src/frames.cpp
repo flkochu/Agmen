@@ -363,7 +363,7 @@ struct Live {
                  [this] {
                      topics_changed = true;
                      poke();
-                 }),
+                 }, false, true),
           bell(net::UdpSocket::bind("127.0.0.1:0")),
           bell_address(net::Address::resolve("127.0.0.1:" + std::to_string(bell.local_port()))),
           tree(std::make_unique<TreeFeed>([this](const std::string& what) { say_once(what, what); })) {
@@ -446,7 +446,7 @@ struct Live {
     [[nodiscard]] FrameResult result(const On& o, const Waiting<OnMessage>::Held& held) {
         std::string source;
         if (auto why = source_of(o, held.item, source)) return std::move(*why);
-        return buffer.lookup(source, o.target, held.at, now(), steady_now_ns());
+        return buffer.lookup(source, o.target, held.at, now(), steady_now_ns(), clock::mono_ns());
     }
 
     /// En qué marco está medido el mensaje. Si no se sabe, o si es de otro reloj, por qué.
@@ -576,8 +576,8 @@ struct Live {
 
     void trouble(const std::string& topic, const std::string& problem) {
         buffer.set_note(topic, "error", problem);
-        say_once(topic + "\n" + problem,
-                 "⚠ no puedo escuchar " + topic + ", de donde sale " + buffer.moves(topic) + ": " + problem);
+        say_once(topic + "\n" + problem, "⚠ no puedo escuchar " + topic +
+                                             (topic == kTfTopic ? "" : ", de donde sale " + buffer.moves(topic)) + ": " + problem);
     }
 
     /// Lee lo que llegó. true si quedó más.
@@ -600,6 +600,7 @@ struct Live {
                 }
             }
             more = more || n == kBurst;
+            if (topic == kTfTopic) continue;   // ahí la nota dice si ya se esperó lo suficiente
             if (const std::string note = buffer.note(topic); (note == "new" || note == "nobody") && !sub.core->announced().empty()) {
                 buffer.set_note(topic, "silent");
             }
@@ -634,11 +635,18 @@ struct Live {
             }
             return all.subspan(all.size() - size);
         };
-        const auto is = [&](std::uint64_t pose_id) { return *count == 0 && env.schema_id == pose_id; };
+        const bool tf = topic == kTfTopic;
+        const auto is = [&](std::uint64_t pose_id) { return *count == 0 && !tf && env.schema_id == pose_id; };
         const auto add = [&](const msgs::Vector3& translation, const msgs::Quaternion& rotation) {
             buffer.add(topic, env.t_data, its_clock, env.source_id, translation, rotation, now, real, from);
         };
-        if (*count != 0 && env.schema_id == sub.state_id) {
+        if (tf && env.schema_id == wire::schema_id_v<msgs::FrameTransforms>) {
+            if (const std::size_t size = s.payload.view().size(); size > kTfBytesMax) {
+                throw wire::WireError(wire::WireError::Kind::BadPayloadSize,
+                                      "mide " + std::to_string(size) + " bytes y el máximo es " + std::to_string(kTfBytesMax));
+            }
+            buffer.add_tf(env.t_data, its_clock, env.source_id, msgs::FrameTransforms::decode_payload(s.payload.view()).transforms, now, real, from);
+        } else if (*count != 0 && env.schema_id == sub.state_id) {
             const wire::ByteView row = last("JointState", 12 * *count);
             std::vector<double> positions(*count);
             for (std::size_t i = 0; i < *count; ++i) positions[i] = static_cast<double>(wire::get_f32(row, 4 * i));
@@ -653,7 +661,7 @@ struct Live {
             const auto m = msgs::Transform::decode_payload(last("Transform", wire::compact_size_v<msgs::Transform>));
             add(m.translation, m.rotation);
         } else {
-            buffer.wrong_type(topic, type_name(sub, env.schema_id, needs(*count)), env.source_id, now, real);
+            buffer.wrong_type(topic, type_name(sub, env.schema_id, needs(topic, *count)), env.source_id, now, real);
         }
     }
 
@@ -668,7 +676,8 @@ struct Live {
         return wanted.find(name) != std::string::npos ? name + " con otra forma" : name;
     }
 
-    /// Pasado un rato sin nada, "acabo de empezar" pasa a "nadie publica".
+    /// Pasado un rato sin nada, "acabo de empezar" pasa a "nadie publica". En /tf, un nombre que no ha llegado ya no se espera,
+    /// aunque lleguen otros.
     void notes(std::int64_t age) {
         if (age > kSilentNs && buffer.tree_note() == "new") buffer.set_tree_note("nobody");
         const std::int64_t now = steady_now_ns();
@@ -731,7 +740,7 @@ struct Live {
             at = held.at;
             if (const auto why = source_of(o, held.item, source)) return !Access::waits(*why);
         }
-        return buffer.decided(source, o.target, at);
+        return buffer.decided(source, o.target, at, clock::mono_ns());
     }
 
     void close() {
@@ -813,12 +822,12 @@ FrameResult Frames::lookup(const FrameQuery& q) const {
             throw std::invalid_argument("lookup necesita .at: el instante en ns (ej. s.envelope.t_data), o agmen::LATEST para lo "
                                         "último que haya");
         }
-        return live_->buffer.lookup(q.source, q.target, *q.at, frames::Live::now(), real);
+        return live_->buffer.lookup(q.source, q.target, *q.at, frames::Live::now(), real, clock::mono_ns());
     }
     if (q.at || !q.source_time || !q.target_time || q.fixed.empty()) {
         throw std::invalid_argument("lookup con dos instantes lleva .source_time, .target_time y .fixed (los tres, y sin .at)");
     }
-    return live_->buffer.lookup_two(q.source, *q.source_time, q.target, *q.target_time, q.fixed, frames::Live::now(), real);
+    return live_->buffer.lookup_two(q.source, *q.source_time, q.target, *q.target_time, q.fixed, frames::Live::now(), real, clock::mono_ns());
 }
 
 void Frames::subscribe(const std::string& topic, const TypeInfo& type, bool stamped, const FrameOnOptions& options,

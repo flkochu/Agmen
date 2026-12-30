@@ -34,6 +34,9 @@
 //   computadora) en add, y cada pocos segundos b.set_clocks con lo que midió agmen run. Si pasan de 10 ms, la respuesta lo dice en
 //   r.clock_warning. Sin eso no se sabe, y no se dice nada.
 // - Decir por qué no hay árbol o datos, si lo sabe: b.tree_note = "nobody" y b.feed(topic).note = "nobody", "silent"…
+// - Los marcos que no están en /frames y llegan por /tf (RFC 0013 §5.5), si se quieren: new F.Buffer({ tf: true }). b.topics()
+//   pide "/tf" cuando una consulta lo necesita. A los 1.5 s de pedirlo, b.feed("/tf").note = "silent" (o "nobody"): hasta entonces un
+//   marco que no se conoce es NO_DATA, y después UNKNOWN_FRAME. Sin `now` en lookup, los que dejaron de llegar no se olvidan.
 //
 // El panel no lo carga al abrir: lo carga quien lo necesite. Sin dependencias. Funciona en el navegador (global
 // `AgmenFrames`) y en Node (require).
@@ -48,6 +51,7 @@
   const HISTORY_NS = 10n * SEC;           // estos valen lo mismo que en frames_buffer.py, y ahí se explican
   const RESTART_NS = SEC, GAP_NS = SEC, STOPPED_NS = SEC;
   const MAX_SAMPLES = 20000;
+  const TF_TOPIC = "/tf", TF_SAMPLES = 100000, TF_NOTICES = 5, TF_PLANS = 256;
   const SILENCE_NS = SEC, SILENCE_MAX_NS = 3n * SEC, DOUBT_NS = 100n * MS, SETTLE_NS = 5n * SEC;
   const SOURCE_GONE_NS = 3n * SEC;        // /frames sale cada segundo: con cuánto silencio se pierde a su dueño (hub.py)
   const SURE_NS = 500n * MS;
@@ -62,7 +66,8 @@
 
   const NO_TREE = "NO_TREE", UNKNOWN_FRAME = "UNKNOWN_FRAME", NO_PATH = "NO_PATH", NO_DATA = "NO_DATA",
     OTHER_CLOCK = "OTHER_CLOCK", TOO_OLD = "TOO_OLD", NOT_YET = "NOT_YET", QUEUE_FULL = "QUEUE_FULL";
-  const OUT_OF_ORDER = "OUT_OF_ORDER", BAD_SAMPLE = "BAD_SAMPLE", WRONG_TYPE = "WRONG_TYPE", OTHER_SOURCE = "OTHER_SOURCE";
+  const OUT_OF_ORDER = "OUT_OF_ORDER", BAD_SAMPLE = "BAD_SAMPLE", WRONG_TYPE = "WRONG_TYPE", OTHER_SOURCE = "OTHER_SOURCE",
+    TOO_MANY = "TOO_MANY";
   const WAITING = [NO_TREE, NO_DATA, NOT_YET];
   const COUNTED = " Los que sigan se cuentan sin repetirlo (frames.topics())";
   const CLOCK_NAMES = ["real", "de simulación", "de reproducción"];
@@ -574,6 +579,7 @@
 
     /** La función que da ese marco visto desde su padre (parentFrom), que se hace una sola vez. */
     step(frame) {
+      if (frame.kind === TOPIC) return parentFrom(frame);
       let from = this._steps.get(frame.name);
       if (from === undefined) {
         try { from = parentFrom(frame); } catch (e) {
@@ -605,10 +611,16 @@
     find(name) {
       const frame = this.frames.get(name);
       if (frame) return frame;
-      const names = [...this.frames.keys()], near = similar(name, names);
-      throw new FrameError(UNKNOWN_FRAME, `'${show(name)}' no está en /frames. ` + (near !== null ? meant(name, near)
-        : names.length ? `Marcos: ${some(names)}` : "Ese árbol no tiene ningún marco"));
+      throw new FrameError(UNKNOWN_FRAME, `'${show(name)}' no está en /frames. ${this.meant(name) || this.names()}`);
     }
+
+    /** El marco más parecido a ese nombre, en palabras; "" si ninguno se parece. `others`: más nombres donde buscar. */
+    meant(name, others = []) {
+      const near = similar(name, [...this.frames.keys(), ...others]);
+      return near === null ? "" : meant(name, near);
+    }
+
+    names() { return this.frames.size ? `Marcos: ${some([...this.frames.keys()])}` : "Ese árbol no tiene ningún marco"; }
 
     /** El marco, su padre, el padre de su padre… hasta la raíz. */
     ancestry(name) {
@@ -625,8 +637,11 @@
       return out;
     }
 
-    path(source, target) {
-      const up = this.ancestry(source), down = this.ancestry(target), last = (l, n = 1) => l[l.length - n].name;
+    path(source, target) { return this.between(source, target, this.ancestry(source), this.ancestry(target)); }
+
+    /** El camino, si ya se tiene lo que hay de cada uno hasta su raíz (ancestry). */
+    between(source, target, up, down) {
+      const last = (l, n = 1) => l[l.length - n].name;
       if (last(up) !== last(down)) {
         const a = show(last(up)), b = show(last(down));
         throw new FrameError(NO_PATH, `'${show(source)}' y '${show(target)}' no están en el mismo árbol: uno llega a la raíz '${a}' y el otro a `
@@ -652,7 +667,8 @@
     constructor(tree, top, up, down) {
       this.tree = tree; this.top = top; this.up = up; this.down = down;
       this.moving = [...up, ...down].filter((f) => f.kind !== FIXED);
-      this.topics = [...new Set(this.moving.map((f) => tree.topic_of(f)))];
+      this.sources = this.moving.map((f) => [f.name, tree.topic_of(f)]);
+      this.topics = [...new Set(this.sources.map(([, topic]) => topic))];
     }
 
     get names() { return [...this.up.map((f) => f.name), this.top, ...this.down.map((f) => f.name).reverse()]; }
@@ -863,8 +879,11 @@
     clear() {
       this.start = this.n = 0;
       this.breaks = [];                   // la hora de la primera muestra de cada dueño nuevo (grabaciones)
+      this.lost = null;                   // la hora de lo último que se tiró por no caber, y no por viejo
       this._size(64);
     }
+
+    get length() { return this.n - this.start; }
 
     _size(cap) {
       const grown = (Kind, old, width = 1) => {
@@ -895,7 +914,18 @@
       else { this.values.set(value.translation, 7 * i); this.values.set(value.rotation, 7 * i + 3); }
       if (this.keep === null) return;
       const cut = t - this.keep;
-      while (this.start + 1 < this.n && (this.times[this.start + 1] <= cut || this.n - this.start > MAX_SAMPLES)) this.start++;
+      for (; this.start + 1 < this.n; this.start++) {
+        if (this.times[this.start + 1] <= cut) continue;
+        if (this.length <= MAX_SAMPLES) break;
+        this.lost = this.times[this.start];
+      }
+    }
+
+    /** Se queda con las últimas `most`. */
+    shrink(most) {
+      if (this.length <= most) return;
+      this.start = this.n - most;
+      this.lost = this.times[this.start - 1];
     }
 
     _more() {                             // ya no cabe: se recorre lo que sirve al principio, o se duplica
@@ -925,6 +955,7 @@
       this.frame = frame; this.key = key; this.index = index; this.feed = feed; this.history = history;
       this.bad = bad;                     // por qué no sirvió lo último que llegó ("" si sirvió)
       this.hold = frame.kind === TOPIC ? BigInt(frame.hold_ms) * MS : 0n;
+      this.before = ["", 0n];             // de /tf: de quién colgaba antes ("" = de nadie más), y desde qué hora cuelga del de ahora
     }
   }
 
@@ -937,10 +968,13 @@
 
   const NOT_EARLY = Object.freeze({ by: 0n, at: 0n, since: 0n, most: 0n, sure: false });
 
-  /** Un topic que se escucha, y sus cuentas. */
+  /** Un topic que se escucha, y sus cuentas. O un marco de los que llegan por /tf (`name`): cada uno va por su lado. */
   class Feed {
-    constructor(topic, count) {
+    constructor(topic, count, name = "", now = 0n) {
       this.topic = topic; this.count = count;                // cuántas articulaciones trae su JointState (0: es una pose)
+      this.name = name;                                      // el marco, si es uno de /tf ("" = un topic)
+      this.seen = this.good = now;                           // de /tf: cuándo llegó lo último de su dueño, y lo último que entró
+      this.turns = [];                                       // de /tf: cuándo cambió de padre, las últimas veces
       this.tracks = [];
       this.note = "new"; this.detail = "";                   // sin datos: "new", "nobody", "silent", "missing" o "error"
       this.wrong = ""; this.clock = null; this.last = null;
@@ -952,7 +986,12 @@
       this.received = 0; this.used = 0; this.discarded = {};
     }
     get moves() { return this.tracks.slice(0, 4).map((t) => t.frame.name).join(", ") + (this.tracks.length > 4 ? "…" : ""); }
-    get needs() { return this.count ? `JointState[${this.count}]` : "Odometry, Pose o Transform"; }
+    get needs() {
+      return this.count ? `JointState[${this.count}]` : this.topic === TF_TOPIC ? "FrameTransforms" : "Odometry, Pose o Transform";
+    }
+    get key() { return this.name ? JSON.stringify([this.topic, this.name]) : this.topic; }
+    /** Cómo se dice en un texto. */
+    get what() { return this.name ? `${show(this.name)} en ${this.topic}` : this.topic; }
   }
 
   /** A la consola, una vez por clave. */
@@ -966,13 +1005,28 @@
     };
   }
 
+  /** Los marcos que llegan por /tf. No dependen del árbol: siguen con uno nuevo. */
+  class Tf {
+    constructor() {
+      this.feed = null;                   // el topic; null mientras ninguna consulta lo necesite
+      this.frames = new Map();            // nombre → su Feed
+      this.gone = new Set();              // los que dejaron de llegar
+      this.version = 0;                   // cambia si aparece o se va uno, o cambia de padre
+      this.total = 0;                     // cuántas muestras guardan entre todos
+      this.swept = 0n;                    // cuándo se buscaron los que ya no llegan
+      this.topics = new Set();            // los topics que piden los caminos con marcos de /tf
+      this.told = new Map();              // aviso → los marcos de los que ya se dijo
+    }
+  }
+
   /** El historial de los marcos y sus consultas.
    *    keep       cuántos ns se guardan; null = todo, para una grabación (hasta 512 MB: más es un RangeError)
    *    recorded   true si lee una grabación
    *    say        (clave, texto): a dónde van los avisos, que se dicen una vez por clave; si no se da, a la consola
-   *    on_topics  se llama cuando una consulta pide topics nuevos */
+   *    on_topics  se llama cuando una consulta pide topics nuevos
+   *    tf         true si quien lo usa escucha /tf cuando topics() lo pida; si no, un marco que no está en /frames es UNKNOWN_FRAME */
   class Buffer {
-    constructor({ keep = HISTORY_NS, say = sayOnce(), on_topics = () => {}, recorded = false, ...rest } = {}) {
+    constructor({ keep = HISTORY_NS, say = sayOnce(), on_topics = () => {}, recorded = false, tf = false, ...rest } = {}) {
       unknown("Buffer", rest);
       this.keep = nsOrNull(keep, "keep"); this.recorded = recorded;
       this._clock = 0;
@@ -989,6 +1043,9 @@
       this._said = new Map();             // IP → cuándo se dijo algo de ella
       this._warnings = 0;                 // cuántos de esos avisos van
       this._room = (more) => this._check_room(more);
+      this._newest = null;                // ningún topic va por una hora de después de esta
+      this._ahead = [0, 0n, new Set()];   // lo último que contestó _who_is_ahead, y de qué
+      this._tf = tf ? new Tf() : null;
     }
 
     // --- el árbol ---
@@ -1013,10 +1070,21 @@
     /** Un árbol ya revisado. */
     _use(message) {
       const old = this._state, tree = new Tree(message);
-      const state = { tree, plans: new Map(), feeds: new Map(), tracks: new Map(), where: new Map(message.topics.map((t) => [t.topic, t.frame])) };
+      const state = { tree, plans: new Map(), named: new Map(), feeds: new Map(), tracks: new Map(),
+        where: new Map(message.topics.map((t) => [t.topic, t.frame])) };
       for (const [source, target] of this._pairs.values()) {
-        try { this._listen(state, old, tree.path(source, target)); } catch (e) { if (!(e instanceof FrameError)) throw e; }
-      }                                   // (si en este árbol no hay camino, la consulta dirá por qué)
+        try { for (const topic of tree.path(source, target).topics) this._listen(state, old, topic); } catch (e) {
+          if (!(e instanceof FrameError)) throw e;           // (si en este árbol no hay camino, la consulta dirá por qué)
+        }
+      }
+      const tf = this._tf;
+      if (tf) {
+        for (const topic of tf.topics) this._listen(state, old, topic);
+        for (const name of [...tf.frames.keys()].filter((n) => tree.frames.has(n))) {
+          this._forget(name);             // ahora lo dice /frames
+          tf.gone.delete(name);
+        }
+      }
       this._state = state;
       this._on_topics();
     }
@@ -1031,45 +1099,172 @@
     /** El camino entre dos marcos; desde ahora se piden sus topics. FrameError si no hay. */
     path(source, target) { return this._plan(source, target).path; }
 
-    _plan(source, target) {
+    /** `now`: la hora de Agmen, si se sabe: los marcos de /tf que ya no llegan no valen. */
+    _plan(source, target, now = null) {
       const state = this._state;
       if (!state) throw this.no_tree();
       const key = JSON.stringify([source, target]), known = state.feeds.size, plan = state.plans.get(key);
       if (plan) return plan;
-      const made = this._make_plan(state, source, target);
+      if (this._tf && !(state.tree.frames.has(source) && state.tree.frames.has(target))) return this._plan_named(state, key, source, target, now);
+      const made = this._make_plan(state, state.tree.path(source, target));
+      state.plans.set(key, made);
       this._pairs.set(key, [source, target]);
       if (state.feeds.size > known) this._on_topics();
       return made;
     }
 
-    _make_plan(state, source, target) {
-      const path = state.tree.path(source, target).prepare(), feeds = this._listen(state, null, path);
-      const tracks = path.moving.map((f) => {
-        const track = state.tracks.get(f.name);
-        if (track) return track;
-        throw new FrameError(NO_PATH, `el árbol de /frames está mal armado: del mismo topic de donde sale '${f.name}' salen poses y `
-          + "articulaciones. Revisa a quien lo publica");
+    /** `named`: los de /tf que hay hasta llegar a uno de /frames. */
+    _make_plan(state, path, named = []) {
+      path.prepare();
+      const feeds = new Map();
+      const tracks = path.sources.map(([name, topic]) => {
+        if (!state.tree.frames.has(name)) {                  // de /tf
+          const feed = this._tf.frames.get(name);
+          feeds.set(feed.key, feed);
+          return feed.tracks[0];
+        }
+        feeds.set(topic, this._listen(state, null, topic));
+        return state.tracks.get(name);
       });
-      const plan = { path, tracks, feeds };
-      state.plans.set(JSON.stringify([source, target]), plan);
+      const lost = tracks.indexOf(undefined);
+      if (lost >= 0)
+        throw new FrameError(NO_PATH, `el árbol de /frames está mal armado: del mismo topic de donde sale '${path.moving[lost].name}' salen `
+          + "poses y articulaciones. Revisa a quien lo publica");
+      return { path, tracks, feeds: [...feeds.values()], named, version: named.length ? this._tf.version : 0 };
+    }
+
+    /** El Feed de un topic de /frames; si falta, se empieza a escuchar. null si en ese árbol no mueve nada. */
+    _listen(state, old, topic) {
+      if (!state.feeds.has(topic)) {
+        const feed = this._feed(state.tree, topic, (old && old.feeds.get(topic)) || null);
+        if (!feed) return null;
+        state.feeds.set(topic, feed);
+        for (const track of feed.tracks) state.tracks.set(track.frame.name, track);
+      }
+      return state.feeds.get(topic);
+    }
+
+    // --- los caminos con marcos de /tf ---
+    _plan_named(state, key, source, target, now) {
+      const tf = this._tf, plan = state.named.get(key);
+      if (plan && this._still(plan, now)) return plan;
+      const known = state.feeds.size, opened = tf.feed === null;
+      if (opened) {
+        tf.feed = new Feed(TF_TOPIC, 0);
+        const name = state.tree.frames.has(source) ? target : source;
+        if (!this.recorded)
+          this._say(JSON.stringify(["tf", "escucho"]), `'${show(name)}' no está en /frames${this._meant(state, name)[1]}Desde ahora escucho `
+            + "también /tf, por si llega por ahí");
+      }
+      const draft = () => {
+        try { return this._draft(state, key, source, target, now); } catch (e) {
+          if (e instanceof FrameError) return e;
+          throw e;
+        }
+      };
+      let made = draft();
+      if (opened || state.feeds.size > known) this._on_topics();
+      if (opened) made = draft();         // una grabación ya lo leyó
+      if (made instanceof FrameError) throw made;
+      this._still(made, now);             // (tira lo que ya no sirve)
+      return made;
+    }
+
+    _draft(state, key, source, target, now) {
+      const { tree } = state, tf = this._tf;
+      for (const name of [source, target]) {
+        if (!tree.frames.has(name)) continue;
+        for (const f of tree.ancestry(name)) {               // lo que mueve al que sí está, aunque del otro no se sepa nada
+          if (f.kind === FIXED) continue;
+          let topic;
+          try { topic = tree.topic_of(f); } catch (e) {
+            if (!(e instanceof FrameError)) throw e;
+            continue;
+          }
+          this._listen(state, null, topic);
+          tf.topics.add(topic);
+        }
+      }
+      const up = this._ancestry(state, source, now), down = this._ancestry(state, target, now);
+      const named = [...up, ...down].filter((f) => !tree.frames.has(f.name)).map((f) => tf.frames.get(f.name));
+      const plan = this._make_plan(state, tree.between(source, target, up, down), named);
+      for (const f of plan.feeds) if (!f.name) tf.topics.add(f.topic);
+      if (state.named.size >= TF_PLANS) state.named.clear();
+      state.named.set(key, plan);
       return plan;
     }
 
-    /** Los Feed de un camino; los que faltan se empiezan a escuchar. */
-    _listen(state, old, path) {
-      return path.topics.map((topic) => {
-        if (!state.feeds.has(topic)) {
-          const feed = this._feed(state.tree, topic, (old && old.feeds.get(topic)) || null);
-          state.feeds.set(topic, feed);
-          for (const track of feed.tracks) state.tracks.set(track.frame.name, track);
-        }
-        return state.feeds.get(topic);
-      });
+    /** Tree.ancestry, si además se cuentan los marcos de /tf. */
+    _ancestry(state, name, now) {
+      const out = [], seen = new Set(), tf = this._tf;
+      while (!state.tree.frames.has(name)) {
+        if (seen.has(name))
+          throw new FrameError(NO_PATH, `'${show(out[0].name)}', que llega por /tf, no cuelga de ningún marco de /frames: '${show(name)}' `
+            + "cuelga de sí mismo (un ciclo). Revisa a quien lo publica");
+        let feed = tf.frames.get(name);
+        if (feed && this._late(feed.seen, now)) { this._forget(name); feed = undefined; }
+        if (!feed) throw this._unknown(state, name, out.length ? out[0].name : "");
+        out.push(feed.tracks[0].frame);
+        seen.add(name);
+        name = feed.tracks[0].frame.parent;
+      }
+      return [...out, ...state.tree.ancestry(name)];
     }
 
-    /** El topic con TODOS los marcos que mueve, no solo los del camino: el mensaje ya llega entero. */
+    /** ¿Sigue siendo ese el camino? */
+    _still(plan, now) {
+      const tf = this._tf;
+      if (plan.version !== tf.version) return false;
+      for (const feed of plan.named) {
+        if (this._late(feed.seen, now)) return false;
+        const { history } = feed.tracks[0];
+        if (history.length && this._late(feed.good, now)) {  // sigue llegando, pero nada que sirva
+          tf.total -= history.length;
+          history.clear();
+        }
+      }
+      return true;
+    }
+
+    _late(at, now) { return this.keep !== null && now !== null && abs(now - at) >= HISTORY_NS; }
+
+    _forget(name) {
+      const tf = this._tf;
+      tf.total -= tf.frames.get(name).tracks[0].history.length;
+      tf.frames.delete(name);
+      if (tf.gone.size >= LIST_MAX) tf.gone.clear();
+      tf.gone.add(name);
+      tf.version++;
+    }
+
+    /** El nombre parecido, para el final de una frase; y para el medio. */
+    _meant(state, name) {
+      const near = state.tree.meant(name, this._tf.frames.keys());
+      return near ? [`. ${near}`, near.endsWith("?") ? `. ${near} ` : `. ${near}. `] : ["", ". "];
+    }
+
+    /** No se sabe qué es `name`. `below`: el marco de /tf que se pidió y que cuelga de él ("" = se pidió `name`). */
+    _unknown(state, name, below) {
+      const { feed, gone } = this._tf, [near, then] = this._meant(state, name);
+      let who = below ? `'${show(below)}' llega por /tf y cuelga de '${show(name)}', que` : `'${show(name)}'`;
+      if (gone.has(name)) {
+        who += " no está en /frames, y hace más de 10 s que no llega por /tf";
+        if (!below) return new FrameError(UNKNOWN_FRAME, `${who}: quien lo publica dejó de verlo, o se detuvo`);
+      } else if (feed.note === "new")
+        return new FrameError(NO_DATA, `${who} no está en /frames${then}Acabo de empezar a escuchar /tf, por si llega por ahí${WAIT_NEW}`);
+      else if (feed.note === "error")
+        return new FrameError(NO_DATA, `${who} no está en /frames, y no puedo escuchar /tf, por donde podría llegar: ${feed.detail}`);
+      else if (feed.note === "missing") who += " no está en /frames, y la grabación no trae /tf";
+      else who += " no está en /frames ni llega por /tf" + (feed.wrong ? `, que trae ${feed.wrong} y ahí va ${feed.needs}` : "");
+      if (below)
+        return new FrameError(NO_PATH, `${who}. Todo lo de /tf tiene que colgar, directo o por otros de /tf, de un marco de /frames${near}`);
+      return new FrameError(UNKNOWN_FRAME, who + (near || `. ${state.tree.names()}`));
+    }
+
+    /** El topic con TODOS los marcos que mueve, no solo los del camino: el mensaje ya llega entero. null si no mueve ninguno. */
     _feed(tree, topic, old) {
       const moved = tree.moved_by(topic);
+      if (!moved) return null;
       const count = moved[0][3], feed = new Feed(topic, count), same = old !== null && old.count === count;
       if (same) Object.assign(feed, old, { tracks: [] });    // sus cuentas siguen
       else if (old) feed.restarted = old.restarted;          // lo de los demás topics sigue siendo de antes de eso
@@ -1086,7 +1281,7 @@
     _check_room(more) {
       if (this.keep !== null) return;     // en vivo ya tiene su tope: 10 s, y MAX_SAMPLES por marco
       let used = more;
-      for (const feed of this.feeds()) for (const t of feed.tracks) used += t.history.bytes;
+      for (const feed of this._everyone()) for (const t of feed.tracks) used += t.history.bytes;
       if (used > MAX_BYTES)
         throw new RangeError(`esta grabación no cabe en la memoria del navegador (más de ${MAX_BYTES / 1024 / 1024} MB de marcos): `
           + "léela por pedazos, con un Buffer para cada uno");
@@ -1094,14 +1289,20 @@
 
     // --- lo que llega ---
     /** Los topics que hay que escuchar: los de los caminos que se han consultado. */
-    topics() { return this._state ? [...this._state.feeds.keys()] : []; }
-    feeds() { return this._state ? [...this._state.feeds.values()] : []; }
-    feed(topic) { return (this._state && this._state.feeds.get(topic)) || null; }
+    topics() { return this.feeds().map((f) => f.topic); }
+    /** Los topics, con sus cuentas. Los marcos de /tf van aparte: moved_by. */
+    feeds() { return [...(this._state ? this._state.feeds.values() : []), ...(this._tf && this._tf.feed ? [this._tf.feed] : [])]; }
+    feed(topic) { return (topic === TF_TOPIC ? this._tf && this._tf.feed : this._state && this._state.feeds.get(topic)) || null; }
+    /** Los marcos que salen de un topic. */
+    moved_by(feed) { return feed.topic === TF_TOPIC ? [...this._tf.frames.keys()] : feed.tracks.map((t) => t.frame.name); }
+    /** De quién es cada cosa: los topics de /frames, y cada marco de /tf. */
+    _everyone() { return [...(this._state ? this._state.feeds.values() : []), ...(this._tf ? this._tf.frames.values() : [])]; }
 
     /** Una muestra de `topic`: un Odometry, Pose, Transform o JointState, como lo decodifica agmen.js. `t`: su t_data;
      *  `now`: la hora de aquí a la que llegó (si no se da, `t`); `real`: lo mismo en tiempo real, que no se detiene (si no se
      *  da, `now`). `clock` y `source`: env.clock y env.sourceId. `host`: la IP de donde llegó; `wall`: la hora de esta computadora
-     *  al llegar, para comparar con `t` (si no se da, no se compara). true si entró. Si el topic trae otro tipo, va por wrong_type. */
+     *  al llegar, para comparar con `t` (si no se da, no se compara). true si entró. Si el topic trae otro tipo, va por wrong_type.
+     *  Por /tf van varios, un FrameTransforms, y cada uno trae su hora: true si entró alguno. */
     add(topic, t, clock, source, message, now = null, real = null, host = "", wall = null) {
       const feed = this.feed(topic);
       if (!feed) return false;
@@ -1109,17 +1310,32 @@
       now = now === null ? t : ns(now, "now"); real = real === null ? now : ns(real, "real");
       if (typeof host !== "string") throw new TypeError(`add: host es una IP; llegó ${tell(host)}`);
       wall = nsOrNull(wall, "wall");
+      const from = { t, clock, source, now, real, host, wall };
+      if (topic === TF_TOPIC) return this._add_named(feed, named(message), from);
       const value = feed.count ? positions(feed, message) : poseNumbers(message);
       feed.received++; this._order++;
+      if (!this._enter(feed, t, from)) return false;
+      return feed.count ? this._put_positions(feed, t, value) : this._put_pose(feed, t, value);
+    }
+
+    /** ¿Entra lo de la hora `t`? Es lo mismo para un topic y para un marco de /tf. `from`: su sobre (con su hora) y cómo llegó. */
+    _enter(feed, t, { t: sent, clock, source, now, real, host, wall }) {
       if (clock !== this.clock) {
         if (feed.owner.speaks(source, now, real)) {          // lo de otro nodo no cambia lo que se sabe del dueño
           count(feed, OTHER_CLOCK);
-          this._say(`${topic} intruso`, `⚠ ${this._other_clock_text(feed, clock, "de otro nodo, ")}: no uso esos datos, y lo del `
+          this._notice(feed, "intruso", `⚠ ${this._other_clock_text(feed, clock, "de otro nodo, ")}: no uso esos datos, y lo del `
             + `primero sigue valiendo.${COUNTED}`);
           return false;
         }
-        feed.clock = clock;
+        feed.clock = clock; feed.seen = now;
         return this._discard(feed, OTHER_CLOCK, this._other_clock_text(feed, clock));
+      }
+      if (t > sent + RESTART_NS) {        // con esa hora no se sabría ni si volvió a empezar
+        if (feed.owner.speaks(source, now, real)) { count(feed, OTHER_SOURCE); return false; }
+        feed.seen = now;
+        const after = `${seconds(t - sent, 1)} después de la hora a la que se mandó`;
+        for (const track of feed.tracks) track.bad = `su timestamp es de ${after}`;
+        return this._discard(feed, BAD_SAMPLE, `${feed.what} trae un timestamp de ${after}, y nada se mide antes de que pase`);
       }
       const again = feed.owner.later !== 0n;                 // ¿el otro empezó con una hora de antes, aunque ya la alcanzó?
       let back = feed.last !== null && t < feed.last - RESTART_NS;
@@ -1140,29 +1356,176 @@
         if (back) feed.restarted = this._order;
         else if (!feed.began) {
           feed.began = this._order;
-          feed.ahead = new Set(this.feeds().filter((f) => f.last !== null && f.last > t + RESTART_NS).map((f) => f.topic));
+          feed.ahead = this._who_is_ahead(t);
         }
       }
       if (feed.last !== null && t < feed.last) {
         const by = feed.last - t;
         if (by <= RESTART_NS)
-          return this._discard(feed, OUT_OF_ORDER, `${topic} trae muestras en desorden (una de ${seconds(by, digitsFor(by))} `
+          return this._discard(feed, OUT_OF_ORDER, `${feed.what} trae muestras en desorden (una de ${seconds(by, digitsFor(by))} `
             + "antes que la última)");
         for (const track of feed.tracks) track.history.clear();
-        this._say(`${topic} reinicio`, `⚠ ${topic} retrocedió ${seconds(by)}: se reinició quien lo publica. Vacié el historial de `
+        this._notice(feed, "reinicio", `⚠ ${feed.what} retrocedió ${seconds(by)}: se reinició quien lo publica. Vacié el historial de `
           + `${feed.moves}, y con eso solo uso lo que los demás topics manden desde ahora`);
       }
-      feed.last = t;
-      return feed.count ? this._put_positions(feed, t, value) : this._put_pose(feed, t, value);
+      feed.last = t; feed.seen = now;
+      if (this._newest === null || t > this._newest) this._newest = t;
+      return true;
+    }
+
+    /** Los que ya van por una hora de más de RESTART_NS después de `t` (su `key`). No cuentan los que llegaron en el mismo mensaje. */
+    _who_is_ahead(t) {
+      if (this._newest === null || this._newest <= t + RESTART_NS) return new Set();
+      if (this._ahead[0] !== this._order || this._ahead[1] !== t) {      // en un mensaje de /tf, casi todos traen la misma hora
+        const all = this._everyone().filter((f) => f.last !== null);
+        this._newest = all.length ? all.map((f) => f.last).reduce(max) : null;
+        this._ahead = [this._order, t, new Set(all.filter((f) => f.last > t + RESTART_NS && f.began !== this._order).map((f) => f.key))];
+      }
+      return this._ahead[2];
+    }
+
+    _pose_of(feed, value) {               // null si no sirve
+      try { return rigid(...value); } catch (e) {
+        if (!(e instanceof BadSample)) throw e;
+        for (const track of feed.tracks) track.bad = e.message;
+        this._discard(feed, BAD_SAMPLE, `${feed.what} trae una pose que no sirve (${e.message})`);
+        return null;
+      }
+    }
+
+    // --- los marcos que llegan por /tf ---
+    _add_named(feed, transforms, from) {
+      const tf = this._tf, last = new Map(), more = Math.max(0, transforms.length - LIST_MAX);
+      let used = 0;
+      this._order++;
+      feed.wrong = "";
+      if (this.keep !== null && abs(from.now - tf.swept) >= SEC) this._sweep(from.now);
+      for (const x of transforms.slice(0, LIST_MAX)) {       // si viene dos veces en el mismo mensaje, vale la última
+        const was = last.get(x.name);
+        if (was && was.parent !== x.parent)
+          this._tell("dos padres", x.name, `⚠ /tf trae el marco '${show(x.name)}' con dos padres en el mismo mensaje: vale el último, `
+            + `'${show(x.parent)}'.`);
+        last.set(x.name, x);
+      }
+      for (const x of last.values()) used += this._add_one(feed, x, from) ? 1 : 0;
+      if (more) this._full(feed, more);
+      feed.received += last.size + more;
+      feed.used += used;
+      if (this.keep !== null && tf.total > TF_SAMPLES) this._shrink();
+      return used > 0;
+    }
+
+    _add_one(topic, { name, parent, timestamp, value }, from) {
+      const tf = this._tf, { now } = from;
+      const refuse = (why, counted, text) => {
+        count(topic, counted);
+        this._tell(why, name, `⚠ /tf trae ${text}.${COUNTED}`);
+        return false;
+      };
+      if (this._state.tree.frames.has(name))
+        return refuse("declarado", OTHER_SOURCE, `el marco '${show(name)}', que ya está en /frames: vale el de /frames, y el de /tf no lo uso `
+          + "(un marco, un dueño). Ponle otro nombre, o quita su [[frame]] de robot.toml");
+      let feed = tf.frames.get(name);
+      if (feed && this._late(feed.seen, now)) { this._forget(name); feed = undefined; }
+      const isNew = !feed, wrong = isNew ? name_problem(name) : null;
+      if (wrong) return refuse("nombre", BAD_SAMPLE, `un marco que no uso: ${show(wrong, 398)}`);
+      if (isNew || parent !== feed.tracks[0].frame.parent) {
+        const problem = name_problem(parent);
+        if (problem) return refuse("nombre", BAD_SAMPLE, `el marco '${show(name)}', y no lo uso por su padre: ${show(problem, 398)}`);
+      }
+      if (isNew) {
+        if (tf.frames.size >= LIST_MAX) this._sweep(now);
+        if (tf.frames.size >= LIST_MAX) return this._full(topic, 1);
+        feed = new Feed(TF_TOPIC, 0, name, now);
+        feed.discarded = topic.discarded;                    // se cuentan juntos
+        feed.tracks = [this._named_track(feed, parent)];
+      }
+      let track = feed.tracks[0], t = timestamp;
+      const before = track.history.length;
+      if (t <= 0n) {
+        this._tell("t-cero", name, `⚠ /tf trae el marco '${show(name)}' con timestamp = ${t}, o sea sin hora: uso la de su mensaje. Llénalo `
+          + "con la hora a la que se midió (node.now(), si es de ahora).");
+        t = from.t;
+      }
+      const pose = this._enter(feed, t, from) ? this._pose_of(feed, value) : null;
+      if (pose) {
+        if (parent !== track.frame.parent) track = this._new_parent(feed, parent, t, now);
+        track.bad = "";
+        track.history.add(t, pose, this._order);
+        feed.good = now; feed.tracks = [track];
+      }
+      tf.total += feed.tracks[0].history.length - before;
+      if (isNew) { tf.frames.set(name, feed); tf.gone.delete(name); tf.version++; }
+      return pose !== null;
+    }
+
+    _named_track(feed, parent) {
+      const frame = { name: feed.name, parent, kind: TOPIC, topic: TF_TOPIC, hold_ms: 0 };
+      return new Track(frame, "", 0, feed, new History(false, this.keep, this._room), "");
+    }
+
+    /** Cambió de padre: su historial vuelve a empezar. */
+    _new_parent(feed, parent, t, now) {
+      const old = feed.tracks[0].frame.parent, track = this._named_track(feed, parent);
+      feed.turns = [...feed.turns.filter((x) => abs(now - x) < HISTORY_NS).slice(-2), now];
+      if (this.recorded)
+        this._tell("padre", feed.name, `⚠ en la grabación, ${feed.what} cambia de padre, de '${show(old)}' a '${show(parent)}': vale el `
+          + "último, y lo de antes del cambio no se puede consultar.");
+      else if (feed.turns.length === 3)   // va y viene: no es algo que el robot tomó y soltó
+        this._tell("padre", feed.name, `⚠ ${feed.what} cambia de padre a cada rato, entre '${show(old)}' y '${show(parent)}', y cada vez se `
+          + "vacía su historial. Un marco cuelga de uno solo: publícalo siempre desde el mismo.");
+      this._tf.version++;
+      track.before = [old, t];
+      return track;
+    }
+
+    /** Olvida los que ya no llegan. */
+    _sweep(now) {
+      this._tf.swept = now;
+      for (const f of [...this._tf.frames.values()]) if (this._late(f.seen, now)) this._forget(f.name);
+    }
+
+    _full(feed, n) {
+      count(feed, TOO_MANY, n);
+      this._say(JSON.stringify(["tf", "lleno"]), `⚠ /tf trae más de ${LIST_MAX} marcos a la vez: no uso los que pasan de ahí. ¿Un nodo `
+        + `inventa un nombre nuevo en cada mensaje?${COUNTED}`);
+      return false;
+    }
+
+    /** Ya no caben: recorta lo más viejo de los que más tienen, todos hasta el mismo largo. Deja un hueco, para no hacerlo en
+     *  cada muestra. */
+    _shrink() {
+      const histories = [...this._tf.frames.values()].map((f) => f.tracks[0].history);
+      const sizes = histories.map((h) => h.length).sort((a, b) => a - b);
+      let left = TF_SAMPLES - Math.floor(TF_SAMPLES / 16);
+      for (const [i, n] of sizes.entries()) {
+        const rest = sizes.length - i;
+        if (n * rest > left) {
+          for (const h of histories) h.shrink(Math.max(1, Math.floor(left / rest)));
+          break;
+        }
+        left -= n;
+      }
+      this._tf.total = histories.reduce((sum, h) => sum + h.length, 0);
+    }
+
+    _notice(feed, why, text) {
+      if (feed.name) this._tell(why, feed.name, text); else this._say(`${feed.topic} ${why}`, text);
+    }
+
+    /** Los avisos de TF_NOTICES marcos de /tf por motivo: quien inventa nombres no se lleva los de los demás. */
+    _tell(why, name, text) {
+      const all = this._tf.told;
+      if (!all.has(why)) all.set(why, new Set());
+      const told = all.get(why);
+      if (told.has(name) || told.size >= TF_NOTICES) return;
+      told.add(name);
+      this._say(JSON.stringify(["tf", why, name]), text + (told.size === TF_NOTICES ? " Si hay más marcos así, ya no los digo." : ""));
     }
 
     _put_pose(feed, t, value) {
-      let pose;
-      try { pose = rigid(...value); } catch (e) {
-        if (!(e instanceof BadSample)) throw e;
-        for (const track of feed.tracks) track.bad = e.message;
-        return this._discard(feed, BAD_SAMPLE, `${feed.topic} trae una pose que no sirve (${e.message})`);
-      }
+      const pose = this._pose_of(feed, value);
+      if (!pose) return false;
       for (const track of feed.tracks) { track.bad = ""; track.history.add(t, pose, this._order); }
       feed.used++;
       return true;
@@ -1191,7 +1554,7 @@
       feed.received++;
       now = ns(now, "now"); real = real === null ? now : ns(real, "real");
       if (source === null || !feed.owner.speaks(sourceId(source), now, real)) feed.wrong = name;
-      this._discard(feed, WRONG_TYPE, `${topic}, de donde sale ${feed.moves}, trae ${name} y ahí va ${feed.needs}`);
+      this._discard(feed, WRONG_TYPE, `${topic}${feed.moves && `, de donde sale ${feed.moves},`} trae ${name} y ahí va ${feed.needs}`);
     }
 
     /** Por `topic` llegó un mensaje que no se pudo leer. */
@@ -1205,30 +1568,32 @@
 
     _discard(feed, why, text, then = "no uso esos datos") {
       count(feed, why);
-      this._say(`${feed.topic} ${why}`, `⚠ ${text}: ${then}.${COUNTED}`);
+      this._notice(feed, why, `⚠ ${text}: ${then}.${COUNTED}`);
       return false;
     }
 
     /** ¿Es del dueño del topic? */
     _mine(feed, source, now, real, back) {
-      const { owner, topic } = feed, rival = owner.rival, silent = owner.heard.length ? owner.gaps(now, real)[1] : 0n;
+      const { owner } = feed, rival = owner.rival, silent = owner.heard.length ? owner.gaps(now, real)[1] : 0n;
       const mine = owner.takes(source, now, real, back);
       if (mine === false) {
         count(feed, OTHER_SOURCE);
         if (owner.quiet)
-          this._say(`${topic} callado`, `⚠ ${this._quiet_text(feed)}. Si no vuelve, en un momento uso al otro y vacío `
+          this._notice(feed, "callado", `⚠ ${this._quiet_text(feed)}. Si no vuelve, en un momento uso al otro y vacío `
             + `el historial de ${feed.moves}`);
         return false;
       }
       if (mine === null) {
         for (const track of feed.tracks) track.history.new_owner();
         feed.last = this.keep !== null || feed.last === null ? null : feed.last + 1n;      // (la misma hora, ya no)
-        this._say(`${topic} dueño`, `⚠ quien publicaba ${topic} calló ${seconds(silent, 1)} y ahora lo publica otro: `
+        if (feed.last !== null) this._newest = max(this._newest, feed.last);
+        this._notice(feed, "dueño", `⚠ quien publicaba ${feed.what} calló ${seconds(silent, 1)} y ahora lo publica otro: `
           + (this.keep === null ? `no uno lo de los dos en ${feed.moves}` : `vacié el historial de ${feed.moves}`));
       } else if (rival) {
         owner.rival = false;
-        this._say(`${topic} dos`, `⚠ dos nodos publican ${topic}, de donde sale ${feed.moves}: uso el primero que llegó y tiro lo del `
-          + `otro. Un marco, un dueño: deja uno, o declara un [[mux]] en ese topic.${COUNTED}`);
+        this._notice(feed, "dos", `⚠ dos nodos publican ${feed.what}${feed.name ? "" : `, de donde sale ${feed.moves}`}: uso el primero que `
+          + `llegó y tiro lo del otro. Un marco, un dueño: ${feed.name ? "quita uno, o dales nombres distintos"
+            : "deja uno, o declara un [[mux]] en ese topic"}.${COUNTED}`);
       }
       return true;
     }
@@ -1254,7 +1619,8 @@
         else if (was && real - was[1] <= CLOCK_MEMORY_NS) known.set(host, [{ ...was[0], name: r.name }, was[1]]);
       }
       this._known = known;
-      const feeds = this.feeds().sort((a, b) => (a.topic < b.topic ? -1 : 1));       // el aviso nombra el primero de sus topics
+      const first = (a, b) => (a === b ? 0 : after([...a], [...b]) ? 1 : -1);
+      const feeds = this._everyone().sort((a, b) => first(a.topic, b.topic) || first(a.name, b.name));     // el aviso nombra el primero
       this._skewed = new Set(feeds.map((f) => f.host).filter((host) => this._is_skewed(host)));
       for (const feed of feeds) {
         if (feed.early.by && real - feed.early.at > HISTORY_NS) feed.early = NOT_EARLY;    // ya no queda en el historial
@@ -1279,14 +1645,14 @@
     /** ¿Es de fiar la hora de este topic? Deja en feed.skew lo que dirán las consultas, y avisa una vez por computadora y por
      *  causa; o más, si la diferencia ya es otra. */
     _judge(feed, real) {
-      const { topic, host } = feed, r = this._measured(host), early = feed.early.by;
-      const wrong = `las poses que salen de ${topic} no son del instante que dicen`;
+      const { what, host } = feed, r = this._measured(host), early = feed.early.by;
+      const wrong = `las poses que salen de ${what} no son del instante que dicen`;
       const check = "evisa la hora de las dos (Linux/Raspberry Pi: chrony; Windows: w32tm /resync)";
       let skew = 0n, text = "", cause = "";                  // cause: "reloj", "nodo", o "" si no se sabe cuál de los dos
       if (this.clock !== 0) ;             // en simulación y en reproducción la hora es una para todos
       else if (r && this._skewed.has(host)) {
         skew = r.ahead; cause = "reloj";
-        text = `${topic} viene de ${r.name}, y su reloj va ${duration(skew)} ${skew > 0n ? "adelantado" : "atrasado"} respecto al de esta `
+        text = `${what} viene de ${r.name}, y su reloj va ${duration(skew)} ${skew > 0n ? "adelantado" : "atrasado"} respecto al de esta `
           + `computadora (±${duration(r.err)}): ${wrong}. No se sabe cuál de los dos relojes está mal: r${check}`;
       } else if (early > CLOCK_BAD_NS + (r ? max(r.ahead, 0n) + r.err : 0n)) {
         skew = early;
@@ -1295,7 +1661,7 @@
         const sure = r && feed.early.sure;
         if (sure || THIS_HOST.includes(host)) cause = "nodo";
         const known = this._clocks.get(host), then = "revisa su t_data, que es la hora de Agmen a la que se midió";
-        text = `${topic} llega ${duration(early)} antes de la hora que trae, y nada se mide antes de que pase: ${wrong}. `
+        text = `${what} llega ${duration(early)} antes de la hora que trae, y nada se mide antes de que pase: ${wrong}. `
           + (sure ? `Lo publica un nodo de ${r.name}, y su reloj sí coincide con el de aquí: ${then}`
             : THIS_HOST.includes(host) ? `Lo publica un nodo de esta computadora: ${then}`
               : `Viene de ${known ? known.name : host}: su reloj va adelantado, el de aquí va atrasado, o su nodo pone mal el t_data. `
@@ -1331,7 +1697,7 @@
         if (at === null) throw new TypeError("lookup necesita at: el instante en ns (ej. env.tData), o at: LATEST para lo último que haya");
         at = instant("at", at);
         return this._answer((plans) => {
-          const plan = this._plan(source, target);
+          const plan = this._plan(source, target, now);
           plans.push(plan);
           const [moved, age, held] = this._moved(this._views(plan)[0], at, now, real);
           return new FrameResult(plan.path.resolve(moved), age, held);
@@ -1341,7 +1707,7 @@
         throw new TypeError("lookup con dos instantes lleva source_time, target_time y fixed (los tres, y sin at)");
       const first_at = instant("source_time", source_time), second_at = instant("target_time", target_time);
       return this._answer((plans) => {
-        const first = this._plan(source, fixed), second = this._plan(fixed, target);
+        const first = this._plan(source, fixed, now), second = this._plan(fixed, target, now);
         plans.push(first, second);
         const [a, b] = this._views(first, second);
         const [moved_a, age_a, held_a] = this._moved(a, first_at, now, real), [moved_b, age_b, held_b] = this._moved(b, second_at, now, real);
@@ -1370,14 +1736,14 @@
       let restart = 0, who = "";          // desde qué orden vale lo de los demás, y por qué
       for (const feed of feeds) {
         if (feed.owner.doubt && this.keep !== null)
-          throw new FrameError(NO_DATA, `quien publica ${feed.topic}, de donde sale ${feed.moves}, calló, y otro nodo lo publica con una hora `
-            + "de antes: parece que volvió a empezar. Espero a ver cuál de los dos sigue");
-        if (feed.restarted > restart) { restart = feed.restarted; who = `${feed.topic} volvió a empezar`; }
+          throw new FrameError(NO_DATA, `quien publica ${feed.what}${feed.name ? "" : `, de donde sale ${feed.moves},`} calló, y otro nodo lo `
+            + "publica con una hora de antes: parece que volvió a empezar. Espero a ver cuál de los dos sigue");
+        if (feed.restarted > restart) { restart = feed.restarted; who = `${feed.what} volvió a empezar`; }
         if (feed.ahead.size && feed.began > restart) {
-          const other = feeds.find((f) => feed.ahead.has(f.topic));
+          const other = feeds.find((f) => feed.ahead.has(f.key));
           if (other) {
             restart = feed.began;
-            who = `${feed.topic}, que se empezó a escuchar después, trae una hora de antes que la de ${other.topic}`;
+            who = `${feed.what}, que se empezó a escuchar después, trae una hora de antes que la de ${other.what}`;
           }
         }
       }
@@ -1401,7 +1767,7 @@
         let i = 0;
         views.forEach((v, k) => { if (newest[k] + v.track.hold < newest[i] + views[i].track.hold) i = k; });
         at = min(last, newest[i] + views[i].track.hold);
-        slowest = [views[i].track.feed.topic, newest[i]];
+        slowest = [views[i].track.feed, newest[i]];
         asked = this.recorded ? last : now;
       }
       views.forEach((v, i) => {
@@ -1437,7 +1803,7 @@
     }
 
     _other_clock_text(feed, clock, who = "") {
-      return `${feed.topic} llega ${who}con reloj ${CLOCK_NAMES[clock] || "?"} y ${this.recorded ? "el /frames de esta grabación" : "este nodo"} `
+      return `${feed.what} llega ${who}con reloj ${CLOCK_NAMES[clock] || "?"} y ${this.recorded ? "el /frames de esta grabación" : "este nodo"} `
         + `usa el ${CLOCK_NAMES[this.clock] || "?"}`;
     }
 
@@ -1446,7 +1812,7 @@
         + (this.recorded ? "" : ". Con agmen run, todos los nodos usan el mismo"));
     }
 
-    _quiet_text(feed) { return `quien publica ${feed.topic} lleva ${seconds(feed.owner.quiet, 1)} callado y ya lo publica otro nodo`; }
+    _quiet_text(feed) { return `quien publica ${feed.what} lleva ${seconds(feed.owner.quiet, 1)} callado y ya lo publica otro nodo`; }
 
     _no_data(track, restarted) {
       const { feed } = track, { topic } = feed, { name } = track.frame, other = this._not_ours(feed);
@@ -1468,29 +1834,38 @@
     }
 
     _gap(track, at, before, next) {
-      const { name, kind, hold_ms } = track.frame, { topic } = track.feed, d = digitsFor(min(at - before, next - at)), gap = next - before;
+      const { name, kind, hold_ms } = track.frame, topic = track.feed.what, d = digitsFor(min(at - before, next - at)), gap = next - before;
       const where = `entre t = ${seconds(before, d)} y t = ${seconds(next, d)}`;
       if (track.history.broken(before, next))
         return new FrameError(NO_DATA, `${where} cambió quien publica ${topic}, y no se une lo de uno con lo del otro: no se sabe dónde `
           + `estuvo ${name} en t = ${seconds(at, d)}`, true);
       let text = `${where} no llegó nada que sirva de ${topic} (${seconds(gap, 1)})${track.hold ? `, y su hold_ms, ${hold_ms}, ya pasó` : ""}: `
         + `no se sabe dónde estuvo ${name} en t = ${seconds(at, d)}`;
-      if (kind === TOPIC && gap <= HISTORY_NS)
+      if (kind === TOPIC && !track.feed.name && gap <= HISTORY_NS)
         text += `. Si cambia despacio, ponle hold_ms = ${(gap + MS - 1n) / MS} o más en su [[frame]]`;
       return new FrameError(NO_DATA, text, true);
     }
 
     _too_old(view, at, last, now, slowest) {
-      const { topic } = view.track.feed, first = view.h.times[view.start], d = digitsFor(first - at);
+      const { feed, frame, before: [parent, since] } = view.track, topic = feed.what, first = view.h.times[view.start], d = digitsFor(first - at);
+      const what = slowest ? `lo último que todos pueden contestar es t = ${seconds(at, d)}, por ${slowest[0].what},` : `pediste t = ${seconds(at, d)}`;
       const old = (text) => new FrameError(TOO_OLD, text);
       const kept = this.keep === null ? "" : `solo se guardan ${general(Number(this.keep) / 1e9, 6)} s`;
       if (view.after)                     // nadie dejó de llegar
-        return old((slowest ? `lo último que todos pueden contestar es t = ${seconds(at, d)}, por ${slowest[0]},`
-          : `pediste t = ${seconds(at, d)}`) + ` y de ${topic} solo sirve lo que hay desde t = ${seconds(first, d)}: lo de antes ya no, `
-          + `porque ${view.after}. Pregunta otra vez en un momento`);
+        return old(`${what} y de ${topic} solo sirve lo que hay desde t = ${seconds(first, d)}: lo de antes ya no, porque ${view.after}. `
+          + "Pregunta otra vez en un momento");
+      if (parent && first === since)
+        return old(`${what} y ${topic} cuelga de '${show(frame.parent)}' desde t = ${seconds(first, d)}; antes, de '${show(parent)}'. No se une `
+          + "lo de un padre con lo del otro: solo sirve lo de después del cambio");
+      if (feed.name && view.h.lost !== null && view.h.lost >= last - this.keep)
+        return old(`${what} y de ${topic} solo tengo ${seconds(last - first, 1)}, desde t = ${seconds(first, d)}: llegan tantas muestras por /tf `
+          + `que no caben ${general(Number(this.keep) / 1e9, 6)} s. Publica menos marcos, o a menos Hz`);
+      if (slowest && this.keep !== null && at >= last - this.keep && (slowest[0].name || feed.name))     // nadie dejó de llegar
+        return old(`${what} y lo primero que tengo de ${topic} es de ${seconds(first, d)}: empecé a escucharlo después. Pregunta otra vez `
+          + "en un momento");
       if (slowest)
-        return old(`lo último de ${slowest[0]} es ${seconds(last - slowest[1], 1)} más viejo que lo último de ${topic}, del que `
-          + `${kept || "no hay nada tan viejo"}: ${slowest[0]} dejó de llegar. Revisa a quien lo publica`);
+        return old(`lo último de ${slowest[0].what} es ${seconds(last - slowest[1], 1)} más viejo que lo último de ${topic}, del que `
+          + `${kept || "no hay nada tan viejo"}: ${slowest[0].what} dejó de llegar. Revisa a quien lo publica`);
       if (this.keep !== null && at < last - this.keep)
         return old(now !== null && now - at > this.keep ? `pediste hace ${seconds(now - at, 1)} y ${kept} (de ${topic})`
           : `pediste ${seconds(last - at, 1)} antes de lo último de ${topic} y ${kept}`);
@@ -1505,7 +1880,7 @@
       const hz = h.n - 1 > first ? (h.n - 1 - first) * 1e9 / Number(last - h.times[first]) : 0;
       const notes = hz ? [`llega a ${general(hz, 3)} Hz`] : [];
       if (frame.kind === TOPIC && frame.hold_ms) notes.push(`y su hold_ms, ${frame.hold_ms}, ya pasó`);
-      const text = `${frame.parent} → ${frame.name}: pediste t = ${seconds(at, d)} y lo último de ${feed.topic} es de ${seconds(last, d)}`
+      const text = `${frame.parent} → ${frame.name}: pediste t = ${seconds(at, d)} y lo último de ${feed.what} es de ${seconds(last, d)}`
         + (notes.length ? ` (${notes.join(" ")})` : "");
       const not = (more) => new FrameError(NOT_YET, text + more);
       if (this.recorded) return not(". La grabación no trae más");
@@ -1516,17 +1891,27 @@
         if (late > STOPPED_NS && late > track.hold && !(hz && late <= 5e9 / hz)) {
           const heard = feed.owner.heard, silent = real - heard[heard.length - 1][1];
           return not(silent > max(STOPPED_NS, 5n * (feed.owner.period(1) || 0n))           // de verdad no llega
-            ? `. Dejó de llegar hace ${seconds(silent, 1)}: revisa a quien lo publica`
+            ? `. Dejó de llegar hace ${seconds(silent, 1)}: ${feed.name ? "quien lo publica dejó de verlo, o se detuvo" : "revisa a quien lo publica"}`
             : `. Sí llega, pero con una hora ${seconds(late, 1)} atrás de la de este nodo: quien lo publica volvió a empezar, o los relojes no `
               + "coinciden");
         }
         if (at - now > STOPPED_NS) return not(`. Ese instante es ${seconds(at - now, 1)} después de ahora`);
       }
-      return not(hz > 0 && hz <= SLOW_HZ && frame.kind === TOPIC && !frame.hold_ms ? WAIT_SLOW : WAIT);
+      return not(hz > 0 && hz <= SLOW_HZ && frame.kind === TOPIC && !frame.hold_ms && !feed.name ? WAIT_SLOW : WAIT);
     }
   }
 
-  const count = (feed, why) => { feed.discarded[why] = (feed.discarded[why] || 0) + 1; };
+  const count = (feed, why, n = 1) => { feed.discarded[why] = (feed.discarded[why] || 0) + n; };
+
+  /** Los marcos de un FrameTransforms. TypeError si es otra cosa. */
+  function named(message) {
+    const bad = (text) => { throw new TypeError(`por ${TF_TOPIC} va un FrameTransforms y ${text}; si llegó otra cosa, dilo con wrong_type`); };
+    if (!message || !Array.isArray(message.transforms)) bad("no trae transforms");
+    return message.transforms.map((x) => {
+      if (!x || typeof x.child_frame_id !== "string" || typeof x.parent_frame_id !== "string") bad("sus marcos no traen sus nombres");
+      return { name: x.child_frame_id, parent: x.parent_frame_id, timestamp: ns(x.timestamp, "timestamp"), value: poseNumbers(x) };
+    });
+  }
 
   function positions(feed, message) {
     const p = message && message.position;
@@ -1640,5 +2025,6 @@
 
   return { Buffer, LATEST, FrameResult, FrameError, BadSample, BadTree, Tree, Owner, Waiting, checked_tree, waits, split_restarts, similar, seconds,
            NO_TREE, UNKNOWN_FRAME, NO_PATH, NO_DATA, OTHER_CLOCK, TOO_OLD, NOT_YET, QUEUE_FULL,
-           OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE, OTHER_SOURCE, HISTORY_NS, SOURCE_GONE_NS, MAX_SAMPLES, MAX_BYTES, LIST_MAX };
+           OUT_OF_ORDER, BAD_SAMPLE, WRONG_TYPE, OTHER_SOURCE, TOO_MANY, HISTORY_NS, SOURCE_GONE_NS, MAX_SAMPLES,
+           MAX_BYTES, LIST_MAX, TF_TOPIC, TF_SAMPLES };
 });

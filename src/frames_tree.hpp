@@ -2,6 +2,7 @@
 // mismas reglas y los mismos textos (tests/vectors/marcos_arbol.json).
 #pragma once
 
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -9,6 +10,9 @@
 #include "agmen/msgs.hpp"
 
 namespace agmen::frames {
+
+inline constexpr std::size_t kListMax = 2000;           // marcos, grupos o topics de un árbol, como mucho (§5.2); y marcos de /tf
+inline constexpr std::size_t kTfBytesMax = 1 << 20;     // un mensaje de /tf, como mucho (igual que en el puente de Foxglove)
 
 /// Un /frames que no se puede usar entero: no se puede leer (o es de otra versión de Agmen: trae un kind o un
 /// joint_type que no existe), o es demasiado grande. Sigue valiendo el anterior.

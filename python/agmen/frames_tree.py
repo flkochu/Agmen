@@ -102,6 +102,7 @@ def _key(content) -> str:
 # Lo pudo publicar cualquiera. Lo usan agmen frame, agmen run --play, la biblioteca de marcos y el puente de Foxglove.
 
 LIST_MAX = 2000                      # marcos, grupos o topics de un árbol, como mucho (§5.2)
+TF_BYTES_MAX = 1 << 20               # un mensaje de /tf, como mucho (igual que en el puente de Foxglove)
 PROBLEMS_MAX = 12                    # cuántos problemas se dicen, como mucho
 
 

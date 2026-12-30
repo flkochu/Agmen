@@ -23,6 +23,9 @@
   sobre un hueco de más de 1 s (o de hold_ms, si es mayor): eso contesta NO_DATA.
 - Si la hora de un topic retrocede (su nodo, o la simulación, volvió a empezar), lo que los demás mandaron antes no se junta
   con lo nuevo: NO_DATA hasta que manden otra vez. Un marco que se publica una sola vez va fijo en robot.toml, o se repite.
+- Un marco que no está en /frames se busca en /tf (FrameTransforms), que se escucha desde la primera vez que pides uno así y
+  ya no se deja. Tiene que colgar, directo o por otros de /tf, de uno de /frames, y se olvida a los 10 s de no llegar. No le
+  pongas el nombre de uno de /frames: ese es el que vale (RFC 0013 §5.5).
 - r.apply() es para puntos; r.apply_vector() para velocidades y normales; r.apply_pose() para una Pose.
 - Si un topic del camino viene de una computadora con otra hora (más de 10 ms), r.clock_warning lo dice, y sale un aviso. No se
   corrige: r puede ser la pose de otro instante.
@@ -50,11 +53,11 @@ from dataclasses import dataclass, field
 
 from . import _mcap, _tcp, clock, msgs, relojes, schema, wire
 from . import hubproto as hp
-from .frames_buffer import (FOREVER_NS, LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, TOO_OLD, TREE_SILENCE_NS,
-                            THIS_HOST, UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting, seconds, split_restarts,
-                            waits, without_wait)
+from .frames_buffer import (FOREVER_NS, LATEST, OTHER_CLOCK, PUBLISH_TREE, RESTART_NS, SEC, SETTLE_NS, TOO_OLD, TREE_SILENCE_NS,
+                            TF_TOPIC, THIS_HOST, UNKNOWN_FRAME, Buffer, Feed, FrameResult, Held, Owner, Segment, Waiting,
+                            seconds, split_restarts, waits, without_wait)
 from .frames_math import FrameError
-from .frames_tree import BadTree, checked_tree, tree_diff, tree_version
+from .frames_tree import TF_BYTES_MAX, BadTree, checked_tree, tree_diff, tree_version
 from .node import Group
 from .pubsub import Publisher, RawSubscriber, Sample, _addr, _heredar, _hub_from, hub_address
 
@@ -149,10 +152,12 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int, rea
         env, payload = wire.parse(data)
         if env.encoding == wire.ENC_SCHEMA:
             names[env.schema_id] = schema.Layout(wire.read_announcement(env, payload)[1]).name
-            if feed.note in ("new", "nobody"):
+            if feed.note in ("new", "nobody") and feed.topic != TF_TOPIC:      # (en /tf dice si ya se esperó lo suficiente)
                 feed.note = "silent"
             return
-        if feed.count:
+        if feed.topic == TF_TOPIC:
+            kind = msgs.FrameTransforms if env.schema_id == msgs.FrameTransforms.SCHEMA_ID else None
+        elif feed.count:
             state = msgs.JointState[feed.count]
             kind = state if env.schema_id == state.SCHEMA_ID else None
         else:
@@ -164,8 +169,13 @@ def _take(buffer: Buffer, feed: Feed, data, names: dict[int, str], now: int, rea
             buffer.wrong_type(feed.topic, name + (" con otra forma" if name in feed.needs else ""), env.source_id, now,
                               real)
             return
-        size = kind.LAYOUT.size                    # un paquete con varias filas: vale la última (todas, el mismo t_data)
-        message = kind.decode_payload(payload if len(payload) <= size or len(payload) % size else payload[-size:])
+        if kind is msgs.FrameTransforms:
+            if len(payload) > TF_BYTES_MAX:
+                raise wire.WireError(f"mide {len(payload)} bytes y el máximo es {TF_BYTES_MAX}")
+            message = kind.decode_payload(payload)
+        else:
+            size = kind.LAYOUT.size                # un paquete con varias filas: vale la última (todas, el mismo t_data)
+            message = kind.decode_payload(payload if len(payload) <= size or len(payload) % size else payload[-size:])
     except (wire.WireError, schema.SchemaError, UnicodeDecodeError) as e:
         buffer.unreadable(feed.topic, str(e).splitlines()[0])
         return
@@ -206,7 +216,7 @@ class Frames:
                             f"Frames.from_recording(rec)")
         self._setup(node.name)
         self._node = node
-        self._buffer = Buffer(say=self._say_once, on_topics=self._poke)
+        self._buffer = Buffer(say=self._say_once, on_topics=self._poke, tf=True)
         self._buffer.clock = clock.domain()
         self._ons: list[_On] = []
         self._wakers: dict[str, _Waker] = {}
@@ -282,13 +292,18 @@ class Frames:
         if self._closed:
             raise RuntimeError("estos Frames ya se cerraron")
         if fixed is None:
-            return self._buffer.lookup(source, target, at, self._now(), time.monotonic_ns())
-        return self._buffer.lookup_two(source, at, target, target_at, fixed, self._now(), time.monotonic_ns())
+            return self._buffer.lookup(source, target, at, self._now(), time.monotonic_ns(), self._mono())
+        return self._buffer.lookup_two(source, at, target, target_at, fixed, self._now(), time.monotonic_ns(), self._mono())
 
     @staticmethod
     def _now() -> int | None:
         """La hora de Agmen, o None si todavía no se sabe (simulación sin ningún /clock)."""
         return clock.now_ns() or None
+
+    @staticmethod
+    def _mono() -> int | None:
+        """La hora con la que se cuenta cuándo llegó cada cosa."""
+        return clock.mono_ns()
 
     # --- esperar ---
     def on(self, msg_type, topic: str, fn=None, *, target: str, group: Group | None = None, max_wait: float = 0.2,
@@ -422,7 +437,7 @@ class Frames:
 
     def topics(self) -> list[TopicStats]:
         """Los topics que se escuchan por los marcos, con sus cuentas."""
-        return [TopicStats(f.topic, [t.frame.name for t in f.tracks], f.received, f.used, dict(f.discarded))
+        return [TopicStats(f.topic, self._buffer.moved_by(f), f.received, f.used, dict(f.discarded))
                 for f in self._buffer.feeds()]
 
     # --- cerrar ---
@@ -528,9 +543,6 @@ class Frames:
         if source:
             self._buffer.lookup(source, o.target, LATEST)
 
-    # BLOQUE 5, /tf (FrameTransforms): los marcos con nombre en el mensaje se escuchan solo si una consulta nombra un marco
-    # que no está en /frames (hoy, UNKNOWN_FRAME). Entran por Buffer: un marco TOPIC suelto por nombre, con su propio
-    # historial, que cuelga de uno declarado y caduca a los 10 s. Nada de lo de abajo cambia.
     def _read_topics(self, ready: set, everything: bool) -> bool | None:
         """Lee lo que llegó. True si quedó más; None si cambió lo que se escucha."""
         wanted = self._buffer.topics()
@@ -576,11 +588,12 @@ class Frames:
         feed = self._buffer.feed(topic)
         if feed is not None:
             feed.note, feed.detail = "error", problem
-        self._say_once((topic, problem), f"⚠ no puedo escuchar {topic}, de donde sale {feed.moves if feed else '?'}: "
-                                         f"{problem}")
+        moves = "" if topic == TF_TOPIC else f", de donde sale {feed.moves if feed else '?'}"
+        self._say_once((topic, problem), f"⚠ no puedo escuchar {topic}{moves}: {problem}")
 
     def _notes(self, age: float) -> None:
-        """Pasado un rato sin nada, "acabo de empezar" pasa a "nadie publica"."""
+        """Pasado un rato sin nada, "acabo de empezar" pasa a "nadie publica". En /tf, un nombre que no ha llegado ya no se
+        espera, aunque lleguen otros."""
         now = time.monotonic()
         if age > SILENT_S and self._buffer.tree_note == "new":
             self._buffer.tree_note = "nobody"
@@ -591,7 +604,7 @@ class Frames:
     def _look_at_clocks(self, now: float) -> None:
         """La diferencia de reloj con las computadoras de donde llegan marcos: la mide agmen run y la sabe el hub (RFC 0011
         §3.6). Si todo es de aquí, o el reloj no es el real, no se le pregunta."""
-        if clock.domain() == wire.CLOCK_REAL and any(f.host not in THIS_HOST for f in self._buffer.feeds()):
+        if clock.domain() == wire.CLOCK_REAL and not self._buffer.hosts() <= {*THIS_HOST}:
             if self._hub is None:
                 self._hub = relojes.DelHub(_hub_from(_addr(hub_address())))
             if now >= self._ask_at:
@@ -635,7 +648,7 @@ class Frames:
         if clock.mono_ns() >= held.deadline:
             return True
         try:
-            self._buffer.check(self._source(o, held), o.target, held.at)
+            self._buffer.check(self._source(o, held), o.target, held.at, mono=clock.mono_ns())
         except FrameError as e:
             return not waits(e)
         return True
@@ -652,10 +665,10 @@ class _RecordedFrames(Frames):
         self._names = {}
         self._ons = []
         self._reading = threading.RLock()                      # consultar desde varios hilos: uno lee y los demás esperan
-        self._buffer = Buffer(keep=None, say=self._say_once, on_topics=self._load, recorded=True)
+        self._buffer = Buffer(keep=None, say=self._say_once, on_topics=self._load, recorded=True, tf=True)
         self._loaded: set[str] = set()                         # los topics que ya se leyeron enteros
         self._halfway = False                                  # ¿se quedó a medias una consulta?
-        self._segment = None
+        self._segment, self._segments = None, []
         self._say_if_cut()
         trees, problem = self._read_trees()
         self._segment, self._which = self._pick(trees, segment)
@@ -672,6 +685,8 @@ class _RecordedFrames(Frames):
     @staticmethod
     def _now() -> int | None:
         return None
+
+    _mono = _now
 
     def _answer(self, *args) -> FrameResult:
         with self._reading:
@@ -807,6 +822,7 @@ class _RecordedFrames(Frames):
             topics.update(g.state for g in tree.joints if g.state)
         found = (split_restarts(self._stamps(topics, trees[-1][2]), {TREE_TOPIC: TREE_SILENCE_NS}) if trees else
                  [Segment({})])
+        self._segments = found
         name = os.path.basename(self._rec.path)
         if segment is None and len(found) > 1:
             shown = [f"{i}, de t = {seconds(x.first)} a t = {seconds(x.last)}" for i, x in enumerate(found[:8], 1)]
@@ -858,6 +874,35 @@ class _RecordedFrames(Frames):
         self._buffer.tree_note = (f"el /frames de la grabación {problem}" if problem else
                                   f"{what} no trae /frames. Grábalo también: {PUBLISH_TREE}, y no lo dejes fuera al grabar")
 
+    def _tf_of_segment(self):
+        """(cuándo se grabó, paquete) de lo que /tf trae en el tramo. No abre tramos ni los cierra: los marcan los topics de
+        /frames. Es del que se va grabando; y a menos de SETTLE_NS de un cambio, del que su hora quede más cerca, porque no
+        todos los topics vuelven a empezar a la vez."""
+        parts, counts, which, last = self._segments, {}, 0, None         # last: por qué hora va el tramo
+        for topic, now, data in self._in_order({TF_TOPIC, *(topic for x in parts for topic in x.ranges)}):
+            try:
+                env = wire.parse(data)[0]
+                t = env.t_data if env.encoding != wire.ENC_SCHEMA and env.clock == self._buffer.clock else None
+            except wire.WireError:
+                t = None
+            if topic != TF_TOPIC:
+                i = counts[topic] = counts.get(topic, -1) + 1
+                k = next((k for k, x in enumerate(parts) if topic in x.ranges and i in range(*x.ranges[topic])), 0)
+                if k > which:
+                    which, last = k, None
+                if k == which and t is not None:
+                    last = t if last is None else max(last, t)
+                continue
+            k = which
+            if t is not None:
+                here = parts[k].first if last is None else last
+                if k + 1 < len(parts) and parts[k].last - here <= SETTLE_NS and abs(t - parts[k + 1].first) < abs(t - here):
+                    k += 1
+                elif k and here - parts[k].first <= SETTLE_NS and abs(t - parts[k - 1].last) < abs(t - here):
+                    k -= 1
+            if k == self._which - 1:
+                yield now, data
+
     def _load(self) -> None:
         for feed in self._buffer.feeds():
             if feed.topic in self._loaded:
@@ -865,9 +910,12 @@ class _RecordedFrames(Frames):
             feed.note = "silent" if feed.topic in self._rec.topics else "missing"
             self._names.update({c.SCHEMA_ID: c.NAME for c in self._rec.topics.values()})
             first, last = self._range(feed.topic)
-            for i, (_, now, data) in enumerate(self._in_order({feed.topic})):
-                if first <= i < last:
-                    _take(self._buffer, feed, data, self._names, now)
+            if feed.topic == TF_TOPIC and self._segment is not None:
+                rows = self._tf_of_segment()
+            else:
+                rows = ((now, data) for i, (_, now, data) in enumerate(self._in_order({feed.topic})) if first <= i < last)
+            for now, data in rows:
+                _take(self._buffer, feed, data, self._names, now)
             self._loaded.add(feed.topic)                       # hasta el final: a medias no cuenta (_finish)
 
 

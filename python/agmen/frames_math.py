@@ -317,13 +317,18 @@ class Tree:
         """El `Frame` con ese nombre. FrameError UNKNOWN_FRAME, con el más parecido, si no está."""
         frame = self.frames.get(name)
         if frame is None:
-            from .frames_config import _meant                # dice con códigos los nombres que se ven iguales
-
-            near = similar(name, self.frames)
-            raise FrameError("UNKNOWN_FRAME", f"'{_show(name)}' no está en /frames. " + (
-                _meant(name, near) if near is not None else
-                f"Marcos: {_some(self.frames)}" if self.frames else "Ese árbol no tiene ningún marco"))
+            raise FrameError("UNKNOWN_FRAME", f"'{_show(name)}' no está en /frames. " + (self.meant(name) or self.names()))
         return frame
+
+    def meant(self, name: str, others: Iterable[str] = ()) -> str:
+        """El marco más parecido a ese nombre, en palabras; "" si ninguno se parece. `others`: más nombres donde buscar."""
+        from .frames_config import _meant                    # dice con códigos los nombres que se ven iguales
+
+        near = similar(name, [*self.frames, *others])
+        return "" if near is None else _meant(name, near)
+
+    def names(self) -> str:
+        return f"Marcos: {_some(self.frames)}" if self.frames else "Ese árbol no tiene ningún marco"
 
     def ancestry(self, name: str) -> list:
         """El marco, su padre, el padre de su padre... hasta la raíz. FrameError si no llega a una raíz."""
@@ -341,7 +346,10 @@ class Tree:
     def path(self, source: str, target: str) -> Path:
         """El camino de `source` a `target`. FrameError: UNKNOWN_FRAME, NO_PATH, o NO_DATA si lo mueve una articulación
         sin quien diga dónde está."""
-        ups, downs = self.ancestry(source), self.ancestry(target)
+        return self.between(source, target, self.ancestry(source), self.ancestry(target))
+
+    def between(self, source: str, target: str, ups: list, downs: list) -> Path:
+        """El camino, si ya se tiene lo que hay de cada uno hasta su raíz (ancestry)."""
         if ups[-1].name != downs[-1].name:
             a, b = _show(ups[-1].name), _show(downs[-1].name)
             raise FrameError("NO_PATH", f"'{_show(source)}' y '{_show(target)}' no están en el mismo árbol: uno llega a "

@@ -7,7 +7,8 @@ JavaScript. Las respuestas salen de `Oraculo`, que hace la cuenta por otro camin
 rotación, listas completas recorridas de principio a fin), y los textos están escritos aquí a mano: no se leen de la
 implementación.
 
-El formato: {"tolerancia", "casos": [{"nombre", "grabacion", "clock", "pasos": [paso, ...]}], "tramos": [...]}. Los instantes van en ns y en
+El formato: {"tolerancia", "casos": [{"nombre", "grabacion", "clock", "pasos": [paso, ...]}], "tramos": [...]}. Un caso con "tf":
+true escucha /tf (Buffer(tf=True)). Los instantes van en ns y en
 texto, porque un número de JavaScript no guarda completos los de hoy. Cada paso es uno de estos:
 
     {"tree": {...}}                          llega un /frames (los campos de FrameTree; un campo que falta vale 0 o "")
@@ -18,6 +19,8 @@ texto, porque un número de JavaScript no guarda completos los de hoy. Cada paso
         "inf" = infinito); "now", la hora de Agmen a la que llegó, si no es la misma que t; "real", lo mismo en tiempo
         real, si no es la misma que now; y "repeat" y "every": son varias, y cada una suma every a esas horas. A veces "host",
         la IP de donde llegó, y "wall", la hora de esta computadora al llegar
+    {"sample": "/tf", "t": "…", "clock": 0, "source": 1, "tf": [[hijo, padre, timestamp, pose], ...]}   un FrameTransforms, y lo
+        mismo que en los otros. Con "fill": n es uno solo, y se repite n veces con otro nombre: '#' es 0, 1, 2…
     {"clocks": {"10.0.0.2": ["robot", "30000000", "600000"]}, "real": "…"}     lo que se sabe de los relojes de otras
         computadoras: su nombre, cuánto va adelantado (null = sin medir) y ±cuánto, en ns; y a veces cuándo se midió, en
         tiempo real
@@ -104,10 +107,27 @@ class Oraculo:
         self.log = {}                                        # topic → [(t, pose o posiciones, fuente, cuándo llegó, en tiempo real, en qué lugar)]
         self.keep = None if grabacion else KEEP
 
-    def add(self, topic, t, valor, fuente=1, llego=None, real=None):
+    def add(self, topic, t, valor, fuente=1, llego=None, real=None, lugar=None):
         llego = t if llego is None else llego
         self.log.setdefault(topic, []).append((t, valor, fuente, llego, llego if real is None else real,
-                                               1 + sum(map(len, self.log.values()))))
+                                               lugar or self.lugares()))
+
+    def lugares(self):
+        return 1 + sum(map(len, self.log.values()))
+
+    def add_tf(self, marcos, sobre, fuente, llego, real):
+        """Los de un mensaje de /tf: cada uno es como un marco con su propio topic, y llegaron juntos."""
+        lugar = self.lugares()
+        for hijo, padre, t, valor in marcos:
+            t = t or sobre
+            f = self.frames.get(hijo)
+            if t > sobre + RESTART or (f is not None and "tf" not in f):
+                continue
+            topic = "/tf " + hijo
+            self.add(topic, t, valor, fuente, llego, real, lugar)
+            entro = [x[2] for x in self.vida(topic)[0][-1][-1:]] == [lugar] and self.vale(valor)
+            if f is None or (f["parent"] != padre and entro):     # atrasado o de otro nodo, sigue con el padre de antes
+                self.frames[hijo] = {"name": hijo, "parent": padre, "kind": TOPIC, "topic": topic, "tf": lugar}
 
     def topic(self, f):
         return f["topic"] if f["kind"] == TOPIC else self.lugar[f["joint"]][0]
@@ -169,10 +189,13 @@ class Oraculo:
                 if antes:
                     out = {}
                 v = valor if f["kind"] == TOPIC else [valor[self.lugar[f["joint"]][1]]]
-                if all(x is not None and math.isfinite(x) for x in v) and (
-                        f["kind"] == JOINT or abs(math.hypot(*v[3:]) - 1) <= 1e-3):
+                if self.vale(v) and lugar >= f.get("tf", 0):
                     out[t] = v, n, lugar
         return {t: (v, n) for t, (v, n, lugar) in out.items() if lugar >= desde}
+
+    @staticmethod
+    def vale(v):
+        return all(x is not None and math.isfinite(x) for x in v) and (len(v) == 1 or abs(math.hypot(*v[3:]) - 1) <= 1e-3)
 
     def subir(self, name):
         cadena = [self.frames[name]]
@@ -332,9 +355,9 @@ def respuesta(r):
 
 
 class Caso:
-    def __init__(self, nombre, tree=None, grabacion=False):
+    def __init__(self, nombre, tree=None, grabacion=False, tf=False):
         self.pasos = []
-        self.caso = {"nombre": nombre, "grabacion": grabacion, "clock": 0, "pasos": self.pasos}
+        self.caso = {"nombre": nombre, "grabacion": grabacion, "clock": 0} | ({"tf": True} if tf else {}) | {"pasos": self.pasos}
         self.o = None
         if tree is not None:
             self.arbol(tree)
@@ -344,6 +367,7 @@ class Caso:
         viejo, self.o = self.o, Oraculo(tree, self.caso["grabacion"])
         if viejo is not None:
             self.o.log = viejo.log
+            self.o.frames = {n: f for n, f in viejo.frames.items() if "tf" in f} | self.o.frames
         return self
 
     def paso(self, **kw):
@@ -364,6 +388,22 @@ class Caso:
         for i in range(repeat if clock == 0 else 0):
             mas = [None if x is None else x + i * every for x in (t, now, real)]
             self.o.add(topic, mas[0], valor, source, *mas[1:])
+        return self
+
+    def tf(self, sobre, *marcos, source=1, clock=0, now=None, real=None, repeat=1, every=0, host=None, wall=None, fill=0, sin=False):
+        """Un mensaje de /tf. Cada marco: (hijo, padre, pose), y a veces su timestamp (si no se da, el del sobre). `sin`: el
+        oráculo no lo cuenta."""
+        marcos = [(h, p, sobre if not t else t[0], v) for h, p, v, *t in marcos]
+        self.pasos.append({"sample": "/tf", "t": str(sobre), "clock": clock, "source": source,
+                           "tf": [[h, p, str(t), [None if x != x else x for x in v]] for h, p, t, v in marcos]}
+                          | ({} if now is None else {"now": str(now)}) | ({} if real is None else {"real": str(real)})
+                          | ({} if repeat == 1 else {"repeat": repeat, "every": str(every)}) | ({"fill": fill} if fill else {})
+                          | ({} if host is None else {"host": host}) | ({} if wall is None else {"wall": str(wall)}))
+        now = sobre if now is None else now
+        for i in range(repeat if clock == 0 and not sin else 0):
+            mas = i * every
+            self.o.add_tf([(h.replace("#", str(j)), p, t and t + mas, v) for h, p, t, v in marcos for j in range(fill or 1)],
+                          sobre + mas, source, now + mas, (now if real is None else real) + mas)
         return self
 
     def pide(self, source, target, at, now=None, real=None, **dice):
@@ -1551,6 +1591,348 @@ def llega_antes_en_simulacion(clock, cual):
     return c.paso(said=[])
 
 
+# --- Los marcos que llegan por /tf (RFC 0013 §5.5) --------------------------------------------------------------
+
+ACABO = "Acabo de empezar a escuchar /tf, por si llega por ahí. Pregunta otra vez en un momento, o usa @frames.on, que espera"
+ESCUCHO = "Desde ahora escucho también /tf, por si llega por ahí"
+MARCOS = "Marcos: map, odom, base_link, laser, FR_hip, FR_calf, mesa"
+CUENTO = " Los que sigan se cuentan sin repetirlo (frames.topics())"
+YA = "'tag' no está en /frames, y hace más de 10 s que no llega por /tf: quien lo publica dejó de verlo, o se detuvo"
+
+
+def los_de_tf():
+    def caso(nombre, *pide, tree=ROBOT, **kw):
+        c = Caso("/tf: " + nombre, tree, tf=True, **kw)
+        for source, target in pide or (("tag", "odom"),):
+            c.escucha(source, target)
+        return c
+
+    # Al empezar, NO_DATA; el nombre parecido, desde la primera vez. Pasados 1.5 s (note), UNKNOWN_FRAME
+    c = caso("al empezar", ("odom", "map")).paso(note="silent", topic="/localizacion").paso(said=[])
+    c.pide("lasr", "map", 0, reason="NO_DATA", text="'lasr' no está en /frames. ¿Quisiste decir 'laser'? " + ACABO)
+    c.pide("base_link", "tag", 0, reason="NO_DATA", text="'tag' no está en /frames. " + ACABO)
+    c.pide("nada", "tag", 0, reason="NO_DATA", text="'nada' no está en /frames. " + ACABO)
+    c.paso(note="silent", topic="/odom")                     # lo que mueve al que sí está ya se escucha
+    c.paso(said=["'lasr' no está en /frames. ¿Quisiste decir 'laser'? " + ESCUCHO]).tf(s(1), ("tag", "odom", pose(1)))
+    c.pide("tag", "odom", s(1)).pide("base_link", "tag", s(1), reason="NO_DATA", starts="hay quien publique /odom, de donde sale")
+    c.pide("otro", "map", 0, reason="NO_DATA", text="'otro' no está en /frames. " + ACABO)
+    for nota in ("silent", "nobody"):
+        c.paso(note=nota, topic="/tf")
+        c.pide("lasr", "map", 0, reason="UNKNOWN_FRAME", text="'lasr' no está en /frames ni llega por /tf. ¿Quisiste decir 'laser'?")
+        c.pide("otro", "map", 0, reason="UNKNOWN_FRAME", text="'otro' no está en /frames ni llega por /tf. " + MARCOS)
+        c.pide("tagg", "map", 0, reason="UNKNOWN_FRAME", text="'tagg' no está en /frames ni llega por /tf. ¿Quisiste decir 'tag'?")
+    c.paso(wrong_type="Pose", topic="/tf")
+    c.pide("otro", "map", 0, reason="UNKNOWN_FRAME", text="'otro' no está en /frames ni llega por /tf, que trae Pose y ahí va "
+                                                          "FrameTransforms. " + MARCOS)
+    yield c.pide("tag", "odom", s(1)).paso(counts="/tf", received=2, used=1, discarded={"WRONG_TYPE": 1})
+
+    c = Caso("/tf: nadie lo escucha", ROBOT).pide("tag", "odom", 0, reason="UNKNOWN_FRAME", text="'tag' no está en /frames. " + MARCOS)
+    yield c.paso(said=[])
+
+    # Como uno con topic: se interpola, y se junta con los demás en el mismo instante
+    c = caso("una etiqueta vista desde la cámara", ("tag", "base_link"), ("asa", "map"), ("laser", "map"))
+    for i in range(31):
+        c.muestra("/odom", s(5 + i / 10), pose(i / 10, yaw=i / 7))
+        if i % 10 == 0:
+            c.muestra("/localizacion", s(5 + i / 10), pose(0.01 * i, 0.2))
+        c.tf(s(5.03 + i / 10), ("tag", "laser", pose(1 + i / 50, 0.3, i / 9), s(5 + i / 10)),
+             ("asa", "tag", pose(0.05, yaw=1.0), s(5 + i / 10)))
+    c.pide("tag", "map", s(6.04)).pide("asa", "map", s(6.04), s(8)).pide("map", "asa", s(7.77)).pide("asa", "tag", s(6.01))
+    c.pide("asa", "FR_hip", s(6), reason="NO_DATA", starts="acabo de empezar a escuchar /patas/estado, de donde sale FR_hip")
+    c.dos("tag", s(5.5), "tag", s(7.5), "odom", s(8)).dos("laser", s(5.5), "asa", s(7.5), "map", s(8))
+    c.pide("tag", "laser", "LATEST", s(8.02)).pide("tag", "odom", "LATEST", s(8.02))
+    c.pide("tag", "odom", s(8.05), s(8.06), reason="NOT_YET", text="laser → tag: pediste t = 8.050 s y lo último de tag en /tf es "
+           "de 8.000 s (llega a 10 Hz)" + ESPERA)
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO]).paso(counts="/tf", received=62, used=62, discarded={})
+
+    c = caso("la primera etiqueta es de antes que el primer /odom", ("tag", "base_link")).muestra("/odom", s(5.02), pose(1))
+    c.tf(s(5.02), ("tag", "odom", pose(1), s(4.96))).pide("tag", "base_link", "LATEST", s(5.03), reason="TOO_OLD",
+        text="lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s: "
+             "empecé a escucharlo después. Pregunta otra vez en un momento")
+    c.muestra("/odom", s(5.1), pose(2)).tf(s(5.12), ("tag", "odom", pose(1), s(5.06))).pide("tag", "base_link", "LATEST", s(5.13))
+    c.muestra("/odom", s(16), pose(2))
+    yield c.pide("tag", "base_link", "LATEST", s(15), reason="TOO_OLD", text="lo último de tag en /tf es 10.9 s más viejo que lo último de "
+                 "/odom, del que solo se guardan 10 s: tag en /tf dejó de llegar. Revisa a quien lo publica")
+
+    tarde = "lo último que todos pueden contestar es t = 4.960 s, por tag en /tf, y lo primero que tengo de /odom es de 5.020 s: empecé a "
+    tarde += "escucharlo después. Pregunta otra vez en un momento"
+    c = caso("y 10 s después, ni un ns más", ("tag", "base_link")).muestra("/odom", s(5.02), pose(1)).tf(s(5.02), ("tag", "odom", pose(1), s(4.96)))
+    c.muestra("/odom", s(14.96), pose(1)).pide("tag", "base_link", "LATEST", s(14.97), reason="TOO_OLD", text=tarde)
+    yield c.muestra("/odom", s(14.96) + 1, pose(1)).pide("tag", "base_link", "LATEST", s(14.97), reason="TOO_OLD",
+                                                        starts="lo último de tag en /tf es 10.0 s más viejo que lo último de /odom")
+    c = caso("con dos de /frames, el texto es el de siempre", ("laser", "map")).muestra("/odom", s(1), pose(1))
+    yield c.muestra("/localizacion", s(1.1), pose(1)).pide("laser", "map", "LATEST", s(1.1), reason="TOO_OLD", text="lo último de /odom es "
+        "0.1 s más viejo que lo último de /localizacion, del que solo se guardan 10 s: /odom dejó de llegar. Revisa a quien lo publica")
+
+    # Vale el timestamp de cada marco; si es 0, la hora del sobre; y no puede ser de más de 1 s después
+    c = caso("la hora de cada marco", ("tag", "odom"), ("caja", "odom"))
+    c.tf(s(10), ("tag", "odom", pose(1), s(9)), ("caja", "odom", pose(5), 0)).tf(s(11), ("tag", "odom", pose(3), s(10)), ("caja", "odom", pose(6), 0))
+    c.pide("tag", "odom", s(9.5)).pide("caja", "odom", s(10.5)).pide("caja", "tag", "LATEST", s(11.2))
+    c.tf(s(12), ("tag", "odom", pose(4), s(13)), ("caja", "odom", pose(9), s(13) + 1)).pide("tag", "odom", s(12.5))
+    c.pide("caja", "odom", s(11.5), s(12), reason="NOT_YET", text="odom → caja: pediste t = 11.500 s y lo último de caja en /tf es "
+           "de 11.000 s (llega a 1 Hz). Lo que llegó después no sirve: su timestamp es de 1.0 s después de la hora a la que se mandó")
+    c.tf(s(12.1), ("nueva", "odom", pose(4), s(20)))
+    c.pide("nueva", "odom", s(12), s(12.2), reason="NO_DATA", text="lo que llega por /tf, de donde sale nueva, no sirve: su timestamp "
+           "es de 7.9 s después de la hora a la que se mandó")
+    c.paso(counts="/tf", received=7, used=5, discarded={"BAD_SAMPLE": 2})
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ /tf trae el marco 'caja' con timestamp = 0, o sea sin hora: uso la "
+                       "de su mensaje. Llénalo con la hora a la que se midió (node.now(), si es de ahora).",
+                       "⚠ caja en /tf trae un timestamp de 1.0 s después de la hora a la que se mandó, y nada se mide antes de que "
+                       "pase" + SIGUE,
+                       "⚠ nueva en /tf trae un timestamp de 7.9 s después de la hora a la que se mandó, y nada se mide antes de que "
+                       "pase" + SIGUE])
+
+    # Visto una sola vez: su edad; después, NOT_YET; a los 10 s de llegar, contra ahora, ya no existe
+    c = caso("visto una sola vez").tf(s(20), ("tag", "odom", pose(2), s(19.5)))
+    c.pide("tag", "odom", "LATEST", s(20)).pide("tag", "odom", "LATEST", s(30) - 1).pide("tag", "odom", s(19.5), s(29))
+    c.pide("tag", "odom", s(19.6), s(19.7), reason="NOT_YET", text="odom → tag: pediste t = 19.600 s y lo último de tag en /tf es de "
+           "19.500 s" + ESPERA)
+    c.pide("tag", "odom", s(29), s(29), reason="NOT_YET", text="odom → tag: pediste t = 29.000 s y lo último de tag en /tf es de "
+           "19.500 s. Dejó de llegar hace 9.0 s: quien lo publica dejó de verlo, o se detuvo")
+    c.pide("tag", "odom", s(19), s(21), reason="TOO_OLD", text="pediste t = 19.000 s y lo primero que tengo de tag en /tf es de "
+           "19.500 s: empecé a escucharlo después")
+    c.pide("tag", "odom", "LATEST", s(30), reason="UNKNOWN_FRAME", text=YA).pide("tag", "odom", s(19.5), s(29), reason="UNKNOWN_FRAME",
+                                                                                 text=YA)
+    c.tf(s(31), ("tag", "odom", pose(3))).pide("tag", "odom", "LATEST", s(31.5)).pide("tag", "odom", s(20), s(31.5), reason="TOO_OLD")
+    c.tf(s(41), ("otro", "odom", pose(3)))                   # sin que nadie pregunte también se olvida
+    yield c.pide("tag", "odom", s(31), reason="UNKNOWN_FRAME", text=YA).pide("otro", "odom", "LATEST", s(41))
+
+    # Lo que sigue llegando y no sirve no lo mantiene vivo, pero tampoco se olvida
+    c = caso("sigue llegando, pero no sirve").tf(s(1), ("tag", "odom", pose(2)))
+    for i in range(2, 12):
+        c.tf(s(i), ("tag", "odom", [math.nan] + pose(0)[1:]))
+    c.pide("tag", "odom", s(1), s(10.9))
+    c.pide("tag", "odom", s(1), s(11.1), reason="NO_DATA", text="lo que llega por /tf, de donde sale tag, no sirve: trae NaN o infinito")
+    yield c.tf(s(12), ("tag", "odom", pose(4))).pide("tag", "odom", "LATEST", s(12.5))
+
+    c = caso("sigue llegando sin servir, y nadie había preguntado", ("otro", "odom")).tf(s(1), ("tag", "odom", pose(2)))
+    for i in range(2, 12):
+        c.tf(s(i), ("tag", "odom", [math.nan] + pose(0)[1:]))
+    yield c.pide("tag", "odom", s(1), s(11.1), reason="NO_DATA", starts="lo que llega por /tf, de donde sale tag, no sirve")
+
+    # Cambia de padre: nunca se interpola entre los dos
+    c = caso("cambia de padre", ("tag", "map"), ("laser", "map")).paso(note="silent", topic="/tf")
+    c.muestra("/localizacion", s(1), pose(0.5)).muestra("/localizacion", s(2), pose(1)).muestra("/odom", s(1), pose(0)).muestra("/odom", s(2), pose(9))
+    c.tf(s(1), ("tag", "odom", pose(1))).tf(s(1.5), ("tag", "odom", pose(2))).pide("tag", "map", s(1.25))
+    c.tf(s(1.8), ("tag", "laser", pose(3))).pide("tag", "map", s(1.8)).pide("tag", "laser", "LATEST", s(1.8))
+    antes_ = "{} y tag en /tf cuelga de 'laser' desde t = 1.800 s; antes, de 'odom'. No se une lo de un padre con lo del otro: solo sirve "
+    antes_ += "lo de después del cambio"
+    c.pide("tag", "map", s(1.75), s(1.9), reason="TOO_OLD", text=antes_.format("pediste t = 1.750 s"))
+    c.tf(s(1.9), ("tag", "odom", pose(50), s(1.7)))          # atrasado, con el padre de antes: no cambia nada
+    c.tf(s(2), ("tag", "laser", pose(4))).pide("tag", "map", s(1.9))
+    c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ tag en /tf trae muestras en desorden (una de 0.100 s antes que la última)" + SIGUE])
+    c.tf(s(2.1), ("tag", "map", pose(8))).pide("tag", "map", "LATEST", s(2.2)).pide("laser", "tag", s(2), reason="TOO_OLD")
+    c.tf(s(2.2), ("tag", "mesa", pose(8)))                   # el tercero en 10 s
+    c.pide("tag", "map", "LATEST", s(2.2), reason="NO_PATH", starts="'tag' y 'map' no están en el mismo árbol")
+    c.pide("tag", "mesa", "LATEST", s(2.2))
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ tag en /tf trae muestras en desorden (una de 0.100 s antes que la última)" + SIGUE,
+                       "⚠ tag en /tf cambia de padre a cada rato, entre 'map' y 'mesa', y cada vez se vacía su historial. Un marco "
+                       "cuelga de uno solo: publícalo siempre desde el mismo."])
+
+    c = caso("cambia de padre dos veces en 10 s, y otra después")
+    for t, padre in ((1, "odom"), (2, "laser"), (3, "odom"), (7.5, "odom"), (12.5, "laser")):
+        c.tf(s(t), ("tag", padre, pose(t)))
+    yield c.pide("tag", "laser", "LATEST", s(13)).paso(said=["'tag' no está en /frames. " + ESCUCHO])
+
+    c = caso("con dos padres en el mismo mensaje").tf(s(1), ("tag", "map", pose(1)), ("otra", "odom", pose(1)), ("tag", "odom", pose(2)))
+    c.pide("tag", "odom", s(1)).paso(counts="/tf", received=2, used=2, discarded={})
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ /tf trae el marco 'tag' con dos padres en el mismo mensaje: vale el "
+                                                               "último, 'odom'."])
+
+    # Los topes
+    c = caso("más de 2000 marcos", ("m0", "odom")).tf(s(1), ("m#", "odom", pose(1)), fill=2001).pide("m1999", "m0", s(1))
+    c.paso(note="silent", topic="/tf")
+    c.pide("m2000", "odom", s(1), s(1), reason="UNKNOWN_FRAME", starts="'m2000' no está en /frames ni llega por /tf")
+    c.tf(s(1.1), ("nueva", "odom", pose(1)), sin=True).pide("nueva", "odom", s(1), s(1.1), reason="UNKNOWN_FRAME")
+    c.paso(counts="/tf", received=2002, used=2000, discarded={"TOO_MANY": 2})
+    c.tf(s(11), ("nueva", "odom", pose(1))).pide("nueva", "odom", s(11), s(11))    # los otros ya caducaron
+    yield c.paso(said=["'m0' no está en /frames. " + ESCUCHO, "⚠ /tf trae más de 2000 marcos a la vez: no uso los que pasan de ahí. ¿Un "
+                       "nodo inventa un nombre nuevo en cada mensaje?" + CUENTO])
+
+    # 20 marcos a 1 kHz son 100 000 muestras en 5 s. El de pocas las conserva todas
+    c = caso("no caben 10 s", ("m0", "odom")).tf(s(0), ("quieto", "odom", pose(7)), repeat=100, every=1_000_000)
+    c.tf(s(0.001), ("m#", "odom", pose(1), s(0.001)), fill=20, repeat=4995, every=1_000_000, sin=True)
+    c.pide("m0", "odom", s(0.001), s(5), translation=[1.0, 0.0, 0.0], rotation=[0.0, 0.0, 0.0, 1.0], age=0.0, held=False)
+    c.tf(s(4.996), ("m#", "odom", pose(1), s(4.996)), fill=20, repeat=5, every=1_000_000, sin=True)
+    poco = "pediste t = {} s y de {} en /tf solo tengo {} s, desde t = {} s: llegan tantas muestras por /tf que no caben 10 s. Publica "
+    poco += "menos marcos, o a menos Hz"
+    for m in ("m0", "m19"):                                  # en 4.996 no caben: 93 750 menos las 100 de quieto, entre 20: 4682
+        c.pide(m, "odom", s(0.314), s(5), reason="TOO_OLD", text=poco.format("0.314", m, "4.7", "0.315"))
+        c.pide(m, "odom", s(0.315), s(5), translation=[1.0, 0.0, 0.0], rotation=[0.0, 0.0, 0.0, 1.0], age=0.0, held=False)
+    yield c.pide("quieto", "odom", s(0), s(5))
+
+    # Un dueño por marco
+    c = caso("dos detectores, cada uno sus etiquetas", ("tag", "odom"), ("otra", "odom"))
+    for i in range(30):
+        c.tf(s(1 + i * 0.1), ("tag", "odom", pose(i)), source=1).tf(s(1 + i * 0.1), ("otra", "odom", pose(-i)), source=2)
+    yield c.pide("tag", "otra", s(2.55)).paso(said=["'tag' no está en /frames. " + ESCUCHO])
+
+    c = caso("el dueño de un marco se calla", ("tag", "odom"), ("otra", "odom"))
+    for i in range(1, 21):
+        c.tf(s(i * 0.1), ("tag", "odom", pose(i)), ("otra", "odom", pose(i)), source=1).tf(s(i * 0.1), ("tag", "odom", pose(99)), source=2)
+    c.pide("tag", "odom", s(1.55), s(2)).tf(s(3), ("tag", "odom", pose(99)), source=2).pide("tag", "odom", s(2), s(3))
+    c.pide("tag", "odom", s(2.5), s(3), reason="NOT_YET", text="odom → tag: pediste t = 2.500 s y lo último de tag en /tf es de 2.000 s "
+           "(llega a 10 Hz); quien publica tag en /tf lleva 1.0 s callado y ya lo publica otro nodo. Si el primero no vuelve, uso al otro")
+    c.tf(s(3.1), ("tag", "odom", pose(99)), source=2).pide("tag", "odom", "LATEST", s(3.1)).pide("otra", "odom", s(1.55), s(3.1))
+    c.pide("tag", "odom", s(2), s(3.1), reason="TOO_OLD").paso(counts="/tf", received=62, used=41, discarded={"OTHER_SOURCE": 21})
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ dos nodos publican tag en /tf: uso el primero que llegó y tiro lo del "
+                       "otro. Un marco, un dueño: quita uno, o dales nombres distintos." + CUENTO,
+                       CALLADO.format("tag en /tf", "1.0", "tag"),
+                       "⚠ quien publicaba tag en /tf calló 1.1 s y ahora lo publica otro: vacié el historial de tag"])
+
+    # El reinicio, por marco: la etiqueta de la corrida anterior no se junta con el /odom nuevo
+    c = caso("el simulador vuelve a empezar", ("tag", "odom"), ("caja", "odom"), ("base_link", "odom"))
+    for i in range(20):
+        c.muestra("/odom", s(50 + i / 10), pose(i)).tf(s(50 + i / 10), ("tag", "laser", pose(i)), ("caja", "odom", pose(i)))
+    c.pide("tag", "odom", s(51.05)).muestra("/odom", s(1), pose(70), now=s(52)).pide("base_link", "odom", s(1))
+    c.pide("tag", "odom", "LATEST", s(52), reason="NO_DATA", text="/odom volvió a empezar, y de /tf, de donde sale tag, no ha llegado "
+           "nada desde entonces: lo de antes no se junta con lo nuevo. Si /tf se publica una sola vez, declara tag como marco fijo, o "
+           "repítelo, por ejemplo una vez por segundo")
+    c.pide("caja", "odom", s(51.05)).tf(s(1.1), ("tag", "laser", pose(3)), now=s(52.1)).muestra("/odom", s(1.2), pose(71), now=s(52.2))
+    c.pide("tag", "odom", s(1.1)).pide("caja", "odom", s(51.05), s(52.2)).pide("tag", "caja", s(1.1), reason="NO_DATA")
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO,
+                       "⚠ /odom retrocedió 50.900 s: se reinició quien lo publica. Vacié el historial de base_link" + REINICIO,
+                       "⚠ tag en /tf retrocedió 50.800 s: se reinició quien lo publica. Vacié el historial de tag" + REINICIO])
+
+    c = caso("uno que aparece con una hora de antes", ("tag", "odom"), ("base_link", "odom")).muestra("/odom", s(50), pose(0)).tf(
+        s(50), ("nueva", "odom", pose(2)), ("tag", "laser", pose(3), s(3)), ("otra", "odom", pose(1), s(3)))
+    c.pide("otra", "odom", s(3)).pide("tag", "odom", "LATEST", s(50), reason="NO_DATA", text="tag en /tf, que se empezó a escuchar "
+           "después, trae una hora de antes que la de /odom, y de /odom, de donde sale base_link, no ha llegado nada desde entonces: lo "
+           "de antes no se junta con lo nuevo. Si /odom se publica una sola vez, declara base_link como marco fijo, o repítelo, por "
+           "ejemplo una vez por segundo")
+    yield c
+
+    # Lo de /frames manda
+    c = caso("se llama como uno de /frames").tf(s(1), ("laser", "map", pose(50)), ("tag", "laser", pose(1)))
+    c.pide("tag", "base_link", s(1)).pide("laser", "base_link", s(1)).paso(counts="/tf", received=2, used=1, discarded={"OTHER_SOURCE": 1})
+    c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ /tf trae el marco 'laser', que ya está en /frames: vale el de /frames, y el de "
+                 "/tf no lo uso (un marco, un dueño). Ponle otro nombre, o quita su [[frame]] de robot.toml." + CUENTO])
+    c.arbol({**ROBOT, "frames": ROBOT["frames"] + [marco("tag", "mesa", [9.0, 0.0, 0.0])]}).pide("tag", "mesa", s(1))
+    c.tf(s(2), ("tag", "laser", pose(1))).pide("tag", "mesa", s(2)).arbol(ROBOT)
+    c.pide("tag", "laser", s(2), reason="NO_DATA").tf(s(3), ("tag", "laser", pose(4))).pide("tag", "laser", s(3))
+    c.arbol({**ROBOT, "frames": ROBOT["frames"] + [marco("caja", "laser", [0.0, 0.1, 0.0])]})      # otro árbol: el historial sigue
+    yield c.pide("tag", "caja", s(3)).pide("tag", "base_link", s(3))
+
+    c = caso("cambia el árbol antes de volver a preguntar").muestra("/odom", s(1), pose(1)).tf(s(1), ("tag", "laser", pose(1)))
+    c.pide("tag", "odom", s(1), reason="NO_DATA").muestra("/odom", s(2), pose(2)).tf(s(2), ("tag", "laser", pose(3))).pide("tag", "odom", s(2))
+    c.arbol({**ROBOT, "frames": ROBOT["frames"] + [marco("caja", "laser", [0.0, 0.1, 0.0])]})
+    yield c.muestra("/odom", s(3), pose(5)).tf(s(3), ("tag", "laser", pose(7))).pide("tag", "odom", s(2.5))
+
+    c = caso("dos horas de antes en un mensaje", ("otra", "base_link")).muestra("/odom", s(50), pose(0))
+    c.tf(s(50), ("nueva", "odom", pose(2), s(40))).tf(s(50.1), ("tercera", "odom", pose(1), s(39.5)), ("otra", "odom", pose(1), s(3)))
+    yield c.pide("tercera", "nueva", s(39.5), reason="TOO_OLD").pide("otra", "nueva", "LATEST", s(50.1), reason="NO_DATA",
+                                                                    starts="otra en /tf, que se empezó a escuchar después, trae una hora")
+
+    c = caso("cambia el árbol antes de que llegue", ("tag", "base_link")).arbol(
+        {**ROBOT, "frames": ROBOT["frames"] + [marco("caja", "laser", [0.0, 0.1, 0.0])]})
+    yield c.muestra("/odom", s(1), pose(1)).tf(s(1), ("tag", "odom", pose(1))).pide("tag", "base_link", s(1))
+
+    c = caso("no cuelga de ninguno de /frames").paso(note="silent", topic="/tf").tf(s(1), ("tag", "camara", pose(1)), ("laser2", "tag", pose(1)))
+    lejos = ("'{}' llega por /tf y cuelga de 'camara', que no está en /frames ni llega por /tf. Todo lo de /tf tiene que colgar, directo o "
+             "por otros de /tf, de un marco de /frames")
+    c.pide("tag", "odom", s(1), reason="NO_PATH", text=lejos.format("tag")).pide("odom", "laser2", s(1), reason="NO_PATH", text=lejos.format("laser2"))
+    c.tf(s(1.1), ("camara", "laser", pose(1))).pide("laser2", "laser", "LATEST", s(1.1))
+    c.tf(s(1.2), ("camara", "laser2", pose(1)))
+    yield c.pide("tag", "odom", s(1), reason="NO_PATH", text="'tag', que llega por /tf, no cuelga de ningún marco de /frames: 'tag' cuelga "
+                 "de sí mismo (un ciclo). Revisa a quien lo publica")
+
+    c = caso("un padre que todavía no llega").tf(s(1), ("tag", "camara", pose(1)))
+    c.pide("tag", "odom", s(1), reason="NO_DATA", text="'tag' llega por /tf y cuelga de 'camara', que no está en /frames. " + ACABO)
+    c.tf(s(1.1), ("camara", "laser", pose(1))).tf(s(9), ("tag", "camara", pose(2)))
+    yield c.pide("tag", "laser", s(9), s(11.1), reason="NO_PATH", text="'tag' llega por /tf y cuelga de 'camara', que no está en /frames, y "
+                 "hace más de 10 s que no llega por /tf. Todo lo de /tf tiene que colgar, directo o por otros de /tf, de un marco de /frames")
+
+    c = caso("un padre que deja de llegar").tf(s(1), ("camara", "laser", pose(1)), ("tag", "camara", pose(1)), ("asa", "tag", pose(1)))
+    c.pide("asa", "tag", s(1)).pide("camara", "asa", s(1)).tf(s(9), ("tag", "camara", pose(2)), ("asa", "tag", pose(2)))
+    yield c.pide("asa", "tag", s(9), s(11) - 1).pide("asa", "tag", s(9), s(11), reason="NO_PATH")
+
+    c = caso("un nombre que no se puede usar").tf(s(1), ("a/b", "odom", pose(1)), ("tag", "", pose(1)), ("", "odom", pose(1)), sin=True)
+    c.pide("tag", "odom", s(1), reason="NO_DATA").paso(counts="/tf", received=3, used=0, discarded={"BAD_SAMPLE": 3})
+    c.tf(s(1), ("bien", "odom", pose(1))).tf(s(1.1), ("bien", "a/b", pose(9)), sin=True).pide("bien", "odom", "LATEST", s(1.2))
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO,
+                       "⚠ /tf trae un marco que no uso: el nombre 'a/b' lleva '/', que está reservado (para varios robots, RFC 0013 §4). Usa "
+                       "otro signo, ej. 'a_b'." + CUENTO,
+                       "⚠ /tf trae el marco 'tag', y no lo uso por su padre: name está vacío. Ponle un nombre al marco, ej. name = "
+                       "\"base_link\"." + CUENTO,
+                       "⚠ /tf trae un marco que no uso: name está vacío. Ponle un nombre al marco, ej. name = \"base_link\"." + CUENTO,
+                       "⚠ /tf trae el marco 'bien', y no lo uso por su padre: el nombre 'a/b' lleva '/', que está reservado (para varios "
+                       "robots, RFC 0013 §4). Usa otro signo, ej. 'a_b'." + CUENTO])
+
+    c = caso("quien inventa nombres no se lleva los avisos").tf(s(1), ("tag", "odom", pose(1), 0), ("n#", "odom", pose(1), 0), fill=7)
+    sin = "⚠ /tf trae el marco '{}' con timestamp = 0, o sea sin hora: uso la de su mensaje. Llénalo con la hora a la que se midió "
+    sin += "(node.now(), si es de ahora)."
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO] + [sin.format(x) for x in ("tag", "n0", "n1", "n2")] + [
+        sin.format("n3") + " Si hay más marcos así, ya no los digo."])
+
+    c = caso("con otro reloj").tf(s(1), ("tag", "odom", pose(1)), clock=1)
+    otro = "tag en /tf llega con reloj de simulación y este nodo usa el real"
+    c.pide("tag", "odom", s(1), reason="OTHER_CLOCK", text=otro + ". Con agmen run, todos los nodos usan el mismo")
+    c.tf(s(2), ("tag", "odom", pose(1))).tf(s(2.1), ("tag", "odom", pose(9)), clock=1, source=2).pide("tag", "odom", s(2))
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ " + otro + SIGUE, "⚠ tag en /tf llega de otro nodo, con reloj de simulación y "
+                       "este nodo usa el real: no uso esos datos, y lo del primero sigue valiendo." + CUENTO])
+
+    # Los relojes, por marco: cada uno, según de qué computadora llega
+    ms, err = 1_000_000, 600_000
+    c = caso("dos computadoras", ("tag", "odom"), ("otra", "odom")).tf(s(1), ("tag", "odom", pose(1)), source=1, host="10.0.0.2", wall=s(1))
+    c.tf(s(1), ("otra", "odom", pose(2)), source=2, host="10.0.0.3", wall=s(1) - 50 * ms)
+    c.pide("otra", "odom", s(1)).avisa(antes("otra en /tf", "50.0 ms") + alla("10.0.0.3")).pide("tag", "odom", s(1))
+    c.relojes(s(1), _10_0_0_2=("robot", 30 * ms, err), _10_0_0_3=("pc", None, 0)).pide("tag", "odom", s(1))
+    c.avisa(medido("tag en /tf", "robot", "30.0 ms adelantado")).pide("tag", "otra", s(1)).avisa(antes("otra en /tf", "50.0 ms") + alla("pc"))
+    yield c.paso(said=["'tag' no está en /frames. " + ESCUCHO, "⚠ " + antes("otra en /tf", "50.0 ms") + alla("10.0.0.3"),
+                       "⚠ " + medido("tag en /tf", "robot", "30.0 ms adelantado")])
+
+    # @frames.on espera al principio, y a un padre que falta; no a un nombre que no llega
+    c = caso("@frames.on").paso(on={"source": "tag", "target": "odom", "max_wait": str(s(0.5)), "queue": 9})
+    c.paso(message=1, at=str(s(1)), now=str(s(1)), out=[]).tf(s(1.05), ("tag", "odom", pose(1), s(1)))
+    c.paso(pump=str(s(1.1)), out=[{"id": 1, "reason": ""}]).paso(message=2, at=str(s(1.1)), now=str(s(1.1)), out=[])
+    c.tf(s(1.2), ("tag", "odom", pose(1))).paso(pump=str(s(1.2)), out=[{"id": 2, "reason": ""}]).paso(note="silent", topic="/tf")
+    c.paso(on={"source": "tagg", "target": "odom", "max_wait": str(s(0.5)), "queue": 9})
+    yield c.paso(message=3, at=str(s(1)), now=str(s(1)), out=[{"id": 3, "reason": "UNKNOWN_FRAME"}])
+
+    # En una grabación: no caduca, vale el último padre, y tampoco se interpola entre dos
+    c = caso("una grabación", grabacion=True).paso(note="missing", topic="/tf")
+    c.pide("tag", "odom", 0, reason="UNKNOWN_FRAME", text="'tag' no está en /frames, y la grabación no trae /tf. " + MARCOS)
+    for i in range(1, 5):
+        c.tf(s(i), ("tag", "odom", pose(i)), ("fija", "odom", pose(i)))
+    for i in range(5, 40):
+        c.tf(s(i), ("tag", "laser", pose(i)))
+    c.pide("tag", "laser", s(5.5)).pide("fija", "odom", s(3.5)).pide("fija", "odom", "LATEST")
+    c.pide("tag", "laser", s(4.5), reason="TOO_OLD", text="pediste t = 4.500 s y tag en /tf cuelga de 'laser' desde t = 5.000 s; antes, de "
+           "'odom'. No se une lo de un padre con lo del otro: solo sirve lo de después del cambio")
+    yield c.paso(said=["⚠ en la grabación, tag en /tf cambia de padre, de 'odom' a 'laser': vale el último, y lo de antes del cambio no se "
+                       "puede consultar."])
+    yield from map(tf_al_azar, range(5))
+
+
+def tf_al_azar(k):
+    """Etiquetas que aparecen, cambian de padre, llegan tarde, y dos nodos que las publican; con un árbol que se mueve."""
+    rng = random.Random(3000 + k)
+    tree = al_azar(rng)
+    c = Caso(f"al azar con /tf {k}", tree, tf=True, grabacion=k == 4)
+    fijos, tags, t = [f["name"] for f in tree["frames"]], [f"tag{i}" for i in range(4)], s(1)
+    for a in fijos + tags:
+        c.escucha(a, "m0")
+    padres = {}
+    for _ in range(40):
+        t += s(rng.choice((0.05, 0.1, 0.1, 0.3, 1.1)))
+        for x in topics(tree):
+            if rng.random() < 0.8:
+                c.muestra(x, t, valor_al_azar(rng, tree, x))
+        marcos = []
+        for j, tag in enumerate(tags):                       # cada una cuelga de lo fijo, o de una de antes
+            if tag not in padres or rng.random() < 0.03:
+                padres[tag] = rng.choice(fijos + [x for x in tags[:j] if x in padres])
+            if rng.random() < 0.7:
+                marcos.append((tag, padres[tag], valor_al_azar(rng, tree, "/tf", 0.03), t - s(rng.choice((0, 0, 0.02, 0.4)))))
+        c.tf(t, *marcos, source=rng.choice((1, 1, 1, 1, 2)))
+        if len(padres) == len(tags) and all(x in c.o.frames for x in tags):
+            for _ in range(3):
+                a, b = rng.choice(tags), rng.choice(fijos + tags)
+                c.pide(a, b, rng.choice(("LATEST", t, rng.randint(max(0, t - s(3)), t))), t)
+                c.dos(a, rng.randint(max(0, t - s(1)), t), b, rng.randint(max(0, t - s(1)), t), rng.choice(fijos), t)
+    return c
+
+
 def casos():
     yield from (motivos(), no_sirve(), tilde(), sostener(), lento(), desorden(), otro_arbol(), grabacion(), usos())
     yield from espera()
@@ -1565,6 +1947,7 @@ def casos():
     yield from lo_que_nadie_miraba()
     yield from (reloj_de_otra(), llega_antes(), *el_reloj_o_el_nodo(), dos_topics_de_la_misma(), llega_antes_de_aqui(), llega_antes_en_simulacion(1, "de simulación"),
                 llega_antes_en_simulacion(2, "de reproducción"))
+    yield from los_de_tf()
     yield from map(uno_al_azar, range(12))
 
 
@@ -1647,7 +2030,7 @@ def tramos():
 def main() -> None:
     lista = [c.caso for c in casos()]
     texto = ",\n".join('{"nombre": ' + json.dumps(c["nombre"], ensure_ascii=False)
-                       + f', "grabacion": {json.dumps(c["grabacion"])}, "clock": {c["clock"]}, "pasos": [\n'
+                       + f', "grabacion": {json.dumps(c["grabacion"])}, "clock": {c["clock"]}, ' + ('"tf": true, ' if "tf" in c else "") + '"pasos": [\n'
                        + ",\n".join(json.dumps(p, ensure_ascii=False) for p in c["pasos"]) + "\n]}" for c in lista)
     cortes = ",\n".join(json.dumps(t, ensure_ascii=False) for t in tramos())
     OUT.write_text('{"tolerancia": 1e-9, "casos": [\n' + texto + '\n], "tramos": [\n' + cortes + "\n]}\n", encoding="utf-8",
